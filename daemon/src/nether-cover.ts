@@ -19,8 +19,9 @@ const N6 = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
 const SPIRAL = D.SPIRAL
 const LIQUID = /^(water|lava|bubble_column)$/
 const GOLD = /^(nether_gold_ore|gilded_blackstone)$/
+const GUARDED_GOLD = /^(nether_gold_ore|gilded_blackstone|gold_block|raw_gold_block|gold_ore|deepslate_gold_ore)$/
 const BAD_FLOOR = /magma|fire|campfire/
-const STOP = /^(bedrock|spawner|gold_block|chest|trapped_chest|barrel|nether_portal|end_portal|end_portal_frame)$|^infested_/
+const STOP = /^(bedrock|spawner|gold_block|raw_gold_block|chest|trapped_chest|ender_chest|barrel|nether_portal|end_portal|end_portal_frame)$|^infested_|shulker_box$/
 const FOES = /^(piglin|piglin_brute|hoglin|zoglin|skeleton|wither_skeleton|ghast|blaze|magma_cube)$/
 const key = p => `${p.x},${p.y},${p.z}`
 const airish = b => !!b && b.boundingBox === 'empty' && !LIQUID.test(b.name) && b.name !== 'nether_portal'
@@ -32,7 +33,40 @@ const feetCell = bot => {
   return f
 }
 const bodyOf = F => [F, F.offset(0, 1, 0)]
-const lavaBelow = bot => { try { return (require('./cast') as typeof import('./cast')).hearLava(bot, { radius: 12 }).some(h => h.below && h.flat <= 6) } catch { return false } }
+const lavaBelow = bot => { try { return (require('./cast') as typeof import('./cast')).hearLava(bot, { radius: 20 }).some(h => h.below && h.flat <= 8) } catch { return false } }
+// Honest visible-block check: never dig through a 1-block shelf over air/lava or step sideways along a narrow cliff edge.
+function safeStairDir (bot, F, d, out) {
+  const [dx, dz] = d
+  const stepBlock = D.seen(bot, F.offset(dx, -1, dz))
+  if (!stepBlock || stepBlock.boundingBox !== 'block' || BAD_FLOOR.test(stepBlock.name) || LIQUID.test(stepBlock.name)) return false
+  if (out?.mouthSet && out.mouthSet.has(key(F.offset(dx, 0, dz)))) return false
+  // If the block under the stair step is visibly air/liquid, it is a confirmed 1-block shelf over a drop/lava.
+  const underStep = D.seen(bot, F.offset(dx, -2, dz))
+  if (underStep && (airish(underStep) || LIQUID.test(underStep.name))) return false
+  const N = F.offset(dx, 0, dz)
+  const dropHazard = (x: number, z: number) => {
+    const b1 = D.seen(bot, N.offset(x, -1, z))
+    if (!b1 || (!airish(b1) && !LIQUID.test(b1.name))) return false
+    if (LIQUID.test(b1.name)) return true
+    const b2 = D.seen(bot, N.offset(x, -2, z))
+    return !b2 || b2.boundingBox !== 'block' || BAD_FLOOR.test(b2.name) || LIQUID.test(b2.name)
+  }
+  // Forward past the step OR either lateral flank of the step drops off into visible air/lava.
+  if (dropHazard(dx, dz) || dropHazard(-dz, dx) || dropHazard(dz, -dx)) return false
+  return true
+}
+function onNarrowLedge (bot, F) {
+  let dropSides = 0
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const b1 = D.seen(bot, F.offset(dx, -1, dz))
+    if (b1 && LIQUID.test(b1.name)) return true
+    if (b1 && airish(b1)) {
+      const b2 = D.seen(bot, F.offset(dx, -2, dz))
+      if (!b2 || b2.boundingBox !== 'block' || BAD_FLOOR.test(b2.name) || LIQUID.test(b2.name)) dropSides++
+    }
+  }
+  return dropSides >= 2
+}
 
 // Что видно вокруг клеток cells (кроме них самих и except): проёмы (воздух), жидкость под заклад, золото в стенах.
 function around (bot, cells, except = []) {
@@ -66,14 +100,42 @@ async function seal (bot, cells, except, out) {
   return left
 }
 
+// Honest check (sight + subtitles only): are Piglins or Brutes close enough that breaking
+// a Piglin-guarded block (nether_gold_ore, gilded_blackstone, etc.) would anger them through walls?
+function piglinsNearHonest (bot): boolean {
+  try {
+    const eyesSeen = (require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot, { radius: 24 })
+      .some(e => e.seen && e.dist != null && e.dist <= 24 && /^piglin(_brute)?$/.test(e.name))
+    if (eyesSeen) return true
+    const earsNear = (require('./perception/senses') as typeof import('./perception/senses')).heard(bot, { sinceMs: 12000 })
+      .some(h => /^piglin(_brute)?$/.test(h.who || '') && h.band !== 'далеко')
+    return earsNear
+  } catch { return false }
+}
+
+function piglinHostileNow (bot, e): boolean {
+  if (e.aggressive === true) return true
+  try {
+    const T: typeof import('./bastion/take-gold-block') = require('./bastion/take-gold-block')
+    const ent = bot.entities?.[e.id]
+    if (ent && T.aggressive(bot, ent)) return true
+    if (bot.inventory?.slots && !T.goldWorn(bot)) return true
+  } catch {}
+  if (bot._ndGoldBreakAt && gameClock.now() - bot._ndGoldBreakAt < 35000) return true
+  return false
+}
+
 // Stop at the first newly visible melee threat, before observation or another swing.
 const mouthThreat = bot => {
   if(process.env.ND_COVER_MOUTH_GUARD!=='1'&&process.env.ND_BRUTE_MEMORY!=='1')return null
   try{
-    const foe=(require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot,{radius:24})
-      .find(e=>e.seen&&e.dist!=null&&e.dist<=24&&/^(piglin_brute|hoglin|zoglin)$/.test(e.name))||null
+    const ents = (require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot,{radius:24})
+    const foe=ents.find(e=>e.seen&&e.dist!=null&&e.dist<=24&&(
+      /^(piglin_brute|hoglin|zoglin)$/.test(e.name) ||
+      (e.name==='piglin' && e.dist<=16 && piglinHostileNow(bot, e))
+    ))||null
     // This ray contact can vanish as soon as the opening is plugged, before the next sampler tick.
-    if(foe&&process.env.ND_BRUTE_MEMORY==='1')(require('./brute-memory') as typeof import('./brute-memory')).observe(bot,true)
+    if(foe&&foe.name==='piglin_brute'&&process.env.ND_BRUTE_MEMORY==='1')(require('./brute-memory') as typeof import('./brute-memory')).observe(bot,true)
     return foe
   }catch{return null}
 }
@@ -99,11 +161,40 @@ async function closeThreat (session,ctl,F,N,out) {
     if(now.y===F.y&&Math.abs(now.x-F.x)+Math.abs(now.z-F.z)===1&&floor&&floor.boundingBox==='block'&&!BAD_FLOOR.test(floor.name)&&
         bodyOf(F).every(p=>airish(D.seen(bot,p))))out.retreat=await D.walkInto(bot,ctl,F,0,true)?'confirmed':'attempt failed'
   }
-  for(const p of [N,N.offset(0,1,0),N.offset(0,-1,0)]) {
-    if(ctl.aborted)break
-    const b=D.seen(bot,p)
-    if(b&&airish(b)&&await D.placeAt(bot,p,ctl))out.placed++
+  const curF = feetCell(bot)
+  const tried = new Set<string>()
+  const plugCell = async (p: any) => {
+    if (ctl.aborted) return false
+    const k = key(p)
+    if (tried.has(k)) return false
+    tried.add(k)
+    if (bodyOf(curF).some(c => c.equals(p))) return false
+    const b = D.seen(bot, p) || (typeof bot.blockAt === 'function' && p.distanceTo(curF) <= 2.2 ? bot.blockAt(p) : null)
+    if (b && airish(b) && await D.placeAt(bot, p, ctl)) { out.placed++; return true }
+    return false
   }
+  // 1. Сначала заткнуть пробитый забой [N, N+y, N-y].
+  for (const p of [N, N.offset(0, 1, 0), N.offset(0, -1, 0)]) {
+    if (ctl.aborted) break
+    await plugCell(p)
+  }
+  // 2. W14-1d: если угроза видна из другого открытого проёма тоннеля/коридора (wave13-goal слот 4: unsealed=5,
+  // пиглин зашёл по открытому коридору и убил тело), немедленно закрываем 1×2 проём в сторону врага и остальные
+  // открытые грани у тела ДО возврата из closedBore.
+  const sideDirs: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  if (foe.pos) {
+    const fdx = foe.pos.x - (curF.x + 0.5)
+    const fdz = foe.pos.z - (curF.z + 0.5)
+    sideDirs.sort((a, b) => (b[0] * fdx + b[1] * fdz) - (a[0] * fdx + a[1] * fdz))
+  }
+  for (const [dx, dz] of sideDirs) {
+    if (ctl.aborted) break
+    await plugCell(curF.offset(dx, 0, dz))
+    await plugCell(curF.offset(dx, 1, dz))
+  }
+  if (!ctl.aborted) await plugCell(curF.offset(0, 2, 0))
+  const left = around(bot, bodyOf(curF))
+  out.unsealed = left.open.length + left.wet.length
   // This is a collision barrier, not a claim that cached LOS or a hit already in flight was cancelled.
   return result
 }
@@ -111,6 +202,7 @@ async function closeThreat (session,ctl,F,N,out) {
 // Шаг штрека из клетки ног в сторону d. { ok } | { mouth, why } | { why }.
 async function closedStep (session, ctl, d, opts, out) {
   const bot = session.bot
+  const hp0 = bot.health ?? 20
   const F = feetCell(bot)
   const N = F.offset(d[0], 0, d[1])
   const cells = [N.offset(0, 1, 0), N]
@@ -123,6 +215,62 @@ async function closedStep (session, ctl, d, opts, out) {
     return { danger: true, why: out.danger }
   }
   const refill = async () => { for (const c of [N, N.offset(0, 1, 0)]) if (await D.placeAt(bot, c)) out.placed++ }
+  // W15-3a: при вскрытии кармана лавы (wave14-goal слот 1: nether_tunnel шагнул в (2,68,66) прямо в лаву)
+  // немедленно заткнуть видимую лаву вокруг забоя и сам забой, НЕ шагая вперёд (даже когда ND_LAVA_NAV выкл.).
+  const lavaExposed = () => {
+    const wet: any[] = []
+    const seenKeys = new Set<string>()
+    const addIfWet = (p: any, allowDirect: boolean) => {
+      const k = key(p)
+      if (seenKeys.has(k)) return
+      seenKeys.add(k)
+      const b = D.seen(bot, p) || (allowDirect && typeof bot.blockAt === 'function' ? bot.blockAt(p) : null)
+      if (b && LIQUID.test(b.name)) wet.push(p)
+    }
+    for (const c of cells) {
+      addIfWet(c, true)
+      for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+        const q = c.offset(dx, dy, dz)
+        if (bodyOf(F).some(bp => bp.equals(q))) continue
+        addIfWet(q, false)
+      }
+    }
+    return wet
+  }
+  const sealLavaPocket = async () => {
+    const wet = lavaExposed()
+    if (!wet.length) return null
+    if (lavaNav.on(session)) {
+      if (lavaNav.hazard(session)) lavaNav.rewind(session)
+      await lavaNav.sealOpened(session, ctl, cells).catch(() => false)
+      lavaNav.rewind(session)
+    }
+    if (!ctl.aborted) {
+      for (const q of wet) {
+        if (ctl.aborted) break
+        if (await D.placeAt(bot, q, ctl)) out.placed++
+      }
+      await refill()
+    }
+    out.danger = 'лава вскрыта у забоя — заткнул, шаг отменён'
+    return { danger: true, why: out.danger }
+  }
+  const lavaStepUnsafe = () => {
+    if (bot.entity?.isInLava) return true
+    if (typeof bot.blockAt !== 'function') return false
+    return [N, N.offset(0, 1, 0), N.offset(0, -1, 0)].some(p => {
+      const b = bot.blockAt(p)
+      return !!b && LIQUID.test(b.name)
+    })
+  }
+  const hurtStop = async () => {
+    if ((bot.health ?? 20) >= hp0 - 0.5) return null
+    const tr = await closeThreat(session, ctl, F, N, out)
+    if (tr) return tr
+    if (!ctl.aborted) await refill()
+    out.danger = 'урон в штреке — остановил копку'
+    return { danger: true, why: out.danger }
+  }
   // Устье, вскрытое и заложенное в этом же ходе, второй раз не вскрывать (d5-6-2: одно устье ×3 — пиглины заметили). Память — на
   // вызов закрытого хода: общая на сессию запирала тело навсегда (d9: «устье (уже видел)» ×2576, 90 мин у портала).
   const mouths = opts.mouths || new Set()
@@ -134,17 +282,23 @@ async function closedStep (session, ctl, d, opts, out) {
     if (!b) return { why: 'забой не виден' }
     if (LIQUID.test(b.name)) { if (await D.placeAt(bot, c)) out.placed++; return { why: `${b.name} в забое — заткнул` } }
     if (STOP.test(b.name)) return { why: `${b.name} в забое` }
+    if (GUARDED_GOLD.test(b.name) && piglinsNearHonest(bot)) return { why: `${b.name} в забое (пиглины рядом)` }
     if (b.boundingBox === 'empty') continue
     const r = await D.digCell(bot, session.mcData, c)
     if (!r.ok) return { why: r.why }
     out.dug++
+    if (GUARDED_GOLD.test(b.name)) bot._ndGoldBreakAt = gameClock.now()
     const fluid = await breach(); if (fluid) return fluid
+    const pocket = await sealLavaPocket(); if (pocket) return pocket
     const exposed=await closeThreat(session,ctl,F,N,out)
     if(exposed)return exposed
+    const hurt = await hurtStop(); if (hurt) return hurt
   }
   const fluid = await breach(); if (fluid) return fluid
+  const pocketPre = await sealLavaPocket(); if (pocketPre) return pocketPre
   const danger=await closeThreat(session,ctl,F,N,out)
   if(danger)return danger
+  const hurtPre = await hurtStop(); if (hurtPre) return hurtPre
   if (ctl.aborted) return { why: 'прервано' }
   const a = around(bot, cells, bodyOf(F))
   const front = cells.map(c => c.offset(d[0], 0, d[1]))
@@ -169,7 +323,8 @@ async function closedStep (session, ctl, d, opts, out) {
       const sides = a.open.filter(q => q.y <= N.y + 1 && q.y >= N.y && !front.some(f => f.equals(q)))
       let ok = true
       for (const q of sides) { if (await D.placeAt(bot, q)) out.placed++; else { ok = false; break } }
-      const moveCtl=(lavaNav.on(session)||process.env.ND_COVER_MOUTH_GUARD==='1'||process.env.ND_BRUTE_MEMORY==='1')?{get aborted(){return ctl.aborted||lavaNav.hazard(session)||!!mouthThreat(bot)}}:ctl
+      const pocketCorridor = await sealLavaPocket(); if (pocketCorridor) return pocketCorridor
+      const moveCtl = { get aborted () { return ctl.aborted || lavaStepUnsafe() || (lavaNav.on(session) && lavaNav.hazard(session)) || ((process.env.ND_COVER_MOUTH_GUARD === '1' || process.env.ND_BRUTE_MEMORY === '1') && !!mouthThreat(bot)) } }
       const moved=ok&&await D.walkInto(bot,moveCtl,N,0)
       const fluid = await breach(); if (fluid) return fluid
       const danger=await closeThreat(session,ctl,F,N,out)
@@ -198,22 +353,38 @@ async function closedStep (session, ctl, d, opts, out) {
     if (!(await D.placeAt(bot, floor))) { await refill(); return { why: 'пол забоя не встал' } }
     out.placed++
   }
+  // W15-3a: финальная проверка кармана лавы прямо перед шагом в N.
+  const pocketWalk = await sealLavaPocket(); if (pocketWalk) return pocketWalk
   // Не шагнул (угол, низкий потолок) — забой заложить: открытый проём у тела следующий старт считал «открытым» (d8-7-1).
-  const moveCtl=(lavaNav.on(session)||process.env.ND_COVER_MOUTH_GUARD==='1'||process.env.ND_BRUTE_MEMORY==='1')?{get aborted(){return ctl.aborted||lavaNav.hazard(session)||!!mouthThreat(bot)}}:ctl
+  const moveCtl = { get aborted () { return ctl.aborted || lavaStepUnsafe() || (lavaNav.on(session) && lavaNav.hazard(session)) || ((process.env.ND_COVER_MOUTH_GUARD === '1' || process.env.ND_BRUTE_MEMORY === '1') && !!mouthThreat(bot)) } }
   const moved=await D.walkInto(bot,moveCtl,N,0)
   const movedFluid = await breach(); if (movedFluid) return movedFluid
   const afterMove=await closeThreat(session,ctl,F,N,out)
   if(afterMove)return afterMove
+  const hurtAfter = await hurtStop(); if (hurtAfter) return hurtAfter
   if (!moved) { if (!ctl.aborted) await refill(); return { why: 'в забой не шагнул' } }
   out.moved++
   out.unsealed += await seal(bot, cells, bodyOf(F), out)
-  // Золото в стенах: самородки падают в штрек (подбор — рамка тела +1 бл.); вскрытое за рудой — закрыть.
-  if (opts.goldOk && opts.goldOk()) {
+  // Золото в стенах: самородки падают в штрек (подбор — рамка тела +1 бл.); вскрытую за рудой лаву или угрозу закрыть СРАЗУ.
+  // Пиглины видны или слышны рядом — руду в стене не трогать (Block.playerWillDestroy злит взрослых в ±16 сквозь стены).
+  if (opts.goldOk && opts.goldOk() && !piglinsNearHonest(bot)) {
     // Только стены и потолок: руда в полу под телом — это сам пол (d9-7-2: копнул руду под ногами — падение с y 87 на 49).
     for (const q of around(bot, cells, bodyOf(F)).gold.filter(q => q.y >= N.y)) {
+      if (piglinsNearHonest(bot)) break
       const r = await D.digCell(bot, session.mcData, q)
       if (!r.ok) continue
       out.gold++
+      bot._ndGoldBreakAt = gameClock.now()
+      if (lavaNav.on(session)) {
+        if (lavaNav.hazard(session)) lavaNav.rewind(session)
+        if (await lavaNav.sealOpened(session, ctl, [q])) {
+          out.danger = 'lava-nav: visible lava opened behind wall gold ore'
+          lavaNav.rewind(session)
+          return { danger: true, why: out.danger }
+        }
+      }
+      const oreThreat = await closeThreat(session, ctl, N, q, out)
+      if (oreThreat) return oreThreat
       // @ts-expect-error movement.sleep(ms) — ctl лишний: пауза не прерывается по ctl; поведение не трогаю.
       await sleep(300, ctl)
       out.unsealed += await seal(bot, [q], cells, out)
@@ -228,13 +399,14 @@ async function descend (session, ctl, n, d, out, minY) {
   let k = Math.max(0, SPIRAL.findIndex(s => s[0] === d[0] && s[1] === d[1]))
   let went = 0
   for (let i = 0; i < n && !ctl.aborted; i++) {
+    if (!bot.entity.onGround) { out.downWhy = 'не на опоре'; break }
+    if ((require('./tactics/lava-escape') as typeof import('./tactics/lava-escape')).inLava(bot)) { out.downWhy = 'тело в лаве'; break }
     // Ступень проваливается до 3 бл. (видимое дно) — запас к minY; лава слышна ниже рядом — не вниз (d2-7-1: спуски до y 31, лава).
     if (feetCell(bot).y - 4 < minY) { out.downWhy = `ниже ${minY} не иду`; break }
     if (lavaBelow(bot)) { out.downWhy = 'лава слышна ниже'; break }
-    // Ступень — только в видимый твёрдый пол рядом (клетка ступени F+d−1) и не к устью: к пещере ступень вскрывала устье и тело
-    // уносило вниз (d7-7-1).
+    // Ступень — только в видимый твёрдый пол рядом без обрыва/полки толщиной 1 блок над пустотой или лавой.
     const F = feetCell(bot)
-    const only = d => { const b = D.seen(bot, F.offset(d[0], -1, d[1])); return !!b && b.boundingBox === 'block' && !(out.mouthSet && out.mouthSet.has(key(F.offset(d[0], 0, d[1])))) }
+    const only = d => safeStairDir(bot, F, d, out)
     const r = await D.stairStep(session, ctl, k, { careful: true, noDrop: true, early: true, only, ...stairGuard(session,ctl,out) })
     out.dug += r.dug || 0
     out.placed += r.placed || 0
@@ -248,7 +420,42 @@ async function descend (session, ctl, n, d, out, minY) {
   return went
 }
 
-async function closedBore (session, ctl, target, { deadline = gameClock.now() + 40000, maxSteps = 24, onOpen = null, goldOk = null, minY = 40, stop = null, adjacent = false, own = null }: any = {}) {
+// Безопасный вертикальный спуск внутри своей клетки (например, из закрытой коробки под гастом, где боковые стены
+// открывают линию огня): только при твёрдом безопасном поле, без слышимой лавы ниже и выше minY, с закладкой потолка.
+async function digDownInPlace (session, ctl, depth, out, minY) {
+  const bot = session.bot
+  let went = 0
+  for (let i = 0; i < depth && !ctl.aborted; i++) {
+    if (!bot.entity || bot.entity.onGround === false) { out.downWhy = 'не на опоре'; break }
+    if ((require('./tactics/lava-escape') as typeof import('./tactics/lava-escape')).inLava(bot)) { out.downWhy = 'тело в лаве'; break }
+    const F = feetCell(bot)
+    if (F.y - 3 < minY) { out.downWhy = `ниже ${minY} не иду`; break }
+    if (lavaBelow(bot)) { out.downWhy = 'лава слышна ниже'; break }
+    const below = D.seen(bot, F.offset(0, -1, 0))
+    if (!below || below.boundingBox !== 'block' || BAD_FLOOR.test(below.name) || LIQUID.test(below.name) || STOP.test(below.name)) {
+      out.downWhy = below ? `под ногами ${below.name}` : 'пол не виден'
+      break
+    }
+    if (GUARDED_GOLD.test(below.name) && piglinsNearHonest(bot)) { out.downWhy = `${below.name} под ногами (пиглины рядом)`; break }
+    const below2 = D.seen(bot, F.offset(0, -2, 0))
+    if (below2 && (airish(below2) || LIQUID.test(below2.name) || BAD_FLOOR.test(below2.name))) {
+      out.downWhy = `под полом ${below2.name}`
+      break
+    }
+    const r = await D.digCell(bot, session.mcData, F.offset(0, -1, 0))
+    if (!r.ok) { out.downWhy = r.why; break }
+    out.dug++
+    if (GUARDED_GOLD.test(below.name)) bot._ndGoldBreakAt = gameClock.now()
+    for (let t = 0; t < 12 && !ctl.aborted && feetCell(bot).y >= F.y; t++) await sleep(50)
+    if (feetCell(bot).y >= F.y) { out.downWhy = 'вниз не опустился'; break }
+    went++
+  }
+  out.down += went
+  if (went && !out.danger && !ctl.aborted) out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out)
+  return went
+}
+
+async function closedBore (session, ctl, target, { deadline = gameClock.now() + 40000, maxSteps = 24, onOpen = null, goldOk = null, minY = 40, stop = null, adjacent = false, own = null, descendFirst = 0 }: any = {}) {
   const bot = session.bot
   const out: any = { dug: 0, placed: 0, moved: 0, mouths: 0, gold: 0, down: 0, unsealed: 0 }
   const mouthSet = new Set()
@@ -266,25 +473,40 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
   }
   const toward = () => [axesNow().main]
   // Обход пещеры вдоль стены (Codex q9: «обход по вскрытой стене»): выбранная сторона держится, пока главная ось не откроется;
-  // главную — не чаще раза в 3 шага обхода (иначе туда-сюда у устья: d3-5-1, 24 шага на месте, 72 блока). Назад — нет.
+  // главную — не чаще раза в 3 шага обхода (иначе туда-сюда у устья: d3-5-1, 24 шага на месте, 72 блока). Назад — ограниченно.
+  const isPerp = (a, b) => !!a && !!b && (a[0] || a[1]) && (b[0] || b[1]) && (a[0] * b[0] + a[1] * b[1] === 0)
   let detour = null
   let skipMain = 0
   let last = null
+  const startF = feetCell(bot)
+  let bestDist = Math.hypot(target.x - startF.x, target.z - startF.z)
+  let backSteps = 0
   // Клетки, пройденные этим вызовом: в них не возвращаться — обход у устьев ходил по кругу (g7-6-1: «24 шага» на месте, кирки на ветер).
-  const visited = new Set([key(feetCell(bot))])
+  const visited = new Set([key(startF)])
   const order = () => {
     const { main, side } = axesNow()
     const F0 = feetCell(bot)
     const fresh = d => !visited.has(key(F0.offset(d[0], 0, d[1])))
-    const sides = detour ? [detour, [-detour[0], -detour[1]]] : [side, [-side[0], -side[1]]]
+    // detour допустим только поперёк main: иначе шаг назад (-main) затирал обе боковые оси и запирал штрек на отход от цели.
+    const sides = isPerp(detour, main) ? [detour, [-detour[0], -detour[1]]] : [side, [-side[0], -side[1]]]
     const list = skipMain > 0 ? [...sides, main] : [main, ...sides]
     const fwd = list.filter((d, i) => (d[0] || d[1]) && !(last && d[0] === -last[0] && d[1] === -last[1]) && list.findIndex(q => same(q, d)) === i)
-    // Назад — последним: у портала (рамка, «nether_portal в забое») и в тупике между устьями вперёд хода нет (d9: ×500 на месте).
+    // Назад — последним и не больше 2 шагов (и не дальше +6 бл. от лучшего приближения): достаточно для выхода из тупика у портала,
+    // но не даёт штреку рыть 48+ блоков прочь от бастиона.
     const back = [-main[0], -main[1]]
-    return (fwd.some(d => same(d, back)) ? fwd : [...fwd, back]).filter(fresh)
+    const backOk = (back[0] || back[1]) && backSteps < 2 &&
+      Math.hypot(target.x - (F0.x + back[0]), target.z - (F0.z + back[1])) <= bestDist + 6
+    return (!backOk || fwd.some(d => same(d, back)) ? fwd : [...fwd, back]).filter(fresh)
   }
   // Коридор (закрытый пролёт по полу пещеры) — когда вперёд и вбок только устья: держится своего направления до породы.
   let corridorDir = null
+  // W12-1a: выход из закрытой коробки под гастом — сперва вниз под линию огня (внутри клетки, не проламывая ту же стену к гасту).
+  if (descendFirst > 0 && !ctl.aborted) {
+    const went = await digDownInPlace(session, ctl, descendFirst, out, minY)
+    if (!went && !out.danger) await descend(session, ctl, descendFirst, toward()[0] || [1, 0], out, minY)
+    if (out.danger) return done(false, out.danger)
+    visited.add(key(feetCell(bot)))
+  }
   // Старт: на открытом — в толщу пола; иначе закрыть то, что видно вокруг тела.
   const a0 = around(bot, bodyOf(feetCell(bot)))
   if (a0.open.length > 3 && !(await descend(session, ctl, 3, toward()[0] || [1, 0], out, minY))) {
@@ -363,8 +585,12 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
       const r: any = await closedStep(session, ctl, d, { onOpen, goldOk, mouths: mouthSet }, out)
       if(r.danger)return done(false,r.why)
       if (r.ok) {
-        visited.add(key(feetCell(bot)))
-        if (same(d, main)) { detour = null; skipMain = 0 } else { detour = d; skipMain = mainFailed ? 3 : Math.max(0, skipMain - 1) }
+        const Fn = feetCell(bot)
+        visited.add(key(Fn))
+        bestDist = Math.min(bestDist, Math.hypot(target.x - Fn.x, target.z - Fn.z))
+        if (same(d, main)) { detour = null; skipMain = 0; backSteps = 0 }
+        else if (isPerp(d, main)) { detour = d; skipMain = mainFailed ? 3 : Math.max(0, skipMain - 1); backSteps = 0 }
+        else { detour = null; skipMain = 0; backSteps++ }
         last = d
         stepped = true
         break
@@ -392,34 +618,98 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
 }
 
 // «В толщу» по видимому — замена burrow вслепую (та выбирала колонну по скрытым блокам, Codex q9): на открытом — вниз на 3 ступени
-// и закрыть ход над собой; не вышло вниз или уже у стены — закрыть видимые проёмы вокруг тела (это и есть коробка на месте).
+// (или вертикально в пол на 2 бл., если лестница не пошла) и закрыть ход над собой; иначе закрыть видимые проёмы вокруг тела.
 async function coverHere (session, ctl, { minY = 40 }: any = {}) {
   const bot = session.bot
   if ((require('./tactics/lava-escape') as typeof import('./tactics/lava-escape')).inLava(bot)) return { ok: false, sealed: false, why: 'тело в лаве — сначала выход из жидкости' }
+  if (bot.entity && bot.entity.onGround === false) return { ok: false, sealed: false, why: 'не на опоре — не копаю под собой' }
   session._ndCoverUntil = gameClock.now() + 4000
   const out: any = { dug: 0, placed: 0, moved: 0, mouths: 0, gold: 0, down: 0, unsealed: 0 }
-  if (around(bot, bodyOf(feetCell(bot))).open.length > 3) await descend(session, ctl, 3, [1, 0], out, minY)
-  out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out)
-  const a = around(bot, bodyOf(feetCell(bot)))
-  const left = a.open.length + a.wet.length
-  return { ok: left === 0, sealed: left === 0, how: out.down ? 'в толщу ступенями' : 'проёмы вокруг закрыл', ...out, at: xyz(bot.entity.position), why: left ? `проёмов осталось ${left}` : undefined }
+  const F = feetCell(bot)
+  const avoidDescend = !!(bot.entity && bot.entity.isOnFire) || F.y - 4 < minY || lavaBelow(bot) || onNarrowLedge(bot, F)
+  if (!avoidDescend && around(bot, bodyOf(F)).open.length > 3) {
+    await descend(session, ctl, 3, [1, 0], out, minY)
+    if (!out.down && !out.danger && !ctl.aborted) await digDownInPlace(session, ctl, 2, out, minY)
+  }
+  // Два прохода закладки: стены первого прохода дают опору крыше на втором проходе.
+  for (let pass = 0; pass < 2 && !ctl.aborted; pass++) {
+    const beforePlaced = out.placed
+    const rem = await seal(bot, bodyOf(feetCell(bot)), [], out)
+    out.unsealed = rem
+    if (rem === 0 || out.placed === beforePlaced) break
+  }
+  let a = around(bot, bodyOf(feetCell(bot)))
+  let left = a.open.length + a.wet.length
+  // Если на открытом/уступе коробка не закрылась, а пол безопасен — уйти на 2 бл. вниз и закрыть потолок.
+  if (left > 0 && !out.down && !avoidDescend && !out.danger && !ctl.aborted) {
+    if (await digDownInPlace(session, ctl, 2, out, minY)) {
+      out.unsealed = await seal(bot, bodyOf(feetCell(bot)), [], out)
+      a = around(bot, bodyOf(feetCell(bot)))
+      left = a.open.length + a.wet.length
+    }
+  }
+  const roof = D.seen(bot, feetCell(bot).offset(0, 2, 0))
+  const roofOpen = !!roof && (airish(roof) || LIQUID.test(roof.name))
+  const sealed = !out.danger && left === 0 && !roofOpen
+  return {
+    ok: sealed,
+    sealed,
+    how: out.down ? 'в толщу ступенями' : 'проёмы вокруг закрыл',
+    ...out,
+    at: xyz(bot.entity.position),
+    why: sealed ? undefined : (out.danger || (roofOpen ? 'потолок открыт' : `проёмов осталось ${left}`))
+  }
 }
 
 // Ход к точке закрытым штреком отрезками (nether_tunnel вслепую: tunnelTo планирует по скрытому объёму — Codex q9).
-async function coveredTo (session, ctl, target, { deadline, radius = 2 }: any) {
+// Защита от зацикливания в кармане и ухода прочь от цели: не более 12 отрезков, стоп при уходе > 16 бл. от лучшего приближения
+// и не более 3 отрезков подряд без приближения ≥ 4 бл. к цели.
+async function coveredTo (session, ctl, target, { deadline, radius = 2, maxSegs = 12, maxBubbleStops = 4 }: any) {
   const bot = session.bot
   let moved = 0; let dug = 0; let placed = 0; let segs = 0; let why = null
-  while (!ctl.aborted && gameClock.now() < deadline) {
+  const p0 = bot.entity.position
+  let anchor = { x: p0.x, y: p0.y, z: p0.z }
+  let bestDist = Math.hypot(target.x - p0.x, target.z - p0.z)
+  let bubbleStops = 0
+  let noProgressSegs = 0
+  while (!ctl.aborted && gameClock.now() < deadline && segs < maxSegs) {
     const c: any = await closedBore(session, ctl, target, { deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 48 })
     segs++; moved += c.moved; dug += c.dug; placed += c.placed
     const p = bot.entity.position
-    if (c.ok || Math.hypot(target.x - p.x, target.z - p.z) <= radius + 1) return { ok: true, segs, moved, dug, placed, at: xyz(p) }
+    const dist = Math.hypot(target.x - p.x, target.z - p.z)
+    if (c.ok || dist <= radius + 1) return { ok: true, segs, moved, dug, placed, why: undefined as string | undefined, at: xyz(p) }
     why = c.why
-    if (!c.moved) break
+    if (c.danger) return { ok: false, danger: true, segs, moved, dug, placed, why: why || c.danger, at: xyz(p) }
+    if (!c.moved) return { ok: false, stalled: true, segs, moved, dug, placed, why: why || 'штрек не сдвинулся', at: xyz(p) }
+    if (dist > bestDist + 16) {
+      return { ok: false, stalled: true, drifted: true, segs, moved, dug, placed, why: `ушёл от цели (${Math.round(dist)} > ${Math.round(bestDist)} бл.)`, at: xyz(p) }
+    }
+    const fromAnchor = Math.hypot(p.x - anchor.x, p.y - anchor.y, p.z - anchor.z)
+    if (dist <= bestDist - 4) {
+      anchor = { x: p.x, y: p.y, z: p.z }
+      bestDist = dist
+      bubbleStops = 0
+      noProgressSegs = 0
+    } else {
+      noProgressSegs++
+      if (fromAnchor <= 4) {
+        bubbleStops++
+        if (bubbleStops >= maxBubbleStops) {
+          return { ok: false, stalled: true, segs, moved, dug, placed, why: `зацикливание в кармане (${bubbleStops} отрезков без приближения к цели)`, at: xyz(p) }
+        }
+      } else {
+        anchor = { x: p.x, y: p.y, z: p.z }
+        bubbleStops = 0
+      }
+      if (noProgressSegs >= 3) {
+        return { ok: false, stalled: true, segs, moved, dug, placed, why: `нет приближения к цели (${noProgressSegs} отрезков, осталось ${Math.round(dist)} бл.)`, at: xyz(p) }
+      }
+    }
   }
-  return { ok: false, segs, moved, dug, placed, why: why || (ctl.aborted ? 'прервано' : 'время вышло'), at: xyz(bot.entity.position) }
+  const stalled = segs >= maxSegs
+  return { ok: false, ...(stalled ? { stalled: true } : {}), segs, moved, dug, placed, why: why || (stalled ? `лимит отрезков (${maxSegs}) без выхода к цели` : ctl.aborted ? 'прервано' : 'время вышло'), at: xyz(bot.entity.position) }
 }
 
 const blind = () => process.env.ND_NE_COVER !== '0' && (require('./perception/knowledge') as typeof import('./perception/knowledge')).level() !== 'scan'
 
-export { closedBore, closedStep, around, seal, descend, coverHere, coveredTo, blind }
+export { closedBore, closedStep, around, seal, descend, coverHere, coveredTo, blind, safeStairDir, onNarrowLedge, piglinsNearHonest, mouthThreat }

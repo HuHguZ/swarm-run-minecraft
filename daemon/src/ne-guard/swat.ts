@@ -150,9 +150,17 @@ export function swatInstall (bot) {
         if (!st.pend.looked || bot.usingHeldItem) { st.pend.looked = false; return }
         const { ghast, ghastId } = st.pend
         st.pend = null
-        const blocked = bot._ndBlockedHits || 0
-        bot.attack(e)
-        if ((bot._ndBlockedHits || 0) !== blocked) return
+        const sess = bot._ndReflexSession
+        const locks: typeof import('../reflex-lock') = require('../reflex-lock')
+        let attacked = false
+        locks.asSwat(sess, () => {
+          if (sess && !locks.allowed(sess)) return
+          const blocked = bot._ndBlockedHits || 0
+          bot.attack(e)
+          if ((bot._ndBlockedHits || 0) !== blocked) return
+          attacked = true
+        })
+        if (!attacked) return
         s.hitAt = gameClock.now()
         st.n++
         log('шар гаста: удар', { n: st.n, d: +fbReach(eye, s).toFixed(2), ghast, ghastId, blocked: bot._ndBlockedHits || 0 })
@@ -208,10 +216,19 @@ export function swatInstall (bot) {
   const late = () => {
     try {
       if (!st.pend || st.pend.looked || !bot.entity) return
-      if (bot.usingHeldItem) { try { bot.deactivateItem() } catch {} }
-      const d = st.pend.aim.minus((require('../pick') as typeof import('../pick')).eyeOf(bot))
-      bot.look(Math.atan2(-d.x, -d.z), Math.atan2(d.y, Math.hypot(d.x, d.z)), true).catch(() => {})
-      st.pend.looked = true
+      const sess = bot._ndReflexSession
+      const locks: typeof import('../reflex-lock') = require('../reflex-lock')
+      const pend = st.pend
+      locks.asSwat(sess, () => {
+        if (sess && !locks.allowed(sess)) return
+        if (bot.usingHeldItem) {
+          try { bot.deactivateItem() } catch { return }
+        }
+        const d = pend.aim.minus((require('../pick') as typeof import('../pick')).eyeOf(bot))
+        const p = bot.look(Math.atan2(-d.x, -d.z), Math.atan2(d.y, Math.hypot(d.x, d.z)), true)
+        pend.looked = true
+        if (p && typeof p.catch === 'function') p.catch(() => { if (st.pend === pend) pend.looked = false })
+      })
     } catch {}
   }
   Object.defineProperty(late, '_ndLatePacketAim', { value: true })

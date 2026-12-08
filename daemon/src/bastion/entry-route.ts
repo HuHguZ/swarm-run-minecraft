@@ -148,12 +148,12 @@ function * observeSteps (bot) {
   const cells=new Map()
   for(const [pattern,limit] of groups) {
     const ids=(Object.values(bot.registry.blocksByName) as any[]).filter(b=>(pattern as RegExp).test(b.name)).map(b=>b.id)
-    for(const b of visibleOf(bot,ids,20,{max:limit,rays:1200})) cells.set(key(b.position),b)
+    for(const b of visibleOf(bot,ids,36,{max:limit,rays:1800})) cells.set(key(b.position),b)
     yield
   }
   for(const b of [...cells.values()]) for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
     const p=new Vec3(b.position.x+dx,b.position.y+dy,b.position.z+dz)
-    if(cells.has(key(p)) || p.distanceTo(bot.entity.position)>21 || !eyes.seesNow(bot,p)) continue
+    if(cells.has(key(p)) || p.distanceTo(bot.entity.position)>37 || !eyes.seesNow(bot,p)) continue
     const air=bot.blockAt(p)
     if(air && /^(air|cave_air|void_air)$/.test(air.name)) cells.set(key(p),air)
   }
@@ -194,6 +194,21 @@ function surfaceAllowed (bot) {
     surfaceWhy = ''
     return true
   } catch { return false }
+}
+// W17C-5: даже когда ND_BASTION_SURFACE_ENTRY выкл., открытый шаг за вторым видом не должен выводить тело на брута/хоглина
+// (w17b-l2-bastion-fresh s3: смерть от Piglin Brute на 2.6м при первом входе в бастион).
+function openStepBruteFree (bot) {
+  try {
+    const me = bot?.entity?.position
+    if (!me) return true
+    const eyes: typeof import('../perception/eyes') = require('../perception/eyes')
+    const foe = eyes.entities(bot, { radius: 24 }).find((e: any) =>
+      e.seen && e.dist != null && e.dist <= 20 && /^(piglin_brute|hoglin|zoglin)$/.test(e.name))
+    if (foe) return false
+    const senses: typeof import('../perception/senses') = require('../perception/senses')
+    if (senses.heard(bot, { sinceMs: 4000 }).some((h: any) => h.who === 'piglin_brute' && h.band !== 'далеко')) return false
+    return true
+  } catch { return true }
 }
 function cause (bot,m,target) {
   const Vec3: typeof import('vec3').Vec3=require('vec3'),eyes: typeof import('../perception/eyes')=require('../perception/eyes'),p=bot.entity.position,origin=m.failedOrigin||p
@@ -243,7 +258,8 @@ async function approach (session,ctl,st,deadline) {
   if(start && F.y===target.y && Math.hypot(F.x-target.x,F.z-target.z)<=1.5)return{handled:true,ok:true,start,entry:target}
   if(m.failed===cause(bot,m,target))return{handled:true,ok:false,progress:false,why:'entry route unchanged since its physical failure'}
   const surface=process.env.ND_BASTION_SURFACE_ENTRY==='1'
-  if((!start || surface) && (!surface || surfaceAllowed(bot))) {
+  const canOpenView = () => surface ? surfaceAllowed(bot) : openStepBruteFree(bot)
+  if((!start || surface) && canOpenView()) {
     const eyes: typeof import('../perception/eyes')=require('../perception/eyes'),y=F.y
     const view={blockAt:q=>{
       if(q.y<y-1||q.y>y+1||!eyes.seesNow(bot,q))return null
@@ -268,7 +284,7 @@ async function approach (session,ctl,st,deadline) {
       while(next.d>1) { const prev=nodes.find(n=>n.d===next.d-1&&n.pos.y===next.pos.y&&Math.abs(n.pos.x-next.pos.x)+Math.abs(n.pos.z-next.pos.z)===1);if(!prev){next=null;break}next=prev }
       if(next) {
         const before=bot.entity.position.clone()
-        const stepCtl=surface?{get aborted(){return ctl.aborted||!surfaceAllowed(bot)}}:ctl
+        const stepCtl={get aborted(){return ctl.aborted||!canOpenView()}}
         const ok=await (require('../endportal-descent') as typeof import('../endportal-descent')).walkInto(bot,stepCtl,new Vec3(next.pos.x,next.pos.y,next.pos.z),0,true)
         const progress=bot.entity.position.distanceTo(before)>.25
         if(!ok&&!progress){m.visited.add(key(at));m.aim=null}
@@ -279,8 +295,15 @@ async function approach (session,ctl,st,deadline) {
   // A probe follows a hypothesis through verified rock; it does not certify that hypothesis or mine hidden gold.
   const S=st.sealedState||(st.sealedState={own:new Set(),exposed:true,dug:0,moves:0,fills:0,ores:0,bonusBlocks:0,goldPassed:0,plans:0,fails:[],planMs:0,walks:0,honest:true})
   const before=bot.entity.position.clone()
-  const r=await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session,ctl,target,{deadline,maxSteps:64,minY:levelProbe?F.y:Math.min(F.y,target.y)-1,adjacent:true,own:S.own,
-    onOpen:async()=>{if(!start)await observe(bot,ctl);return{recognized:!!m.confirmed}},stop:v=>!start&&v.recognized})
+  const boreDeadline=start?deadline:Math.min(deadline,(require('../game-clock') as typeof import('../game-clock')).now()+45000)
+  const r=await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session,ctl,target,{deadline:boreDeadline,maxSteps:start?64:24,minY:levelProbe?F.y:Math.min(F.y,target.y)-1,adjacent:true,own:S.own,
+    onOpen:async()=>{
+      // W18-2: устье штрека открыло видимого брута в <= 14 бл. — немедленно остановиться и не шагать в зал к бруту.
+      const T: typeof import('./take-gold-block') = require('./take-gold-block')
+      if(T.mobs(bot,'piglin_brute',14).some(e=>T.seesMob(bot,e))) return {recognized:false,brute:true}
+      if(!start)await observe(bot,ctl)
+      return{recognized:!!m.confirmed,brute:false}
+    },stop:v=>!!(v&&(v.brute||(!start&&v.recognized)))})
   S.dug+=r.dug||0;S.moves+=(r.moved||0)+(r.down||0);S.fills+=r.placed||0;S.exposed=!!r.unsealed
   const progress=bot.entity.position.distanceTo(before)>.25||!start&&!!m.confirmed
   const end=SL.bodyCells(bot)[0],ok=!!start&&end.y===target.y&&Math.hypot(end.x-target.x,end.z-target.z)<=1.5
@@ -289,5 +312,5 @@ async function approach (session,ctl,st,deadline) {
   return{handled:true,ok,progress,start:start||null,entry:target,why:r.why}
 }
 
-module.exports={assess,assessSteps,agreedStart,entryOf,chooseView,memory,observe,observeSteps,approach}
-export { assess, assessSteps, agreedStart, entryOf, chooseView, memory, observe, observeSteps, approach }
+module.exports={assess,assessSteps,agreedStart,entryOf,chooseView,memory,observe,observeSteps,approach,openStepBruteFree}
+export { assess, assessSteps, agreedStart, entryOf, chooseView, memory, observe, observeSteps, approach, openStepBruteFree }

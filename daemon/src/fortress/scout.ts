@@ -8,6 +8,7 @@ import {
   rememberBastion, rememberSpawner, highLook, placeOf
 } from './look'
 import { walkLine, sweep } from './sweep'
+import { makeBastionSearchToolFilter } from './legs'
 import { continueFortress, tour } from './tour'
 import { toSpawner } from './spawner'
 
@@ -31,9 +32,42 @@ async function scout (session, ctl, p: any = {}) {
   const deltas0 = bot._ndAvoidDeltas
   bot._ndAvoidDeltas = true
   bot._ndDeltaPasses = 0
+  // W30 + W31 (w29-l25-ne-run s4@15m: walkLeg/bore/highLook стирали единственную iron_pickaxe о netherrack×441;
+  // w30-l3-fullrun s2@56m: при 0 iron_pickaxe безусловный _ndBastionSearchReserve=true бросал ложный BASTION_SEARCH_SUPPLY!):
+  // включаем _ndBastionSearchReserve ТОЛЬКО при наличии железной/алмазной/незеритовой кирки в инвентаре.
+  const filter0 = bot._ndToolFilter
+  const reserve0 = bot._ndBastionSearchReserve
+  const rawDig = typeof bot.dig === 'function' ? bot.dig : null
+  const reserveOn = process.env.ND_BASTION_SEARCH_RESERVE !== '0' && !['spawner', 'advance', 'continue'].includes(p.mode)
+  // W78 (w77-l3 s4@116м): изношенная до <=4 взмахов iron_pickaxe уже не добудет золото бастиона —
+  // не вешать ради неё _ndBastionSearchReserve и не ронять FindFortress за 0.3с по BASTION_SEARCH_SUPPLY!
+  const hasHighPick = () => (bot.inventory?.items?.() || []).some((i: any) => {
+    if (!/^(iron|diamond|netherite)_pickaxe$/.test(i?.name || '')) return false
+    const max = Number(i.maxDurability)
+    const used = Number(i.durabilityUsed ?? 0)
+    return !(Number.isFinite(max) && max > 0 && max - used <= 4)
+  })
+  if (reserveOn) {
+    const tunnelMod: typeof import('../tunnel') = require('../tunnel')
+    bot._ndBastionSearchReserve = hasHighPick()
+    bot._ndToolFilter = makeBastionSearchToolFilter(bot, session.mcData, filter0)
+    if (rawDig) {
+      bot.dig = async function (block: any, ...rest: any[]) {
+        const nonPick = typeof tunnelMod?.isNonPickaxeBlock === 'function' && tunnelMod.isNonPickaxeBlock(block, session.mcData)
+        const prev = bot._ndBastionSearchReserve
+        bot._ndBastionSearchReserve = !nonPick && hasHighPick()
+        try { return await rawDig.call(this, block, ...rest) } finally { bot._ndBastionSearchReserve = prev }
+      }
+    }
+  }
   try {
     return await scoutBody(session, ctl, p)
   } finally {
+    if (reserveOn && rawDig) bot.dig = rawDig
+    if (reserveOn) {
+      bot._ndToolFilter = filter0
+      bot._ndBastionSearchReserve = reserve0
+    }
     bot._ndNetherFloor = 0
     bot._ndLavaStrict = strict0
     bot._ndAvoidDeltas = deltas0
@@ -86,7 +120,7 @@ async function scoutBody (session, ctl, p: any = {}) {
   // уводили от бастиона в 51 бл. на север и за 430 бл. (b1-5-1, b0-5-2 14.10), а бастионы пула — в 70–144 бл. от входа.
   if (p.mode === 'bastion') {
     const highB = p.high ?? (high || process.env.ND_BASTION_HIGH !== '0')
-    return bastionSearch(session, ctl, { deadline, radius: highB ? clamp(p.radius ?? 128, 16, 128) : radius, t0, high: highB })
+    return bastionSearch(session, ctl, { deadline, radius: highB ? clamp(p.radius ?? 128, 16, 128) : radius, t0, high: highB, skipSites: Array.isArray(p.skipSites) ? p.skipSites : [] })
   }
   const start = bot.entity.position.floored()
   const views = []
@@ -165,7 +199,7 @@ async function scoutBody (session, ctl, p: any = {}) {
     detail.note = mode === 'look'
       ? 'Отсюда крепости не видно. Искать — без mode (обход регионов от портала, продолжает с того же места) или mode=explore с направлением: крепости Ада — длинные коридоры, их пересекают, идя вдоль оси X (east/west).'
       : mode === 'auto'
-        ? `Не нашёл за этот вызов — обход запомнен (регион ${search ? search.region.join(',') : '?'}, точка ${search ? search.point + 1 : '?'} из ${search ? search.of : '?'}), следующий вызов продолжит. В каждом регионе 432x432 одна постройка, крепость — в 40%.`
+        ? `Не нашёл за этот вызов — обход запомнен (${search && typeof search.rings === 'number' && search.ringsOf ? `кольцо ${search.rings + 1}/${search.ringsOf}, ` : ''}регион ${search ? search.region.join(',') : '?'}, точка ${search ? search.point + 1 : '?'} из ${search ? search.of : '?'}), следующий вызов продолжит. В каждом регионе 432x432 одна постройка, крепость — в 40%.`
         : 'Не нашёл. Попробуй другое направление (east/west, потом north/south) — в каждом регионе 432x432 одна постройка, и это крепость лишь в 40%.'
   }
   if (bastion) detail.note += ` Похоже на бастион: ${bastion.seen} видимых блоков блэкстоун-кирпича, ближайший в ${bastion.dist} бл. на ${bastion.bearing} (${bastion.nearest.x},${bastion.nearest.y},${bastion.nearest.z}) — записал «${BASTION_PLACE}»: пиглины и золото, жемчуг бартером.`
@@ -175,11 +209,13 @@ async function scoutBody (session, ctl, p: any = {}) {
 // mode=bastion — найти бастион обходом регионов, как крепость (sweep want=bastion): жемчуг — бартером в бастионах
 // (правило пользователя), а «бастион (ад)» в памяти бывал, только если разведка крепости случайно его видела (ферма
 // 02.10, новые миры: крепость в регионе портала — бастиона в памяти нет, и после стержней шли эндермены).
-async function bastionSearch (session, ctl, { deadline, radius, t0, high = false }: any) {
+async function bastionSearch (session, ctl, { deadline, radius, t0, high = false, skipSites = [] }: any) {
   const bot = session.bot
   const mcData = session.mcData
-  // В памяти — непройденный бастион: он и есть ответ; выработанные (кампания записала «выработан: …») — искать новый.
-  const recKey = BASTION_KEYS_ALL.find(k => { const r = placeOf(session, k); return r && worlds.worldOfRecord(r) === 'the_nether' && !bastionSpentNear(session, r) })
+  const skipList = Array.isArray(skipSites) ? skipSites.filter((s: any) => s && Number.isFinite(s.x) && Number.isFinite(s.z)) : []
+  const siteSkipped = (pos: any) => !!pos && skipList.some((s: any) => Math.hypot(s.x - pos.x, s.z - pos.z) <= 100)
+  // В памяти — непройденный и не отложенный бастион: он и есть ответ; выработанные и пропущенные (skipSites) — искать новый.
+  const recKey = BASTION_KEYS_ALL.find(k => { const r = placeOf(session, k); return r && worlds.worldOfRecord(r) === 'the_nether' && !bastionSpentNear(session, r) && !siteSkipped(r) })
   const rec = recKey ? placeOf(session, recKey) : null
   if (rec) {
     const dist = Math.round(Math.hypot(rec.x - bot.entity.position.x, rec.z - bot.entity.position.z))
@@ -191,8 +227,8 @@ async function bastionSearch (session, ctl, { deadline, radius, t0, high = false
   const glance = async () => {
     const v: any = look(bot, mcData, { radius })
     looks++
-    // Кирпич выработанного бастиона — не находка.
-    if (v.bastion && bastionSpentNear(session, v.bastion.nearest)) v.bastion = null
+    // Кирпич выработанного или отложенного бастиона — не находка.
+    if (v.bastion && (bastionSpentNear(session, v.bastion.nearest) || siteSkipped(v.bastion.nearest))) v.bastion = null
     console.log('[fortress] бастион: взгляд', JSON.stringify({ at: xyz(bot.entity.position), bastion: v.bastion ? v.bastion.seen : 0, bricks: v.seen }))
     for (const sp of v.spawners || []) rememberSpawner(session, sp)
     if (v.bastion) { bastion = v.bastion; await rememberBastion(session, v.bastion, ctl) }
@@ -226,7 +262,7 @@ async function bastionSearch (session, ctl, { deadline, radius, t0, high = false
     detail.note = `Вижу бастион: ${bastion.seen} видимых блоков блэкстоун-кирпича, ближайший в ${bastion.dist} бл. на ${bastion.bearing} (${bastion.nearest.x},${bastion.nearest.y},${bastion.nearest.z}) — записал «${BASTION_PLACE}».`
   } else {
     detail.stopped = stopped || 'бастиона не видно'
-    detail.note = `Бастиона не нашёл за этот вызов — обход запомнен (регион ${search ? search.region.join(',') : '?'}, точка ${search ? search.point + 1 : '?'} из ${search ? search.of : '?'}), следующий вызов mode=bastion продолжит.`
+    detail.note = `Бастиона не нашёл за этот вызов — обход запомнен (${search && typeof search.rings === 'number' && search.ringsOf ? `кольцо ${search.rings + 1}/${search.ringsOf}, ` : ''}регион ${search ? search.region.join(',') : '?'}, точка ${search ? search.point + 1 : '?'} из ${search ? search.of : '?'}), следующий вызов mode=bastion продолжит.`
   }
   return detail
 }

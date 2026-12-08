@@ -1,7 +1,7 @@
 // Бастион (bastion()) — закрытый путь после золота: торговое место из штрека (ловушка, яма, окно), бартер в нём, жемчуг
 // мимо ямы, лечение в штреке, выход и следующий пакет золота (шаг цикла добычи, прежняя ветка «st.sealedDone && !st.pitDone»).
 import {
-  log, sleep, mobs, gameClock, inLava, countOf, pickUp, BF, waitWatched, unpackGold, goldWorn
+  log, sleep, mobs, seesMob, gameClock, inLava, countOf, pickUp, BF, waitWatched, unpackGold, goldWorn
 } from './take-gold-block'
 import { digBooth, mergeTrades, exitTunnel } from './tower-scan'
 import { boothTrade, exitReserveReady, barterRound, ownTunnelAt } from './booth-trade'
@@ -17,24 +17,95 @@ import * as HF from './hyp-focus'
 export async function stepTunnelBarter (bx: BastionRun): Promise<Turn> {
   const { session, ctl, p, bot, st, mode, deadline } = bx
   if (st.sealed && st.sealedState && st.sealedDone && !st.pitDone) {
-    // Закрытый проход прошлого вызова кончился без добычи (sealedDone из памяти), торговать нечем и целей нет — не стоп за 1 с,
-    // а один новый обзор за вызов (stepSealed: вышка, зонд штреком к центру; не вышло — «не узнан», и кампания отложит бастион):
-    // nbs39-5974 — 349 вызовов подряд «золото кончилось: видимых блоков больше нет» с одного места.
-    if (mode !== 'barter' && !bx.rescanned && spare(bx) <= 0 && !countOf(bot, 'gold_block') && !st.pred.size && !st.gold.size &&
-        ![...st.chestSeen.keys()].some(k => !st.looted.has(k))) { bx.rescanned = true; st.sealedDone = false; return 'next' }
-    st.pitDone = true
-    // ND_BASTION_HYP_FOCUS: торговое место из штрека в стене не встаёт ни разу («ни ямы, ни окна» во всех nbf46–53), а яма у пола
-    // бастиона вскрыла море лавы (nbf53-5408, смерть с 108 слитками) — торг только на открытом (pearls seek: выход по своему штреку).
-    // Меньше 8 слитков — не торг: кампания на открытое с ними не идёт (carriedTrade ≥ 8), и «торг — на открытом» крутил bastion ↔ этапы
-    // без копки (c91-int1-s22: 1 слиток, 3 вызова подряд «бартер встал», потом ход к крепости — ифриты).
-    if (HF.on() && mode !== 'gold' && !done(bx) && spare(bx) > 0 && spare(bx) < 8 && !countOf(bot, 'gold_block')) st.lastBarter = `золота на торг мало (${spare(bx)} сл.)`
-    else if (HF.on() && mode !== 'gold' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block'))) { st.lastBarter = 'торг — на открытом (seek)'; st.barterRetry = 'сменить место у торговцев с сохранённым золотом' }
-    else if (mode !== 'gold' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block')) && await goldReady(bx)) await barterAtSite(bx)
-    // ND_SEEK_OWN_EXIT=1 (поток ne 21.10, выкл.): к торговцам — выйти своим закрытым штреком ко входу (exitTunnel: план по своим клеткам,
-    // закладки за спиной копаются), а не ходьбой seek с копкой напрямик: nl71b/nlo74b-5408 — путь сквозь комнаты стены, брут 12.9 + 8.3.
-    if (process.env.ND_SEEK_OWN_EXIT === '1' && st.lastBarter === 'торг — на открытом (seek)' && (bot.health ?? 20) >= 14 && !ctl.aborted) {
-      st.exit = await exitTunnel(session, ctl, st, deadline).catch(e => ({ ok: false, why: e.message })); log('выход к торговцам', st.exit)
+    // Закрытый проход прошлого вызова кончился без добычи (sealedDone из памяти), а золота на торг ещё нет (<8 сл.,
+    // напр. 2 остаточных слитка от руды на ботинки в w27-l25-ne-run/s1) — не стоп с «золота на торг мало (2 сл.)»,
+    // а один новый обзор/зонд за вызов (stepSealed: вышка, зонд штреком к центру; не вышло — «не узнан», кампания отложит):
+    // nbs39-5974 — 349 вызовов подряд «золото кончилось» с одного места; W28 — spare < 8 вместо <= 0.
+    const noTargetsLeft = !st.pred.size && !st.gold.size && ![...st.chestSeen.keys()].some(k => !st.looted.has(k))
+    const lowGoldNoBlocks = spare(bx) < 8 && !countOf(bot, 'gold_block')
+    const staleMemoSealed = !(bx as any).sealedTried && st.blocks === 0 && (st.probes || 0) < 2
+    if (mode !== 'barter' && !bx.rescanned && lowGoldNoBlocks && (noTargetsLeft || staleMemoSealed)) {
+      bx.rescanned = true; st.sealedDone = false; return 'next'
     }
+    // W48 (w47-l25-ne-run s1@51м: добыл 1 gold_block = 9 сл. и сразу вышел в seek с 204 взмахами кирки и целями шаблона!):
+    // добираем до >= 36 слитков (4+ блока) до выхода в seek, пока есть цели, прогресс копки и запас кирки > 28 взмахов.
+    if (HF.on() && mode !== 'barter' && mode !== 'gold' && !done(bx) && !ctl.aborted &&
+        spare(bx) >= 8 && spare(bx) < 36 && (st.pred.size > 0 || st.gold.size > 0) &&
+        !st.noPick && bx.minedSinceRetry && (st.round || 0) < 3 && gameClock.now() < deadline - 90000) {
+      let pickSwings = 99
+      try {
+        const TN: typeof import('../tunnel') = require('../tunnel')
+        pickSwings = (typeof TN.lowUses === 'function' ? TN.lowUses(bot) : 0) + (typeof TN.highPickUses === 'function' ? TN.highPickUses(bot) : 0)
+      } catch {}
+      if (pickSwings > 28) {
+        bx.minedSinceRetry = false
+        st.sealedDone = false
+        st.minBatchGold = Math.max(Number(st.minBatchGold) || 0, 36)
+        if (st.sealedState) st.sealedState.fails = []
+        if (process.env.ND_BATCH_PHASE !== '0') bx.goldPhaseEnd = gameClock.now() + (deadline - gameClock.now()) * 0.6
+        st.round = (st.round || 0) + 1
+        log('штрек: добираю золото до >=36 слитков перед выходом в seek', { spare: spare(bx), left: st.pred.size + st.gold.size, swings: pickSwings, round: st.round })
+        return 'next'
+      }
+    }
+    // W53 (w52-l25-ne-run s1@30м: вышел в seek с 36 слитками при 48 оставшихся блоках и 150+ взмахах кирки → 0 жемчуга по RNG и 19м на возврат!):
+    // при запасе кирки > 60 взмахов и нехватке жемчуга добираем до 63 слитков (7 блоков) за один заход до выхода из штрека.
+    if (HF.on() && mode !== 'barter' && mode !== 'gold' && !done(bx) && !ctl.aborted &&
+        spare(bx) >= 36 && spare(bx) < 63 && countOf(bot, 'ender_pearl') < Math.min(8, bx.wantPearls) &&
+        (st.pred.size > 0 || st.gold.size > 0) && !st.noPick && bx.minedSinceRetry && (st.round || 0) < 5 &&
+        gameClock.now() < deadline - 120000) {
+      let pickSwings2 = 0
+      try {
+        const TN2: typeof import('../tunnel') = require('../tunnel')
+        pickSwings2 = (typeof TN2.lowUses === 'function' ? TN2.lowUses(bot) : 0) + (typeof TN2.highPickUses === 'function' ? TN2.highPickUses(bot) : 0)
+      } catch {}
+      if (pickSwings2 > 60) {
+        bx.minedSinceRetry = false
+        st.sealedDone = false
+        // W61 (w60-l2-bastion s1: batch(bx) возвращал 36, и st.stopMining() мгновенно рвал повторный заход на тике 0 с 4 блоками!):
+        // поднимаем нижний порог st.minBatchGold до 63 (или 72 при запасе >120 взмахов и >=4 целей), чтобы забрать 7–8 блоков за 1 визит!
+        st.minBatchGold = Math.max(Number(st.minBatchGold) || 0, pickSwings2 > 120 && (st.pred.size + st.gold.size) >= 4 ? 72 : 63)
+        if (st.sealedState) st.sealedState.fails = []
+        if (process.env.ND_BATCH_PHASE !== '0') bx.goldPhaseEnd = gameClock.now() + (deadline - gameClock.now()) * 0.6
+        st.round = (st.round || 0) + 1
+        log('штрек: добираю полный пакет золота до >=63 слитков за один заход', { spare: spare(bx), left: st.pred.size + st.gold.size, swings: pickSwings2, round: st.round })
+        return 'next'
+      }
+    }
+    st.pitDone = true
+    // В режиме mode='barter' не отсылаем обратно в seek (иначе бесконечный цикл seek ↔ bastion mode=barter с 0 сделок и паузой 2700 с).
+    // W44 (w43-l25-ne-run s4@37..60м): остаточные 1–7 слитков от ботинок при 0 добытых блоков не маскируют добычу под «бартер встал».
+    if (HF.on() && mode !== 'gold' && !done(bx) && spare(bx) > 0 && spare(bx) < 8 && !countOf(bot, 'gold_block')) {
+      if (mode === 'barter' || st.blocks > 0) st.lastBarter = `золота на торг мало (${spare(bx)} сл.)`
+    }
+    else if (HF.on() && mode !== 'gold' && mode !== 'barter' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block'))) {
+      const armed = await goldReady(bx)
+      let exited = false
+      if (armed && process.env.ND_SEEK_OWN_EXIT !== '0' && (bot.health ?? 20) >= 12 && !ctl.aborted) {
+        // W44 (w43-l25-ne-run s1@22.4м: добыл 4 gold_block, вышел из штрека сразу в злых пиглинов и погиб в seek!):
+        // ждём остывания 30с злости пиглинов ВНУТРИ закрытого штрека ДО exitTunnel.
+        const lastAnger = Math.max(Number(st.lastBreak) || 0, Number((bot as any)._ndGoldBreakAt) || 0)
+        const waitMs = lastAnger > 0 ? 33000 - (gameClock.now() - lastAnger) : 0
+        if (process.env.ND_ANGER_SAFE !== '0' && waitMs > 0 && gameClock.now() + waitMs < deadline - 20000) {
+          log('выход к торговцам: пиглины злы после золота/сундука — жду остывания в штреке', { s: Math.ceil(waitMs / 1000) })
+          const untilCool = gameClock.now() + waitMs
+          while (!ctl.aborted && gameClock.now() < untilCool && (bot.health ?? 20) >= 12) await sleep(500)
+        }
+        if (!ctl.aborted && (bot.health ?? 20) >= 12) {
+          st.exit = await exitTunnel(session, ctl, st, deadline).catch(e => ({ ok: false, why: e.message }))
+          log('выход к торговцам', st.exit)
+          exited = !!st.exit?.ok
+        }
+      }
+      if (armed && (exited || process.env.ND_SEEK_OWN_EXIT === '0')) {
+        st.lastBarter = 'торг — на открытом (seek)'
+        st.barterRetry = 'сменить место у торговцев с сохранённым золотом'
+      } else if (armed && !ctl.aborted) {
+        // Не смогли выйти своим штреком наружу — торгуем на месте (яма/окно), а не застреваем в seek внутри стены.
+        await barterAtSite(bx)
+      }
+    }
+    else if (mode !== 'gold' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block')) && await goldReady(bx)) await barterAtSite(bx)
     if (stoppedReturn(bx)) return 'stop'
     // Лечиться — здесь, в замкнутой яме/штреке, а не снаружи: кампания после захода с хп 6 искала
     // нору в Аду, нора не закрылась — «БЛОКЕР», тело отключено (ферма 30.09, camp-10).
@@ -79,7 +150,12 @@ export async function stepTunnelBarter (bx: BastionRun): Promise<Turn> {
 
 // Яма со ртом (добыча падает к нам); не вышла — окно в стене. Бартер на месте, жемчуг мимо ямы.
 async function barterAtSite (bx: BastionRun) {
-  const { ctl } = bx
+  const { ctl, bot } = bx
+  // W32: освободить слоты до начала бартера на точке (яма/окно/открытый торг/seek), чтобы жемчуг и FR не оставались на полу.
+  try {
+    const PC: typeof import('../pearls/common') = require('../pearls/common')
+    if (PC.barterFreeSlots(bot) < 6) await PC.dropBarterJunk(bot, 6)
+  } catch {}
   const started = gameClock.now()
   const bo = await chooseSite(bx)
   if (stoppedReturn(bx)) return
@@ -95,10 +171,45 @@ async function barterAtSite (bx: BastionRun) {
     }
   }
   else if (bo) { await tradeAtSite(bx, bo); if (OpenSite.enabled()) OpenSite.rememberProtected(bx.st, bo, setupSeconds) }
-  else { if (OpenSite.enabled()) OpenSite.rememberProtected(bx.st, null, setupSeconds); await noSite(bx) }
+  else {
+    if (OpenSite.enabled()) OpenSite.rememberProtected(bx.st, null, setupSeconds)
+    // W17B-1: каскад яма → окно → открытый безопасный бартер (seek): при 63+ слитках и золотой броне не сдаваться с «ни ямы, ни окна»
+    // (w17a-l2-bastion с1: 63 слитка, 0 сделок), а сразу искать видимых взрослых пиглинов без брутов рядом.
+    const { session, bot, st, deadline, keep, p } = bx
+    // W18-1: честная проверка видимого брута (seesMob), а не рентген через 6 слоёв чёрного камня
+    // (w17c-l2-bastion s1: невидимый брут за стеной блокировал фолбэк seek с 36 слитками).
+    const brutesClose = mobs(bot, 'piglin_brute', 14).some(e => seesMob(bot, e))
+    const leftSec = Math.round((deadline - gameClock.now()) / 1000) - 10
+    if (process.env.ND_BARTER_SEEK !== '0' && !ctl.aborted && !brutesClose && leftSec >= 35 &&
+        (spare(bx) > 0 || countOf(bot, 'gold_block') > 0) && goldWorn(bot)) {
+      const { seek }: typeof import('../pearls/seek') = require('../pearls/seek')
+      const avoidSite = bx.rec && Number.isFinite(bx.rec.x) && Number.isFinite(bx.rec.z) ? { x: bx.rec.x, z: bx.rec.z, r: 20 } : undefined
+      const sk: any = await seek(session, ctl, {
+        pearls: Math.max(1, p.pearls ?? 12),
+        keep,
+        timeoutSeconds: Math.min(240, leftSec),
+        ...(avoidSite ? { avoid: avoidSite } : {})
+      }).catch(e => ({ spent: 0, pearls: 0, gained: {}, stopped: e.message }))
+      log('бартер: фолбэк seek после отказа ямы/окна', { spent: sk.spent, pearls: sk.pearls, stopped: sk.stopped })
+      if ((sk.spent || 0) > 0) {
+        st.traded = (st.traded || 0) + sk.spent
+        st.gained ||= {}
+        for (const [k, v] of Object.entries<any>(sk.gained || {})) st.gained[k] = (st.gained[k] || 0) + Number(v)
+        st.pitTrade = mergeTrades(st.pitTrade, { spent: sk.spent, pearls: sk.pearls, gained: sk.gained || {}, seconds: sk.seconds || 0 })
+        return
+      }
+    }
+    await noSite(bx)
+  }
   // ND_PEARL_PICK=1: жемчуг, брошенный мимо ямы (D6-21 03.10: 108 слитков, брошено 4 жемчуга, доставка 0.58 — в
   // рюкзаке 0), — ходом по сетке (двор втридорога, брут в 10 — бросить) к каждому в 14 бл. и подобрать.
-  if (bo && bo.kind !== 'open' && process.env.ND_PEARL_PICK === '1' && !ctl.aborted) await pickStrayPearls(bx)
+  if (bo && bo.kind !== 'open' && process.env.ND_PEARL_PICK === '1' && !ctl.aborted) {
+    try {
+      const PC: typeof import('../pearls/common') = require('../pearls/common')
+      if (PC.barterFreeSlots(bot) < 6) await PC.dropBarterJunk(bot, 6)
+    } catch {}
+    await pickStrayPearls(bx)
+  }
 }
 
 function stoppedReturn (bx: BastionRun) { return OpenSite.enabled() && bx.st.openReturn?.ok === false }
@@ -112,8 +223,7 @@ async function chooseSite (bx: BastionRun, considerOpen = true) {
     if (stoppedReturn(bx)) return null
   }
   if (!OpenSite.enabled() && process.env.ND_BARTER_TRADER_MEMORY === '1') await (require('./tower-scan') as typeof import('./tower-scan')).peekTraders(session,ctl,st,Math.min(deadline-90000,gameClock.now()+20000))
-  // The local probe needs no already-seen trader or copy grid.
-  if (process.env.ND_BARTER_WALL_BOOTH === '1' && (!p.trade || p.trade === 'booth')) return digBooth(session, ctl, st, deadline - 85000)
+  if (p.trade === 'booth') return digBooth(session, ctl, st, deadline - 85000)
   let bo = null
   for (let tryN = 0; tryN < (BF.enabled() ? 2 : 6) && !bo && !ctl.aborted && gameClock.now() < deadline - 90000; tryN++) {
     if (tryN && BF.enabled()) {
@@ -132,10 +242,11 @@ async function chooseSite (bx: BastionRun, considerOpen = true) {
       if (w) log('бартер: ждать не вышло', { why: w, hp: Math.round(bot.health ?? 0) })
     }
     bo = p.trade === 'trap' ? await digTrap(session, ctl, st, deadline - 85000) : null
-    if (!bo && p.trade !== 'booth') bo = await digPit(session, ctl, st, deadline - 85000)
-    // Окно — только по просьбе (trade:'booth' или boothFallback): доставка у окна 0–41% (pit-v2-1
-    // 30.09: 41 слиток — один бросок пиглина). Ямы нет — золото остаётся в рюкзаке до другого места.
-    if (!bo && ((!BF.enabled() && tryN >= 1 && p.boothFallback !== false) || p.trade === 'booth')) bo = await digBooth(session, ctl, st, deadline - 85000)
+    if (!bo) bo = await digPit(session, ctl, st, deadline - 85000)
+    // Окно в стене — резерв, если яма/ловушка не встали (W17B-1: включено по умолчанию, ND_BARTER_WALL_BOOTH=0 — выкл.).
+    if (!bo && process.env.ND_BARTER_WALL_BOOTH !== '0' && p.boothFallback !== false) {
+      bo = await digBooth(session, ctl, st, deadline - 85000)
+    }
   }
   return bo
 }

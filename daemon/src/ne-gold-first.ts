@@ -13,14 +13,209 @@ const HOSTILE = /^(piglin|piglin_brute|hoglin|zoglin)$/
 export const bruteNear = (spots: Array<{ x: number, y: number, z: number, assumedPatrolAnchor?: { x: number, y: number, z: number } }>, q, r = 20) =>
   spots.some(s => [s, s.assumedPatrolAnchor].some(p => p && Math.abs(p.y - q.y) <= 10 && Math.hypot(p.x - q.x, p.z - q.z) < r))
 
+function normalizeDim (raw: any): string {
+  if (!raw) return ''
+  const s = String(raw).toLowerCase().replace(/^minecraft:/, '')
+  if (s === 'nether' || s === 'the_nether') return 'the_nether'
+  if (s === 'overworld' || s === 'world') return 'overworld'
+  if (s === 'end' || s === 'the_end') return 'the_end'
+  return s
+}
+
+// W13-2a: проверка измерения — ne_gold_first работает ТОЛЬКО в Аду (wave12-goal слот 4: дважды шагнул в свой портал
+// и искал nether_gold_ore в Обычном мире).
+export function inNether (bot): boolean {
+  if (!bot) return false
+  if (bot.game && bot.game.dimension != null) {
+    try {
+      return (require('./worlds') as typeof import('./worlds')).worldOf(bot) === 'the_nether'
+    } catch {
+      return normalizeDim(bot.game.dimension) === 'the_nether'
+    }
+  }
+  if (typeof bot.world === 'string') return normalizeDim(bot.world) === 'the_nether'
+  return true
+}
+
+export function portalCellsNear (bot, radius = 4): any[] {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return []
+  const Vec3: typeof import('vec3').Vec3 = require('vec3').Vec3
+  const p = bot.entity.position
+  const fx = Math.floor(p.x), fy = Math.floor(p.y), fz = Math.floor(p.z)
+  const out: any[] = []
+  for (let dx = -radius; dx <= radius; dx++) {
+    for (let dz = -radius; dz <= radius; dz++) {
+      for (let dy = -1; dy <= 2; dy++) {
+        const c = new Vec3(fx + dx, fy + dy, fz + dz)
+        const b = bot.blockAt(c)
+        if (b && b.name === 'nether_portal') out.push(c)
+      }
+    }
+  }
+  return out
+}
+
+export function inPortalCell (bot): boolean {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false
+  const Vec3: typeof import('vec3').Vec3 = require('vec3').Vec3
+  const p = bot.entity.position
+  const fx = Math.floor(p.x), fy = Math.floor(p.y), fz = Math.floor(p.z)
+  const feet = bot.blockAt(new Vec3(fx, fy, fz))
+  const head = bot.blockAt(new Vec3(fx, fy + 1, fz))
+  return feet?.name === 'nether_portal' || head?.name === 'nether_portal'
+}
+
+function clearPortalStand (bot, c): boolean {
+  if (typeof bot.blockAt !== 'function') return false
+  const g = bot.blockAt(c.offset(0, -1, 0))
+  const f = bot.blockAt(c)
+  const h = bot.blockAt(c.offset(0, 1, 0))
+  if (!g || !f || !h) return false
+  if (g.boundingBox !== 'block' || /lava|water|fire|magma_block|campfire|nether_portal/.test(g.name)) return false
+  for (const b of [f, h]) {
+    if (b.boundingBox !== 'empty' || /lava|water|fire|nether_portal|portal|gateway/.test(b.name)) return false
+  }
+  return true
+}
+
+export async function nudgeOutOfPortal (bot, ctl, portals?: any[]) {
+  if (!bot?.entity?.position || ctl.aborted || !inNether(bot)) return false
+  const cells = portals && portals.length ? portals : portalCellsNear(bot, 2)
+  if (!cells.length) return false
+  const pos = bot.entity.position
+  const cx = cells.reduce((s, c) => s + c.x + 0.5, 0) / cells.length
+  const cz = cells.reduce((s, c) => s + c.z + 0.5, 0) / cells.length
+  let dx = pos.x - cx, dz = pos.z - cz
+  if (Math.hypot(dx, dz) < 0.05) { dx = 1; dz = 0 }
+  try { bot.pathfinder?.setGoal?.(null) } catch {}
+  if (typeof bot.look === 'function') await bot.look(Math.atan2(-dx, -dz), 0, true).catch(() => {})
+  if (typeof bot.setControlState !== 'function') return false
+  try {
+    bot.setControlState('forward', true)
+    bot.setControlState('sprint', true)
+    const t0 = gameClock.now()
+    while (!ctl.aborted && inNether(bot) && gameClock.now() - t0 < 700) {
+      if (!inPortalCell(bot) && cells.every(c => Math.hypot(bot.entity.position.x - (c.x + 0.5), bot.entity.position.z - (c.z + 0.5)) >= 1.6)) break
+      await new Promise(r => gameClock.setTimeout(r, 80))
+    }
+  } finally {
+    try { bot.setControlState('forward', false); bot.setControlState('sprint', false) } catch {}
+  }
+  return !inPortalCell(bot)
+}
+
+// W13-2a: перед копкой/штреком отойти на 4-5 блоков от портала, чтобы штрек/pathfinder не завели тело обратно в nether_portal.
+export async function stepAwayFromPortal (session, ctl, bot, deadline) {
+  if (!inNether(bot) || ctl.aborted || gameClock.now() >= deadline) return { moved: false, portals: 0 }
+  const portals = portalCellsNear(bot, 4)
+  if (!portals.length) return { moved: false, portals: 0 }
+  if (inPortalCell(bot)) await nudgeOutOfPortal(bot, ctl, portals)
+  if (!inNether(bot) || ctl.aborted) return { moved: false, portals: portals.length, leftNether: !inNether(bot) }
+  const Vec3: typeof import('vec3').Vec3 = require('vec3').Vec3
+  const pos = bot.entity.position
+  const cx = portals.reduce((s, c) => s + c.x + 0.5, 0) / portals.length
+  const cz = portals.reduce((s, c) => s + c.z + 0.5, 0) / portals.length
+  let ux = pos.x - cx, uz = pos.z - cz
+  const ulen = Math.hypot(ux, uz)
+  if (ulen < 0.05) { ux = 1; uz = 0 } else { ux /= ulen; uz /= ulen }
+  const baseAng = Math.atan2(uz, ux)
+  const angles = [0, 0.52, -0.52, 1.05, -1.05, 1.57, -1.57, 2.09, -2.09, 2.62, -2.62, Math.PI]
+  const minPortalDist = (x: number, z: number) => Math.min(...portals.map(c => Math.hypot(x - (c.x + 0.5), z - (c.z + 0.5))))
+  let best: any = null
+  let bestScore = -Infinity
+  const fy = Math.floor(pos.y)
+  for (const r of [5, 4, 6]) {
+    for (const da of angles) {
+      const ang = baseAng + da
+      const tx = Math.round(cx + Math.cos(ang) * r)
+      const tz = Math.round(cz + Math.sin(ang) * r)
+      if (minPortalDist(tx + 0.5, tz + 0.5) < 4.0) continue
+      // Midpoint must not cut straight across the portal cells.
+      const mx = (pos.x + tx + 0.5) / 2, mz = (pos.z + tz + 0.5) / 2
+      if (minPortalDist(mx, mz) < 1.3) continue
+      for (const dy of [0, 1, -1]) {
+        const c = new Vec3(tx, fy + dy, tz)
+        if (!clearPortalStand(bot, c)) continue
+        const score = Math.cos(da) * 4 + minPortalDist(tx + 0.5, tz + 0.5) - Math.abs(dy) * 1.5 - Math.hypot(tx + 0.5 - pos.x, tz + 0.5 - pos.z) * 0.25
+        if (score > bestScore) { bestScore = score; best = c }
+      }
+    }
+  }
+  if (!best) return { moved: false, portals: portals.length }
+  const start = pos.clone()
+  let movedOk = false
+  try {
+    const M: typeof import('./movement') = require('./movement')
+    const { goals }: typeof import('mineflayer-pathfinder') = require('mineflayer-pathfinder')
+    if (bot.pathfinder && typeof M.gotoPath === 'function' && goals?.GoalNear) {
+      const w = await portalWatch(bot, ctl, async sub => {
+        const pth = M.gotoPath(bot, new goals.GoalNear(best.x, best.y, best.z, 1))
+        const guard = M.stuckGuard(bot, sub)
+        const lim = new Promise(r => gameClock.setTimeout(r, Math.min(4500, Math.max(500, deadline - gameClock.now()))))
+        try { await Promise.race([pth, guard.promise, lim]) } finally { pth.cancel?.(); guard.stop(); try { bot.pathfinder.setGoal(null) } catch {} }
+      })
+      if (w.alarm === 'в клетке портала') await nudgeOutOfPortal(bot, ctl, portals)
+      movedOk = bot.entity.position.distanceTo(start) >= 1.5 && minPortalDist(bot.entity.position.x, bot.entity.position.z) >= 3.0
+    }
+  } catch {}
+  if (!movedOk && inNether(bot) && !ctl.aborted && typeof bot.setControlState === 'function') {
+    const t0 = gameClock.now()
+    try {
+      bot.setControlState('forward', true)
+      while (!ctl.aborted && inNether(bot) && gameClock.now() - t0 < 1800) {
+        if (inPortalCell(bot)) { await nudgeOutOfPortal(bot, ctl, portals); break }
+        const cur = bot.entity.position
+        const ddx = best.x + 0.5 - cur.x, ddz = best.z + 0.5 - cur.z
+        if (Math.hypot(ddx, ddz) < 0.7 || minPortalDist(cur.x, cur.z) >= 4.2) break
+        if (typeof bot.look === 'function') await bot.look(Math.atan2(-ddx, -ddz), 0, true).catch(() => {})
+        await new Promise(r => gameClock.setTimeout(r, 80))
+      }
+    } finally {
+      try { bot.setControlState('forward', false) } catch {}
+    }
+  }
+  const distAfter = minPortalDist(bot.entity.position.x, bot.entity.position.z)
+  log('отход от портала', { portals: portals.length, to: { x: best.x, y: best.y, z: best.z }, distAfter: Math.round(distAfter * 10) / 10 })
+  return { moved: bot.entity.position.distanceTo(start) >= 1.0, portals: portals.length, distAfter }
+}
+
+// Страж измерения и клетки портала для штрека (tunnelTo): 4 с в nether_portal телепортируют в Обычный мир;
+// проверяем каждые 200 мс, чтобы прервать ход до телепорта и сразу выйти, если мир сменился.
+async function portalWatch (bot, ctl, run) {
+  let alarm = ''
+  let timer = null
+  const sub = Object.create(ctl, { aborted: { get: () => ctl.aborted || !!alarm } })
+  const watch = () => {
+    if (!inNether(bot)) alarm = 'покинул Ад'
+    else if (inPortalCell(bot)) alarm = 'в клетке портала'
+    if (alarm) { try { bot.pathfinder?.setGoal?.(null) } catch {} ; return }
+    timer = gameClock.setTimeout(watch, 200)
+  }
+  watch()
+  let result = null, err = ''
+  try { result = await run(sub) } catch (e) { err = e.message } finally { if (timer) gameClock.clearTimeout(timer) }
+  return { alarm, result, err }
+}
+
 export async function goldFirst (session, ctl, p: any = {}) {
   const bot = session.bot
   const T: typeof import('./bastion/take-gold-block') = require('./bastion/take-gold-block')
   const tunnel: typeof import('./tunnel') = require('./tunnel')
   const sight: typeof import('./sight') = require('./sight')
-  const deadline = gameClock.now() + Math.max(30, Math.min(600, Number(p.timeoutSeconds) || 300)) * 1000
+  const startedAt = gameClock.now()
+  const totalMs = Math.max(30, Math.min(600, Number(p.timeoutSeconds) || 300)) * 1000
+  const deadline = startedAt + totalMs
+  const craftReserveMs = Math.min(25000, Math.floor(totalMs * 0.3))
   const nuggets = () => countOf(bot, 'gold_nugget') + 9 * countOf(bot, 'gold_ingot') + 81 * countOf(bot, 'gold_block')
   const out: any = { ores: 0, legs: 0, nuggets0: nuggets(), worn: T.goldWorn(bot), tried: [] }
+  // W13-2a: в Обычном мире (или Энде) ne_gold_first не ищет nether_gold_ore — немедленный выход.
+  if (!inNether(bot)) {
+    out.leftNether = true
+    out.stopped = 'не в Аду'
+    out.nuggets = nuggets()
+    log('итог', out)
+    return { ...out, note: `Не в Аду — добыча золотой руды Ада отменена (самородков ${out.nuggets}/36)` }
+  }
   const tried = new Set<string>()
   const openGold = process.env.ND_BAST2_OPEN_GOLD === '1'
   // Железной кирки нет, а сырое железо есть — расплавить сейчас, в кармане прибытия (bastion.makeIronPick: печь, плавка, кирка): блок золота
@@ -43,9 +238,22 @@ export async function goldFirst (session, ctl, p: any = {}) {
   }
   // look: только оглядеться (до укрытия прибытия: из кармана в толще руды не видно — n82: «руды не видно» ×4); найденное — в память глаз.
   if (p.look) { const e = bot._ndEyes; for (let i = 0; i < 6 && e; i++) e.sweep({ rays: 1500, maxMs: 40 }); notice(); return { looked: true, ores: E.nearest(bot, 'nether_gold_ore', { max: 12, maxDist: 40 }).length } }
-  // 25 с в конце — на слитки и ботинки (верстак): n84-int7 — 36/36 к сроку, ботинок нет.
-  while (!T.goldWorn(bot) && !ctl.aborted && gameClock.now() < deadline - 25000) {
+  // W13-2a: перед началом добычи отойти от своего портала Ада (4-5 бл.), чтобы не шагнуть обратно в Обычный мир.
+  const knownPortals = portalCellsNear(bot, 4)
+  const portalClear = await stepAwayFromPortal(session, ctl, bot, deadline)
+  if (portalClear.moved) out.portalCleared = portalClear
+  // 25 с (или 30% короткого бюджета) в конце — на слитки и ботинки (верстак): n84-int7 — 36/36 к сроку, ботинок нет.
+  while (!T.goldWorn(bot) && !ctl.aborted && gameClock.now() < deadline - craftReserveMs) {
+    if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
+    if (inPortalCell(bot)) {
+      await nudgeOutOfPortal(bot, ctl)
+      if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
+    }
     if (nuggets() >= 36) { out.armed = await T.armGold(session, ctl).catch(() => false); break }
+    // W9-1a: уже >= 18 самородков (например 35/36 в wave8-ab слот 4) и стражи не видно/не слышно — разрешаем осторожный открытый добор
+    // 1–2 золотых руд и до 1 короткой разведки, чтобы не идти в зону пиглинов без золотых ботинок.
+    const nearBoots = nuggets() >= 18
+    const openAllowed = openGold || (nearBoots && process.env.ND_BAST2_OPEN_GOLD !== '0')
     // Руда у открытого: вскрытие — на глазах у пиглинов без золота (удар 8). На хп < 12 один такой взгляд — смерть (c94-int2-s20: хп 10,
     // пиглин 8 + 2.3 на 2-й мин) — сперва лечение (кампания: Heal в толще), золото потом.
     if ((bot.health ?? 20) < 12) { out.stopped = `хп ${Math.round(bot.health ?? 0)} — сперва лечение`; break }
@@ -60,18 +268,23 @@ export async function goldFirst (session, ctl, p: any = {}) {
     // (b86-int12-s20: руда на валу бастиона 51,71,15 в 50 бл. от прибытия — пиглин 8 + 8 + 6). Увиденные пиглины/хоглины и блоки бастиона
     // копятся за вызов; руда — не дальше 40 бл. от места прибытия (дальше — дело поиска бастиона, а не ботинок).
     notice()
+    const nearPortals = [...knownPortals, ...portalCellsNear(bot, 6)]
     const cand = [...sight.visibleOf(bot, [oreId], 32, { max: 12 }).map(b => b.position),
       ...E.nearest(bot, 'nether_gold_ore', { max: 16, maxDist: 40 }).map(r => new Vec3(r.x, r.y, r.z))]
       .filter(q => !tried.has(q.x + ',' + q.y + ',' + q.z) && bot.blockAt(q)?.name === 'nether_gold_ore' && !bruteNear(BM.spots(bot), q, 12) && !bruteNear(posts, q, 10) &&
-        !bruteNear(seenFoes, q, 10) && !bastionSeen.some(b => b.distanceTo(q) < 6) && q.distanceTo(home0) <= (openGold ? 64 : 40))
+        !bruteNear(seenFoes, q, 10) && !bastionSeen.some(b => b.distanceTo(q) < 6) && !nearPortals.some(pc => pc.distanceTo(q) < 3) && q.distanceTo(home0) <= (openAllowed ? 64 : 40))
       .sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
-    // ND_BAST2_OPEN_GOLD: руды не видно (−9170: прибытие в лесу/долине, 0 руд в памяти) — до 2 коротких разведок ногами за рудой
-    // (actions.explore: память глаз, затем лучи по 24 бл.), пока стражи не видно; потом — как прежде, дело поиска бастиона.
-    if (!cand.length && openGold && (out.explores || 0) < 2 && openSafe(bot) && deadline - gameClock.now() > 60000) {
+    // ND_BAST2_OPEN_GOLD или nearBoots (>=18 самородков): руды не видно — до 1–2 коротких разведок ногами за рудой, пока стражи не видно.
+    const maxExplores = openGold ? 2 : 1
+    const minExploreMs = openGold ? 60000 : 25000
+    if (!cand.length && openAllowed && (out.explores || 0) < maxExplores && openSafe(bot) && deadline - gameClock.now() > minExploreMs) {
       out.explores = (out.explores || 0) + 1
-      const w = await watched(bot, ctl, sub => (require('./actions') as typeof import('./actions')).explore(session, sub, { block: 'nether_gold_ore', radius: 32, stepDistance: 24, timeoutSeconds: 60 }))
+      const expSec = Math.min(60, Math.max(20, Math.round((deadline - gameClock.now() - craftReserveMs) / 1000)))
+      const w = await watched(bot, ctl, sub => (require('./actions') as typeof import('./actions')).explore(session, sub, { block: 'nether_gold_ore', radius: 32, stepDistance: 24, timeoutSeconds: expSec }))
       const ex: any = w.result || {}
       out.explored = { found: !!ex.found, note: w.alarm || w.err || ex.note, at: ex.now }
+      if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
+      if (w.alarm === 'в клетке портала') { await nudgeOutOfPortal(bot, ctl); continue }
       if (w.alarm) break
       continue
     }
@@ -79,29 +292,43 @@ export async function goldFirst (session, ctl, p: any = {}) {
     const ore = cand[0]
     tried.add(`${ore.x},${ore.y},${ore.z}`)
     const before = nuggets()
-    // ND_BAST2_OPEN_GOLD=1 (поток bast2 27.10, выкл.): пиглинов, брутов и хоглинов не видно и не слышно — к руде ногами, как спидраннер.
-    // Закрытый штрек к руде у открытого почти не доходит (sr27-bast R-P: «к руде вплотную пути нет», «ближе не подойти», «время» —
-    // ботинки 1 раз из 20); ногами с тех же снимков r0-s2: 14 руд в памяти глаз, 56 самородков за 2 подхода. Видна стража — штрек, как был.
-    const safe = openGold && openSafe(bot)
-    if (openGold && !safe) out.guarded = (out.guarded || 0) + 1
+    // ND_BAST2_OPEN_GOLD=1 или nearBoots (>=18 самородков): пиглинов, брутов и хоглинов не видно и не слышно — к руде ногами, как спидраннер.
+    const safe = openAllowed && openSafe(bot)
+    if (openAllowed && !safe) out.guarded = (out.guarded || 0) + 1
     if (safe) {
       const op = await openOre(session, ctl, bot, ore, deadline)
       const got = nuggets() - before
       if (got > 0) out.ores += op.dug || 1
       out.open = (out.open || 0) + 1
       out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, open: true, ok: op.ok, why: op.why, dug: op.dug, got })
+      if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
+      if (op.why === 'в клетке портала') { await nudgeOutOfPortal(bot, ctl); continue }
       if (op.ok || got > 0 || ctl.aborted) continue
     }
     // Штрек по Аду целится в круг 3 бл. (последний кусок: допуск ≥ 3) — к руде вплотную добирает короткий закрытый план.
-    const tr: any = await tunnel.tunnelTo(session, ctl, ore, { radius: 3, bonus: true, deadline: Math.min(deadline, gameClock.now() + 90000) }).catch(e => ({ ok: false, why: e.message }))
+    const tw = await portalWatch(bot, ctl, sub => tunnel.tunnelTo(session, sub, ore, { radius: 3, bonus: true, deadline: Math.min(deadline, gameClock.now() + 90000) }).catch(e => ({ ok: false, why: e.message })))
+    const tr: any = tw.result || { ok: false, why: tw.alarm || tw.err }
     out.legs++
+    if (!inNether(bot) || tw.alarm === 'покинул Ад') {
+      out.leftNether = true
+      out.stopped = 'покинул Ад'
+      out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: false, why: 'покинул Ад', got: nuggets() - before })
+      break
+    }
+    if (tw.alarm === 'в клетке портала') {
+      await nudgeOutOfPortal(bot, ctl)
+      await stepAwayFromPortal(session, ctl, bot, deadline)
+      out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: false, why: 'в клетке портала', got: nuggets() - before })
+      continue
+    }
     if (tr.ok) tr.dig = await digOre(session, ctl, bot, ore, tr.own, deadline)
     const got = nuggets() - before
     if (got > 0) out.ores += tr.ores || 1
     out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: tr.ok, why: tr.why, ores: tr.ores, dig: tr.dig, got })
+    if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
     if (out.legs >= 30) { out.stopped = 'много заходов'; break }
   }
-  if (!T.goldWorn(bot) && nuggets() >= 36) out.armed = await T.armGold(session, ctl).catch(() => false)
+  if (!out.leftNether && inNether(bot) && !T.goldWorn(bot) && nuggets() >= 36) out.armed = await T.armGold(session, ctl).catch(() => false)
   out.worn = T.goldWorn(bot)
   out.nuggets = nuggets()
   out.tried = out.tried.slice(-6)
@@ -129,10 +356,12 @@ async function watched (bot, ctl, run) {
   let timer = null
   const sub = Object.create(ctl, { aborted: { get: () => ctl.aborted || !!alarm } })
   const watch = () => {
-    if (!openSafe(bot)) alarm = 'стража на виду'
+    if (!inNether(bot)) alarm = 'покинул Ад'
+    else if (inPortalCell(bot)) alarm = 'в клетке портала'
+    else if (!openSafe(bot)) alarm = 'стража на виду'
     else if ((bot.health ?? 20) < hp0 - 1) alarm = 'удар на открытом'
     if (alarm) { try { bot.pathfinder.setGoal(null) } catch {} ; return }
-    timer = gameClock.setTimeout(watch, 250)
+    timer = gameClock.setTimeout(watch, 200)
   }
   watch()
   let result = null, err = ''

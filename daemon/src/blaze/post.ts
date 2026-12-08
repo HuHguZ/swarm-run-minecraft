@@ -182,12 +182,24 @@ async function digInPlace (bot, ctl) {
   const why2 = why3 ? pitWhy(2) : null
   if (why3 && why2) return { ok: false, why: why2 }
   const DEPTH = why3 ? 2 : 3
+  const noFr = (() => {
+    try { return !(require('./potions') as typeof import('./potions')).hasEffect(bot, 'fire_resistance') } catch { return true }
+  })()
   const cells = [1, 2, 3].slice(0, DEPTH).map(d => f.offset(0, -d, 0))
-  for (const c of cells) {
+  for (let idx = 0; idx < cells.length; idx++) {
+    const c = cells[idx]
     if (ctl.aborted) return { ok: false, why: 'прервано' }
+    // W29 (w28-l2-blaze: откат слишком жёсткого обрыва <= hpStart-4, рвавшего почти готовые ямы):
+    // прерываем 1-й блок только при критически низком ХП (<= 4), когда 1 удар на поверхности смертелен.
+    if (idx === 0 && noFr && (bot.health ?? 20) <= 4) return { ok: false, why: 'урон при копке ямы' }
     // Копку под ударами сервер обрывает («server interrupted», s1c-B-3 06.10) — повторить до трёх раз.
     let r = 'err'
-    for (let k = 0; k < 3 && r !== 'ok' && r !== 'air' && !ctl.aborted; k++) r = await SL.digCell(bot, c).catch(e => 'err ' + e.message)
+    for (let k = 0; k < 3 && r !== 'ok' && r !== 'air' && !ctl.aborted; k++) {
+      if (idx === 0 && noFr && (bot.health ?? 20) <= 4) return { ok: false, why: 'урон при копке ямы' }
+      r = await SL.digCell(bot, c, {
+        interrupted: () => ctl.aborted || (idx === 0 && noFr && (bot.health ?? 20) <= 4)
+      }).catch(e => 'err ' + e.message)
+    }
     if (r !== 'ok' && r !== 'air') return { ok: false, why: 'копка ' + r }
     for (let i = 0; i < 20 && !bot.entity.onGround; i++) await sleep(50)
   }
@@ -202,13 +214,37 @@ async function digInPlace (bot, ctl) {
 
 // В толщу рядом: на мосту/помосте под ногами воздух (s1c-A-2 06.10: «под ногами: air» у спавнера — навык вернул тело под ифритов,
 // смерть через секунду). Тогда — ближняя клетка (≤ 4 бл., тот же уровень), где 3 вниз твёрдое и нет лавы рядом, 1–3 шага и там.
-async function digInNear (bot, ctl, r = 4) {
+// W18-4: без FR перед копкой ямы (3–4с уязвимости) ставим честный заслон screenCells к видимому ифриту (w17c-l2-blaze s3: 9 dmg в «яма: копка»).
+async function digInNear (bot, ctl, r = 4, opts: { skipScreen?: boolean, blazes?: any[] } = {}) {
+  if (!opts.skipScreen && bot?.entity?.position && bot?.entities && !ctl?.aborted) {
+    try {
+      const { hasEffect }: typeof import('./potions') = require('./potions')
+      if (!hasEffect(bot, 'fire_resistance')) {
+        const blazes = opts.blazes || (Object.values(bot.entities) as any[]).filter(e => e && e.name === 'blaze' && e.position && e.isValid !== false && e.position.distanceTo(bot.entity.position) <= 24)
+        if (blazes.length) {
+          const W: typeof import('./wall') = require('./wall')
+          await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 1, timeoutMs: 500 })
+        }
+      }
+    } catch {}
+  }
   const first: any = await digInPlace(bot, ctl)
   if (first.ok || ctl.aborted || !/под ногами|пол на|лава\/пусто/.test(first.why || '')) return first
   const { standable }: typeof import('../walkable') = require('../walkable')
   const f = bot.entity.position.offset(0, 0.2, 0).floored()
+  // W19-2 + W29 (w28-l2-blaze pitsOk=0/10 из-за сжатия rad=2 при hp=13..14 — все опоры помоста в 3..4 бл. были отрезаны!):
+  // возвращаем lowNoFr <= 12 (как в W26 с 5 успешными ямами и W19-2d); при hp 13..15 ищем опору в полном r=4, но не дольше
+  // 2×2.5с с обрывом при потере >3 хп (1 тик огня не рвёт шаг в яму, но залп рвёт).
+  const noFr = (() => {
+    try { return !(require('./potions') as typeof import('./potions')).hasEffect(bot, 'fire_resistance') } catch { return false }
+  })()
+  const lowNoFr = noFr && (bot.health ?? 20) <= 12
+  const rad = lowNoFr ? Math.min(r, 2) : r
+  const maxTry = lowNoFr ? 1 : noFr ? 2 : 3
+  const walkMs = lowNoFr ? 1500 : noFr ? 2500 : 4000
+  const hpStart = bot.health ?? 20
   const cands = []
-  for (let dx = -r; dx <= r; dx++) for (let dz = -r; dz <= r; dz++) {
+  for (let dx = -rad; dx <= rad; dx++) for (let dz = -rad; dz <= rad; dz++) {
     if (!dx && !dz) continue
     const c = f.offset(dx, 0, dz)
     if (!standable(bot, c)) continue
@@ -218,9 +254,10 @@ async function digInNear (bot, ctl, r = 4) {
     if (depth) cands.push({ c, depth, cost: c.distanceTo(f) + (depth === 3 ? 0 : 1.5) })
   }
   cands.sort((a, b) => a.cost - b.cost)
-  for (const { c } of cands.slice(0, 3)) {
-    if (ctl.aborted) break
-    const w = await walkNear(bot, ctl, c, 0, 4000)
+  const dmgCut = lowNoFr ? 2 : 3
+  for (const { c } of cands.slice(0, maxTry)) {
+    if (ctl.aborted || (noFr && (bot.health ?? 20) < hpStart - dmgCut)) break
+    const w = await walkNear(bot, ctl, c, 0, walkMs, noFr ? { stopIf: () => (bot.health ?? 20) < hpStart - dmgCut } : undefined)
     if (!w.ok || !bot.entity.position.offset(0, 0.2, 0).floored().equals(c)) continue
     const r2: any = await digInPlace(bot, ctl)
     if (r2.ok) return { ...r2, moved: xyz(c) }

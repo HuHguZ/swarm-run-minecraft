@@ -13,7 +13,13 @@ function spawnerHint (bot, { leg = 20, skipYaws = [] }: any = {}) {
   const S: typeof import('../perception/senses') = require('../perception/senses')
   const me = bot.entity.position
   const range = 64 // дальность отрисовки блок-сущностей клиента: дальше «пирог» спавнера не показывает
-  const arc = S.pieArcs(bot, 'spawner', { range, fov: 30 }).find(a => a.center !== null && !skipYaws.some(y => Math.abs(((a.center - y + 540) % 360) - 180) < 20))
+  const arcs = S.pieArcs(bot, 'spawner', { range, fov: 30 })
+  // W50: when the spawner is directly above or below the bot, pieArcs returns [{ all: true, center: null }].
+  // Previously .find(a => a.center !== null) discarded this signal completely!
+  if (arcs.length && arcs[0].all) {
+    return { x: Math.round(me.x), z: Math.round(me.z), by: 'пирог', yaw: 0, width: 360, vertical: true }
+  }
+  const arc = arcs.find(a => a.center !== null && !skipYaws.some(y => Math.abs(((a.center - y + 540) % 360) - 180) < 20))
   if (arc) { const v = S.vecOf(arc.center); return { x: Math.round(me.x + v.x * leg), z: Math.round(me.z + v.z * leg), by: 'пирог', yaw: arc.center, width: arc.width } }
   const h = S.heard(bot, { sinceMs: 6000, match: /blaze/ })[0]
   if (h) { const p = S.hearPoint(bot, h); if (p) return { x: Math.round(p.x), z: Math.round(p.z), by: 'слух', dir: h.dir8, band: h.band } }
@@ -93,7 +99,7 @@ function deckLong (bot, state: any, views, hint) {
     const f = c.offset(0, -1, 0), k = key(f)
     if (state.notFloor.has(k)) return false
     const b = bot.blockAt(f)
-    if (!b || !/^nether_brick/.test(b.name) || b.boundingBox !== 'block') return false
+    if (!b || (!/^nether_brick/.test(b.name) && b.name !== 'soul_sand') || /fence/.test(b.name) || b.boundingBox !== 'block') return false
     if (!state.floors.has(k)) {
       if (rays >= 700) return null // луч не проверен — край известного
       rays++
@@ -129,10 +135,13 @@ function deckLong (bot, state: any, views, hint) {
     if (L < 4) continue
     const feet = c.offset(0.5, 0, 0.5)
     const novel = Math.min(40, ...views.map(v => Math.hypot(v.x - feet.x, v.z - feet.z)))
-    if (novel < 5) continue
-    const gain = hint ? Math.hypot(hint.x - me.x, hint.z - me.z) - Math.hypot(hint.x - feet.x, hint.z - feet.z) : 0
-    const score = novel + gain + (edge ? 4 : 0) - 0.15 * L
-    if (score > bestScore) { bestScore = score; best = { floor: c.offset(0, -1, 0), L, novel: Math.round(novel), gain: Math.round(gain), edge } }
+    const openSky = empty(bot.blockAt(c.offset(0, 2, 0))) && empty(bot.blockAt(c.offset(0, 3, 0)))
+    const gainRaw = hint ? Math.hypot(hint.x - me.x, hint.z - me.z) - Math.hypot(hint.x - feet.x, hint.z - feet.z) : 0
+    // Allow crossing a visited intersection when moving >=8 bl. closer to an active F3 pie spawner or live blaze!
+    if (novel < 5 && !(hint && gainRaw >= 8 && novel >= 2)) continue
+    const gain = hint?.by === 'пирог' ? gainRaw * 1.8 : hint?.by === 'ифрит' ? gainRaw * 1.5 : gainRaw
+    const score = novel + gain + (edge ? 4 : 0) + (openSky ? 8 : 0) - 0.15 * L
+    if (score > bestScore) { bestScore = score; best = { floor: c.offset(0, -1, 0), L, novel: Math.round(novel), gain: Math.round(gain), edge, openSky } }
   }
   if (best) best.cells = cells.length
   return best
@@ -308,6 +317,9 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
   const frontier = session._ndFortressFrontier
   const start = bot.entity.position.clone()
   let frontierTried = 0, frontierExhausted = false
+  let blazePeeked = false
+  if (session._ndFortressBadPicks?.world !== here) session._ndFortressBadPicks = { world: here, set: new Set() }
+  const badPicks: Set<string> = session._ndFortressBadPicks.set
   // Short observation steps also matter on the next call, without earning the
   // separate eight-block exploration credit. Keep a bounded recent history.
   const views = (session._ndTourVisited.views ||= [])
@@ -333,15 +345,43 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     still = lastAt && me.distanceTo(lastAt) < 0.8 ? still + 1 : 0
     lastAt = me.clone()
     if (still >= 3) { path.push({ stuck: true, at: xyz(me) }); break }
+    // W74 (w73-l3 s1@56..73м): не ломать последнюю кирку в обходе крепости без дерева на крафт новой —
+    // при <= 18 взмахов и без материалов на новую кирку выходим заранее, сохранив кирку на путь к стеблям/порталу.
+    if (!advance && i > 0) {
+      try {
+        const TN: typeof import('../tunnel') = require('../tunnel')
+        const pickSwings = (typeof TN.lowUses === 'function' ? TN.lowUses(bot) : 0) + (typeof TN.highPickUses === 'function' ? TN.highPickUses(bot) : 0)
+        const invItems = bot.inventory?.items?.() || []
+        const planksN = invItems.filter((it: any) => /_planks$/.test(it?.name || '')).reduce((n: number, it: any) => n + (it.count || 0), 0)
+        const stemsN = invItems.filter((it: any) => /_(log|stem|wood|hyphae)$/.test(it?.name || '')).reduce((n: number, it: any) => n + (it.count || 0), 0)
+        const sticksN = invItems.filter((it: any) => it?.name === 'stick').reduce((n: number, it: any) => n + (it.count || 0), 0)
+        const stoneN = invItems.filter((it: any) => /^(cobblestone|blackstone|cobbled_deepslate)$/.test(it?.name || '')).reduce((n: number, it: any) => n + (it.count || 0), 0)
+        const canCraftPick = (sticksN >= 2 || planksN >= 2 || stemsN >= 1) && (stoneN >= 3 || planksN + 4 * stemsN >= 5)
+        if (pickSwings > 0 && pickSwings <= 18 && !canCraftPick) {
+          log('обход: берегу последнюю кирку без дерева — выхожу до поломки', { swings: pickSwings, at: xyz(me) })
+          path.push({ pickReserve: true, swings: pickSwings, at: xyz(me) })
+          break
+        }
+      } catch {}
+    }
     // S1f: ифриты видны рядом (≤ 16) или хп < 14 — обход с «пирогом» кончен: дальше бой ведёт blaze (коробка с окном, щит, отдых),
     // а не шаг по пеленгу под шары (s1f-H1-2: подсказки довели к спавнеру на 4 бл., огонь ифритов — смерть на 3.7 мин). ND_TOUR_STOP=0 — прежнее.
-    if (pie && process.env.ND_TOUR_STOP !== '0' && ((v.blazes && v.blazes.nearest <= 16) || (bot.health ?? 20) < 14)) { path.push({ handover: true, blazes: v.blazes, hp: Math.round(bot.health ?? 0) }); break }
+    // W50: if hp>=16 and blaze is 11..16 bl. away while F3 pie sees the spawner right ahead, take 1 quick peek step to register the spawner!
+    const closeBlazeStop = !!(v.blazes && (v.blazes.nearest <= 10 || (v.blazes.nearest <= 16 && ((bot.health ?? 20) < 16 || blazePeeked || spawnerHint(bot)?.by !== 'пирог'))))
+    if (pie && process.env.ND_TOUR_STOP !== '0' && (closeBlazeStop || (bot.health ?? 20) < 14)) { path.push({ handover: true, blazes: v.blazes, hp: Math.round(bot.health ?? 0) }); break }
+    if (pie && v.blazes && v.blazes.nearest <= 16 && !closeBlazeStop) blazePeeked = true
     await keepBlocks(session, ctl)
     if (visited.every(p => p.distanceTo(me) >= 8)) visited.push(me.clone())
+    if (v.seen >= 8 && me.y >= 46 && me.y <= 76 && me.distanceTo(start) >= 16) {
+      session._ndFortressDeepest = { world: here, pos: me.clone() }
+    }
     const overhead = (v.seenList || []).filter(p => p.y >= me.y + 2 && Math.hypot(p.x - me.x, p.z - me.z) <= 2)
       .sort((a, b) => a.y - b.y)[0]
-    const lead = process.env.ND_BLZ_DECK_BEARING === '1' && !overhead && pie && hinted < 6 && process.env.ND_TOUR_PIE !== '0' ? spawnerHint(bot) : null
-    if (process.env.ND_BLZ_SEEK2 === '1' && !overhead) {
+    const seek2Default = process.env.ND_BLZ_SEEK2 !== '0'
+    const lead = !overhead && pie && hinted < 16 && process.env.ND_TOUR_PIE !== '0' ? spawnerHint(bot) : null
+    // W50: enable deckLong (fast 15–64 bl. bridge strides toward F3 pie / blazes / open-sky decks) BY DEFAULT
+    // when standing on fortress deck (!advance), replacing the 1-block-at-a-time DFS deckLeg snail!
+    if (seek2Default && !advance && !overhead) {
       // Подсказка хода по палубе: пирог/слух (spawnerHint), иначе видимые ифриты (висят у спавнера ±4).
       const far = (v.blazeList || []).filter(b => b.distanceTo(me) > 6).sort((a, b) => a.distanceTo(me) - b.distanceTo(me))[0]
       const hint = lead || (pie ? spawnerHint(bot) : null) || (far ? { x: far.x, z: far.z, by: 'ифрит' } : null)
@@ -359,8 +399,9 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
         continue
       }
     }
-    // SEEK2: длинный ход по палубе ничего нового не дал — пошаговый обход в глубину (deckLeg) его не найдёт, дальше — точки обзора.
-    const adjacent = process.env.ND_BLZ_SEEK2 === '1' ? null : deckLeg(bot, deck, lead)
+    // SEEK2 + W66 (w65-l3 s3@85м,97м: 306с и 300с на 9 остановок в квадрате 30×40 из-за deckLeg с i-- при ND_BLZ_SEEK2 по умолчанию!):
+    // длинный ход по палубе (deckLong) уже включён по умолчанию (seek2Default) — не откатываться в 1-блочный DFS deckLeg, идти к far/viewLeg!
+    const adjacent = (seek2Default && !advance) ? null : deckLeg(bot, deck, lead)
     if (adjacent) {
       const w = await climbWalk(session, ctl, adjacent.floor, deadline, { exact: true })
       path.push({ deck: true, back: adjacent.back, to: xyz(adjacent.floor), ok: w.ok, error: w.ok ? undefined : w.error })
@@ -370,8 +411,8 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
       i--
       continue
     }
-    // S1f (вслепую): «пирог» F3 показывает спавнер в прорисовке или ифрит слышен — сперва туда, отрезком по пеленгу (до 6 раз).
-    const hint = !overhead && pie && hinted < (process.env.ND_BLZ_SEEK2 === '1' ? 16 : 6) && process.env.ND_TOUR_PIE !== '0' ? lead || spawnerHint(bot) : null
+    // S1f (вслепую): «пирог» F3 показывает спавнер в прорисовке или ифрит слышен — сперва туда, отрезком по пеленгу (до 16 раз).
+    const hint = !overhead && pie && hinted < (seek2Default ? 16 : 6) && process.env.ND_TOUR_PIE !== '0' ? lead || spawnerHint(bot) : null
     // Пеленг «пирога» развернулся (> 110°) после короткого отрезка — спавнер почти над/под нами (s1f-A2-3, сид 7777…: тело на y 50–52
     // ходило туда-сюда под тронным залом, спавнер −85,77,60 — в 3–5 бл. по горизонтали и 25 выше). Тронный зал — наверху крепости
     // (палубы 48–90): столбом вверх к палубе и взгляд, а не новый отрезок по пеленгу.
@@ -380,10 +421,25 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     const hintStuck = !!hint && !!stuckAt && me.distanceTo(stuckAt) < 3
     // Застрявшая подсказка — к палубе только с высоты мостов (sr-h-2 10.10: подъём с y 62 кончился падением на 28 и спуском
     // вызов за вызовом до 21, под лавовое море).
-    if (hint && ((hint.by === 'пирог' && lastHint && hintFlipped(lastHint.yaw, hint.yaw) && me.distanceTo(lastHint.at) < 30) || (hintStuck && me.y >= 45 && me.y < 64)) && verticals < 2) {
+    if (hint && ((hint.by === 'пирог' && (hint.vertical || (lastHint && hintFlipped(lastHint.yaw, hint.yaw) && me.distanceTo(lastHint.at) < 30))) || (hintStuck && me.y >= 45 && me.y < 64)) && verticals < 2) {
       stuckAt = null
       verticals++
       const fy = Math.floor(me.y)
+      if (fy >= 72) {
+        // W50: above the fortress deck band (y>=72) with spawner directly below — descend safely instead of pillaring into Nether ceiling!
+        const D: typeof import('../endportal-descent') = require('../endportal-descent')
+        let downSteps = 0
+        for (let ds = 0; ds < 10 && Math.floor(bot.entity.position.y) > 64 && !ctl.aborted && gameClock.now() < deadline; ds++) {
+          const st = await D.stairStep(session, ctl, ds % 4, { careful: true, noDrop: true, early: true }).catch(() => ({ moved: false }))
+          if (!st?.moved) break
+          downSteps++
+        }
+        path.push({ vertical: true, down: downSteps, from: fy, y: Math.floor(bot.entity.position.y), ok: downSteps > 0 })
+        log('обход: спавнер под нами — спускаюсь к палубе', { from: fy, y: Math.floor(bot.entity.position.y), downSteps })
+        lastHint = null
+        v = lookNow()
+        continue
+      }
       const up = Math.max(4, Math.min(28, (fy < 64 ? Math.max(fy + 16, 68) : fy + 12) - fy))
       const t = await (require('../build') as typeof import('../build')).towerUp(bot, ctl, up, { sneak: true }).catch(e => ({ ok: false, reason: e.message }))
       // Столб упёрся в потолок коридора (sr-d-1 10.10: «вверх 16» дал +2..3 — пеленг метался −137↔−155, спавнер не найден за
@@ -402,17 +458,23 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     // SEEK2: пирога нет — к дальнему от портала видимому кирпичу (новому для обхода), длинным ходом: при первом взгляде трон обычно ещё
     // в 60–160 бл. (правда d1-world по 21 прогону, медиана ~105), а точки обзора в 16 бл. кружили у первого кирпича. Дальше — снова
     // взгляд: крепость открывается по мере хода, пирог загорается в 64 бл. от спавнера.
-    if (process.env.ND_BLZ_SEEK2 === '1' && !overhead && !hint && !(v.blazeList || []).length) {
+    // W51 (w50-l25-ne-run slot-2: 40 hops in 20-bl. netherrack patch) + W60 (w59-l25-ne-run slot-1: burned 4 hops on netherrack
+    // before stepping onto visible fortress): enable far-brick leap after 3 frontier steps (or after 1 step when >=6 bricks
+    // are already visible >=20 bl. away), and blacklist unreachable bricks in badPicks.
+    const earlyFarBrick = seek2Default && !advance && frontierTried >= 1 && (v.seen || 0) >= 6
+    const farMinDist = frontierTried >= 3 || process.env.ND_BLZ_SEEK2 === '1' ? 10 : 20
+    if ((process.env.ND_BLZ_SEEK2 === '1' || (seek2Default && !advance && frontierTried >= 3) || earlyFarBrick) && !overhead && !hint && !(v.blazeList || []).length) {
       const portal = placeOf(session, worlds.portalKey('the_nether'))
       const P = portal && worlds.worldOfRecord(portal) === here ? portal : start
-      const fresh = (v.seenList || []).filter(p => p.distanceTo(me) > 10 && visited.every(q => Math.hypot(p.x - q.x, p.z - q.z) >= 12))
+      const fresh = (v.seenList || []).filter(p => !badPicks.has(p.toString()) && p.distanceTo(me) > farMinDist && visited.every(q => Math.hypot(p.x - q.x, p.z - q.z) >= 12))
       const far = fresh.sort((a, b) => Math.hypot(b.x - P.x, b.z - P.z) - Math.hypot(a.x - P.x, a.z - P.z))[0]
       if (far && farHops < 8) {
         farHops++
         const at0 = me.clone()
         let w = await climbTo(session, ctl, far, deadline)
-        if (!w.ok && !w.fought && bot.entity.position.distanceTo(at0) < 4) w = await legTo(session, ctl, far.x, far.z, deadline)
+        if (!w.ok && !w.fought && bot.entity.position.distanceTo(at0) < 4) w = await legTo(session, ctl, far.x, far.z, deadline, { preserveIron: false })
         const moved = Math.round(bot.entity.position.distanceTo(at0))
+        if (moved < 2 && !w.fought && !ctl.aborted) badPicks.add(far.toString())
         path.push({ far: true, to: xyz(far), ok: w.ok, moved, error: w.ok ? undefined : w.error })
         log('обход: к дальнему кирпичу', { to: xyz(far), from: xyz(at0), moved, ok: w.ok, error: w.ok ? undefined : w.error })
         v = lookNow()
@@ -423,33 +485,63 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     // они кружили в 15×15 бл. в 35 бл. от трона (bz13-s17-1: 3 обхода по 14 остановок, спавнер так и «не виден»).
     // SEEK2: видимые ифриты дальше 12 бл. (висят у спавнера) — к ним веткой ниже, а не точками обзора (bz13-s17-1: ифрит в 52 бл.
     // при первом взгляде, обход остался у первого кирпича).
-    const blazeLead = process.env.ND_BLZ_SEEK2 === '1' && (v.blazeList || []).some(b => b.distanceTo(me) > 12)
-    if (activeFrontier && !overhead && !(process.env.ND_BLZ_SEEK2 === '1' && hint?.by === 'пирог') && !blazeLead) {
-      // Новый вариант пути не повторяет свой noPath до изменения наблюдений, тела или снабжения.
-      const supplies = (bot.inventory?.items() || []).filter(i => /pickaxe$|^(cobblestone|blackstone|netherrack|nether_bricks)$/.test(i.name))
-        .map(i => [i.name, i.count, i.durabilityUsed || 0]).sort()
-      const cause = JSON.stringify([frontier.bricks.size, supplies, bot.health, v.blazes?.seen || 0, (v.blazes?.nearest ?? Infinity) <= 16, hint && [hint.by, hint.yaw, hint.dir, hint.band]])
-      if (frontier.cause !== cause || (frontier.origin && me.distanceTo(frontier.origin) >= 8)) {
-        frontier.blocked.clear(); frontier.cause = cause; frontier.origin = me.clone()
+    // W41 (w40-l25-ne-run s1/s2: обход 9/4 остановок кружил в viewLeg 16 бл., не выходя на пеленг пирога/ифритов/длинный мост):
+    // когда !advance — уступаем activeFrontier подтверждённому пеленгу F3-пирога («пирог»), видимым ифритам (>12 бл.)
+    // и дальнему видимому кирпичу моста (>=16 бл.) после 3 микро-шагов viewLeg (контракты fortress-frontier полностью сохранены).
+    // W51 (w50-l25-ne-run slot-2 seq 43/185: 40 hops stuck in 20-bl. patch with explored=5 when v.seenList had no >=16 bl. brick):
+    // cap activeFrontier to 3 viewpoint steps in !advance mode so tour escalates to deckLong / climbTo / legTo / axisLeg / towerUp!
+    const blazeLead = (v.blazeList || []).some(b => b.distanceTo(me) > 12)
+    const pieLead = !advance && hint?.by === 'пирог'
+    const farBrickLead = !advance && frontierTried >= 3 && (v.seenList || []).some(p => p.distanceTo(me) >= 16 && visited.every(q => Math.hypot(p.x - q.x, p.z - q.z) >= 12))
+    if (activeFrontier && !overhead && !pieLead && !blazeLead && !farBrickLead) {
+      // W60 (w59-l25-ne-run slot-2: 4x "обход 4 остановок" in 7.2s with 0 movement):
+      // yield activeFrontier once still >= 2 (BEFORE still >= 3 aborts the whole tour!) so climbTo/legTo breaks out!
+      if (advance || (frontierTried < 4 && still < 2)) {
+        // Новый вариант пути не повторяет свой noPath до изменения наблюдений, тела или снабжения.
+        const supplies = (bot.inventory?.items() || []).filter(i => /pickaxe$|^(cobblestone|blackstone|netherrack|nether_bricks)$/.test(i.name))
+          .map(i => [i.name, i.count, i.durabilityUsed || 0]).sort()
+        const cause = JSON.stringify([frontier.bricks.size, supplies, bot.health, v.blazes?.seen || 0, (v.blazes?.nearest ?? Infinity) <= 16, hint && [hint.by, hint.yaw, hint.dir, hint.band]])
+        if (frontier.cause !== cause || (frontier.origin && me.distanceTo(frontier.origin) >= 8)) {
+          frontier.blocked.clear(); frontier.cause = cause; frontier.origin = me.clone()
+        }
+        const rec = placeOf(session, PLACE)
+        const brick = hint ? new Vec3(hint.x, me.y, hint.z) : (v.seenList || [])[0] || (rec && worlds.worldOfRecord(rec) === here ? new Vec3(rec.x, rec.y, rec.z) : null)
+        // shortcut: видимый пол в 16 блоках; расширять по натурным отказам дальнего подхода.
+        const view = viewLeg(bot, views, { toward: brick, blocked: frontier.blocked })
+        if (view) {
+          const before = me.clone()
+          const fingerprint = [0, 1, 2].map(dy => bot.blockAt(view.offset(0, dy, 0))?.name).join(',')
+          if (hint) { hinted++; if (hint.by === 'пирог') lastHint = { yaw: hint.yaw, at: before.clone() } }
+          let w = await climbWalk(session, ctl, view, deadline, { exact: true })
+          if (!w.ok && !w.fought && !ctl.aborted && gameClock.now() < deadline) w = await climbTo(session, ctl, view, deadline)
+          frontierTried++
+          if (!w.ok && !w.fought && !ctl.aborted) frontier.blocked.set(view.toString(), fingerprint)
+          path.push({ frontier: true, view: true, by: hint?.by || 'кирпич', to: xyz(view), ok: w.ok, moved: Math.round(bot.entity.position.distanceTo(before) * 10) / 10, error: w.error })
+          if (hint) stuckAt = bot.entity.position.distanceTo(before) < 3 ? bot.entity.position.clone() : null
+          v = lookNow()
+          continue
+        }
+        if (advance) { frontierExhausted = true; break }
       }
-      const rec = placeOf(session, PLACE)
-      const brick = hint ? new Vec3(hint.x, me.y, hint.z) : (v.seenList || [])[0] || (rec && worlds.worldOfRecord(rec) === here ? new Vec3(rec.x, rec.y, rec.z) : null)
-      // shortcut: видимый пол в 16 блоках; расширять по натурным отказам дальнего подхода.
-      const view = viewLeg(bot, views, { toward: brick, blocked: frontier.blocked })
-      if (view) {
+    }
+    // W46 (w45-l25-ne-run s3/s4: 12 волн «у крепости спавнера в прогруженных чанках не видно (обход 2/9 остановок)»):
+    // когда activeFrontier не блокирует (после 3 микро-шагов или при исчерпании viewLeg в режиме !advance),
+    // включаем длинный ход по палубе моста (deckLong до 64 бл.), чтобы реально пройти крепость до 64-бл. зоны F3-пирога спавнера!
+    if (!advance && !overhead && process.env.ND_BLZ_SEEK2 !== '0' && (farBrickLead || frontierTried >= 2)) {
+      const farBlz = (v.blazeList || []).filter(b => b.distanceTo(me) > 6).sort((a, b) => a.distanceTo(me) - b.distanceTo(me))[0]
+      const deckHint = hint || (farBlz ? { x: farBlz.x, z: farBlz.z, by: 'ифрит' } : null)
+      const longStep = deckLong(bot, deck, views.length ? views : [me], deckHint)
+      if (longStep && longStep.L >= 6) {
         const before = me.clone()
-        const fingerprint = [0, 1, 2].map(dy => bot.blockAt(view.offset(0, dy, 0))?.name).join(',')
-        if (hint) { hinted++; if (hint.by === 'пирог') lastHint = { yaw: hint.yaw, at: before.clone() } }
-        let w = await climbWalk(session, ctl, view, deadline, { exact: true })
-        if (!w.ok && !w.fought && !ctl.aborted && gameClock.now() < deadline) w = await climbTo(session, ctl, view, deadline)
-        frontierTried++
-        if (!w.ok && !w.fought && !ctl.aborted) frontier.blocked.set(view.toString(), fingerprint)
-        path.push({ frontier: true, view: true, by: hint?.by || 'кирпич', to: xyz(view), ok: w.ok, moved: Math.round(bot.entity.position.distanceTo(before) * 10) / 10, error: w.error })
-        if (hint) stuckAt = bot.entity.position.distanceTo(before) < 3 ? bot.entity.position.clone() : null
+        const w = await climbWalk(session, ctl, longStep.floor, deadline, { exact: true })
+        const moved = Math.round(bot.entity.position.distanceTo(before) * 10) / 10
+        path.push({ deckLong: true, to: xyz(longStep.floor), L: longStep.L, novel: longStep.novel, gain: longStep.gain, edge: longStep.edge, by: deckHint?.by, ok: w.ok, moved, error: w.ok ? undefined : w.error })
+        log('палуба: длинный ход к спавнеру', { to: xyz(longStep.floor), L: longStep.L, novel: longStep.novel, moved, ok: w.ok })
+        if (!w.ok && moved < 1) deck.notFloor.add(`${longStep.floor.x},${longStep.floor.y},${longStep.floor.z}`)
+        if (w.ok || moved >= 1) deckSteps += longStep.L
         v = lookNow()
         continue
       }
-      if (advance) { frontierExhausted = true; break }
     }
     if (hint) {
       hinted++
@@ -458,7 +550,7 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
       const at0 = me.clone()
       let w = await climbTo(session, ctl, new Vec3(hint.x, deck, hint.z), deadline)
       // «Дошёл», не сдвинувшись (s1f-S1-1: три подсказки подряд ok:true на месте 16,62,60) — тот же отрезок прямым ходом/штреком.
-      if ((!w.ok || bot.entity.position.distanceTo(at0) < 3) && !w.fought) w = await legTo(session, ctl, hint.x, hint.z, deadline)
+      if ((!w.ok || bot.entity.position.distanceTo(at0) < 3) && !w.fought) w = await legTo(session, ctl, hint.x, hint.z, deadline, { preserveIron: false })
       path.push({ to: { x: hint.x, z: hint.z }, hint: hint.by, yaw: hint.yaw, ok: w.ok, y: Math.floor(bot.entity.position.y), error: w.ok ? undefined : w.error })
       stuckAt = bot.entity.position.distanceTo(at0) < 3 ? bot.entity.position.clone() : null
       log('обход: подсказка', { ...hint, ok: w.ok, error: w.ok ? undefined : w.error, at: xyz(bot.entity.position) })
@@ -475,7 +567,9 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
       v = lookNow()
       continue
     }
-    let pool = (overhead ? [overhead] : (v.seenList || [])).filter(p => p.distanceTo(me) <= 64)
+    const poolAll = (overhead ? [overhead] : (v.seenList || [])).filter(p => p.distanceTo(me) <= 64)
+    const poolFresh = poolAll.filter(p => !badPicks.has(p.toString()))
+    let pool = poolFresh.length ? poolFresh : poolAll
     if (!pool.length) {
       // Кирпича не видно — к крепости из памяти.
       const rec = placeOf(session, PLACE)
@@ -510,10 +604,48 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
             v = lookNow()
             continue
           }
+          // W46 (w45-l25-ne-run s3/s4): прежде чем сдаться с «обход N остановок», попробовать длинный ход по палубе (deckLong)
+          // или дальний видимый кирпич крепости, чтобы открыть зону F3-пирога (64 бл.) у тронного зала!
+          if (!advance && process.env.ND_BLZ_SEEK2 !== '0') {
+            const longEnd = deckLong(bot, deck, views.length ? views : [me], null)
+            if (longEnd && longEnd.L >= 4) {
+              const beforeEnd = me.clone()
+              const w = await climbWalk(session, ctl, longEnd.floor, deadline, { exact: true })
+              const movedEnd = Math.round(bot.entity.position.distanceTo(beforeEnd) * 10) / 10
+              path.push({ deckLong: true, to: xyz(longEnd.floor), L: longEnd.L, novel: longEnd.novel, moved: movedEnd, ok: w.ok, error: w.ok ? undefined : w.error })
+              if (!w.ok && movedEnd < 1) deck.notFloor.add(`${longEnd.floor.x},${longEnd.floor.y},${longEnd.floor.z}`)
+              if (w.ok || movedEnd >= 1) { deckSteps += longEnd.L; v = lookNow(); continue }
+            }
+            const freshEnd = (v.seenList || []).filter(p => !badPicks.has(p.toString()) && p.distanceTo(me) > 10 && visited.every(q => Math.hypot(p.x - q.x, p.z - q.z) >= 12))
+              .sort((a, b) => b.distanceTo(start) - a.distanceTo(start))[0]
+            if (freshEnd && farHops < 6) {
+              farHops++
+              const atEnd = me.clone()
+              let w = await climbTo(session, ctl, freshEnd, deadline)
+              if (!w.ok && !w.fought && bot.entity.position.distanceTo(atEnd) < 4) w = await legTo(session, ctl, freshEnd.x, freshEnd.z, deadline, { preserveIron: false })
+              path.push({ far: true, to: xyz(freshEnd), ok: w.ok, moved: Math.round(bot.entity.position.distanceTo(atEnd)), error: w.ok ? undefined : w.error })
+              if (w.ok || bot.entity.position.distanceTo(atEnd) >= 4) { v = lookNow(); continue }
+            }
+          }
+          // W63 (w62-l25-ne-run s1@(-15,87,56) / (-41,82,31): обход 20 и 0 остановок на потолке незерака y=82..87 над мостами y=48..72!):
+          // перед выходом «обход: конец» с высоты >76 делаем безопасный ступенчатый спуск к уровню палубы крепости (y<=68).
+          if (!advance && me.y > 76 && verticals < 2 && !ctl.aborted && gameClock.now() < deadline - 20000) {
+            verticals++
+            const D: typeof import('../endportal-descent') = require('../endportal-descent')
+            let downSteps = 0
+            for (let ds = 0; ds < 10 && Math.floor(bot.entity.position.y) > 68 && !ctl.aborted && gameClock.now() < deadline - 15000; ds++) {
+              const st = await D.stairStep(session, ctl, ds % 4, { careful: true, noDrop: true, early: true }).catch(() => ({ moved: false }))
+              if (!st?.moved) break
+              downSteps++
+            }
+            path.push({ vertical: true, down: downSteps, from: Math.floor(me.y), y: Math.floor(bot.entity.position.y), ok: downSteps > 0 })
+            log('обход: высоко над крепостью — спускаюсь к палубе', { from: Math.floor(me.y), y: Math.floor(bot.entity.position.y), downSteps })
+            if (downSteps > 0) { v = lookNow(); continue }
+          }
           console.log('[fortress] обход: конец', JSON.stringify({ above: above.length, pillars, axes, pool: pool.length, near: pool.filter(p => Math.hypot(p.x - feet.x, p.z - feet.z) <= 16).length, visited: visited.length })); break
         }
         axes++
-        const w = await legTo(session, ctl, leg.x, leg.z, deadline)
+        const w = await legTo(session, ctl, leg.x, leg.z, deadline, { preserveIron: false })
         path.push({ axis: leg.axis, to: { x: leg.x, z: leg.z }, ok: w.ok, y: Math.floor(bot.entity.position.y), error: w.ok ? undefined : w.error })
         v = lookNow()
         continue
@@ -540,12 +672,34 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
       continue
     }
     // НА мост, а не под него: тронный зал и блейзы — на палубе крепости
-    // (y 48..70), а GoalNearXZ высоты не спрашивает — прогон 9 обошёл крепость
-    // по дну на y=34 и видел только опоры. Цель — верх самого высокого
-    // видимого кирпича у выбранной точки; не вышло — хотя бы по x,z.
-    const top = pool.filter(p => Math.hypot(p.x - pick.x, p.z - pick.z) <= 4).reduce((a, b) => (b.y > a.y ? b : a), pick)
+    // (y 48..72), а GoalNearXZ высоты не спрашивает — прогон 9 обошёл крепость
+    // по дну на y=34 и видел только опоры. W36 (w35-l25-ne-run slot-4 на y=88):
+    // если тело выше полосы мостов (y > 76), целимся ВНИЗ на видимый кирпич палубы (y <= 72), а не на верхние блоки.
+    const nearPick = pool.filter(p => Math.hypot(p.x - pick.x, p.z - pick.z) <= 4)
+    const deckBand = me.y > 76 ? nearPick.filter(p => p.y <= 72) : []
+    const top = deckBand.length
+      ? deckBand.reduce((a, b) => (b.y > a.y ? b : a), deckBand[0])
+      : nearPick.reduce((a, b) => (b.y > a.y ? b : a), pick)
+    const beforePick = me.clone()
     let w = await climbTo(session, ctl, top, deadline)
-    if (!w.ok && !w.fought) w = await legTo(session, ctl, pick.x, pick.z, deadline)
+    if (!w.ok && !w.fought) w = await legTo(session, ctl, pick.x, pick.z, deadline, { preserveIron: false })
+    // W50 (w49-l25-ne-run slot-1 stuck 4x at -12,65,41): blacklist unreachable pick/top bricks so tour doesn't
+    // slam into the same chasm brick 3x in a row until still>=3; if off-deck, also try nearest reachable deck brick!
+    if (bot.entity.position.distanceTo(beforePick) < 2 && !w.fought && !ctl.aborted) {
+      badPicks.add(pick.toString())
+      badPicks.add(top.toString())
+      const underNow = typeof bot.blockAt === 'function' ? bot.blockAt(bot.entity.position.floored().offset(0, -1, 0)) : null
+      const onDeckNow = !!underNow && /^nether_brick/.test(underNow.name)
+      if (!onDeckNow) {
+        const nearestDeck = pool.filter(p => !badPicks.has(p.toString()) && p.y >= 46 && p.y <= 76 && p.distanceTo(beforePick) >= 3)
+          .sort((a, b) => a.distanceTo(beforePick) - b.distanceTo(beforePick))[0]
+        if (nearestDeck) {
+          const w2 = await climbTo(session, ctl, nearestDeck, deadline)
+          if (bot.entity.position.distanceTo(beforePick) < 2 && !w2.fought && !ctl.aborted) badPicks.add(nearestDeck.toString())
+          else w = w2
+        }
+      }
+    }
     path.push({ to: xyz(top), ok: w.ok, y: Math.floor(bot.entity.position.y), error: w.ok ? undefined : w.error })
     v = lookNow()
   }
@@ -556,4 +710,4 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     advanced, frontierRevision: frontier.bricks.size, frontierTried, frontierExhausted }
 }
 
-export { spawnerHint, axisLeg, deckLeg, continueFortress, hintFlipped, tour }
+export { spawnerHint, axisLeg, deckLeg, deckLong, continueFortress, hintFlipped, tour }

@@ -64,20 +64,20 @@ function visibleSpawner (bot, mcData, radius = 32) {
   return null
 }
 
-// reachable — только те, за которыми collectRods пойдёт (не ниже 3 блоков под
-// ногами, не у лавы). Иначе бой крутил «вылазку» без единого await на таймере —
-// 7 млн оборотов за попытку, тело замирало под шарами (лаборатория, замер 10).
-function droppedRods (bot, radius = 12, { reachable = false }: any = {}) {
+// reachable — только те, за которыми collectRods пойдёт (не ниже 5 блоков под
+// ногами, не у лавы, и не в skipIds). W26 (w25-l2-blaze s1/s3): проверяем расстояние
+// по той же точке restOf, что и collectRods (иначе e.position vs restOf давал бесконечный
+// idleCollects), и допускаем спуск до 5 бл. (ступеньки под помостом спавнера).
+function droppedRods (bot, radius = 12, { reachable = false, deep = false, skipIds = null }: any = {}) {
   const me = bot.entity.position
   let n = 0
   for (const e of ents(bot)) {
-    if (!e || e.name !== 'item' || !e.position || e.position.distanceTo(me) > radius) continue
-    // reachable — по той же точке, что берёт collectRods (где стержень ЛЯЖЕТ, drops.restOf), а не где он висит сейчас: по
-    // разным точкам «есть что собрать» и «собирать нечего» расходились, и meleeCamp крутил сбор без единого ожидания —
-    // демон занимал ядро, lockstep вставал (bf04-s17-2 21.10: 16 мин, стек meleeCamp → collectRods → restOf / droppedRods).
+    if (!e || e.name !== 'item' || !e.position) continue
+    if (skipIds && skipIds.has(e.id)) continue
     let p = e.position
     if (reachable) { try { p = (require('../drops') as typeof import('../drops')).restOf(bot, e) } catch {} }
-    if (reachable && (p.y < me.y - 3 || lavaNear(bot, p))) continue
+    if (p.distanceTo(me) > radius) continue
+    if (reachable && (p.y < me.y - (deep ? 12 : 7) || lavaNear(bot, p, 1))) continue
     try {
       const it = e.getDroppedItem && e.getDroppedItem()
       if (it && it.name === 'blaze_rod') n += it.count
@@ -138,11 +138,32 @@ function watchers (bot, dead) {
 // Взмах меча с полным откатом на земле — размашистый удар (Player.attack: всем живым в рамке цели, раздутой на 1/0.25/1, в 3 бл.
 // от нас — 1 урона): зомби-пиглин рядом с ифритом получает удар от игрока и злит всю группу (s1-post30/31 06.10: смерть от
 // зомбифицированных пиглинов у спавнера). Нейтрал вплотную к цели — не бить, щит.
+// W27 (w26-l2-blaze s1: 4/7 стержней → смерть от Zombified Piglin):
+// Честно по зрению (seesMob, без рентгена сквозь стены — AGENTS.md / s1c-nether.test.ts), но с запасом на сдвиг тика
+// (2.1/0.5 вместо 1.7/0.3) и проверкой видимого нейтрала на луче удара (neutralBlockingHit).
 function sweepRisk (bot, e) {
   const me = bot.entity.position
-  return (Object.values(bot.entities) as any[]).some((o: any) => o && o !== e && o.id !== e.id && o.position && /^(zombified_piglin|piglin|piglin_brute|enderman)$/.test(o.name || '') &&
-    Math.abs(o.position.x - e.position.x) < 1.7 && Math.abs(o.position.z - e.position.z) < 1.7 && o.position.y < e.position.y + (e.height || 1.8) + 0.3 && o.position.y + (o.height || 1.9) > e.position.y - 0.3 &&
-    o.position.distanceTo(me) < 4 && seesMob(bot, o))
+  return (Object.values(bot.entities) as any[]).some((o: any) => o && o !== e && o.id !== e.id && o.position && o.isValid !== false &&
+    /^(zombified_piglin|piglin|piglin_brute|enderman)$/.test(o.name || '') &&
+    Math.abs(o.position.x - e.position.x) < 2.1 && Math.abs(o.position.z - e.position.z) < 2.1 &&
+    o.position.y < e.position.y + (e.height || 1.8) + 0.5 && o.position.y + (o.height || 1.9) > e.position.y - 0.5 &&
+    o.position.distanceTo(me) < 4.5 && seesMob(bot, o))
+}
+
+function neutralBlockingHit (bot, e) {
+  const eye = bot.entity.position.offset(0, 1.52, 0)
+  const tgt = e.position.offset(0, (e.height || 1.8) * 0.5, 0)
+  const dx = tgt.x - eye.x, dy = tgt.y - eye.y, dz = tgt.z - eye.z
+  const L2 = dx * dx + dy * dy + dz * dz || 1
+  for (const o of (Object.values(bot.entities) as any[])) {
+    if (!o || o === e || o.id === e.id || !o.position || o.isValid === false || !/^(zombified_piglin|piglin|piglin_brute|enderman)$/.test(o.name || '')) continue
+    if (!seesMob(bot, o)) continue
+    const cx = o.position.x, cy = o.position.y + (o.height || 1.9) * 0.5, cz = o.position.z
+    const t = ((cx - eye.x) * dx + (cy - eye.y) * dy + (cz - eye.z) * dz) / L2
+    if (t < 0 || t > 1.05) continue
+    if (Math.hypot(eye.x + dx * t - cx, eye.y + dy * t - cy, eye.z + dz * t - cz) < 0.85) return true
+  }
+  return false
 }
 
 function bystanderOnLine (bot, e) {
@@ -187,6 +208,6 @@ function witherClose (bot) {
 
 export {
   EYES_WANTED, SPAWNER_PLACE, clamp, log, rodsShort, reachTo, seesMob, ents, nearestBlaze, visibleSpawner,
-  droppedRods, isRod, lavaNear, arrowsOnFloor, liveBlazes, watchers, sweepRisk, bystanderOnLine, OTHER_FOES,
+  droppedRods, isRod, lavaNear, arrowsOnFloor, liveBlazes, watchers, sweepRisk, neutralBlockingHit, bystanderOnLine, OTHER_FOES,
   FOOD_RE, blocksHave, arrowsHave, shieldWear, witherClose
 }

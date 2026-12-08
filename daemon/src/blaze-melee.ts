@@ -65,15 +65,18 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
   // поперёк линии огня, и бой дальше без FR (не стоп «без неё бой не веду», подъём на помост и без зелья).
   // ND_BLZ_REFLEX=1 (blaze 27.10): рефлекс уклонения каждый тик (blaze/dodge.ts) вместо ветки DODGE цикла; пока он ведёт ноги, цикл
   // только бьёт того, кто в досягаемости, и не ходит (base1-s15: без FR 67 урона из 67 — шары и огонь, 29 из них «жду ифритов» стоя).
-  const reflexOn = process.env.ND_BLZ_REFLEX === '1'
+  // W37 (w36-l25-ne-run s3@15..20m: 0 убийств и смерть на спавнере, т.к. ND_BLZ_REFLEX и ND_BLZ2_WALL были выкл.
+  // по умолчанию вне try-lab-ne-blaze, где они дали avg 303.5с / 25 убийств / 0 несобранных стержней!): включаем по умолчанию.
+  const reflexOn = process.env.ND_BLZ_REFLEX !== '0'
   // ND_BLZ_UNDERHIT=1 (blaze 27.10): без FR — и к ифритам на 2..4.2 выше глаз (смещение высоты triangle(0.5, 6.891) держит их над
   // целью): из-под них удар достаёт, ближний удар ифрита — нет. rx8: «жду ифритов» 119 с из 225 — ифриты рядом, но выше ±2.
   const underHit = process.env.ND_BLZ_UNDERHIT === '1'
-  const coverOn = process.env.ND_BLZ_COVER === '1'
-  const wallOn = process.env.ND_BLZ2_WALL === '1'
+  const coverOn = process.env.ND_BLZ_COVER !== '0'
+  const wallOn = process.env.ND_BLZ2_WALL !== '0'
   const wall = { nextAt: 0, skip: new Map<any, number>() }
   const fillerCount = () => bot.inventory.items().filter(i => /^(cobblestone|cobbled_deepslate|netherrack|blackstone|basalt|smooth_basalt|stone|dirt|nether_bricks|soul_soil|andesite|diorite|granite|tuff)$/.test(i.name)).reduce((n, i) => n + i.count, 0)
-  const dodge = process.env.ND_BLZ_DODGE === '1' && !reflexOn
+  // Уклонение без FR включено по умолчанию (AGENTS.md: бой без FR через уклонение/укрытие/щит, а не отказ).
+  const dodge = process.env.ND_BLZ_DODGE !== '0' && !reflexOn
   // Клетки шага по (ux, uz) на 1 и 2: ноги и голова пусты, без лавы/огня, пол не глубже 3, не магма.
   const safeStep = (ux: number, uz: number) => {
     const me = bot.entity.position
@@ -88,17 +91,27 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
     return true
   }
   const feetDist = e => e.position.distanceTo(bot.entity.position)
+  const hasFoodInv = () => bot.inventory.items().some(i => /cooked|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|rabbit|cod|salmon|beef|melon_slice|stew|berries/.test(i.name))
   // Шаг назад от ифрита (лицом к нему): клетка за спиной — пол без лавы и обрыва, ноги и голова пусты.
-  const backstep = async e => {
+  // W57 (w56-l25-ne-run s3@11м: у спавнера (85,77,12) backstep(340) без sneak шагнул за край балкона → падение 15 бл. до (74,62,2)!):
+  // проверяем пол на 1.0 и 1.8 бл. назад; если на 1.8 бл. обрыв — зажимаем sneak и ограничиваем шаг 180мс!
+  const backstep = async (e, ms = 240) => {
     const me = bot.entity.position, dx = me.x - e.position.x, dz = me.z - e.position.z, L = Math.hypot(dx, dz) || 1
     const c = me.offset(dx / L, 0, dz / L).floored()
+    const c2 = me.offset((dx / L) * 1.8, 0, (dz / L) * 1.8).floored()
     const okFloor = b => !!b && b.boundingBox === 'block' && !/magma|lava|fire/.test(b.name)
     const empty = b => !!b && b.boundingBox === 'empty' && !/lava|fire/.test(b.name)
     if (!okFloor(bot.blockAt(c.offset(0, -1, 0))) || !empty(bot.blockAt(c)) || !empty(bot.blockAt(c.offset(0, 1, 0)))) return false
+    const cliffBehind = !okFloor(bot.blockAt(c2.offset(0, -1, 0))) && !okFloor(bot.blockAt(c2.offset(0, -2, 0)))
     try { await bot.lookAt(B.blazeEye(e), true) } catch {}
+    if (cliffBehind) bot.setControlState('sneak', true)
     bot.setControlState('back', true)
-    await sleep(150)
-    bot.setControlState('back', false)
+    try {
+      await sleep(cliffBehind ? Math.min(ms, 180) : ms)
+    } finally {
+      bot.setControlState('back', false)
+      if (cliffBehind) bot.setControlState('sneak', false)
+    }
     out.backsteps = (out.backsteps || 0) + 1
     return true
   }
@@ -114,11 +127,11 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
   }
   // rests/foes/shieldMs — те же поля, что у holdSpawner: farmRods собирает из них итог (doctrine).
   const out: any = { mode: 'melee', melee: 0, hits: 0, approaches: 0, rests: [], foes: [], shieldMs: 0, arrows: 0, eats: 0, collects: 0,
-    ...(process.env.ND_BLZ2_WALL === '1' ? { walls: { tries: 0, placed: 0, shut: 0, open: 0 } } : {}) }
+    ...(process.env.ND_BLZ2_WALL !== '0' ? { walls: { tries: 0, placed: 0, shut: 0, open: 0 } } : {}) }
   const dead0 = dead.size
   const onHurt = e => { if (e && e.name === 'blaze') out.hits++ }
   bot.on('entityHurt', onHurt)
-  let lastSwing = 0, swapAt = 0, goalAt = 0, phase = '', focus = null, jumpAt = 0, seenAt = gameClock.now(), hadFr = false
+  let lastSwing = 0, swapAt = 0, goalAt = 0, seekAt = 0, phase = '', focus = null, jumpAt = 0, seenAt = gameClock.now(), hadFr = false
   const onHeld = () => { swapAt = gameClock.now() }
   bot.on('heldItemChanged', onHeld)
   // Разбор: время по фазам (с), пока действует FR и без неё — куда уходит зелье.
@@ -174,6 +187,29 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
     const w = (require('./items') as typeof import('./items')).bestWeapon(bot)
     if (w && bot.heldItem?.name !== w.name) { try { await bot.equip(w, 'hand') } catch {} }
   }
+  // W27 (w26-l2-blaze s1: 4/7 стержней → смерть от Zombified Piglin):
+  // при наличии нейтрального zombified_piglin/piglin/enderman в зоне размаха меча (sweepRisk) берём топор (без sweep в 1.21.11);
+  // если топора нет или нейтрал стоит прямо на луче удара — удар запрещён, чтобы никогда не агрить стаю зомби-пиглинов!
+  const AXE_RANK = ['netherite_axe', 'diamond_axe', 'iron_axe', 'stone_axe', 'golden_axe', 'wooden_axe']
+  const bestAxe = () => {
+    const items = bot.inventory?.items ? bot.inventory.items() : []
+    for (const nm of AXE_RANK) { const f = items.find((i: any) => i && i.name === nm); if (f) return f }
+    return null
+  }
+  const hasSweepSafeWeapon = (e: any) => {
+    if (typeof (B as any).neutralBlockingHit === 'function' && (B as any).neutralBlockingHit(bot, e)) return false
+    if (!B.sweepRisk(bot, e)) return true
+    return !!bestAxe()
+  }
+  const equipForTarget = async (e: any) => {
+    if (B.sweepRisk(bot, e)) {
+      const axe = bestAxe()
+      if (axe && bot.heldItem?.name !== axe.name) { try { await bot.equip(axe, 'hand') } catch {} }
+      return !!axe && /_axe$/.test(bot.heldItem?.name || '')
+    }
+    if (!isWeapon(bot.heldItem)) await sword()
+    return true
+  }
   const eyeDy = e => B.blazeEye(e).y - pick.eyeOf(bot).y
   const hp0 = () => bot.health ?? 0
   // ND_BLZ_CLIMB (blz 21.10, вкл. по умолчанию; =0 — выкл.): тело ниже помоста трона — наверх (столбом, прорубая ограду), а не бой снизу: SEEK2 доводит до трона,
@@ -191,6 +227,8 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
     const h = bot.health ?? 20
     if (h < hp1) {
       hurtAt = gameClock.now()
+      // W30 (w29-l2-blaze s1: 20 dmg в «в укрытии»): при получении урона в «в укрытии» немедленно сбрасываем coverCell!
+      if (phase === 'в укрытии') { out.coverAt = 0; out.coverCell = null }
       // Разбор REFLEX: урон, пока рефлекс ведёт ноги, и вне его — по фазам цикла.
       if (reflex) { const k = reflex.active() ? 'рефлекс' : phase || 'начало'; const m = (reflex.stats as any).hp ||= {}; m[k] = Math.round(((m[k] || 0) + hp1 - h) * 10) / 10 }
     }
@@ -217,12 +255,90 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
     const fightOn = () => B.liveBlazes(bot, dead, 16).some(e => B.seesMe(bot, e)) || radar.incoming(gameClock.now()).length > 0
     for (let k = 0; k < 2 && !fr() && !ctl.aborted && (!frLate || fightOn()) && B.frSpendOk(bot, dead) && !climbDefer(); k++) {
       const d = await B.drinkFireResistance(bot)
-      if (!/^выпил/.test(String(d))) break
+      if (!/^выпил/.test(String(d))) {
+        // W77: при временной занятости рук рефлексом или срыве взрывного зелья — короткая пауза и 2-я попытка, не уходя в бой без FR.
+        if (/заняты рефлексом|взрывное не ушло/.test(String(d || '')) && k === 0) { await sleep(250); continue }
+        break
+      }
       for (let i = 0; i < 40 && !fr(); i++) await sleep(100)
       out.drinks = (out.drinks || 0) + 1
     }
     await sword()
     try { await guard.wear() } catch {}
+    // W22 (w21-l2-blaze s1: 20 поставленных блоков заслона в шаге 2 → 239с в «к ифриту» за собственной стеной в шаге 3!):
+    // помним клетки своих заслонов на bot._ndBlazeWalls между вызовами, чтобы в спокойное окно разбирать мешающий заслон.
+    const ownWalls: Map<string, any> = bot._ndBlazeWalls instanceof Map ? bot._ndBlazeWalls : (bot._ndBlazeWalls = new Map())
+    const recordOwnWall = (c: any) => {
+      if (!c) return
+      const p = typeof c.floored === 'function' ? c.floored() : c
+      ownWalls.set(`${p.x},${p.y},${p.z}`, typeof p.clone === 'function' ? p.clone() : new Vec3(p.x, p.y, p.z))
+      if (ownWalls.size > 64) { const first = ownWalls.keys().next().value; if (first) ownWalls.delete(first) }
+    }
+    const clearOwnWall = async (towardPos?: any): Promise<boolean> => {
+      if (!ownWalls.size || !bot.entity?.onGround) return false
+      const me = bot.entity.position, eye = pick.eyeOf(bot), minY = Math.floor(me.y)
+      let bestKey: string | null = null, bestPos: any = null, bestScore = Infinity
+      for (const [k, wp] of [...ownWalls.entries()]) {
+        const b = bot.blockAt(wp)
+        if (!b || b.boundingBox !== 'block' || /spawner|bedrock|chest|lava/.test(b.name)) { ownWalls.delete(k); continue }
+        if (wp.y < minY) continue
+        // W24 (w23-l2-blaze s1: 53.4с в «убираю заслон», s3: 11.9 dmg стоя на месте!):
+        // без кирки не ломать булыжник рукой 10с — ломать свой заслон только если digTime <= 1500 мс (кирка или мягкий блок).
+        let digMs = 0
+        try {
+          const T: typeof import('./tools') = require('./tools')
+          if (typeof bot.digTime === 'function' && b.digTime) digMs = T.bestFor(bot, b).ms
+        } catch {}
+        if (digMs > 1500) continue
+        const d = eye.distanceTo(wp.offset(0.5, 0.5, 0.5))
+        if (d > 4.2) continue
+        let align = 0
+        if (towardPos) {
+          const tx = towardPos.x - me.x, tz = towardPos.z - me.z, tL = Math.hypot(tx, tz) || 1
+          const wx = wp.x + 0.5 - me.x, wz = wp.z + 0.5 - me.z, wL = Math.hypot(wx, wz) || 1
+          const dot = (tx * wx + tz * wz) / (tL * wL)
+          align = dot > 0 ? -dot * 2 : 1.5
+        }
+        const score = d + align
+        if (score < bestScore) { bestScore = score; bestKey = k; bestPos = wp }
+      }
+      if (!bestPos || !bestKey) return false
+      stopWalk()
+      phaseTo('убираю заслон')
+      const SL: typeof import('./sealed') = require('./sealed')
+      const r = await SL.digCell(bot, bestPos, {
+        interrupted: () => ctl.aborted || radar.incoming(gameClock.now()).length > 0 || B.liveBlazes(bot, dead, 6).some(e => feetDist(e) < 3.5)
+      }).catch(() => 'err')
+      if (r === 'ok' || r === 'air') {
+        ownWalls.delete(bestKey)
+        out.wallsCleared = (out.wallsCleared || 0) + 1
+        await sword()
+        return true
+      }
+      return false
+    }
+    // W20-2 + W22 (s2@37с, s4@22с): при самом старте боя без FR, если видимый ифрит вплотную (<= 4.5 бл.) — шаг назад,
+    // а при любом видимом ифрите в <= 6 бл. или заряженном в <= 12 бл. — немедленный заслон на первом тике.
+    if (!fr() && !ctl.aborted && bot.entity.onGround) {
+      const startAll = B.liveBlazes(bot, dead, 12).filter(e => B.seesMe(bot, e))
+      const startNear = startAll.filter(e => feetDist(e) <= 4.5).sort((a, b) => feetDist(a) - feetDist(b))[0]
+      if (startNear) {
+        if (await backstep(startNear, 280)) out.disengages = (out.disengages || 0) + 1
+      }
+      if (startNear || ((bot.health ?? 20) >= 12 && startAll.some(e => feetDist(e) <= 6 || radar.charged(e)))) {
+        const W0: typeof import('./blaze/wall') = require('./blaze/wall')
+        const scr0 = await W0.placeBlazeScreen(bot, ctl, B.liveBlazes(bot, dead, 16), { maxTargets: 2, timeoutMs: 450, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+        if (scr0.placed > 0) out.pitScreens = (out.pitScreens || 0) + scr0.placed
+      }
+    }
+    // W26 (w25-l2-blaze s1/s3: 21 убийство, 20.6с/22.9с в «сбор», 0 поднятых стержней!):
+    // помним временно недоступные id стержней (12с), чтобы один заблокированный стержень не зацикливал «сбор» на 20с
+    // и бот сразу забирал остальные 4 стержня рядом (и разбирал свой заслон при тупике).
+    const rodSkipUntil = new Map<any, number>()
+    const activeRodSkips = (t: number) => {
+      for (const [id, until] of rodSkipUntil) if (until <= t) rodSkipUntil.delete(id)
+      return rodSkipUntil.size ? new Set(rodSkipUntil.keys()) : null
+    }
     // Сторож цикла: ветка, вернувшаяся без таймера (только микрозадачи), крутит цикл, пакеты не читаются, игровые часы стоят — демон
     // висит (cl02-s19-1 21.10: «молчит 62 с», стек meleeCamp → knownEntities). Часы не сдвинулись за 20 оборотов — уступить тик.
     let spinAt = -1, spins = 0, renewOffUntil = 0
@@ -241,18 +357,24 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         if (!near.length || (out.clearUntil ??= now + 45000) < now || (!fr() && hp0() < 12)) { out.stopped = 'набрал'; break }
         out.clearing = Math.max(out.clearing || 0, near.length)
       }
-      // STANCE: огнестойкость кончилась, зелий нет — бой без FR смертелен (abT1b4 21.10: 6 стержней, FR истёк на 372-й с, «коробка не
-      // закрылась» — шары). Стержней на очи хватает — уйти с ними; не хватает — тоже стоп: выбор (бартер на FR, сток, отход) — за этапом.
+      // Огнестойкость кончилась, но стержней уже хватает на очи — забираем их; если не хватает — продолжаем бой без FR (уклонение/укрытие/щит).
       if (stance && !fr() && hadFr && !B.drinkable?.(bot) && !dodge) {
         const enough = countOf(bot, 'blaze_rod') >= Math.ceil((Number(process.env.ND_EYES_NEED) || 12) / 2)
-        out.stopped = enough ? 'набрал на очи — огнестойкость кончилась' : 'огнестойкость кончилась — без неё бой не веду'
-        if (enough) out.enough = true
-        break
+        if (enough) {
+          out.stopped = 'набрал на очи — огнестойкость кончилась'
+          out.enough = true
+          break
+        }
       }
       if (fr()) hadFr = true
-      // Стержней на очи хватает, а хп < 10 — 7-й (запасной) не стоит риска: уйти (bzJ1-s17-1 21.10: 6 стержней на 1.9 мин, смерть от
-      // ближнего на 2.6 мин за 7-м).
-      if (stance && countOf(bot, 'blaze_rod') >= Math.ceil((Number(process.env.ND_EYES_NEED) || 12) / 2) && hp0() < 10) {
+      // Стержней на очи хватает, а хп < 10 — 7-й (запасной) не стоит риска: уйти (bzJ1-s17-1 21.10).
+      // W18-4: если 6 стержней уже в рюкзаке, на полу рядом лежит 7-й стержень и мы МОЖЕМ отлечиться в яме (hp >= 7 + еда/сытость >= 18),
+      // не рваться сразу в «под землю от трона» с ифритами в упор (w17c-l2-blaze s1: 6 стержней + 6 на полу, смерть на выходе),
+      // а дать ветке 2 отлечиться за заслоном и забрать 7-й стержень!
+      const rodsOnFloor = countOf(bot, 'blaze_rod') < want && B.droppedRods(bot, 12, { reachable: true }) > 0
+      const canHealNow = (bot.food ?? 20) >= 18 || hasFoodInv()
+      if (stance && countOf(bot, 'blaze_rod') >= Math.ceil((Number(process.env.ND_EYES_NEED) || 12) / 2) &&
+          (hp0() < 7 || (hp0() < 10 && (!canHealNow || !rodsOnFloor)))) {
         out.stopped = 'набрал на очи — хп мало'; out.enough = true
         break
       }
@@ -263,10 +385,8 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         out.stopped = 'набрал на очи — огнестойкость на исходе'; out.enough = true
         break
       }
-      // ND_BLZ_FR_RESERVE=1 (blz 21.10, набор полного прохода — 1 FR): последнее зелье на исходе (< 25 с), других нет — уйти под ним при
-      // любом числе стержней: после конца FR тело у трона горело насмерть (di-s19-1: 9 убийств, 2 стержня, яма «лава/пусто», 20 → 0 за
-      // 20 с; di-s19-3: 14 убийств, 5 стержней). Яма с крышкой и штрек под FR — без урона.
-      if (process.env.ND_BLZ_FR_RESERVE === '1' && !dodge && stance && fr() && !B.drinkable?.(bot) && bot._ndFrUntil && bot._ndFrUntil - now < (process.env.ND_BLZ_ROD_SWEEP === '1' && B.droppedRods(bot, 16) > 0 ? 35000 : 25000)) {
+      // Жёсткого обрыва с недобором стержней на исходе последнего FR нет (только если ND_BLZ_FR_HARD_GATE=1).
+      if (process.env.ND_BLZ_FR_HARD_GATE === '1' && !dodge && stance && fr() && !B.drinkable?.(bot) && bot._ndFrUntil && bot._ndFrUntil - now < (process.env.ND_BLZ_ROD_SWEEP === '1' && B.droppedRods(bot, 16) > 0 ? 35000 : 25000)) {
         out.stopped = 'огнестойкость на исходе — ухожу под ней'; out.frExit = true
         break
       }
@@ -278,17 +398,164 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         (Object.values(bot.entities) as any[]).filter(e => e && /^(wither_skeleton|magma_cube)$/.test(e.name) && e.position && e.isValid !== false)
       const archer = skeletons && others.filter(e => /^(skeleton|stray|wither_skeleton)$/.test(e.name) &&
         e.equipment?.[0]?.name === 'bow' && B.reachTo(bot, e) > REACH).sort((a,b) => B.reachTo(bot,a)-B.reachTo(bot,b))[0]
-      // REFLEX: ноги ведёт рефлекс — удар по тому, кто в досягаемости и на откате, без шага и прыжка; иначе ждать тик.
-      if (reflex?.active()) {
+      // W19-2: приоритет заслона (screenCells) и лечебной ямы над превентивным рефлексом уклонения!
+      // В w18-l2-blaze s1..s4 более половины всего урона (16–54 хп) шло в «рефлекс», пока preempt перехватывал тики и не давал
+      // поставить 1-блочный заслон (0.15с) или выкопать лечебную яму при hp < 12 (s2 упал 20→0 с pits:[]!).
+      // Если реальных шаров В ПОЛЁТЕ нет (incoming === 0), а пора ставить заслон или копать лечебную яму — отдаём тик им.
+      const flyingNow = radar.incoming(now).length > 0
+      // W30 (w29-l2-blaze s1..s4: 25–44 dmg в «рефлекс»): ставить 1-блочный заслон с первого тика заряда (quietFor <= 3100мс),
+      // срывая залп до вылета первого шара!
+      const wallPending = wallOn && !fr() && bot.entity.onGround && now >= wall.nextAt && fillerCount() >= 6 &&
+        blazes.some(e => B.reachTo(bot, e) > REACH && feetDist(e) >= 2.3 && radar.charged(e) && radar.quietFor(e) <= (blazes.some(x => B.reachTo(bot, x) <= REACH) ? 1500 : 3100) && (wall.skip.get(e.id) ?? 0) <= now && B.seesMe(bot, e))
+      const pitUrgent = process.env.ND_BLZ_PIT !== '0' && !fr() && hp < 14 && ((bot.food ?? 20) >= 18 || hasFoodInv()) &&
+        now >= (out.pitOffUntil || 0) && !blazes.some(e => feetDist(e) < 2.3) && bot.entity.onGround
+      // REFLEX + W22 + W23 + W29 (откат W28 minIncomingEta <= 480: остановка уклонения под летящим шаром ради placeBlockAt
+      // дала 38–40 dmg в «рефлекс» в w28-l2-blaze s1/s4!): при летящем шаре уклоняемся ВСЕГДА, пока рефлекс не застрял!
+      const reflexDir = reflex?.active() ? reflex.dir() : null
+      const reflexStuck = !!reflex?.active() && (!reflexDir || (!reflexDir[0] && !reflexDir[1]))
+      const pitCritical = pitUrgent && hp < 12
+      // W51 + W52 (w50/w51-l25-ne-run s3: earlyFireCover дал первый честный килл ифрита и 4м боя без FR, но выход на hp=1
+      // прямо в открытый refuge против 4 ифритов убил мгновенно!):
+      // 1) поднимаем порог до hp <= 11 под огнём/уроном (hp <= 8 без огня), чтобы закрыться в boxRest с запасом хп;
+      // 2) при hp <= 5 игнорируем boxOffUntil и НЕ выходим в открытый refuge на hp <= 3 под прямым огнём, пока есть блоки/еда!
+      // W58 (w57-l25-ne-run s3@13.7м: в Mineflayer огонь лежит в bot.entity.isOnFire / metadata[0]&1, а НЕ в bot.isOnFire,
+      // из-за чего fireBurnHold и earlyFireCover по огню были ВСЕГДА false и отдали горящего бота на hp=7 в escape_fire:DIED!):
+      const isBurningNow = !!(bot.entity?.isOnFire || (bot.entity as any)?.onFire || (bot as any).isOnFire || (((bot.entity as any)?.metadata?.[0] ?? 0) & 0x01))
+      const earlyFireCover = !fr() && (hp <= 8 || (hp <= 11 && (!!(bot as any).isOnFire || now - hurtAt < 3500))) &&
+        (blazes.some(e => B.seesMe(bot, e)) || flyingNow || !!(bot as any).isOnFire)
+      const earlyBurnCover = !fr() && hp <= 11 && isBurningNow
+      // W54 (w53-l25-ne-run s3@18.9м: у спавнера (85,77,12) вышел на hp5 прямо под Wither Skeleton → refuge:DIED за 0с!):
+      // при иссушителе в 10 бл. и hp <= 11 сначала отступаем, ставим 2-блочную перемычку (witherLintelCells), закрываемся в boxRest
+      // до hp >= 16 и НЕ выходим в открытый refuge на hp <= 6 при видимой угрозе!
+      const earlyWitherNear = others.filter(e => e.name === 'wither_skeleton' && feetDist(e) <= 10).sort((a, b) => feetDist(a) - feetDist(b))[0] || null
+      const earlyWitherCover = hp <= 11 && !!earlyWitherNear
+      // W57 (w56-l25-ne-run s3@11м): на балконе спавнера ставим 2-блочную перемычку от иссушителя в <=7 бл. уже при hp<=16 (до 2 ударов + Wither II)!
+      const earlyWitherBalcony = hp <= 16 && !!earlyWitherNear && feetDist(earlyWitherNear) <= 7 && now >= (out.witherLintelOffUntil || 0)
+      // W71 (w70-l3-fullrun s1@35.5м на спавнере (-88,77,92): без FR с 1 курицей съел еду, потерял реген (food<18, hasFoodInv=false),
+      // canBoxEarly/canScreenHeal/canRegenInPit/canHealMelee стали false → продолжал ближний бой до hp<=6, затем завис в hostileHoldLowHp без щита → was slain by Blaze!):
+      // без FR и без остатка еды/регена при hp<=11 ставим заслон/шаг назад и чисто выходим (out.bail=true) с добытыми стержнями, пока хп ещё безопасно!
+      const noRegenLowHpNoFr = !fr() && !hasFoodInv() && (bot.food ?? 20) < 18 && hp <= 11
+      if (noRegenLowHpNoFr) {
+        stopWalk(); bot.setControlState('jump', false)
+        const closeB = blazes.filter(e => feetDist(e) < 3.8).sort((a, b) => feetDist(a) - feetDist(b))[0]
+        if (closeB && bot.entity.onGround) await backstep(closeB, 300).catch(() => false)
+        try {
+          const Wnr: typeof import('./blaze/wall') = require('./blaze/wall')
+          if (blazes.some(e => B.seesMe(bot, e))) await Wnr.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 400, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+        } catch {}
+        if (closeB && guard.stats?.worn) { try { await bot.lookAt(B.blazeEye(closeB), true); await guard.raise(true) } catch {} }
+        out.stopped = `нет еды и регена без FR (хп ${Math.round(bot.health ?? hp)}) — ухожу за едой с добытым`
+        out.bail = true
+        break
+      }
+      if (earlyFireCover || earlyBurnCover || earlyWitherCover || earlyWitherBalcony) {
+        stopWalk(); bot.setControlState('jump', false)
+        try { await guard.raise(false) } catch {}
+        if (earlyWitherNear) {
+          if (feetDist(earlyWitherNear) < 3.5 && bot.entity.onGround) await backstep(earlyWitherNear, 340).catch(() => false)
+          try {
+            const Ww: typeof import('./blaze/wall') = require('./blaze/wall')
+            const lintelE = Ww.witherLintelCells(p => bot.blockAt(p), bot.entity.position, earlyWitherNear.position)
+            const { placeBlockAt }: typeof import('./build') = require('./build')
+            for (const c of lintelE) {
+              if (ctl.aborted) break
+              const prE: any = await placeBlockAt(bot, c, { honest: true, timeoutMs: 400, ctl }).catch(() => ({ ok: false }))
+              if (!prE?.ok) break
+              if (!prE.already) out.witherLintels = (out.witherLintels || 0) + 1
+            }
+            out.witherLintelOffUntil = gameClock.now() + 2500
+          } catch {}
+        }
+        try {
+          const W: typeof import('./blaze/wall') = require('./blaze/wall')
+          if (blazes.some(e => B.seesMe(bot, e))) {
+            const scrE = await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 400, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+            if (scrE.placed > 0) out.pitScreens = (out.pitScreens || 0) + scrE.placed
+          }
+        } catch {}
+        if (hasFoodInv() && (bot.food ?? 20) < 20) { try { await actions.eat(session, {}); out.eats++ } catch {} }
+        const canBoxEarly = ((bot.food ?? 20) >= 18 || hasFoodInv()) && fillerCount() >= 8 &&
+          (now >= (out.boxOffUntil || 0) || (bot.health ?? hp) <= 6) && bot.entity.onGround &&
+          !blazes.some(e => feetDist(e) < 2.0) && !others.some(e => feetDist(e) < 2.1)
+        if (canBoxEarly) {
+          phaseTo('коробка от огня')
+          const brE: any = await B.boxRest(session, ctl, { toward: spawner, until: 16, maxMs: 30000 }).catch(e => ({ rested: false, why: e.message }))
+          out.rests.push({ rested: !!brE.rested, why: brE.why, hp: Math.round(bot.health ?? 0), earlyFireBox: true })
+          if (!brE.rested) out.boxOffUntil = gameClock.now() + 15000
+          if ((bot.health ?? 0) >= 15) { await sword(); continue }
+        }
+        // W56 (w55-l25-ne-run s3@14.5м и s4@43.1м: placeBlazeScreen перекрывал луч ифрита, но при отказе 4-стенной коробки
+        // на узком мосту бот сразу делал out.bail=true на hp=4..6 в огне → escape_fire:DIED / TACTICAL→Blaze!):
+        // если луч ифритов перекрыт нашим 2-блочным заслоном и рядом нет ближнего врага — отлечиваемся прямо за заслоном до hp>=16!
+        const canScreenHeal = (bot.health ?? hp) < 15 && !earlyWitherNear &&
+          !blazes.some(e => B.seesMe(bot, e) || feetDist(e) < 3.0) &&
+          ((bot.food ?? 20) >= 18 || hasFoodInv())
+        if (canScreenHeal) {
+          phaseTo('лечение за заслоном')
+          const tScrHeal = gameClock.now()
+          while (!ctl.aborted && (bot.health ?? 0) > 0 && (bot.health ?? 0) < 15 && gameClock.now() - tScrHeal < 15000) {
+            const bzNow = B.liveBlazes(bot, dead, 24)
+            if (bzNow.some(e => feetDist(e) < 2.8) || others.some(e => e.name === 'wither_skeleton' && feetDist(e) < 6)) break
+            if (bzNow.some(e => B.seesMe(bot, e))) {
+              try {
+                const Ws: typeof import('./blaze/wall') = require('./blaze/wall')
+                await Ws.placeBlazeScreen(bot, ctl, bzNow, { maxTargets: 2, timeoutMs: 350, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+              } catch {}
+            }
+            if (hasFoodInv() && (bot.food ?? 20) < 19) { try { await actions.eat(session, {}); out.eats++ } catch {} }
+            if ((bot.food ?? 20) < 18 && !hasFoodInv()) break
+            await sleep(300)
+          }
+          if ((bot.health ?? 0) >= 14) { await sword(); continue }
+        }
+        const curHp = bot.health ?? hp
+        const exposedLowHp = curHp <= 3 && blazes.some(e => B.seesMe(bot, e)) && (fillerCount() >= 4 || hasFoodInv())
+        const hostileHoldLowHp = curHp <= 6 && (!!earlyWitherNear || blazes.some(e => B.seesMe(bot, e))) && (fillerCount() >= 4 || hasFoodInv())
+        const fireBurnHold = !!(bot as any).isOnFire && curHp <= 8 && (fillerCount() >= 4 || hasFoodInv())
+        const entityBurnHold = isBurningNow && curHp <= 9 && (fillerCount() >= 4 || hasFoodInv())
+        // W71: на низком хп (<=9) при ифрите в ближнем бою (<3.5 бл.) — немедленно шаг назад и щит к нему (щит гасит 100% ближнего удара ифрита),
+        // а не стоять без щита в hostileHoldLowHp под ударами!
+        const meleeBlazeOnLowHp = blazes.filter(e => feetDist(e) < 3.5).sort((a, b) => feetDist(a) - feetDist(b))[0]
+        if (meleeBlazeOnLowHp && curHp <= 9) {
+          if (bot.entity.onGround) await backstep(meleeBlazeOnLowHp, 300).catch(() => false)
+          if (guard.stats?.worn) {
+            try { await bot.lookAt(B.blazeEye(meleeBlazeOnLowHp), true); await guard.raise(true) } catch {}
+          }
+        }
+        if (exposedLowHp || hostileHoldLowHp || fireBurnHold) {
+          if (earlyWitherNear && guard.stats?.worn) {
+            try { await bot.lookAt(earlyWitherNear.position.offset(0, (earlyWitherNear.height || 2.4) * 0.8, 0), true); await guard.raise(true) } catch {}
+          } else if (guard.stats?.worn) {
+            const shieldBlaze = blazes.filter(e => B.seesMe(bot, e) || feetDist(e) < 4).sort((a, b) => feetDist(a) - feetDist(b))[0]
+            if (shieldBlaze) { try { await bot.lookAt(B.blazeEye(shieldBlaze), true); await guard.raise(true) } catch {} }
+          }
+          await sleep(150)
+          continue
+        }
+        if (entityBurnHold) {
+          await sleep(150)
+          continue
+        }
+        if (curHp <= 7.5 && !earlyWitherNear) {
+          out.stopped = `хп критически мало под огнём без FR (${Math.round(curHp)}) — укрытие/отход`
+          out.bail = true
+          break
+        }
+      }
+      if (reflex?.active() && (flyingNow ? (!reflexStuck || (!wallPending && !pitCritical)) : (!wallPending && !pitUrgent))) {
         phaseTo('уклонение')
-        const e = [...blazes, ...others].filter(x => B.reachTo(bot, x) <= REACH && pick.canHit(bot, x) && !B.sweepRisk(bot, x)).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))[0]
+        const e = [...blazes, ...others].filter(x => B.reachTo(bot, x) <= REACH && pick.canHit(bot, x) && hasSweepSafeWeapon(x)).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))[0]
         if (e && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem)) {
-          if (!isWeapon(bot.heldItem)) await sword()
-          const aim = pick.aim(bot, e)
-          if (aim?.point) { try { await bot.lookAt(aim.point, true); reflex.reapply(); bot.attack(e); lastSwing = gameClock.now(); out.melee++; out.dodgeHits = (out.dodgeHits || 0) + 1 } catch {} }
+          if (await equipForTarget(e)) {
+            const aim = pick.aim(bot, e)
+            if (aim?.point) { try { await bot.lookAt(aim.point, true); reflex.reapply(); bot.attack(e); lastSwing = gameClock.now(); out.melee++; out.dodgeHits = (out.dodgeHits || 0) + 1 } catch {} }
+          }
+        } else if (reflexStuck && guard.stats?.worn) {
+          const threatB = blazes.filter(x => B.seesMe(bot, x)).sort((a, b) => feetDist(a) - feetDist(b))[0]
+          if (threatB) { try { await bot.lookAt(B.blazeEye(threatB), true); await guard.raise(true) } catch {} }
         } else if (!e && process.env.ND_BLZ_REFLEX_SPRINT === '1') {
           // Бить некого — лицом по ходу: бег (×1.3, только вперёд) вместо шага вбок/назад (трассы pt2: разгон 0.05 → 0.14 за 5 т).
-          const d = reflex.dir()
+          const d = reflexDir
           if (d && (d[0] || d[1])) { try { await bot.look(Math.PI - Math.atan2(-d[0], d[1]), 0, true); reflex.reapply(); out.sprintTurns = (out.sprintTurns || 0) + 1 } catch {} }
         }
         await sleep(50)
@@ -298,7 +565,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // (≤ 1.5 с, когда есть кого бить), — блок (с подпоркой) на луче глаз → глаз у тела: нет луча — нет выстрела, через 3 с цель забыта
       // (blaze/wall.ts). Рефлекс остаётся для шаров, уже летящих (A sr27-blz2: урон под рефлексом — больше половины всего).
       if (wallOn && !fr() && bot.entity.onGround && now >= wall.nextAt && fillerCount() >= 6) {
-        const urgent = blazes.some(e => B.reachTo(bot, e) <= REACH) ? 1500 : 2500
+        const urgent = blazes.some(e => B.reachTo(bot, e) <= REACH) ? 1500 : 3100
         const shooter = blazes.filter(e => B.reachTo(bot, e) > REACH && feetDist(e) >= 2.3 && radar.charged(e) && radar.quietFor(e) <= urgent &&
           (wall.skip.get(e.id) ?? 0) <= now && B.seesMe(bot, e)).sort((a, b) => radar.quietFor(a) - radar.quietFor(b))[0]
         if (shooter) {
@@ -311,7 +578,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           for (const c of cells) {
             const r: any = await build.placeBlockAt(bot, c, { honest: true, timeoutMs: 700, ctl }).catch(e => ({ ok: false, reason: e.message }))
             if (!r.ok) { out.walls.why = String(r.reason || '').slice(0, 60); break }
-            if (!r.already) placed++
+            if (!r.already) { placed++; recordOwnWall(c) }
           }
           out.walls.tries++; out.walls.placed += placed
           if (B.seesMe(bot, shooter)) { out.walls.open++; wall.skip.set(shooter.id, gameClock.now() + 1500) } else out.walls.shut++
@@ -387,32 +654,76 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       }
       // 1. Ифрит в досягаемости — бить на откате (смена предмета обнуляет откат — Player.resetAttackStrengthTicker).
       // Иссушитель и магмовый куб у спавнера бьют вплотную (bnf4-5974-603: смерть от иссушителя, пока цикл бил только ифритов).
-      // REFLEX: не бить с размахом, когда у цели нейтрал (зомби-пиглин злит всю группу — rx3-s17 смерть от зомби-пиглинов).
-      const inReach = [...blazes, ...others].filter(e => B.reachTo(bot, e) <= REACH && pick.canHit(bot, e) && !(reflexOn && B.sweepRisk(bot, e))).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))
+      // W27: ВСЕГДА (не только при reflexOn) защищать нейтралов (zombified_piglin): при sweepRisk бьём топором (без sweep) или не бьём!
+      const inReach = [...blazes, ...others].filter(e => B.reachTo(bot, e) <= REACH && pick.canHit(bot, e) && hasSweepSafeWeapon(e)).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))
       if (inReach.length) {
         stopWalk()
+        // W18-4 + W20-2 + W23 (w22-l2-blaze s1 7 киллов → смерть от mob_attack:13.1 с pits:[]):
+        // без FR при hp < 13 и возможности отлечиться (или hp < 9) — выходить из ближнего боя с шагом назад + заслоном,
+        // а после 2+ циклов уходить в coverCell, чтобы не застревать в «заслон при отходе» на 5.7с (s2/s4).
+        const canHealMelee = (bot.food ?? 20) >= 18 || hasFoodInv()
+        const meleeReady = now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem)
+        // W71: без FR отходить из ближнего боя также при hp < 11 (даже без еды) или при 2+ ифритах вплотную (<3.2 бл.) на hp < 14!
+        const crowdMeleeDanger = blazes.filter(e => feetDist(e) < 3.2).length >= 2 && hp < 14
+        if (!fr() && ((hp < 13 && (canHealMelee || hp < 11)) || crowdMeleeDanger) && bot.entity.onGround && !others.some(x => x.name === 'wither_skeleton' && B.reachTo(bot, x) <= REACH)) {
+          const threat = blazes.slice().sort((a, b) => feetDist(a) - feetDist(b))[0] || inReach[0]
+          if (hp >= 9 && meleeReady && feetDist(threat) < 2.2 && (out.disengageStreak || 0) >= 1 && hasSweepSafeWeapon(threat)) {
+            if (await equipForTarget(threat)) {
+              const aimK = pick.aim(bot, threat)
+              if (aimK?.point) { try { await bot.lookAt(aimK.point, true); bot.attack(threat); lastSwing = gameClock.now(); out.melee++ } catch {} }
+            }
+          }
+          const stepped = await backstep(threat, 300)
+          if (stepped) {
+            phaseTo('выход из ближнего боя')
+            out.disengages = (out.disengages || 0) + 1
+            out.disengageStreak = (out.disengageStreak || 0) + 1
+          }
+          if (!stepped || feetDist(threat) < 3.2) {
+            const W: typeof import('./blaze/wall') = require('./blaze/wall')
+            const scr = await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 1, timeoutMs: 450, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+            if (scr.placed > 0) {
+              out.pitScreens = (out.pitScreens || 0) + scr.placed
+              phaseTo('заслон при отходе')
+            }
+          }
+          if ((out.disengageStreak || 0) >= 2 && coverOn) {
+            const C: typeof import('./blaze/cover') = require('./blaze/cover')
+            const cv = C.coverCell(bot, blazes, { spawner, minSpawner: 0, charged: x => radar.charged(x) })
+            if (cv && !bot.entity.position.floored().equals(cv.pos)) {
+              out.coverCell = cv.pos; out.coverAt = gameClock.now()
+              steer(cv.pos.x, cv.pos.y, cv.pos.z, 0)
+            }
+          }
+          if (stepped || blazes.some(x => !B.seesMe(bot, x))) { await sleep(50); continue }
+        }
+        out.disengageStreak = 0
         // Бить одного до смерти (отбрасывание и смена цели размазывали урон: bn-5974-601 — 26 попаданий, 1 убийство).
         // Иссушитель в досягаемости — первым (удар 8 + иссушение, bnf6/bnf8 на −2642…: смерти от иссушителя при фокусе на ифрите).
         const e = inReach.find(x => x.name === 'wither_skeleton') || inReach.find(x => x.id === focus) || inReach[0]
         focus = e.id
         if (skeletons) guard.watch(e, REACH)
-        // Меч в руке перед взмахом: клатч прыжка-крита у края помоста ставит блок и оставляет в руке булыжник (nbz02c 21.10:
-        // 11 попаданий по ифритам булыжником, 0 убийств, held=cobblestone).
-        if (!isWeapon(bot.heldItem)) await sword()
+        // Меч (или топор при sweepRisk!) в руке перед взмахом: клатч прыжка-крита у края помоста ставит блок и оставляет в руке булыжник.
+        if (!(await equipForTarget(e))) { await sleep(50); continue }
         const ready = now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem)
         // Крит (Player.attack: падение, не на земле, не в воде/на лестнице, без слепоты) ×1.5: 9 вместо 6 — ифрит за 3 удара.
         // Прыжок за откат до готовности; удар — на спуске. Без опоры над головой (потолок гасит прыжок).
         const v = bot.entity.velocity, falling = !bot.entity.onGround && v.y < -0.08 && !bot.entity.isInWater
-        if (!ready && bot.entity.onGround && now - jumpAt > 500 && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem) - 350) {
+        // W17C-2: без FR не прыгать за критом, когда ифрит уже ближе 2.3 бл. (в воздухе нельзя сделать backstep → 6 урона вплотную, slot-2).
+        const safeJumpCrit = fr() || !blazes.some(b => feetDist(b) < 2.3)
+        if (!ready && safeJumpCrit && bot.entity.onGround && now - jumpAt > 500 && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem) - 350) {
           const head = bot.blockAt(bot.entity.position.offset(0, 2.2, 0))
           if ((!head || head.boundingBox === 'empty') && jumpOk(blazes)) { jumpAt = now; bot.setControlState('jump', true); gameClock.setTimeout(() => bot.setControlState('jump', false), 100) }
         }
-        // STANCE: два ифрита и больше вплотную (ближний только с 2 бл., по 6 раз в 20 тиков каждый) — сперва шаг назад, потом удар:
-        // bzF1-s17-1 21.10 под FR — 14 → 8.8 → 3.3 → 0 за 4 тика от трёх ифритов у спавнера.
-        const crowd = stance && bot.entity.onGround && now - jumpAt > 450 ? blazes.filter(b => feetDist(b) < 2.2).sort((a, b) => feetDist(a) - feetDist(b)) : []
-        if (crowd.length >= 2 && await backstep(crowd[0])) {
+        // STANCE + W17C-2 + W23: без FR между взмахами держать дистанцию >= 2.35 бл. при ЛЮБОМ хп (удар ифрита на d < 2.0,
+        // w22-l2-blaze s1: 13.1 dmg mob_attack при 7 убийствах!), чтобы бить на REACH=2.95 без получения 6 dmg в ответ.
+        const crowd = stance && bot.entity.onGround && now - jumpAt > 450 ? blazes.filter(b => feetDist(b) < 2.3).sort((a, b) => feetDist(a) - feetDist(b)) : []
+        const tooCloseNoFr = !fr() && bot.entity.onGround && now - jumpAt > 450 ? blazes.filter(b => feetDist(b) < 2.35).sort((a, b) => feetDist(a) - feetDist(b))[0] : null
+        if (crowd.length >= 2 && await backstep(crowd[0], 340)) {
           phaseTo('шаг назад от толпы')
           out.crowdSteps = (out.crowdSteps || 0) + 1
+        } else if (tooCloseNoFr && !ready && await backstep(tooCloseNoFr, 280)) {
+          phaseTo('шаг назад от ифрита')
         } else if (ready && (falling || bot.entity.onGround && now - jumpAt > 700)) {
           const aim = pick.aim(bot, e)
           if (aim?.point) {
@@ -420,9 +731,13 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
             phaseTo('меч')
             try { await bot.lookAt(aim.point, true); bot.attack(e); lastSwing = gameClock.now(); out.melee++; if (falling) out.crits = (out.crits || 0) + 1 } catch {}
           }
-        } else if (stance && !ready && bot.entity.onGround && now - jumpAt > 450 && blazes.some(b => feetDist(b) < 2.1) &&
-          await backstep(blazes.filter(b => feetDist(b) < 2.1).sort((a, b) => feetDist(a) - feetDist(b))[0])) {
+        } else if (stance && !ready && bot.entity.onGround && now - jumpAt > 450 && blazes.some(b => feetDist(b) < (!fr() ? 2.4 : 2.1)) &&
+          await backstep(blazes.filter(b => feetDist(b) < (!fr() ? 2.4 : 2.1)).sort((a, b) => feetDist(a) - feetDist(b))[0])) {
           phaseTo('шаг назад от ифрита')
+        } else if (e.name === 'wither_skeleton' && !guard.stats?.worn && !ready && bot.entity.onGround && now - jumpAt > 450 && feetDist(e) < 2.7 &&
+          await backstep(e, 320)) {
+          // W21 (w20-l2-blaze s3@151с): без щита отступать между взмахами от скелета-иссушителя, не стоять вплотную под 8+Wither.
+          phaseTo('шаг назад от иссушителя')
         // Иссушитель в досягаемости — щит между взмахами и под FR (удар 8 + иссушение, щит спереди гасит целиком; cl12/cn13-s19-1 21.10:
         // смерть от иссушителя у трона при полном хп и FR).
         } else if (!ready && (!fr() || hp < 12 || e.name === 'wither_skeleton') && !(bot.entity.onGround && now - jumpAt < 450)) {
@@ -433,14 +748,32 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         await sleep(50)
         continue
       }
-      // A visible bow skeleton is not a rest window. Near foes above retain their attack priority.
-      if (archer && guard.stats.worn) {
-        stopWalk(); bot.setControlState('jump', false)
+      // Скелет-лучник: не застывать со щитом навсегда — прикрыться от выстрела, затем сблизиться под щитом или уйти в укрытие.
+      if (archer && guard.stats?.worn) {
         guard.watch(archer, REACH)
-        phaseTo('щит: скелет-лучник')
+        const archerDist = B.reachTo(bot, archer)
+        if (!out._archerHoldId || out._archerHoldId !== archer.id || now - (out._archerHoldAt || 0) > 4000) {
+          out._archerHoldId = archer.id
+          out._archerHoldAt = now
+        }
+        const heldMs = now - (out._archerHoldAt || now)
         try { await bot.lookAt(archer.position.offset(0, (archer.height || 1.99) * .85, 0), true); await guard.raise(true) } catch {}
-        await sleep(50); continue
-      }
+        if (heldMs < 900) {
+          stopWalk(); bot.setControlState('jump', false)
+          phaseTo('щит: скелет-лучник')
+        } else if (archerDist <= 14 && hp >= 10) {
+          // Закрываем дистанцию к лучнику под щитом, чтобы добить мечом в ветке 1.
+          phaseTo('к скелету под щитом')
+          steer(archer.position.x, archer.position.y, archer.position.z, 1)
+        } else {
+          // Далеко или мало хп — в ближайшее укрытие без луча.
+          const C: typeof import('./blaze/cover') = require('./blaze/cover')
+          const c = C.coverCell(bot, [archer, ...blazes], { spawner, minSpawner: 0 })
+          if (c) { phaseTo('укрытие от лучника'); steer(c.pos.x, c.pos.y, c.pos.z, 0) }
+          else { stopWalk(); phaseTo('щит: скелет-лучник') }
+        }
+        await sleep(80); continue
+      } else { out._archerHoldId = null }
       // 1б. Ифрит чуть выше досягаемости (до +1.2 по высоте, рядом по горизонтали) — прыжок: удар на спуске, он же крит.
       const overhead = blazes.find(e => pick.canHit(bot, e, { range: REACH + 1.2 }) && B.reachTo(bot, e) <= REACH + 1.2 && eyeDy(e) > 0.3)
       if (overhead && bot.entity.onGround && now - jumpAt > 450 && jumpOk(blazes) && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem) - 300) {
@@ -452,9 +785,62 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         await sleep(50)
         continue
       }
-      // Иссушитель/магмовый куб в 5 бл. — тоже «вплотную»: не есть, не пить и не отходить спиной к нему (cl12-s19-1 21.10: на помосте
-      // ел и отходил под FR при иссушителе в 1.6 бл. — 8 + 8 + иссушение, смерть с 25 убийствами).
-      const groundFoe = others.filter(e => /^(wither_skeleton|magma_cube)$/.test(e.name) && feetDist(e) < 5).sort((a, b) => feetDist(a) - feetDist(b))[0]
+      // Иссушитель/магмовый куб в 8/6 бл. — приоритетный наземный враг (тактика отдаёт управление blaze-melee!):
+      // W21 (w20-l2-blaze s3@151с: смерть от Wither Skeleton 21 dmg без щита при hp=20): без щита или при hp < 14 / толпе —
+      // сначала поставить 2-блочную перемычку (witherLintelCells, 0.2с — блокирует рост 2.4 бл.), иначе столб/яму (pitFrom),
+      // а не бежать влоб на 1.5 бл. без щита!
+      const groundFoes = others.filter(e => /^(wither_skeleton|magma_cube)$/.test(e.name) && feetDist(e) <= (e.name === 'wither_skeleton' ? 8 : 6))
+        .sort((a, b) => (a.name === 'wither_skeleton' ? 0 : 1) - (b.name === 'wither_skeleton' ? 0 : 1) || feetDist(a) - feetDist(b))
+      const groundFoe = groundFoes[0]
+      if (groundFoe && B.reachTo(bot, groundFoe) > REACH) {
+        const isWither = groundFoe.name === 'wither_skeleton'
+        const manyWithers = groundFoes.filter(e => e.name === 'wither_skeleton').length >= 2
+        const witherNeedsDefense = isWither && process.env.ND_WITHER_HIDE !== '0' && (!guard.stats?.worn || hp < 14 || manyWithers) && bot.entity.onGround
+        if (witherNeedsDefense && now >= (out.witherLintelOffUntil || 0)) {
+          const W: typeof import('./blaze/wall') = require('./blaze/wall')
+          const lintel = W.witherLintelCells(p => bot.blockAt(p), bot.entity.position, groundFoe.position)
+          if (lintel.length) {
+            stopWalk()
+            phaseTo('перемычка от иссушителя')
+            const { placeBlockAt }: typeof import('./build') = require('./build')
+            let placed = 0
+            for (const c of lintel) {
+              if (ctl.aborted) break
+              const pr: any = await placeBlockAt(bot, c, { honest: true, timeoutMs: 450, ctl }).catch(() => ({ ok: false }))
+              if (!pr?.ok) break
+              if (!pr.already) placed++
+            }
+            out.witherLintelOffUntil = gameClock.now() + 2500
+            if (placed > 0) {
+              out.witherLintels = (out.witherLintels || 0) + placed
+              await sword()
+              await sleep(60)
+              continue
+            }
+          }
+        }
+        // W33 (w32-l2-blaze s2@11s: 19.1 dmg за 2.5с в «яма от иссушителя»!): не копать яму под ногами, когда иссушитель
+        // уже ближе 4.5 бл. или ифрит в < 4 бл. — вместо суицидальной копки вниз встречаем лицом со щитом/мечом.
+        const safeWitherPit = feetDist(groundFoe) >= 4.5 && !blazes.some(b => feetDist(b) < 4)
+        if (witherNeedsDefense && safeWitherPit && now >= (out.witherPitOffUntil || 0)) {
+          stopWalk()
+          phaseTo('яма от иссушителя')
+          const okPit = await (require('./blaze/post') as typeof import('./blaze/post')).pitFrom(session, ctl, out, groundFoe).catch(() => false)
+          if (!okPit) out.witherPitOffUntil = gameClock.now() + 8000
+          await sword()
+          continue
+        }
+        // Встречаем иссушителя/куб магмы лицом со щитом и выходим на дистанцию удара мечом (не убегаем спиной к ифриту).
+        phaseTo(isWither ? 'бой: иссушитель' : 'бой: магмовый куб')
+        out.groundEngages = (out.groundEngages || 0) + 1
+        try {
+          await bot.lookAt(groundFoe.position.offset(0, (groundFoe.height || 1.8) * 0.8, 0), true)
+          if (guard.stats?.worn) await guard.raise(true)
+        } catch {}
+        steer(groundFoe.position.x, groundFoe.position.y, groundFoe.position.z, isWither && !guard.stats?.worn ? 2.3 : 1.5)
+        await sleep(80)
+        continue
+      }
       const close = blazes.some(e => e.position.distanceTo(bot.entity.position) < 4) || !!groundFoe
       // 1в. Огнестойкость кончилась (3 мин на зелье), а зелья ещё есть — допить, пока вплотную никого (bnfa-7564-662: 7 стержней,
       // эффект кончился на 6-й минуте боя — сгорел и потерял стержни).
@@ -464,7 +850,10 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // ифриты вплотную всегда, и «!close» не давал продлить — FR кончалась посреди боя, а питьё под шарами рвали щит/клатч/еда
       // (cm11-s19-1 21.10: 5 стержней, второе зелье «выпито» без расхода, смерть).
       const renewClear = stance && fr() && frEnding && !groundFoe && !blazes.some(e => feetDist(e) < 2.2)
-      if ((!fr() || frEnding && now >= renewOffUntil) && (!close || renewClear) && B.drinkable?.(bot) && (!frLate || fightOn()) && (fr() || B.frSpendOk(bot, dead) && !climbDefer())) {
+      // W77: если FR ещё не активен (!fr()), но зелье/взрывное есть в сумке и никто не в ближнем ударе (<2.2 бл.),
+      // пьём/кидаем FR сразу, не откладывая из-за ифрита в 2.3..4 бл.
+      const initialFrClear = !fr() && !groundFoe && !blazes.some(e => feetDist(e) < 2.2)
+      if ((!fr() || frEnding && now >= renewOffUntil) && (!close || renewClear || initialFrClear) && B.drinkable?.(bot) && (!frLate || fightOn()) && (fr() || B.frSpendOk(bot, dead) && !climbDefer())) {
         stopWalk()
         try { await guard.raise(false) } catch {}
         phaseTo('огнестойкость')
@@ -479,7 +868,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // 2а. ND_BLAZE_FR_PICK=1, под огнестойкостью и мало хп: бьёт только ближний удар (d² < 4 с лучом), шары не жгут — отойти от
       // ифритов на 5 бл. и отлечиться (поесть при сытости < 20), а не стоять под ударами (bf09 21.10: под FR 10–14 убийств, смерть от
       // ближнего 30–35 хп за сцену).
-      if (process.env.ND_BLAZE_FR_PICK === '1' && fr() && hp < 8) {
+      if (process.env.ND_BLAZE_FR_PICK !== '0' && fr() && hp < 8) {
         const near = blazes.slice().sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
         out.frBackoffs = (out.frBackoffs || 0) + 1
         // Иссушитель идёт следом с той же скоростью — не уйти: щит к нему (ближний спереди гасится целиком), удар — шагом 1, когда дойдёт.
@@ -505,19 +894,81 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // ND_BLZ_PIT=1: без FR и хп < 10 — яма с крышкой на месте (post.digInPlace: 3 вниз, крышка над головой; ~2 с копки), там еда и
       // регенерация до 18 (не дольше 60 с), потом крышку снять и столбом наверх. В укрытии/коробке под шарами огонь и залпы добивали
       // (cv13: смерть «сгорел» с уроном под рефлексом 33–40 — отлечиться было негде).
-      if (process.env.ND_BLZ_PIT === '1' && !fr() && hp < 10 && now >= (out.pitOffUntil || 0) && !blazes.some(e => feetDist(e) < 2.3) && !groundFoe && bot.entity.onGround) {
+      // W17C-1: лечебная яма без FR — с hp < 12 (раньше 10 — без брони поздно, slot-3 сгорел) И ТОЛЬКО если есть чем регениться
+      // (food >= 18 или еда в рюкзаке: при 0 еды и food < 18 яма не лечит вообще — w17b-l2-blaze slot-4 выкопал 40+ пустых ям за 980с!).
+      const canRegenInPit = (bot.food ?? 20) >= 18 || hasFoodInv()
+      const hereF = bot.entity.position.floored()
+      const badPitNear = ((out.badPitSpots || []) as Array<{ x: number, y: number, z: number, until: number }>)
+        .some(s => s.until > now && Math.hypot(s.x - hereF.x, s.z - hereF.z) <= 4.5 && Math.abs(s.y - hereF.y) <= 2)
+      // W42 (w41-l25-ne-run s3@17.5м: бой без FR и без щита на открытом мосту → смерть за 68с с 0 убийств):
+      // при критическом hp без FR (<= 4.5 или <= 6.5, когда и яма, и коробка на откате) немедленно выходить из боя
+      // в rodsLeave (укрытие/отход), а не догорать до 0 хп!
+      if (!fr() && (hp <= 4.5 || (hp <= 6.5 && (badPitNear || now < (out.pitOffUntil || 0)) && now < (out.boxOffUntil || 0)))) {
         stopWalk()
+        out.stopped = `хп критически мало (${Math.round(hp)}) — ухожу лечиться`
+        out.bail = true
+        break
+      }
+      // W45 (w44-l25-ne-run s3@43.1м: bail на hp=4 в огне → сгорел в refuge на hp=3→0 до постановки блока!):
+      // горение от шара ифрита снимает ~5 HP, поэтому без FR при горении/недавнем уроне уходим уже на hp <= 8.5,
+      // предварительно ставя заслон и доедая до фулл-еды, чтобы пережить огонь и дотянуть до refuge.
+      const fireDangerBail = !fr() && (!!(bot as any).isOnFire || now - hurtAt < 3500) && hp <= 8.5 &&
+        (badPitNear || now < (out.pitOffUntil || 0) || blazes.filter(e => B.seesMe(bot, e)).length >= 2)
+      const fireDangerBailActive = fireDangerBail || (!fr() && isBurningNow && hp <= 8.5 &&
+        (badPitNear || now < (out.pitOffUntil || 0) || blazes.filter(e => B.seesMe(bot, e)).length >= 2))
+      if (fireDangerBailActive) {
+        stopWalk()
+        try { await guard.raise(false) } catch {}
+        try {
+          const W: typeof import('./blaze/wall') = require('./blaze/wall')
+          if (blazes.some(e => B.seesMe(bot, e))) await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 400, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+        } catch {}
+        if (hasFoodInv() && (bot.food ?? 20) < 20) { try { await actions.eat(session, {}); out.eats++ } catch {} }
+        out.stopped = `хп мало в огне без FR (${Math.round(bot.health ?? hp)}) — ухожу лечиться`
+        out.bail = true
+        break
+      }
+      // W23 (w22-l2-blaze s1: 7 киллов за 160с, но pits:[] и смерть): без FR начинать лечебную яму уже с hp < 14 (буфер 11–13 хп
+      // вместо поздних < 12, когда 1 фаербол + 1 ближний добивают до копки ямы!).
+      if (process.env.ND_BLZ_PIT !== '0' && !fr() && hp < 14 && canRegenInPit && now >= (out.pitOffUntil || 0) && !badPitNear && !blazes.some(e => feetDist(e) < 2.3) && !groundFoe && bot.entity.onGround) {
+        stopWalk()
+        // W18-4 + W20-2: перед копкой ямы (3–4с уязвимости) закрыть луч к ближайшему/заряженному ифриту 1–2 блоками screenCells.
+        // Если после заслона заряженный или ближний (< 6 бл.) ифрит ВСЁ ЕЩЁ видит нас (w19-l2-blaze s4: 14.9 dmg в «яма: копка»!) —
+        // НЕ копать яму под открытым залпом: сразу отступить в coverCell (коридор/за стену)!
+        const W: typeof import('./blaze/wall') = require('./blaze/wall')
+        let scrPit = { tries: 0, placed: 0, shut: 0 }
+        if (blazes.some(e => B.seesMe(bot, e))) {
+          phaseTo('яма: заслон')
+          scrPit = await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 500, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+          if (scrPit.placed > 0) out.pitScreens = (out.pitScreens || 0) + scrPit.placed
+        }
+        const stillExposedForPit = scrPit.shut === 0 && blazes.some(e => B.seesMe(bot, e) && (radar.charged(e) || feetDist(e) < 6))
+        if (stillExposedForPit) {
+          out.pitOffUntil = gameClock.now() + 4000
+          out.pitSkippedExposed = (out.pitSkippedExposed || 0) + 1
+          const C: typeof import('./blaze/cover') = require('./blaze/cover')
+          const allCover = [...B.liveBlazes(bot, dead, 32), ...others.filter(e => /^(skeleton|stray)$/.test(e.name))]
+          const cv = C.coverCell(bot, allCover, { spawner, minSpawner: 0, charged: e => radar.charged(e) })
+          if (cv && !bot.entity.position.floored().equals(cv.pos)) {
+            out.coverCell = cv.pos; out.coverAt = gameClock.now()
+            phaseTo('в укрытие вместо открытой ямы')
+            steer(cv.pos.x, cv.pos.y, cv.pos.z, 0)
+          }
+          await sword()
+          await sleep(100)
+          continue
+        }
         phaseTo('яма: копка')
         const t1 = gameClock.now(), hp1 = hp
-        const r: any = await B.digInNear(bot, ctl).catch(e => ({ ok: false, why: e.message }))
+        const r: any = await B.digInNear(bot, ctl, 6, { skipScreen: true }).catch(e => ({ ok: false, why: e.message }))
         const rec: any = { ok: !!r.ok, why: r.why, sealed: r.sealed, hp0: Math.round(hp1) }
         if (r.ok) {
           phaseTo('яма: лечение')
           const tr = gameClock.now()
           while (!ctl.aborted && (bot.health ?? 0) > 0 && (bot.health ?? 0) < 18 && gameClock.now() - tr < 60000) {
-            if ((bot.food ?? 20) < 20 && (bot.health ?? 20) < 18) { try { await actions.eat(session, {}); out.eats++ } catch {} }
+            if ((bot.food ?? 20) < 20 && (bot.health ?? 20) < 18 && hasFoodInv()) { try { await actions.eat(session, {}); out.eats++ } catch {} }
             await sleep(500)
-            if ((bot.food ?? 20) < 18 && !bot.inventory.items().some(i => /cooked|bread|apple|carrot|potato|steak|porkchop|mutton|chicken|rabbit|cod|salmon|beef/.test(i.name))) break
+            if ((bot.food ?? 20) < 18 && !hasFoodInv()) break
           }
           rec.hp1 = Math.round(bot.health ?? 0)
           phaseTo('яма: выход')
@@ -526,48 +977,141 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           try { if (bot.blockAt(top)?.boundingBox === 'block') await SL.digCell(bot, top) } catch {}
           const up = await (require('./build') as typeof import('./build')).towerUp(bot, ctl, r.depth || 3, { sneak: true }).catch(e => ({ ok: false, reason: e.message }))
           rec.up = !!(up && up.ok)
+        } else {
+          // W20-2 + W25 (w24-l2-blaze s1: 4× «лава/пусто у ямы» / «под ногами: air» на тонком мосту): запомнить непригодный
+          // участок моста в радиусе 4.5 бл. на 60с и считать bridgePitFails, чтобы быстрее отлечиваться в укрытии.
+          if (/лава\/пусто|пол на|под ногами/.test(String(r.why || ''))) {
+            out.bridgePitFails = (out.bridgePitFails || 0) + 1
+            ;(out.badPitSpots ||= []).push({ x: hereF.x, y: hereF.y, z: hereF.z, until: gameClock.now() + 60000 })
+            if ((out.badPitSpots as any[]).length > 16) (out.badPitSpots as any[]).shift()
+          }
+          // W18-4 + W31 (w30-l2-blaze s1 4/5 и s4 2/2 отказов ямы «лава/пусто у ямы» / «под ногами: cave_air» на тонком мосту):
+          // если яма не встаёт на тонком мосту и укрытия нет (или уже >= 2 отказов моста) при hp < 13 — закрыться в коробку
+          // на полу моста (boxRest до 18 HP), вместо того чтобы оставаться на 11 HP до TACTICAL/смерти!
+          const thinBridgeFail = /лава\/пусто|пол на|под ногами/.test(String(r.why || ''))
+          const scrFail = await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 500, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+          if (scrFail.placed > 0) out.pitFailScreens = (out.pitFailScreens || 0) + scrFail.placed
+          const C: typeof import('./blaze/cover') = require('./blaze/cover')
+          const allCover = [...B.liveBlazes(bot, dead, 32), ...others.filter(e => /^(skeleton|stray)$/.test(e.name))]
+          const cv = C.coverCell(bot, allCover, { spawner, minSpawner: 0, charged: e => radar.charged(e) })
+          if (thinBridgeFail && hp < 14.5 && canRegenInPit && fillerCount() >= 8 && now >= (out.boxOffUntil || 0) &&
+              !blazes.some(e => feetDist(e) < 2.6) && !groundFoe && (!cv || (out.bridgePitFails || 0) >= 2)) {
+            phaseTo('коробка на мосту')
+            const br = await B.boxRest(session, ctl, { toward: spawner, until: 18, maxMs: 35000 }).catch(e => ({ rested: false, why: e.message }))
+            out.rests.push({ rested: !!br.rested, why: br.why, hp: Math.round(bot.health ?? 0), bridgeFallback: true })
+            if (!br.rested) out.boxOffUntil = gameClock.now() + 45000
+            rec.ok = !!br.rested
+            rec.hp1 = Math.round(bot.health ?? 0)
+            rec.boxFallback = true
+          } else if (cv && !bot.entity.position.floored().equals(cv.pos)) {
+            out.coverCell = cv.pos; out.coverAt = gameClock.now()
+            phaseTo('в укрытие после отказа ямы')
+            steer(cv.pos.x, cv.pos.y, cv.pos.z, 0)
+          } else if (scrFail.placed === 0 && blazes.some(e => B.seesMe(bot, e))) {
+            // W19-2: на 1-блочном краю моста (s4: «не к чему прислонить блок» + «лава/пусто у ямы» + coverCell=null) —
+            // шагнуть на 2 бл. от ближайшего видимого ифрита (к центру помоста/опоре), где встаёт заслон и укрытие.
+            const nearB = blazes.filter(e => B.seesMe(bot, e)).sort((a, b) => feetDist(a) - feetDist(b))[0]
+            if (nearB) {
+              const me = bot.entity.position, dx = me.x - nearB.position.x, dz = me.z - nearB.position.z, L = Math.hypot(dx, dz) || 1
+              const away = spawner && me.distanceTo(spawner) > 3 ? spawner : me.offset(dx / L * 2.5, 0, dz / L * 2.5).floored()
+              // W42 (w41-l25-ne-run s3: падение с y=66 на y=59 при шаге назад с моста): проверяем, что под away есть твёрдый пол (dy=-1..-2), а не обрыв.
+              const awayHasFloor = [1, 2].some(d => {
+                const fb = bot.blockAt(away.offset(0, -d, 0))
+                return !!fb && fb.boundingBox === 'block' && !/lava|fire|magma/.test(fb.name)
+              })
+              if (awayHasFloor) {
+                phaseTo('с края моста после отказа ямы')
+                steer(away.x, away.y, away.z, 1)
+              }
+            }
+          } else if (hasFoodInv() && (bot.food ?? 20) < 20 && !blazes.some(e => feetDist(e) < 2.6 && B.seesMe(bot, e))) {
+            phaseTo('еда за заслоном')
+            try { await actions.eat(session, {}); out.eats++ } catch {}
+          }
         }
         rec.s = Math.round((gameClock.now() - t1) / 1000)
-        // Не вышло (мост/помост тонкий: «под ногами: air») — 10 с не пробовать (pt1: попытка на каждом обороте цикла).
+        // Не вышло либо 0 восстановления ХП (кончилась еда) — кулдаун 10с/30с, чтобы не копать ямы в бесконечном цикле.
         if (!rec.ok) out.pitOffUntil = gameClock.now() + 10000
+        else if ((rec.hp1 ?? hp1) <= hp1 + 0.5) out.pitOffUntil = gameClock.now() + 30000
         ;(out.pits ||= []).push(rec)
         if ((out.pits as any[]).length > 20) (out.pits as any[]).shift()
         await sword()
         continue
       }
-      // COVER: отлёжка — в укрытии с едой (ветка 7), не в коробке (cv5: «отлёжка» до 108 с, коробка «не закрылась»).
-      if (!fr() && hp < 9 && !close && !coverOn) {
+      // COVER + W32 (w31-l25-ne-run slot-3@32m: hp 9 → TACTICAL → refuge:NO_BLOCKS → flee:DIED!):
+      // если без FR хп упало <= 10 (или < 9 без coverOn), а яма на кулдауне/тонком мосту, и есть >= 8 блоков и еда —
+      // немедленно закрыться в коробку на месте (boxRest до 18 HP), не доводя до открытого TACTICAL/flee!
+      const urgentBoxHeal = !fr() && !close && !groundFoe && bot.entity.onGround && canRegenInPit &&
+        fillerCount() >= 8 && now >= (out.boxOffUntil || 0) && (hp <= 10 || (!coverOn && hp < 9))
+      if ((!fr() && hp < 9 && !close && !coverOn) || urgentBoxHeal) {
         stopWalk()
         try { await guard.raise(false) } catch {}
         phaseTo('отлёжка')
-        const r = await B.boxRest(session, ctl, { toward: spawner, until: 18, maxMs: 60000 })
+        const r = await B.boxRest(session, ctl, { toward: spawner, until: 18, maxMs: 45000 })
         out.rests.push({ rested: !!r.rested, why: r.why, hp: Math.round(bot.health ?? 0) })
-        if (!r.rested && (bot.health ?? 0) < 7) { out.stopped = `хп ${Math.round(bot.health ?? 0)}, отлёжка не вышла: ${r.why || '?'}`; out.bail = true; break }
+        if (!r.rested) out.boxOffUntil = gameClock.now() + 45000
+        if (!r.rested && !coverOn && (bot.health ?? 0) < 7) { out.stopped = `хп ${Math.round(bot.health ?? 0)}, отлёжка не вышла: ${r.why || '?'}`; out.bail = true; break }
         await sword()
         continue
       }
-      // 3. Поесть, пока вплотную никого.
-      if ((bot.food ?? 20) < 17 && !close) {
+      // 3. Поесть, пока вплотную никого (W17C-1: только если еда реально есть в рюкзаке! Без проверки — 275с цикл «еда» в slot-4 шаг 3).
+      if ((bot.food ?? 20) < 17 && !close && hasFoodInv() && now >= (out.eatOffUntil || 0)) {
         stopWalk()
         try { await guard.raise(false) } catch {}
         phaseTo('еда')
+        const foodBefore = bot.food ?? 20
         try { await actions.eat(session, {}); out.eats++ } catch {}
+        if ((bot.food ?? 20) <= foodBefore) out.eatOffUntil = gameClock.now() + 5000
         await sword()
         continue
       }
       // 4. Стержни на полу рядом, вплотную никого.
-      // Под огнестойкостью — и при ифритах в 3+ бл. (bnf4-7564-604: 22 убийства, подобрано 4 стержня).
-      // ND_BLAZE_FR_PICK=1: под FR мешает сбору только ифрит в досягаемости своего удара (d < 2.5), а не любой в 3.45 (bf09 21.10: 10–14
-      // убийств и «ещё 4 стержня лежат рядом» — сбор не начинался).
-      const pickupClear = fr() ? !blazes.some(e => process.env.ND_BLAZE_FR_PICK === '1' || stance ? e.position.distanceTo(bot.entity.position) < (stance ? 2.2 : 2.5) : B.reachTo(bot, e) <= REACH + 0.5) : reflexOn ? !groundFoe && !blazes.some(e => feetDist(e) < 2.3) : !close
-      if (pickupClear && B.droppedRods(bot, 12, { reachable: true }) > 0) {
+      // W17C-2 + W23 (w22-l2-blaze s1: 4 dmg в «сбор» на низком хп): дальний сбор (4.5..12 бл.) без FR — только при hp >= 14 и без ифрита в 3.5 бл.
+      // W25 + W26 (w25-l2-blaze s1/s3: 21 убийство, 5 стержней лежат рядом, 0 поднято):
+      // передаём skipIds/onFail (12с кулдаун на реально недостижимый id, не голодая остальные 4 стержня!),
+      // внутри collectRods рвём только на летящий шар / ближнего ифрита / залп <700мс (не на пассивный reflex.preempt за 1.5с!),
+      // а при нулевом сдвиге разбираем свой заслон clearOwnWall.
+      const rodSkips = activeRodSkips(now)
+      const pickupFireSafe = fr() || (hp >= 14 && !blazes.some(e => feetDist(e) < 3.5) && !blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 2000))
+      const pickupClear = pickupFireSafe && (fr() ? !blazes.some(e => process.env.ND_BLAZE_FR_PICK === '1' || stance ? e.position.distanceTo(bot.entity.position) < (stance ? 2.2 : 2.5) : B.reachTo(bot, e) <= REACH + 0.5) : reflexOn ? !groundFoe && !blazes.some(e => feetDist(e) < 2.3) : !close)
+      const closeRodSafe = !fr() && hp >= 10 && !groundFoe && !blazes.some(e => feetDist(e) < 2.5) &&
+        !blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 2000)
+      const closeRodRadius = hp >= 13 ? 6.5 : 4.5
+      const closeRodReady = !pickupClear && closeRodSafe && B.droppedRods(bot, closeRodRadius, { reachable: true, skipIds: rodSkips }) > 0
+      // W33 (w32-l2-blaze s1: 6 убийств, 0/3 подобранных стержней рядом из-за непрерывного quietFor < 2000 дальнего ифрита!):
+      // сверхбыстрый подбор стержня прямо у ног (<= 3.5 бл., 1.2с): ближний заряженный ифрит (<= 10 бл.) строго блокирует < 2000мс (W17C-2),
+      // а дальний (> 10 бл.) — только < 700мс (пока нет шара в полёте и ближнего ифрита < 2.2 бл.).
+      const microRodSafe = !fr() && hp >= 11 && !groundFoe && !blazes.some(e => feetDist(e) < 2.2) &&
+        !radar.incoming(now).length &&
+        !blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < (feetDist(e) <= 10 ? 2000 : 700))
+      const microRodReady = !pickupClear && !closeRodReady && microRodSafe && B.droppedRods(bot, 3.5, { reachable: true, skipIds: rodSkips }) > 0
+      // W57 (w56-l25-ne-run s4@56м: 11 убийств без смертей, но только 2 стержня — остальные оставались на полу за заслоном при hp 10..13!):
+      // когда заслон уже перекрыл луч ВСЕХ ифритов (!seesMe), безопасно собираем стержни в 8 бл. при hp >= 10!
+      const screenedRodReady = !pickupClear && !closeRodReady && !microRodReady && !fr() && hp >= 10 && !groundFoe &&
+        !radar.incoming(now).length && !blazes.some(e => B.seesMe(bot, e) || feetDist(e) < 2.5) &&
+        B.droppedRods(bot, 8, { reachable: true, skipIds: rodSkips }) > 0
+      if ((pickupClear && B.droppedRods(bot, 12, { reachable: true, skipIds: rodSkips }) > 0) || closeRodReady || microRodReady || screenedRodReady) {
         try { await guard.raise(false) } catch {}
         phaseTo('сбор')
         const rods0 = countOf(bot, 'blaze_rod'), at0 = bot.entity.position.clone()
-        await B.collectRods(bot, ctl, 12, 5000, { stopIf: () => B.liveBlazes(bot, dead, fr() ? (stance ? 1.9 : 2) : reflexOn ? 2.2 : 3).length > 0 || !!reflex?.active() })
+        const scoopDist = microRodReady ? 3.5 : closeRodReady ? closeRodRadius : 12
+        const effectiveScoopDist = screenedRodReady ? 8 : scoopDist
+        const scoopMs = microRodReady ? 1200 : (closeRodReady ? (hp >= 13 ? 3000 : 2500) : 5000)
+        const minHpStop = closeRodReady ? 9 : 10
+        await B.collectRods(bot, ctl, effectiveScoopDist, scoopMs, {
+          skipIds: rodSkips,
+          onFail: (id: any) => { rodSkipUntil.set(id, gameClock.now() + 12000) },
+          stopIf: () => B.liveBlazes(bot, dead, fr() ? (stance ? 1.9 : 2) : reflexOn ? 2.2 : 3).length > 0 ||
+            radar.incoming(gameClock.now()).length > 0 ||
+            (!fr() && ((bot.health ?? 20) < minHpStop || B.liveBlazes(bot, dead, 24).some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 700)))
+        })
         out.collects++
-        // Сбор вернулся сразу без стержня и без шага — уступить игровой тик, а не крутить цикл без ожидания (bf04-s17-2 21.10).
-        if (countOf(bot, 'blaze_rod') <= rods0 && bot.entity.position.distanceTo(at0) < 0.5) { out.idleCollects = (out.idleCollects || 0) + 1; await sleep(250) }
+        // Сбор вернулся сразу без стержня и без шага — попробовать убрать мешающий свой заслон и уступить тик.
+        if (countOf(bot, 'blaze_rod') <= rods0 && bot.entity.position.distanceTo(at0) < 0.5) {
+          out.idleCollects = (out.idleCollects || 0) + 1
+          if (hp >= 12 && !radar.incoming(gameClock.now()).length) await clearOwnWall(spawner)
+          await sleep(250)
+        }
         continue
       }
       // 4б. ND_BLZ_CLIMB: ниже помоста — на помост (под FR или с зельем: шары не страшны, ближний отбивает шаг 1). Спавнер, увиденный
@@ -580,7 +1124,20 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // Два ифрита и больше в 4 бл. и хп < 14 — не строить столб под ними (в прыжке ни шага назад, ни щита: bzH1-s17-3 21.10 — 20 → 0 за
       // 4 тика ближним трёх ифритов на столбе под троном); сперва бой с места. При полном хп — подъём (bzJ3-s19-1/-2: запрет при любом хп —
       // 7 срывов подъёма, бой снизу, 2–3 убийства за всю FR).
-      const cc = climbOn && (fr() || dodge || B.drinkable?.(bot) && (B.frSpendOk(bot, dead) || frClimb)) && !(climb && now < climb.offUntil) && (hp >= 14 || blazes.filter(e => feetDist(e) < 4).length < 2) ? climbCell(bot, spawner, blazes) : null
+      // Подъём на помост доступен и без FR (уклонение/укрытие/щит, AGENTS.md: без жёсткого запрета «только с FR»).
+      // W17B-3: без FR не лезть в открытый подъём под залпом заряженных ифритов (w17a-l2-blaze с4: 41 урона шарами на подъёме!).
+      const climbPinned = !fr() && (blazes.filter(e => radar.charged(e) && B.seesMe(bot, e)).length >= 2 ||
+        (!guard.stats?.worn && blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 2000)))
+      // W24 (w23-l2-blaze s2 шаг 3: 17.9 dmg mob_attack в «на помост»): без FR не лезть «на помост» спиной к ифриту в < 3.8 бл.
+      // и при hp < 14 (сначала отлечиться в яме или отбросить ближнего ифрита!).
+      const climbSafeNoFr = fr() || (hp >= 14 && !blazes.some(e => feetDist(e) < 3.8))
+      const climbAllowed = climbOn && !climbPinned && climbSafeNoFr && (fr() || dodge || reflexOn || coverOn || (guard.stats?.worn && hp >= 12) || B.drinkable?.(bot) && (B.frSpendOk(bot, dead) || frClimb)) && !(climb && now < climb.offUntil) && (hp >= 14 || blazes.filter(e => feetDist(e) < 4).length < 2)
+      // W19-2: гистерезис цели подъёма (держим выбранную клетку 6с, чтобы не метаться A↔B 1271 раз в секунду как s3 шаг 3!)
+      const cc = climbAllowed
+        ? (climb?.cell && now < (climb.lockUntil || 0) && bot.entity.position.y < climb.cell.y - 1.5
+            ? climb.cell
+            : climbCell(bot, spawner, blazes))
+        : null
       if (cc) {
         if (!fr() && !climbDefer() && B.drinkable?.(bot)) {
           stopWalk()
@@ -591,33 +1148,65 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           continue
         }
         const y = bot.entity.position.y, key = cc.toString()
-        // ND_BLZ_DROP_PLINTH=1 (blz 21.10): помост ниже тела (5955: крепость у y48–57, тело приходит сверху на 7–8 бл.) — успех хода
-        // меряется сближением с клеткой помоста, а не только высотой (вниз «успеха» не бывало: 20 с — срыв ×3, FR сгорала без взмаха,
-        // hC12-s18-1/bE2-s18-1), и спуск — прыжком до хп − 6 бл. (урон падения — высота − 3), а не по 3.
         const dropPlinth = process.env.ND_BLZ_DROP_PLINTH === '1'
         const gap = dropPlinth ? bot.entity.position.distanceTo(cc.offset(0.5, 0, 0.5)) : 0
-        if (!climb) { climb = { best: y, bestAt: now, at: 0, key: '', gap }; out.climb = { from: Math.floor(y), to: cc.y, tries: 0, fails: 0 } }
+        if (!climb) { climb = { best: y, bestAt: now, at: 0, key: '', gap, cell: cc, lockUntil: now + 6000 }; out.climb = { from: Math.floor(y), to: cc.y, tries: 0, fails: 0 } }
+        if (!climb.cell || now >= (climb.lockUntil || 0)) { climb.cell = cc; climb.lockUntil = now + 6000 }
         if (y > climb.best + 0.9) { climb.best = y; climb.bestAt = now }
         if (dropPlinth && gap < (climb.gap ?? Infinity) - 0.9) { climb.gap = gap; climb.bestAt = now }
         if (dropPlinth) { const m = bot.pathfinder.movements; if (m) m.maxDropDown = cc.y < y - 2.5 ? Math.max(3, Math.min(10, Math.floor(hp) - 6)) : 3 }
-        // ND_BLZ_CLIMB_TOWER=1 (blz 21.10): помост на 3.5+ выше, ход 6 с без продвижения, тело на земле и над головой пусто — столбом
-        // прямо вверх до уровня помоста: с вершины виден спавнер и короткий мостик к помосту. −2642: трон на опоре 7×7 в 9 бл. над
-        // землёй — подъём pathfinder'ом ×27–×136 смен цели, FR уходила до первого убийства (nA12/nA13/nS02, 1–2 убийства за зелье).
-        if (process.env.ND_BLZ_CLIMB_TOWER === '1' && cc.y - y >= 3.5 && now - climb.bestAt > 6000 && bot.entity.onGround && (climb.towers || 0) < 2 &&
+        // W19-2: надёжный подъём на помост с Δy >= 1.8..12 (w18-l2-blaze s3: упал на y=67 под трон y=77, 603с в «на помост»):
+        // до 8 столбов по ≤6 бл.; если над головой перекрытие (под плитой трона) — пробить потолок (не спавнер!) или шагнуть
+        // к ближней клетке с открытым верхом до вызова towerUp.
+        // W19-2 + W22 (s4: 9 dmg в «столб к помосту»): не начинать столб без FR при hp < 14 или видимом заряженном ифрите,
+        // и передавать abortIf в towerUp, чтобы рвать подъём при залпе, а не стоять на столбе 1×1 под фаерболами.
+        const towerSafeNoFr = fr() || (hp >= 14 && !blazes.some(e => radar.charged(e) && B.seesMe(bot, e)))
+        if (process.env.ND_BLZ_CLIMB_TOWER !== '0' && towerSafeNoFr && cc.y - y >= 1.8 && now - climb.bestAt > 4000 && bot.entity.onGround && (climb.towers || 0) < 8 &&
             !blazes.some(e => feetDist(e) < 2.6)) {
-          const n = Math.min(12, Math.ceil(cc.y - y))
+          const meF = bot.entity.position.floored()
+          const roof2 = bot.blockAt(meF.offset(0, 2, 0))
+          const roof3 = bot.blockAt(meF.offset(0, 3, 0))
+          const blockedUp = (roof2 && roof2.boundingBox === 'block') || (roof3 && roof3.boundingBox === 'block')
+          if (blockedUp) {
+            // Пробуем вскрыть 1–2 мягких блока перекрытия прямо над головой (если не спавнер/сундук/лава), иначе шаг вбок под открытое небо.
+            const SL: typeof import('./sealed') = require('./sealed')
+            const dugRoof = roof2 && roof2.boundingBox === 'block' && !/spawner|bedrock|chest|lava/.test(roof2.name)
+              ? await SL.digCell(bot, meF.offset(0, 2, 0)).catch(() => 'err')
+              : 'skip'
+            if (dugRoof !== 'ok' && dugRoof !== 'air') {
+              const { walkable }: typeof import('./walkable') = require('./walkable')
+              const openCell = walkable(bot, bot.entity.position, { radius: 6, maxNodes: 300 })
+                .find(n => n.d >= 1 &&
+                  bot.blockAt(n.pos.offset(0, 2, 0))?.boundingBox === 'empty' &&
+                  bot.blockAt(n.pos.offset(0, 3, 0))?.boundingBox === 'empty')
+              if (openCell) {
+                phaseTo('выход из-под навеса')
+                steer(openCell.pos.x, openCell.pos.y, openCell.pos.z, 0)
+                climb.bestAt = now - 2000
+                await sleep(150)
+                continue
+              }
+            }
+          }
+          const n = Math.min(6, Math.ceil(cc.y - y))
           stopWalk()
           phaseTo('столб к помосту')
           climb.towers = (climb.towers || 0) + 1
-          const tw = await (require('./build') as typeof import('./build')).towerUp(bot, ctl, n, { sneak: true }).catch(e => ({ ok: false, placed: 0, reason: e.message }))
+          const tw = await (require('./build') as typeof import('./build')).towerUp(bot, ctl, n, {
+            sneak: true,
+            abortIf: () => (!fr() && (radar.incoming(gameClock.now()).length > 0 ||
+              B.liveBlazes(bot, dead, 16).some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 1500))) ? 'залп ифрита' : null
+          }).catch(e => ({ ok: false, placed: 0, reason: e.message }))
           out.climb.towers = (out.climb.towers || 0) + 1
           out.climb.towered = (out.climb.towered || 0) + (tw.placed || 0)
           climb.bestAt = gameClock.now()
           await sword()
           continue
         }
-        if (now - climb.bestAt > 20000) {
-          climb.offUntil = now + 30000; climb.bestAt = now + 30000; out.climb.fails++; stopWalk()
+        if (now - climb.bestAt > 10000) {
+          out.climb.fails++
+          const backoff = Math.min(45000, 15000 * Math.min(3, out.climb.fails))
+          climb.offUntil = now + backoff; climb.bestAt = now + backoff; climb.cell = null; stopWalk()
         } else {
           if (climb.key !== key) { climb.key = key; climb.gap = gap; out.climb.tries++ }
           steer(cc.x, cc.y, cc.z, 1)
@@ -642,35 +1231,34 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       // спавнера): «к ифриту» съедал 132 с из 180 FR (vN1-s19-1 — первое убийство на 146-й с), 63–82 с (pA03/pA14).
       // COVER: и предел погони (cv5-s16: «к ифриту» 266 с из 396 за недостижимыми).
       const chaseCap = process.env.ND_BLZ_CHASE_CAP === '1' || coverOn
-      // COVER: при хп ≥ 14 — вылазка и к ифриту, который нас не видит (в 8 бл.): из укрытия иначе ни одной цели (cv1-s15: 300 с
-      // «в укрытии», 5 убийств за 400 с). Хп < 14 — только видящие (остальное время — в укрытии, отлечиться).
-      const sortie = coverOn && !fr() && hp >= 14
-      // COVER: бой по одному — к ифриту, только если клетку подхода не видит ни один другой ифрит (cv6: шары двух-трёх ифритов с разных
-      // сторон — рефлекс метался, урон под ним 21–37 за сцену). Иначе — укрытие (ветка 7).
-      // COVER: стержень падает отвесно — к ифриту над лавой/пустотой не идти (radar.floorBelow: пол не глубже 12 и не ниже нас на 5):
-      // cv12-s17 «убил 10, выпало 1» — бой над лавовым морем у моста.
+      // W17B-3: ускоренный темп вылазок без FR: выход при hp >= 12 (было 14), рост допуска loneOk каждые 6с (было 15с) и дальность 18 бл.
+      const sortie = coverOn && !fr() && hp >= 12
       const dropOk = (e: any) => !coverOn || fr() || (require('./blaze/radar') as typeof import('./blaze/radar')).floorBelow(bot, e, bot.entity.position)
       const loneOk = (e: any) => {
         if (!coverOn || fr()) return true
         const C: typeof import('./blaze/cover') = require('./blaze/cover')
         const me = bot.entity.position, tp = e.position, dx = me.x - tp.x, dz = me.z - tp.z, L = Math.hypot(dx, dz) || 1
-        const R = underHit && eyeDy(e) >= 2.4 ? 0.9 : 2.8
+        const R = underHit && eyeDy(e) >= 2.4 ? 0.9 : 2.1
         const f = B.floorUnder(bot, tp.offset(dx / L * R, 0, dz / L * R))
-        // Без боя 15 с — допуск растёт на одного видящего (до 3): иначе укрытие навсегда, когда шесть ифритов спавнера видят все
-        // клетки подхода, а новые не родятся — лимит 6 (cv8-s16: два вызова по 392 с «в укрытии», 0 убийств).
-        const allow = Math.min(3, 1 + Math.floor((now - (out.engagedAt ?? t0)) / 15000))
+        const allow = Math.min(3, 1 + Math.floor((now - (out.engagedAt ?? t0)) / 6000))
         return !!f && C.exposure(bot, f, blazes.filter(x => x !== e)).n <= allow
       }
       // WALL: к ифриту, чей залп вот-вот (заряжен, первый шар < 2 с), не идти — в упор шар не обойти; бить после залпа (откат 5 с + заряд 3).
-      const target = blazes.filter(e => !(chaseCap && (chase.skip.get(e.id) ?? 0) > now) && (B.seesMe(bot, e) || sortie && feetDist(e) <= 14) && loneOk(e) && dropOk(e) &&
-        !(wallOn && !fr() && radar.charged(e) && radar.quietFor(e) < 2000) && eyeDy(e) >= -2 && eyeDy(e) <= (underHit && !fr() ? 4.2 : stay || chaseCap && spawner ? 3 : fr() ? (stance ? 12 : 5) : 2) && e.position.distanceTo(bot.entity.position) <= (stance && fr() ? 16 : 12) &&
+      // W21 + W22 + W58 (w57-l25-ne-run s3@10..13м: стоял на y=75 в 2 бл. ниже спавнера y=77, и дефолтный лимит eyeDy<=2
+      // отсекал всех ифритов на помосте → 183с с убил:0!): при известном спавнере допускаем eyeDy<=4.0 и дальность 16 бл.!
+      const maxEyeDyNoFr = underHit && !fr() ? 4.2 : (sortie || !!spawner) ? 4.0 : stay || chaseCap && spawner ? 3 : fr() ? (stance ? 12 : 5) : 3.2
+      const maxApproachDist = (stance && fr() || sortie) ? 18 : spawner ? 16 : 14
+      const target = blazes.filter(e => !(chaseCap && (chase.skip.get(e.id) ?? 0) > now) && (B.seesMe(bot, e) || sortie && feetDist(e) <= 18) && loneOk(e) && dropOk(e) &&
+        !(wallOn && !fr() && radar.charged(e) && radar.quietFor(e) < 2000) && eyeDy(e) >= -2 && eyeDy(e) <= maxEyeDyNoFr && e.position.distanceTo(bot.entity.position) <= maxApproachDist &&
         (!stay || flat(e.position, spawner.offset(0.5, 0, 0.5)) <= 3.5))
-        .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+        .sort((a, b) => ((B.seesMe(bot, b) ? 1 : 0) - (B.seesMe(bot, a) ? 1 : 0)) || (a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position)))[0]
       // COVER: два и больше заряженных ифрита с лучом к телу — не подходить (залпы с разных сторон, рефлекс мечется: cv11 урон под
       // рефлексом 20–45 за сцену), а в укрытие (ветка 7); бить того, кто уже в досягаемости, — ветка 1 выше.
       const pinned = coverOn && !fr() && blazes.filter(e => radar.charged(e) && B.seesMe(bot, e)).length >= 2
       if (pinned) out.pinned = (out.pinned || 0) + 1
-      if (target && !pinned && (fr() || hp >= 12)) {
+      // W23: без FR и с едой на отхил начинать новую атаку только при hp >= 14 (при hp < 14 — сначала яма/лечение до 18 хп!).
+      const attackHpMin = !fr() && canRegenInPit ? 14 : 12
+      if (target && !pinned && (fr() || hp >= attackHpMin)) {
         // Без огнестойкости — подход со щитом к цели: шар спереди гасится целиком и не поджигает (BlocksAttacks, фронт 90°); шаг медленнее,
         // зато очередь на подходе не жжёт (bn5: смерть за 25–570 с от шаров и горения).
         if (!fr()) {
@@ -680,29 +1268,36 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           const d = feetDist(target)
           if (chase.id !== target.id) { chase.id = target.id; chase.at = now; chase.best = d }
           else if (d < chase.best - 1) { chase.best = d; chase.at = now }
-          else if (now - chase.at > 6000) { chase.skip.set(target.id, now + 20000); chase.id = null; out.chaseSkips = (out.chaseSkips || 0) + 1; stopWalk(); continue }
+          else if (now - chase.at > 1500 && hp >= 12 && !radar.incoming(now).length &&
+            !blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 2500) &&
+            await clearOwnWall(target.position)) {
+            chase.at = gameClock.now(); continue
+          }
+          else if (now - chase.at > 3500) { chase.skip.set(target.id, now + 25000); chase.id = null; out.chaseSkips = (out.chaseSkips || 0) + 1; stopWalk(); continue }
         }
         out.engagedAt = now
         if (now - goalAt > 400) {
           goalAt = now
           phaseTo('к ифриту')
           out.approaches++
-          // STANCE: точка в 2.4 от ифрита по горизонтали со своей стороны — удар достаёт, его удар (d < 2) — нет.
+          // STANCE + W21 (w20-l2-blaze s1: 447с в «к ифриту» с 2 взмахами!): раньше R=2.8 + steer(..., 1) останавливали тело в
+          // 2.8 + 1.0 = 3.8 бл. при REACH=2.95 — бот стоял вне удара до chaseSkip! Теперь R=2.1 + steer(..., 0), а в ≤4.2 бл. при
+          // reach > REACH и совпадении клетки f === me — прямой шаг steer(tp, 2) в дистанцию удара ≤2.95.
           const me = bot.entity.position, tp = target.position, dx = me.x - tp.x, dz = me.z - tp.z, L = Math.hypot(dx, dz) || 1
-          // UNDERHIT: ифрит на 1.9+ выше глаз — встать почти под него (0.9 бл.): удар вверх достаёт низ рамки, а его удар вплотную —
-          // нет (ноги ифрита выше наших на 2+, d² ≥ 4).
-          // REFLEX: подход на 2.7 (рефлекс держит 2.6 по ногам; ближе 2 ифрит бьёт сам и летит к телу — cv3-s17: 34 урона вплотную).
-          const R = underHit && eyeDy(target) >= 2.4 ? 0.9 : reflexOn ? 2.8 : 2.4
+          const R = underHit && eyeDy(target) >= 2.4 ? 0.9 : reflexOn ? 2.1 : 2.0
           const aimAt = stance ? tp.offset(dx / L * R, 0, dz / L * R) : tp
           const f = B.floorUnder(bot, aimAt) || aimAt.floored()
-          steer(f.x, f.y, f.z, 1)
+          if (feetDist(target) <= 4.2 && B.reachTo(bot, target) > REACH && me.floored().equals(f)) {
+            steer(tp.x, tp.y, tp.z, 2)
+          } else {
+            steer(f.x, f.y, f.z, 0)
+          }
         }
         await sleep(100)
         continue
       }
-      // 6. Без огнестойкости — щит к заряженному с лучом.
-      // Без щита стоять лицом к заряженному бессмысленно (raise — пустой): при уклонении — дальше (к спавнеру/ждать, шары — уклонением).
-      const charged = !fr() && !((dodge || reflexOn) && !guard.stats?.worn) && blazes.find(e => B.seesMe(bot, e) && radar.charged(e))
+      // 6. Без огнестойкости — щит к заряженному с лучом ТОЛЬКО если щит реально надет (без щита стоять на месте и ловить 3 шара нельзя!).
+      const charged = !fr() && !!guard.stats?.worn && blazes.find(e => B.seesMe(bot, e) && radar.charged(e))
       if (charged) {
         stopWalk()
         phaseTo('щит')
@@ -710,10 +1305,8 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         await sleep(50)
         continue
       }
-      // ND_BLZ_MELEE_CLEAR=1 (blz 21.10, пользователь 16.10 и 10:55: «потом блоки вокруг ломают, чтобы спавнились активнее»): в затишье
-      // (вплотную никого, шаров нет, на нас не смотрит заряженный) — расчистка объёма спавна по цене blaze-clear.plan (выигрыш шанса
-      // появления против секунд копки; только то, что видит прицел), как в старом holdSpawner — в бою мечом её не было.
-      if (process.env.ND_BLZ_MELEE_CLEAR === '1' && spawner && now >= (out.clearNext || 0) && !blazes.some(e => feetDist(e) < 6) && !radar.incoming(now).length &&
+      // Расчистка объёма спавна по цене blaze-clear.plan в затишье (вкл. по умолчанию, ND_BLZ_MELEE_CLEAR=0 — выкл.).
+      if (process.env.ND_BLZ_MELEE_CLEAR !== '0' && spawner && now >= (out.clearNext || 0) && !blazes.some(e => feetDist(e) < 6) && !radar.incoming(now).length &&
           !blazes.some(e => B.seesMe(bot, e) && radar.charged(e)) && bot.entity.onGround) {
         out.clearNext = now + 4000
         const clearing: typeof import('./blaze-clear') = require('./blaze-clear')
@@ -734,13 +1327,15 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       try { await guard.raise(false) } catch {}
       // ND_BLZ_COVER=1: без FR ждать не на виду — в ближней клетке, куда не смотрит ни один ифрит (blaze/cover.ts), в 13 бл. от спавнера;
       // в укрытии — стоять (не к помосту). Пересчёт раз в секунду.
-      if (coverOn && !fr()) {
+      if (coverOn && !fr() && now >= (out.coverOffUntil || 0)) {
         const C: typeof import('./blaze/cover') = require('./blaze/cover')
         // И скелеты-лучники (cv8-s15: смерть от стрел скелета, 21 урона).
         const all = [...B.liveBlazes(bot, dead, 32), ...others.filter(e => /^(skeleton|stray)$/.test(e.name))]
         if (now - (out.coverAt || 0) > 1000) {
           out.coverAt = now
-          const c = C.coverCell(bot, all, { spawner, minSpawner: 3.5, charged: e => radar.charged(e) })
+          // W18-4: при низком хп (<12) безопасность важнее дистанции от спавнера (minSpawner: 0), иначе на тонком мосту
+          // единственная клетка укрытия отбрасывалась и тело стояло в открытом «жду ифритов» (w17c-l2-blaze s4).
+          const c = C.coverCell(bot, all, { spawner, minSpawner: hp < 12 ? 0 : 3.5, charged: e => radar.charged(e) })
           out.coverCell = c ? c.pos : null
           if (c) out.covers = (out.covers || 0) + 1
         }
@@ -751,32 +1346,67 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           await sleep(100)
           continue
         }
-        const farSp = !spawner || Math.hypot(bot.entity.position.x - spawner.x - 0.5, bot.entity.position.z - spawner.z - 0.5) >= 3.5
-        if (farSp && (!all.length || C.exposure(bot, bot.entity.position.floored(), all).w === 0)) {
+        // W18-4: на открытом мосту укрытие не нашлось, но hp < 12 и ифрит нас видит — поставить заслон screenCells на месте.
+        if (!out.coverCell && hp < 12 && bot.entity.onGround && now >= wall.nextAt && blazes.some(e => B.seesMe(bot, e))) {
           stopWalk()
-          phaseTo('в укрытии')
-          // В укрытии — лечение едой: при хп < 16 и сытости < 20 (быстрая регенерация — только при 20 и насыщении, FoodData 1.21.11;
-          // ветка «еда» ест лишь при сытости < 17 — хп годами шло по 1 за 4 с или стояло).
-          if ((bot.health ?? 20) < 16 && (bot.food ?? 20) < 20 && now - (out.coverEatAt || 0) > 3000) {
-            out.coverEatAt = now
-            try { await actions.eat(session, {}); out.eats++; out.coverEats = (out.coverEats || 0) + 1 } catch {}
-            await sword()
+          const W: typeof import('./blaze/wall') = require('./blaze/wall')
+          const scr = await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 1, timeoutMs: 450, charged: x => radar.charged(x), onPlaced: recordOwnWall })
+          wall.nextAt = gameClock.now() + 800
+          if (scr.placed > 0) {
+            out.pitFailScreens = (out.pitFailScreens || 0) + scr.placed
+            phaseTo('заслон на мосту')
+            await sleep(80)
             continue
           }
-          await sleep(150)
-          continue
+        }
+        const farSp = hp < 12 || !spawner || Math.hypot(bot.entity.position.x - spawner.x - 0.5, bot.entity.position.z - spawner.z - 0.5) >= 3.5
+        // W17B-3 + W19-2: НЕ замирать навечно в «в укрытии» (w18-l2-blaze s1 шаг 2: 378.8с в «в укрытии» с 0 убийств,
+        // т.к. hp < 12 без еды при exposure.w === 0 навсегда держало activeFireThreat=true!).
+        // Держать укрытие только при реальной угрозе (pinned / залп с лучом / видимый ифрит при hp < 12) ИЛИ активном лечении;
+        // если за 15с в укрытии ХП не выросло на +1 и залпа нет — снять укрытие на 20с и выходить в бой!
+        const hasFood = hasFoodInv()
+        const healingInCover = hp < 16 && ((bot.food ?? 20) >= 18 || hasFood)
+        const seesShooting = blazes.some(e => radar.charged(e) && B.seesMe(bot, e))
+        const activeFireThreat = all.length > 0 && (pinned || seesShooting || (hp < 12 && blazes.some(e => B.seesMe(bot, e))))
+        if (farSp && (healingInCover || activeFireThreat) && C.exposure(bot, bot.entity.position.floored(), all).w === 0) {
+          if (phase !== 'в укрытии') { out.coverSince = now; out.coverHp0 = hp }
+          else if (hp >= (out.coverHp0 ?? hp) + 1) { out.coverSince = now; out.coverHp0 = hp }
+          // W20-2 (s1@161с): НЕ выгонять бота из укрытия по 15с таймауту на низком хп (< 14), когда рядом (< 10 бл.) есть ифриты!
+          // Выходить по таймауту только при hp >= 14 ИЛИ если ближних ифритов нет (< 10 бл.) и лечиться уже нечем.
+          const nearBlaze = blazes.some(e => feetDist(e) < 10)
+          const safeToLeaveCover = hp >= 14 || (!nearBlaze && !healingInCover)
+          const coverStalled = !pinned && !seesShooting && safeToLeaveCover && now - (out.coverSince || now) >= 15000 && hp <= (out.coverHp0 ?? hp)
+          if (coverStalled) {
+            out.coverOffUntil = now + 20000
+            out.coverCell = null
+            out.coverBreaks = (out.coverBreaks || 0) + 1
+          } else {
+            stopWalk()
+            phaseTo('в укрытии')
+            // В укрытии — лечение едой: при хп < 16 и сытости < 20 (быстрая регенерация — только при 20 и насыщении, FoodData 1.21.11).
+            const coverEatCd = (out.bridgePitFails || 0) >= 2 ? 1500 : 3000
+            if ((bot.health ?? 20) < 16 && (bot.food ?? 20) < 20 && hasFood && now - (out.coverEatAt || 0) > coverEatCd &&
+                !blazes.some(e => B.seesMe(bot, e)) && !radar.incoming(now).length) {
+              out.coverEatAt = now
+              try { await actions.eat(session, {}); out.eats++; out.coverEats = (out.coverEats || 0) + 1 } catch {}
+              await sword()
+              continue
+            }
+            await sleep(150)
+            continue
+          }
         }
       }
-      // 7а. Ифритов не видно долго, но их слышно (субтитры: сторона и примерная дальность) — шаг на звук за новым лучом. Иначе стойка:
-      // шесть ифритов висят за стенами, лимит спавнера (6 в коробке 9³) полон, новые не родятся (bz06-s19-1 21.10: 25 мин у спавнера с
-      // FR-набором — 0 убийств, vis 0 при 6 ифритах в 5–12 бл.). ND_BLAZE_SEEK_HEARD=1.
-      if (process.env.ND_BLAZE_SEEK_HEARD === '1') {
+      // 7а. W17B-3: поиск ифритов по звуку включён по умолчанию (ND_BLAZE_SEEK_HEARD !== '0') и с 5с без луча
+      // (w17a-l2-blaze с3 шаги 2–3: 800с с 0 убийств, т.к. ифриты за стенами заполнили лимит спавнера 6).
+      if (process.env.ND_BLAZE_SEEK_HEARD !== '0') {
         if (blazes.some(e => B.seesMe(bot, e))) seenAt = now
-        if (now - seenAt > 10000 && now - goalAt > 4000) {
+        if (now - seenAt > 5000 && now - seekAt > 3500) {
           const S: typeof import('./perception/senses') = require('./perception/senses')
           const h = S.heard(bot, { sinceMs: 8000, match: /blaze/ })[0]
           const q = h && S.hearPoint(bot, h)
           if (q) {
+            seekAt = now
             goalAt = now
             out.seeks = (out.seeks || 0) + 1
             phaseTo('на звук ифрита')
@@ -784,6 +1414,35 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
             await sleep(150)
             continue
           }
+        }
+      }
+      // W28 (w27-l2-blaze s4: 792с в 6 бл. от спавнера с melee=0, balls=0 за стеной/перегородкой!):
+      // если >12с нет видимых ифритов и мы не на помосте (>3.5 бл. от спавнера), честно пробить 1 видимый блок (windowForPost
+      // или свой заслон) в сторону спавнера — без рентгена, только pick.blockSeen и digMs <= 1500.
+      if (spawner && !onPlinth(bot, spawner) && bot.entity.position.distanceTo(spawner.offset(0.5, 0.5, 0.5)) > 3.5 &&
+          now - seenAt > 12000 && now >= (out.spawnerBreachAt || 0) && hp >= 12 &&
+          !radar.incoming(now).length && bot.entity.onGround && !blazes.some(e => feetDist(e) < 4)) {
+        if (await clearOwnWall(spawner)) {
+          out.spawnerBreachAt = gameClock.now() + 1500
+          await sleep(80)
+          continue
+        }
+        const win = B.windowForPost ? B.windowForPost(bot, spawner) : null
+        if (win && win.ms <= 1500 && win.pos.y >= Math.floor(bot.entity.position.y)) {
+          stopWalk()
+          phaseTo('проход к спавнеру')
+          const SL: typeof import('./sealed') = require('./sealed')
+          const rWin = await SL.digCell(bot, win.pos, {
+            interrupted: () => ctl.aborted || radar.incoming(gameClock.now()).length > 0 || B.liveBlazes(bot, dead, 6).some(e => feetDist(e) < 3.5)
+          }).catch(() => 'err')
+          out.spawnerBreachAt = gameClock.now() + 2500
+          if (rWin === 'ok' || rWin === 'air') {
+            out.spawnerBreaches = (out.spawnerBreaches || 0) + 1
+            await sword()
+            continue
+          }
+        } else {
+          out.spawnerBreachAt = now + 4000
         }
       }
       // ND_BLZ_CLIMB: ждать на полу помоста у спавнера (новые ифриты родятся в досягаемости), а не в 3.5–5 от него — это уже ступени
@@ -797,10 +1456,45 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         goalAt = now
         phaseTo('к спавнеру')
         steer(spawner.x, spawner.y, spawner.z, stance ? 3.5 : 2)
-      } else if (stance && blazes.some(b => feetDist(b) < 2.1) && bot.entity.onGround &&
-          await backstep(blazes.filter(b => feetDist(b) < 2.1).sort((a, b) => feetDist(a) - feetDist(b))[0])) {
+      } else if (stance && blazes.some(b => feetDist(b) < (!fr() && hp < 12 ? 3.5 : 2.1)) && bot.entity.onGround &&
+          await backstep(blazes.filter(b => feetDist(b) < (!fr() && hp < 12 ? 3.5 : 2.1)).sort((a, b) => feetDist(a) - feetDist(b))[0])) {
         phaseTo('шаг назад от ифрита')
-      } else phaseTo('жду ифритов')
+      } else {
+        // W21 + W27 + W28: не сносить активные защитные заслоны в первые 60с активного боя (w27-l2-blaze s1..s3);
+        // пока ифриты видны (<5с назад) разбирать только при >=16 блоках, а если обзор перекрыт (>=5с без видимых ифритов) — сразу!
+        const quietNoSight = now - seenAt >= 5000
+        const wallClearThreshold = quietNoSight ? 1 : 16
+        const idleWait = phase === 'жду ифритов' && now - phaseAt > (quietNoSight || ownWalls.size >= 16 ? 1500 : 3000)
+        if (idleWait && !pinned && hp >= (quietNoSight ? 12 : 14) && ownWalls.size >= wallClearThreshold &&
+            !blazes.some(e => radar.charged(e) && B.seesMe(bot, e) && radar.quietFor(e) < 2500) &&
+            !radar.incoming(now).length && await clearOwnWall(blazes[0]?.position || spawner)) {
+          await sleep(80); continue
+        }
+        const nearB = idleWait && !pinned && (fr() || hp >= 12) && now - goalAt > 1200
+          ? blazes
+              .filter(e => !(chaseCap && (chase.skip.get(e.id) ?? 0) > now) && e.position.distanceTo(bot.entity.position) <= 20 && eyeDy(e) <= 6 &&
+                !(wallOn && !fr() && radar.charged(e) && radar.quietFor(e) < 2000))
+              .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+          : null
+        if (nearB) {
+          goalAt = now
+          out.idleNudges = (out.idleNudges || 0) + 1
+          phaseTo('выход к ифриту')
+          steer(nearB.position.x, nearB.position.y, nearB.position.z, 2)
+        } else if (idleWait && !pinned && spawner && hp >= 12 && now - seenAt >= 18000 && now - (out.idleOrbitAt || 0) >= 18000) {
+          // W31 (w30-l2-blaze s4 Try 3: 233с в «жду ифритов» на -244,70,-92 в 4 бл. от спавнера с 0 ифритов):
+          // периодически смещаться на другую клетку помоста и осматриваться вокруг спавнера.
+          out.idleOrbitAt = now
+          const pCells = plinthCells(bot, spawner).filter(c => c.distanceTo(bot.entity.position) >= 2)
+          const targetCell = pCells.length
+            ? pCells[(out.idleOrbitIdx = ((out.idleOrbitIdx || 0) + 1) % pCells.length)]
+            : spawner
+          goalAt = now
+          out.idleOrbits = (out.idleOrbits || 0) + 1
+          phaseTo('обход спавнера')
+          steer(targetCell.x, targetCell.y, targetCell.z, pCells.length ? 0.5 : 2)
+        } else phaseTo('жду ифритов')
+      }
       await sleep(150)
     }
   } finally {

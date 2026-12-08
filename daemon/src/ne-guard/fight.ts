@@ -33,7 +33,9 @@ export async function sit (session, ctl, ms, { swing = false, hitStop = false, s
         const e: any = foes[0]
         if (pick.canHit(bot, e) && gameClock.now() - lastSitSwing > 640) {
           try {
-            const sw = bot.inventory.items().filter(i => /_sword$/.test(i.name)).sort((a, b) => rank(b) - rank(a))[0]
+            const itemsMod = require('../items') as Partial<typeof import('../items')>
+            const sw = (typeof itemsMod?.bestWeapon === 'function' ? itemsMod.bestWeapon(bot) : null) ||
+              bot.inventory.items().filter(i => /_sword$/.test(i.name)).sort((a, b) => rank(b) - rank(a))[0]
             if (sw && (!bot.heldItem || bot.heldItem.name !== sw.name)) await bot.equip(sw, 'hand')
             // В видимую точку его рамки (pick.aim), а не в грудь: из норы грудь за краем (ревью Codex q7).
             const aim = pick.aim(bot, e)
@@ -50,8 +52,9 @@ export async function sit (session, ctl, ms, { swing = false, hitStop = false, s
         if (face) { try { await bot.lookAt(face.position.offset(0, (face.height || 1.8) * 0.8, 0), true) } catch {} }
         await shield.raise(true)
       }
-      // @ts-expect-error eat(session, { item }): ctl попадает в опции (item не задан — ест любую еду), {} лишний; поведение не трогаю.
-      if ((bot.food ?? 20) < 18 && (bot.health ?? 20) < 18) { try { await (require('../actions') as typeof import('../actions')).eat(session, ctl, {}) } catch {} }
+      if (((bot.health ?? 20) < 16 && (bot.food ?? 20) < 20) || ((bot.food ?? 20) < 18 && (bot.health ?? 20) < 18)) {
+        try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
+      }
       await sleep(250)
     }
   } finally { shield?.close() }
@@ -66,7 +69,9 @@ export const chaseShooter = f => process.env.ND_BAST2_CROSSBOW_CHASE === '1' && 
 export async function duel (session, ctl, target, ms = 15000, { crowdOk = false, lastStand = false }: any = {}) {
   const bot = session.bot
   const pick: typeof import('../pick') = require('../pick')
-  const sw = bot.inventory.items().filter(i => /_sword$/.test(i.name)).sort((a, b) => rank(b) - rank(a))[0]
+  const itemsMod = require('../items') as Partial<typeof import('../items')>
+  const sw = (typeof itemsMod?.bestWeapon === 'function' ? itemsMod.bestWeapon(bot) : null) ||
+    bot.inventory.items().filter(i => /_sword$/.test(i.name)).sort((a, b) => rank(b) - rank(a))[0]
   if (sw && (!bot.heldItem || bot.heldItem.name !== sw.name)) { try { await bot.equip(sw, 'hand') } catch {} }
   const hasShield = !!(bot.inventory.slots[45] && bot.inventory.slots[45].name === 'shield')
   const shield = hasShield ? (require('../combat') as typeof import('../combat')).makeShield(session, ctl, { shield: 'always' }) : null
@@ -125,6 +130,8 @@ export async function duel (session, ctl, target, ms = 15000, { crowdOk = false,
       if (foe.name === 'blaze' && d >= 3.5) { out.stopped = 'блейз вне ближнего боя'; break }
       try { await bot.lookAt(foe.position.offset(0, (foe.height || 1.9) * 0.75, 0), true) } catch {}
       if (gameClock.now() - last >= 640 && pick.canHit(bot, foe) && tempoOk(foe)) {
+        const curSw = (typeof itemsMod?.bestWeapon === 'function' ? itemsMod.bestWeapon(bot) : null) || sw
+        if (curSw && (!bot.heldItem || bot.heldItem.name !== curSw.name)) { try { await bot.equip(curSw, 'hand') } catch {} }
         await shield?.raise(false)
         await sleep(50)
         if (ctl.aborted) break

@@ -102,7 +102,8 @@ async function standAndSwing (session, ctl, mob, ms) {
 }
 
 // До записанного портала своего мира, если он дальше, чем видно.
-async function walkToward (session, ctl, target, deadline, { range = 3, xz = false }: any = {}) {
+const MAX_WALK_DEPTH = 2
+async function walkToward (session, ctl, target, deadline, { range = 3, xz = false, _depth = 0 }: any = {}) {
   const bot = session.bot
   const { travelXZ }: typeof import('../movement') = require('../movement')
   // Издалека — отрезками по 24 блока по прямой, со сдвигом вбок, если прямо
@@ -187,8 +188,8 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
       if (bot.entity.position.y >= target.y - 1) break
     }
     console.log('[nether] подъём к цели', JSON.stringify({ target: xyz(target), tries }))
-    if (bot.entity.position.y >= target.y - 2) {
-      const r2 = await walkToward(session, ctl, target, deadline, { range, xz })
+    if (bot.entity.position.y >= target.y - 2 && _depth < MAX_WALK_DEPTH) {
+      const r2 = await walkToward(session, ctl, target, deadline, { range, xz, _depth: _depth + 1 })
       return { ...r2, climbed: tries }
     }
     return { ...r, climbed: tries }

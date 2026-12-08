@@ -74,9 +74,13 @@ function barterSite () {
   return nearest ? { x: nearest.x, y: nearest.y ?? 64, z: nearest.z,
     knownChests: nearest.chests, starts: nearest.starts } : {}
 }
+const deferredBastionPositions = () => (known.bastions || [])
+  .filter(b => bState(b).spent || bastionBlocked(b) || (bState(b).miningDeferredUntil || 0) > gameClock.now())
+  .filter(b => Number.isFinite(b.x) && Number.isFinite(b.z))
+  .map(b => ({ x: b.x, z: b.z }))
 const bastionsFromMap = () => (known.bastions || []).some(b => Array.isArray(b.gold) && b.gold.length > 0)
 const BASTION_SEARCH_S = Number(process.env.ND_BASTION_SEARCH_S) || 900
-const bastionSearchWanted = () => !nextBastion() && bastionSearchRuns < 8 && bastionSearchSeconds < BASTION_SEARCH_S && !bastionsFromMap()
+const bastionSearchWanted = () => !activeBastion() && bastionSearchRuns < 8 && bastionSearchSeconds < BASTION_SEARCH_S && !bastionsFromMap()
 const BASTION_FIRST = process.env.ND_BASTION_FIRST !== '0'
 const bastionSupplyBlocked = () => (process.env.ND_NE_RECOVER === '1'
   ? supplyBlockedState?.observed === netherFailureState('netherTools', supplyBlockedState?.origin)
@@ -192,7 +196,7 @@ function netherWoodSeen () {
 }
 
 export { noteNetherRecovery, EXIT_KIT, exitKitNow, pendingExitFrame, obsShort, eyesWant, notePortalEyes, barterFlow, deferBastionMining,
-  bastionBlocked, nextBastion, activeBastion, barterExhausted, barterSite, BASTION_SEARCH_S, bastionSearchWanted,
+  bastionBlocked, nextBastion, activeBastion, deferredBastionPositions, barterExhausted, barterSite, BASTION_SEARCH_S, bastionSearchWanted,
   BASTION_FIRST, bastionPearlsPending, rodsShort, rodsWanted, netherRetryState, netherFailureName, netherFailureState,
   overworldFailureState, PEARL_STYLE, pearlTrips, emptyForests, failedHuntSites, forestEmpty, forestToHunt,
   endermenSecondsPerPearl, bastionPriceChoice, netherSupply, netherSupplyState }

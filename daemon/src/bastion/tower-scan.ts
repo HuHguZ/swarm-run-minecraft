@@ -1,7 +1,7 @@
 const { gameClock, log, mobs, sleep, xyz, Vec3, walkGoal, goals, keyOf, survey, aggressive, angerSet, pickUp, countOf }: typeof import('./take-gold-block') = require('./take-gold-block')
 const { boothCandidates, tradeBreach, tradeExecute, walkUnlessBrute }: typeof import('./booth-trade') = require('./booth-trade')
 const { lastGoldBreak, predictGoldAsync, eatIfHungry }: typeof import('./predict-gold') = require('./predict-gold')
-const FOES_RE = /^(piglin_brute|hoglin|zoglin)$/
+const FOES_RE = /^(piglin_brute|hoglin|zoglin|magma_cube)$/
 
 function foesNear (bot, r = 10) {
   return (Object.values(bot.entities || {}) as any[]).filter((e : any) => e && e.position && e !== bot.entity &&
@@ -499,6 +499,43 @@ function mergeTrades (a, b) {
   return out
 }
 
+// W47 (w46-l2-bastion s1: 72 слитка золота, 0 кирок, заперт 1-блочной пробкой в собственном тоннеле):
+// если SL.execute не смог выйти из-за отсутствия кирок, ломаем 1-блочную пробку (свою заплатку/netherrack/доски) рукой в сторону выхода.
+async function breakTunnelPlug (bot: any, ctl: any, S: any, toward: { x: number, y: number, z: number }): Promise<boolean> {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function' || typeof bot.dig !== 'function' || ctl?.aborted) return false
+  const f = bot.entity.position.floored()
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    .sort((a, b) => Math.hypot(f.x + a[0] - toward.x, f.z + a[1] - toward.z) - Math.hypot(f.x + b[0] - toward.x, f.z + b[1] - toward.z))
+  const isLavaNear = (p: any) => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+    .some(([dx, dy, dz]) => /lava/.test(bot.blockAt(p.offset(dx, dy, dz))?.name || ''))
+  const softRe = /^(netherrack|soul_sand|soul_soil|gravel|dirt|sand|.*_planks|cobblestone|cobbled_deepslate|blackstone|polished_blackstone_bricks|cracked_polished_blackstone_bricks)$/
+  for (const [dx, dz] of dirs) {
+    const p0 = f.offset(dx, 0, dz), p1 = f.offset(dx, 1, dz), behind0 = f.offset(dx * 2, 0, dz * 2), behind1 = f.offset(dx * 2, 1, dz * 2)
+    const b0 = bot.blockAt(p0), b1 = bot.blockAt(p1)
+    if ((!b0 || b0.boundingBox === 'empty') && (!b1 || b1.boundingBox === 'empty')) continue
+    const k0 = `${p0.x},${p0.y},${p0.z}`, k1 = `${p1.x},${p1.y},${p1.z}`
+    const opensOut = (bot.blockAt(behind0)?.boundingBox === 'empty' && bot.blockAt(behind1)?.boundingBox === 'empty') ||
+      S?.filled?.has(k0) || S?.filled?.has(k1)
+    if (!opensOut) continue
+    const cells = [b1, b0].filter(b => b && b.boundingBox === 'block')
+    if (!cells.every(b => softRe.test(b.name || '')) || cells.some(b => isLavaNear(b.position))) continue
+    let cleared = 0
+    const prevFilter = bot._ndToolFilter
+    bot._ndToolFilter = null
+    try {
+      for (const b of cells) {
+        if (ctl?.aborted) break
+        try { await bot.dig(b, true); cleared++ } catch { break }
+      }
+    } finally { bot._ndToolFilter = prevFilter }
+    if (cleared === cells.length) {
+      log('выход из штрека: разобрал пробку рукой без кирки', { at: xyz(p0), blocks: cells.map(c => c.name) })
+      return true
+    }
+  }
+  return false
+}
+
 async function exitTunnel (session, ctl, st, until) {
   const bot = session.bot
   const SL: typeof import('.././sealed') = require('.././sealed')
@@ -520,13 +557,19 @@ async function exitTunnel (session, ctl, st, until) {
     h: (x, y, z) => Math.abs(x - E.x) + Math.abs(y - E.y) + Math.abs(z - E.z),
     breachOk: ck => openOk.has(ck) || !!(S.filled && S.filled.has(ck))
   })
-  if (!r.ok) return { ok: false, why: 'пути назад нет', nodes: r.nodes }
+  if (!r.ok) {
+    if (await breakTunnelPlug(bot, ctl, S, E)) return { ok: true, why: 'пробка разобрана рукой' }
+    return { ok: false, why: 'пути назад нет', nodes: r.nodes }
+  }
   S.deadline = until
   S.openOk = openOk
   // Засыпанное нами (вход, клетки за спиной) — копать назад можно, хоть оно и касается открытого.
   S.breachOk = ck => openOk.has(ck) || !!(S.filled && S.filled.has(ck))
   let ex
   try { ex = await SL.execute(session, ctl, r.path, S) } finally { S.openOk = null; S.breachOk = null }
+  if (!ex.ok && (/no-pick:|hard:/i.test(String(ex.why || '')) || !(bot.inventory?.items?.() || []).some((i: any) => /_pickaxe$/.test(i.name)))) {
+    if (await breakTunnelPlug(bot, ctl, S, E)) return { ok: true, why: 'пробка разобрана рукой после отказа кирки', moves: r.path.length }
+  }
   return { ok: ex.ok, why: ex.why, moves: r.path.length }
 }
 

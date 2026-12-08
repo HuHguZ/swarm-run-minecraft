@@ -11,7 +11,33 @@ import { log, bastionNear } from './look'
 // видно 0. Поэтому, пока тело выше 80, отрезок целится на 12 ниже (до 64):
 // pathfinder сам ищет спуск и копает — ломать блок у жидкости он не станет
 // (Movements.dontCreateFlow). Не вышло вниз — тот же отрезок по горизонтали.
-async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = null, cover = false, strictCover = false }: any = {}) {
+// W14-1a: когда каменных/деревянных кирок нет и скрафтить их прямо здесь не из чего (нет верстака/дерева —
+// wave13-goal слот 3 держал полную iron_pickaxe 250 прочности и простоял 50 мин на BASTION_SEARCH_SUPPLY),
+// разрешаем тратить iron/diamond/netherite кирку до безопасного резерва >= 40 прочности (хватит на золото бастиона).
+function makeBastionSearchToolFilter (bot, mcData, filter0?: any) {
+  const tunnelMod: typeof import('../tunnel') = require('../tunnel')
+  const baseFilter = typeof tunnelMod?.makeToolFilter === 'function'
+    ? tunnelMod.makeToolFilter(bot)
+    : (item: any) => !item || !/^(iron|diamond|netherite)_pickaxe$/.test(item.name)
+  const hasLowPick = () => (bot.inventory?.items?.() || []).some((it: any) => /^(wooden|stone|golden)_pickaxe$/.test(it.name))
+  const canCraftLowPick = () => {
+    try { return (tunnelMod.pickBudget(bot, mcData)?.craftable || 0) > 0 } catch { return false }
+  }
+  const envReserve = Number(process.env.ND_BAST_IRON_SPARE)
+  // W19-1: 24 прочности железной кирки хватает на 24 блока золота (= 216 слитков),
+  // давая +16 взмахов незерака для выхода к следующему бастиону до BASTION_SEARCH_SUPPLY.
+  const ironReserve = envReserve > 0 ? envReserve : 24
+  const allowHighSpare = (item: any) => {
+    if (!item || !/^(iron|diamond|netherite)_pickaxe$/.test(item.name)) return false
+    if (hasLowPick() || canCraftLowPick()) return false
+    const maxD = item.maxDurability || (item.name === 'iron_pickaxe' ? 250 : item.name === 'diamond_pickaxe' ? 1561 : 2031)
+    const rem = maxD - (item.durabilityUsed || 0)
+    return rem >= ironReserve
+  }
+  return (item, block) => (!filter0 || filter0(item, block)) && (baseFilter(item, block) || allowHighSpare(item))
+}
+
+async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = null, cover = false, strictCover = false, preserveIron = true }: any = {}) {
   const nether: typeof import('../nether') = require('../nether')
   // Без золотой вещи — закрытым штреком (nether-cover, план координатора 14.10): в толще не видят пиглины, гасты и скелеты,
   // под ногами нет обрыва; устье в пещеру — окно (onOpen — взгляд поиска). Не вышло — как прежде (поверху — цена).
@@ -23,10 +49,116 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
   // ND_GRAPH2_OPEN_WALK=1 (поток graph2 sr27, выкл.): «нет золотой вещи» само по себе — не причина штрека. Пиглины бьют только тех,
   // кого видят (сенсор с лучом, follow 16): штрек — когда они на виду в 24 или слышны ближе 16 (piglinsAround), иначе отрезок ногами,
   // как у спидраннера. Закрытый штрек — 2.3–2.8 взмаха и 1.1–1.4 блока заплат на блок хода (журналы демонов sr27), кирки входа — на 100–150 бл.
-  const coverNeeded = () => cover || (!(require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).goldWorn(bot) && (!openWalk() || piglinsAround(bot) || fortressNear(session) || piglinLand(bot))) || bastionNear(session, bot.entity.position, 48) ||
-    // ND_BLZ_WALK_LEGS=1 (поток blz 21.10): видимый гаст — не повод штрека (шар отбивает ne-guard swat; штрек ест кирки: bz02 —
-    // 216 незерака и обе кирки к 9-й мин поиска крепости). Бруты/хоглины/бастион/без золота — штрек как прежде. Слепой вид (blind) не трогает.
-    (() => { try { return (require('../perception/eyes') as typeof import('../perception/eyes')).entities(bot, { radius: 40 }).some(e => e.seen && (process.env.ND_BLZ_WALK_LEGS === '1' ? /^(piglin_brute|hoglin|zoglin)$/ : /^(piglin_brute|hoglin|zoglin|ghast)$/).test(e.name)) } catch { return false } })()
+  const goldOn = (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).goldWorn(bot)
+  const lowPick = lowPickWalk(bot)
+  // W10-1a: на открытой просматриваемой местности Ада (>= 3 чистых луча >= 8 бл.) без угроз идём поверху первым делом даже при
+  // pickBudget >= 260 (wave9-ab слот 1 сжёг 781 незерака закрытым штреком впустую), переходя на closedBore только если путь закрыт
+  // породой/обрывом или появилась угроза (пиглины, бруты, хоглины, гасты, ифриты, бастион, крепость).
+  const openTerrain = !cover && !strictCover && openTerrainWalkable(bot)
+  const canOpen = openWalk() || lowPick || openTerrain
+  const seenMobThreat = () => {
+    try {
+      const re = (openTerrain && !goldOn)
+        ? /^(piglin_brute|hoglin|zoglin|ghast|blaze|wither_skeleton)$/
+        : (process.env.ND_BLZ_WALK_LEGS === '1' ? /^(piglin_brute|hoglin|zoglin)$/ : /^(piglin_brute|hoglin|zoglin|ghast)$/)
+      const seen = (require('../perception/eyes') as typeof import('../perception/eyes')).entities(bot, { radius: 40 })
+      const bruteHeard = (() => { try { return (require('../perception/senses') as typeof import('../perception/senses')).heard(bot, { sinceMs: 8000, match: /piglin_brute/ }).length > 0 } catch { return false } })()
+      return seen.some(e => e.seen && (re.test(e.name) || (e.name === 'magma_cube' && (e.dist ?? 99) <= 16))) ||
+        bruteHeard || ghastHeardNear(bot)
+    } catch { return false }
+  }
+  const onLavaCliff = bot?.entity?.position && bot.entity.position.y <= 48 && lavaCliffEdge(bot)
+  const coverNeeded = () => cover || onLavaCliff || (!goldOn && (!canOpen || piglinsAround(bot) || fortressNear(session) || (!lowPick && !openTerrain && piglinLand(bot)))) || bastionNear(session, bot.entity.position, 48) || seenMobThreat()
+  const runCoveredLeg = async () => {
+    const here = (() => { const p = bot.entity.position; return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}` })()
+    const stall = bot._ndCoverStall
+    if (process.env.ND_GRAPH2_COVER_STALL === '1' && stall?.key === here && stall.n >= 2 && !strictCover) {
+      // W60 (w59-l25-ne-run slot-2: trapped at (7,70,78) 4x7.2s because _ndCoverStall short-circuited fortress spawner legs):
+      // on fortress/spawner traversal (preserveIron === false), fall through to open walkLeg / nether.bore instead of paralyzing!
+      if (preserveIron === false) return null
+      await new Promise(r => gameClock.setTimeout(r, 1000))
+      return { ok: false, error: `закрытый штрек: ${stall.n} раз без шага с этой клетки — не копаю`, covered: true }
+    }
+    await keepPicks(session, ctl)
+    const d0 = Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
+    // ND_BASTION_SEARCH_RESERVE=1: preserve the gold-harvesting pick during covered search, as tunnelTo already does.
+    const filter0 = bot._ndToolFilter
+    const reserve0 = bot._ndBastionSearchReserve
+    const rawDig = typeof bot.dig === 'function' ? bot.dig : null
+    // W36 (w35-l25-ne-run slot-4@53m на y=88): если тело выше полосы крепости (y > 74), закрытый штрек
+    // должен спускаться в полосу мостов крепости (y=48..70), а не идти по потолку на y=88.
+    const highDescend = (bot.entity?.position?.y ?? 64) > 74 ? Math.min(12, Math.floor(bot.entity.position.y - 64)) : 0
+    const descendFirst = Math.max(inSealedBox(bot) && (ghastHeardNear(bot) || seenMobThreat()) ? 3 : 0, highDescend)
+    let c
+    try {
+      // W30 + W31 (w29-l25-ne-run s4: iron_pickaxe стёрлась о netherrack; w30-l3 s2: при 0 iron_pickaxe ложный BASTION_SEARCH_SUPPLY):
+      // резерв железной кирки при разведке в Аду активен только пока в рюкзаке есть железная/алмазная/незеритовая кирка.
+      if (process.env.ND_BASTION_SEARCH_RESERVE !== '0') {
+        const tunnelMod: typeof import('../tunnel') = require('../tunnel')
+        // W78 (w77-l3 s4@116м): изношенная до <=4 взмахов iron_pickaxe не держит резерв BASTION_SEARCH_SUPPLY.
+        const hasHighPick = () => (bot.inventory?.items?.() || []).some((i: any) => {
+          if (!/^(iron|diamond|netherite)_pickaxe$/.test(i?.name || '')) return false
+          const max = Number(i.maxDurability)
+          const used = Number(i.durabilityUsed ?? 0)
+          return !(Number.isFinite(max) && max > 0 && max - used <= 4)
+        })
+        bot._ndBastionSearchReserve = hasHighPick()
+        bot._ndToolFilter = makeBastionSearchToolFilter(bot, session.mcData, filter0)
+        // W17-1a + W31: не-кирочные блоки и отсутствие высокой кирки временно снимают флаг резерва, чтобы tools.ts не кидал ложный BASTION_SEARCH_SUPPLY.
+        if (rawDig) {
+          bot.dig = async function (block: any, ...rest: any[]) {
+            const nonPick = typeof tunnelMod?.isNonPickaxeBlock === 'function' && tunnelMod.isNonPickaxeBlock(block, session.mcData)
+            const prev = bot._ndBastionSearchReserve
+            bot._ndBastionSearchReserve = !nonPick && hasHighPick()
+            try { return await rawDig.call(this, block, ...rest) } finally { bot._ndBastionSearchReserve = prev }
+          }
+        }
+      }
+      c = await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session, ctl, { x: tx, z: tz }, {
+        deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 24, onOpen, stop, goldOk: () => !piglinsAround(bot), minY: 40,
+        ...(descendFirst ? { descendFirst } : {})
+      })
+    } finally {
+      if (rawDig) bot.dig = rawDig
+      bot._ndToolFilter = filter0
+      bot._ndBastionSearchReserve = reserve0
+    }
+    if (c.why?.includes('BASTION_SEARCH_SUPPLY:')) {
+      // W19-1: в золотой броне на открытой местности без видимых угроз не роняем поиск бастиона на BASTION_SEARCH_SUPPLY,
+      // а переходим к открытому шагу поверху (гибкость по цене/риску вместо жёстких ворот).
+      if (!strictCover && !cover && goldOn && !seenMobThreat() && (openTerrain || !piglinsAround(bot))) {
+        log('закрытый штрек: BASTION_SEARCH_SUPPLY — перехожу на открытый шаг в золотой броне', { why: c.why })
+        return null
+      }
+      // W36 (w35-l25-ne-run slot-2@36m): без золотой брони, но на просматриваемом открытом рельефе без угроз и пиглинов —
+      // тоже переходим на открытый шаг поверху, не срываясь в BASTION_SEARCH_SUPPLY / ReturnHomeForSupply.
+      if (!strictCover && !cover && !seenMobThreat() && openTerrain && !piglinsAround(bot)) {
+        log('закрытый штрек: BASTION_SEARCH_SUPPLY — перехожу на открытый шаг (безопасный рельеф)', { why: c.why })
+        return null
+      }
+      // W39 (w38-l25-ne-run slot-1@26m, slot-3@34/43m на мостах крепости): при походе к спавнеру/по крепости
+      // (preserveIron === false) не роняем этап по BASTION_SEARCH_SUPPLY, а переходим к открытому шагу по мостам.
+      if (preserveIron === false && !strictCover) {
+        log('закрытый штрек: BASTION_SEARCH_SUPPLY у крепости — перехожу на открытый шаг по мостам', { why: c.why })
+        return null
+      }
+      throw Object.assign(new Error(c.why), { code: 'BASTION_SEARCH_SUPPLY', supplyNeeded: true })
+    }
+    bot._ndCoverStall = c.moved ? null : { key: here, n: (stall?.key === here ? stall.n : 0) + 1 }
+    const goldNow = (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).goldWorn(bot)
+    const cause = cover ? 'явно' : strictCover ? 'strict' : !goldNow && (!openWalk() || piglinsAround(bot) || fortressNear(session) || piglinLand(bot)) ? (openTerrain ? 'обход преграды' : !openWalk() ? 'без золота' : piglinsAround(bot) ? 'пиглины' : fortressNear(session) ? 'крепость' : 'биом пиглинов')
+      : bastionNear(session, bot.entity.position, 48) ? 'бастион' : 'бруты/хоглины'
+    log('закрытый штрек', { cause, to: { x: tx, z: tz }, ok: c.ok, moved: c.moved, dug: c.dug, placed: c.placed, mouths: c.mouths, corridor: c.corridor || undefined, gold: c.gold || undefined, down: c.down || undefined, unsealed: c.unsealed || undefined, why: c.why, at: c.at, view: c.view ? { seen: c.view.seen, bastion: !!c.view.bastion } : undefined })
+    // Руда из стен штрека — «золото по пути»: как хватит на 4 слитка, сразу ботинки (верстак — из рюкзака, в штреке).
+    if (c.gold && !ctl.aborted) { try { if (await (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).armGold(session, ctl)) log('золото из стен штрека: броня надета', {}) } catch {} }
+    // Успех — по пройденному к цели (Codex q9: шаги туда-сюда у устья — не продвижение).
+    const gain = d0 - Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
+    if (!c.ok && !c.moved && !c.dug && !ctl.aborted) await new Promise(r => gameClock.setTimeout(r, 1000))
+    if (c.ok || gain >= 8 || (c.view && stop && stop(c.view))) return { ok: true, bored: c.dug, covered: true, view: c.view }
+    if (ctl.aborted) return { ok: false, error: 'прервано' }
+    if (strictCover || process.env.ND_NE_COVER_WALK !== '1') return { ok: false, error: `закрытый штрек: ${c.why}`, bored: c.dug, covered: true, view: c.view }
+    return null
+  }
   // ND_BLZ_BASTION_DETOUR=1 (поток blz 21.10): бастион рядом — единственная причина штрека (золото надето, брутов/хоглинов не видно) — не
   // копать 1×2 (bz11-s18-1: 6 штреков у бастиона за минуту — 343 блока, кирки съедены, обвал на 22), а обойти: отрезок поверху с точкой,
   // отведённой от бастиона на 40+ бл. (брут видит на 16, пиглины в золоте нейтральны). Тело уже в 32 от бастиона — сперва прочь от него.
@@ -64,48 +196,8 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
     }
   }
   if ((strictCover || process.env.ND_NE_COVER !== '0') && worlds.worldOf(bot) === 'the_nether' && (strictCover || coverNeeded()) && gameClock.now() < deadline) {
-    // ND_GRAPH2_COVER_STALL=1 (поток graph2 sr27, выкл.): штрек с этой клетки дважды подряд не сделал ни шага — третий не копать (и не
-    // ставить заплат), пока тело не сдвинется: «на открытом: ни вниз, ни в стену — закрылся на месте» ×50 с одной клетки (sr27-graph2-A1
-    // 5730-fix: 106 вызовов без хода — 477 копок и 498 блоков из 1368 копок прогона). Отказ — вызывающему (сдвиг вбок, другая прямая).
-    const here = (() => { const p = bot.entity.position; return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}` })()
-    const stall = bot._ndCoverStall
-    if (process.env.ND_GRAPH2_COVER_STALL === '1' && stall?.key === here && stall.n >= 2 && !strictCover) {
-      await new Promise(r => gameClock.setTimeout(r, 1000))
-      return { ok: false, error: `закрытый штрек: ${stall.n} раз без шага с этой клетки — не копаю`, covered: true }
-    }
-    await keepPicks(session, ctl)
-    const d0 = Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
-    // ND_BASTION_SEARCH_RESERVE=1: preserve the gold-harvesting pick during covered search, as tunnelTo already does.
-    const filter0 = bot._ndToolFilter
-    const reserve0 = bot._ndBastionSearchReserve
-    let c
-    try {
-      if (process.env.ND_BASTION_SEARCH_RESERVE === '1') {
-        bot._ndBastionSearchReserve = true
-        const filter = (require('../tunnel') as typeof import('../tunnel')).makeToolFilter(bot)
-        bot._ndToolFilter = (item, block) => (!filter0 || filter0(item, block)) && filter(item, block)
-      }
-      c = await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session, ctl, { x: tx, z: tz }, {
-        deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 24, onOpen, stop, goldOk: () => !piglinsAround(bot), minY: 40
-      })
-    } finally { bot._ndToolFilter = filter0; bot._ndBastionSearchReserve = reserve0 }
-    if (c.why?.includes('BASTION_SEARCH_SUPPLY:')) throw Object.assign(new Error(c.why), { code: 'BASTION_SEARCH_SUPPLY', supplyNeeded: true })
-    bot._ndCoverStall = c.moved ? null : { key: here, n: (stall?.key === here ? stall.n : 0) + 1 }
-    const goldOn = (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).goldWorn(bot)
-    const cause = cover ? 'явно' : strictCover ? 'strict' : !goldOn && (!openWalk() || piglinsAround(bot) || fortressNear(session) || piglinLand(bot)) ? (!openWalk() ? 'без золота' : piglinsAround(bot) ? 'пиглины' : fortressNear(session) ? 'крепость' : 'биом пиглинов')
-      : bastionNear(session, bot.entity.position, 48) ? 'бастион' : 'бруты/хоглины'
-    log('закрытый штрек', { cause, to: { x: tx, z: tz }, ok: c.ok, moved: c.moved, dug: c.dug, placed: c.placed, mouths: c.mouths, corridor: c.corridor || undefined, gold: c.gold || undefined, down: c.down || undefined, unsealed: c.unsealed || undefined, why: c.why, at: c.at, view: c.view ? { seen: c.view.seen, bastion: !!c.view.bastion } : undefined })
-    // Руда из стен штрека — «золото по пути»: как хватит на 4 слитка, сразу ботинки (верстак — из рюкзака, в штреке).
-    if (c.gold && !ctl.aborted) { try { if (await (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).armGold(session, ctl)) log('золото из стен штрека: броня надета', {}) } catch {} }
-    // Успех — по пройденному к цели (Codex q9: шаги туда-сюда у устья — не продвижение).
-    const gain = d0 - Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
-    // Штрек отказал сразу (ни шага, ни копки: «piglin_brute: stopped at a newly visible opening») — пауза 1 игр. с: обход крутил
-    // отрезки без единого ожидания, игровые часы стояли, тело молчало 30 с (sr27-bast-C6 слот 13: сервер lockstep упал «client stalled»).
-    if (!c.ok && !c.moved && !c.dug && !ctl.aborted) await new Promise(r => gameClock.setTimeout(r, 1000))
-    if (c.ok || gain >= 8 || (c.view && stop && stop(c.view))) return { ok: true, bored: c.dug, covered: true, view: c.view }
-    if (ctl.aborted) return { ok: false, error: 'прервано' }
-    // Поверху без золотой вещи не идём (d5-5-1, d7-6-1: отрезок ногами — уступ над лавовым морем, падение): отрезок закрыт.
-    if (strictCover || process.env.ND_NE_COVER_WALK !== '1') return { ok: false, error: `закрытый штрек: ${c.why}`, bored: c.dug, covered: true, view: c.view }
+    const cr = await runCoveredLeg()
+    if (cr) return cr
   }
   // Без нашего золота пиглины бьют всё, что видят (NEAREST_TARGETABLE_PLAYER_NOT_WEARING_GOLD — сенсор с лучом): видны в 24 бл.
   // или слышны ближе 16 — отрезок штреком, а не поверху (b11-6-2 14.10: поиск бастиона поверху, смерть через минуту). Штрек
@@ -120,6 +212,12 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
   const w = await nether.guarded(session, ctl, sub => walkLeg(session.bot, sub, tx, tz, deadline))
   if (w.fought) return w
   if (w.ok || ctl.aborted || gameClock.now() > deadline) return w
+  // W10-1a: открытый ход поверху не прошёл (стена незерака, обрыв, или показались враги) — без золотой брони переходим в
+  // безопасный закрытый штрек (closedBore), а с золотом/ND_NE_COVER=0 — в прямой bore.
+  if (openTerrain && !goldOn && process.env.ND_NE_COVER !== '0' && worlds.worldOf(bot) === 'the_nether' && gameClock.now() < deadline) {
+    const cr = await runCoveredLeg()
+    if (cr) return cr
+  }
   // Ногами не вышло (лавовое озеро, обрыв, «путь длиной 0») — штреком по
   // netherrack на высоту крепости (nether.js bore): забой сам не трогает лаву.
   const b = await nether.bore(session, ctl, { x: tx, z: tz }, {
@@ -131,12 +229,69 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
 
 // Итог отрезка: подъём/спуск ступенями (up/down) или отчёт travelXZ.
 interface LegResult { ok: boolean; up?: number; down?: number; error?: string; [key: string]: any }
+// W24 (w23-l3-fullrun s1@87.9м: падение с (149,44,28) в лавовое море (150,31,31) на 1-й секунде walkLeg!):
+// честная проверка обрыва прямо над лавой (видимый воздух вниз до видимой лавы в радиусе 2 бл. от ног).
+function lavaCliffEdge (bot): boolean {
+  if (typeof bot?.blockAt !== 'function' || !bot?.entity?.position) return false
+  const f = bot.entity.position.floored()
+  const eyes: typeof import('../perception/eyes') | null = (() => { try { return require('../perception/eyes') } catch { return null } })()
+  const see = (p: any) => !eyes || typeof eyes.seesNow !== 'function' || eyes.seesNow(bot, p)
+  for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) {
+    if (dx === 0 && dz === 0) continue
+    const col = f.offset(dx, 0, dz)
+    const b0 = bot.blockAt(col)
+    if (!b0 || b0.boundingBox !== 'empty') continue
+    for (let dy = -1; dy >= -16; dy--) {
+      const q = col.offset(0, dy, 0)
+      const b = bot.blockAt(q)
+      if (!b) break
+      if (b.name === 'lava' || b.name === 'flowing_lava') {
+        if (see(q)) return true
+        break
+      }
+      if (b.boundingBox === 'block') break
+    }
+  }
+  return false
+}
+// W53 (w52-l3-fullrun slot-2@119m fell from a high place): честная проверка узкого гребня/столба над сухим обрывом (>=14 бл. воздуха вниз с >=2 сторон).
+function narrowCliffRidge (bot, minDrop = 14): boolean {
+  if (typeof bot?.blockAt !== 'function' || !bot?.entity?.position) return false
+  const f = bot.entity.position.floored()
+  const eyes: typeof import('../perception/eyes') | null = (() => { try { return require('../perception/eyes') } catch { return null } })()
+  const see = (p: any) => !eyes || typeof eyes.seesNow !== 'function' || eyes.seesNow(bot, p)
+  let dropSides = 0
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const col = f.offset(dx, 0, dz)
+    const b0 = bot.blockAt(col)
+    if (!b0 || b0.boundingBox !== 'empty') continue
+    let air = 0
+    for (let dy = -1; dy >= -minDrop; dy--) {
+      const q = col.offset(0, dy, 0)
+      const b = bot.blockAt(q)
+      if (!b || b.boundingBox === 'block') break
+      if (see(q)) air++
+      else break
+    }
+    if (air >= minDrop) dropSides++
+  }
+  return dropSides >= 2
+}
 async function walkLeg (bot, ctl, tx, tz, deadline): Promise<LegResult> {
   const y = bot.entity.position.floored().y
-  // S1f (вслепую — ход без сетки уводил к лавовому морю y 31: s1f-A2-2 разведка и поиск бастиона на y 31–39, смерть в лаве на 6-й мин;
-  // S1e M4 — 4 смерти в лаве у y 24–38): ниже 44 отрезок целится вверх (до 56, +12 за отрезок) — ступенями/штреком по незераку,
-  // как игрок уходит от берега лавы; не вышло — тот же отрезок по горизонтали. ND_NE_RISE=0 — прежнее.
-  const low = y < 44 && process.env.ND_NE_RISE !== '0'
+  if (y <= 48 && lavaCliffEdge(bot)) {
+    return { ok: false, error: 'обрыв над лавой — иду штреком' }
+  }
+  if (narrowCliffRidge(bot, 14)) {
+    return { ok: false, error: 'узкий гребень над обрывом — иду штреком' }
+  }
+  // S1f + W24: ниже/на y<=48 (уровень лавового моря y31) отрезок целится вверх (до 56) и всегда держит строгий обход лавы.
+  const strict0 = bot._ndLavaStrict
+  const floor0 = bot._ndNetherFloor
+  bot._ndLavaStrict = true
+  bot._ndNetherFloor = Math.max(floor0 ?? 36, Math.min(44, y - 3))
+  try {
+  const low = y <= 48 && process.env.ND_NE_RISE !== '0'
   if (y > 80 || low) {
     const ty = low ? Math.min(56, y + 12) : Math.max(64, y - 12)
     const { goals }: typeof import('mineflayer-pathfinder') = require('mineflayer-pathfinder')
@@ -163,7 +318,11 @@ async function walkLeg (bot, ctl, tx, tz, deadline): Promise<LegResult> {
   // 20 с на отрезок в 16 блоков: дольше — это pathfinder, копающий путь с
   // перерасчётом на каждый сломанный блок («reset: block_updated», прогон 7:
   // минута на 8 блоков); штрек (bore) то же пройдёт за 15 с.
-  return travelXZ(bot, ctl, tx, tz, { range: 3, retries: 0, deadline: Math.min(deadline, gameClock.now() + 20000) })
+  return await travelXZ(bot, ctl, tx, tz, { range: 3, retries: 0, deadline: Math.min(deadline, gameClock.now() + 20000) })
+  } finally {
+    bot._ndLavaStrict = strict0
+    bot._ndNetherFloor = floor0
+  }
 }
 
 // S1f: блоки в Аду кончаются посреди разведки (мост, подмости, клатч на каждом прыжке через щель: s1f-C1-2 — «клатч молчит:
@@ -197,6 +356,42 @@ async function keepPicks (session, ctl) {
 }
 
 const openWalk = () => process.env.ND_GRAPH2_OPEN_WALK === '1'
+// W10-1a: честная проверка открытого пространства Ада по 8 горизонтальным лучам глаз (look.openDirections):
+// >= 3 лучей чище 8 бл. → мы в открытой пещере/долине Ада (видно бастионы/крепости за 64–120 бл.), не замурованы в стене.
+function openTerrainWalkable (bot): boolean {
+  if (process.env.ND_GRAPH2_OPEN_WALK === '0') return false
+  if (typeof bot?.blockAt !== 'function') return false
+  try {
+    const lookMod = require('./look') as typeof import('./look')
+    if (typeof lookMod.openDirections !== 'function') return false
+    const dirs = lookMod.openDirections(bot)
+    if (!Array.isArray(dirs) || !dirs.length) return false
+    return dirs.filter(d => d && d.clear >= 8).length >= 3
+  } catch { return false }
+}
+function ghastHeardNear (bot): boolean {
+  try {
+    return (require('../perception/senses') as typeof import('../perception/senses'))
+      .heard(bot, { sinceMs: 15000, match: /ghast/ })
+      .some(h => h.band !== 'далеко')
+  } catch { return false }
+}
+// W12-1a: тело стоит внутри закрытой 1×2 коробки (4 стены на уровне головы + крыша над головой) —
+// выходить вбок на уровне коробки под гастом бесполезно, нужно уходить вниз под линию огня.
+function inSealedBox (bot): boolean {
+  if (typeof bot?.blockAt !== 'function' || !bot?.entity?.position) return false
+  try {
+    const f = bot.entity.position.floored()
+    const solid = (dx: number, dy: number, dz: number) => bot.blockAt(f.offset(dx, dy, dz))?.boundingBox === 'block'
+    return solid(0, 2, 0) && solid(1, 1, 0) && solid(-1, 1, 0) && solid(0, 1, 1) && solid(0, 1, -1)
+  } catch { return false }
+}
+// Сохраняем кирки при поиске (wave7-ab слот 3: FindBastions сжёг 5 кирок за 6 мин сплошным тоннелем 1×2):
+// при остатке расходных кирок < 260 взмахов идём поверху, пока нет пиглинов/брутов/хоглинов/крепости/бастиона рядом.
+function lowPickWalk (bot) {
+  if (process.env.ND_GRAPH2_OPEN_WALK === '0') return false
+  try { return (require('../tunnel') as typeof import('../tunnel')).pickBudget(bot).total < 260 } catch { return false }
+}
 // ND_GRAPH2_OPEN_WALK: у крепости — штрек, как прежде (иссушители и ифриты золоту не верят; sr27-graph2-B1 −2642: подход к спавнеру
 // поверху — иссушение, смерть): известная крепость/спавнер в 48 бл. или иссушитель/ифрит на виду в 24.
 // ND_GRAPH2_OPEN_WALK: пиглины родятся в пустошах и багровом лесу (nether_wastes, crimson_forest; 1.21.11 NetherBiomes spawners) — там
@@ -240,8 +435,8 @@ async function goldOnTheWay (session, ctl) {
   if (process.env.ND_GOLD_WAY === '0' || !bot.inventory || !bot.registry?.blocksByName || worlds.worldOf(bot) !== 'the_nether' || ctl.aborted ||
     gameClock.now() < (bot._ndGoldWayAt || 0)) return null
   const T: typeof import('../bastion/take-gold-block') = require('../bastion/take-gold-block')
-  // Закрытый штрек сам копает руду в своих стенах; ходить к видимой руде поверху — выход из укрытия (нет).
-  if (process.env.ND_NE_COVER !== '0' && !openWalk() && !T.goldWorn(bot)) return null
+  // Закрытый штрек сам копает руду в своих стенах; ходить к видимой руде поверху разрешено, если мы уже идём по открытому или в золоте.
+  if (process.env.ND_NE_COVER !== '0' && !openWalk() && !lowPickWalk(bot) && !openTerrainWalkable(bot) && !T.goldWorn(bot)) return null
   const worn = T.goldWorn(bot)
   const R = worn ? 5 : 10
   const ids = ['nether_gold_ore', 'gilded_blackstone'].map(n => bot.registry.blocksByName[n]?.id).filter(Boolean)
@@ -399,4 +594,4 @@ async function climbWalk (session, ctl, top, deadline, { exact = false }: any = 
   })
 }
 
-export { legTo, walkLeg, keepBlocks, goldOnTheWay, woodOnTheWay, stoneOnTheWay, retraceHome, climbTo, climbWalk }
+export { legTo, walkLeg, lavaCliffEdge, narrowCliffRidge, keepBlocks, goldOnTheWay, woodOnTheWay, stoneOnTheWay, retraceHome, climbTo, climbWalk, makeBastionSearchToolFilter }

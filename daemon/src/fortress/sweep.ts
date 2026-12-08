@@ -95,7 +95,7 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
     // ND_BLZ_BLIND_LEGS=1 (blz 21.10): отрезок кончился в толще (из 8 лучей обзора дальше 6 бл. — меньше трёх: свой штрек назад — один)
     // — из штрека не видно ничего, а кирки уходят: два таких подряд — прямая закрыта, обход берёт следующую точку (bzC1-s17-2: 8 отрезков
     // штреком на север от портала, 455 незерака, «кирпича не видно» — кирка съедена за 5 мин, крепость была на юге).
-    if (process.env.ND_BLZ_BLIND_LEGS === '1' && !blocked) {
+    if ((process.env.ND_BLZ_BLIND_LEGS === '1' || (process.env.ND_BLZ_BLIND_LEGS !== '0' && w.covered)) && !blocked) {
       const enclosed = openDirections(bot).filter(o => o.clear >= 6).length < 3
       blindLegs = enclosed ? blindLegs + 1 : 0
       if (resume) resume.blind = blindLegs
@@ -221,11 +221,12 @@ function stripesOf (rx, rz, me) {
   }
   return wps
 }
-// Соседи по кольцам вокруг региона портала, ближние первыми.
+// Соседи по кольцам вокруг региона портала, ближние первыми (W30: до maxRing, 3 → расширение до 4 при исчерпании).
 function nextRegion (plan) {
   const [ox, oz] = regionOf(plan.origin.x, plan.origin.z)
   const done = new Set(plan.done.map(r => r.join(',')))
-  for (let ring = 1; ring <= 3; ring++) {
+  const maxRing = Math.min(4, Math.max(3, Number(plan.maxRing) || 3))
+  for (let ring = 1; ring <= maxRing; ring++) {
     const cand = []
     for (let dx = -ring; dx <= ring; dx++) {
       for (let dz = -ring; dz <= ring; dz++) {
@@ -273,6 +274,8 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
     if (!axes.length) break
     const ax = axes.includes(resume.line?.axis) ? resume.line.axis : axes[0]
     if (resume.line?.axis !== ax) delete resume.line
+    // W13-1b: если между вызовами тело ушло далеко (например, к порталу и обратно), старая прямая неактуальна.
+    if (resume.line?.lastPos && Math.hypot(me.x - resume.line.lastPos.x, me.z - resume.line.lastPos.z) > 28) delete resume.line
     // A failed path plus bore can use the whole call. Resume the remaining
     // detours next time; a timeout does not mean this area was explored.
     const line = resume.line ||= {
@@ -305,6 +308,8 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
       // Прошёл по оси — закрытая раньше может открыться с нового места.
       closed.clear()
       delete resume.line
+    } else if (resume.line) {
+      resume.line.lastPos = { x: Math.round(bot.entity.position.x), z: Math.round(bot.entity.position.z) }
     }
     resume.closed = [...closed]
     onProgress?.()
@@ -425,6 +430,129 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
   save()
   let stopped = null
   let blocked = 0
+  let blindStops = 0
+  let blindAnchor = bot.entity.position.clone()
+  let breakoutTurn = 0
+  // Прорыв из сплошной толщи незерака (wave6-ab слот 1; wave8-ab слот 4: 10 отказов с (1,75,7) на одном и том же луче):
+  // 1) первый ход — чистый луч (или сохранённый между вызовами поворот оси) через legTo;
+  // 2) если не сдвинулся и высоко (y > 68) — безопасный лестничный спуск к открытому ярусу Ада (y=56..64);
+  // 3) если всё ещё в толще — прямой 16-блочный штрек nether.bore по разным кардинальным осям.
+  const breakoutFromEnclosed = async () => {
+    const startPos = bot.entity.position.clone()
+    const axes: Array<[number, number]> = [[1, 0], [0, 1], [-1, 0], [0, -1]]
+    const anchorKey = `${Math.floor(startPos.x / 4)},${Math.floor(startPos.y / 4)},${Math.floor(startPos.z / 4)}`
+    if (!bot._ndBreakoutAnchor || bot._ndBreakoutAnchor.key !== anchorKey) {
+      bot._ndBreakoutAnchor = { key: anchorKey, triedRays: [] as number[] }
+    }
+    const triedRays: number[] = bot._ndBreakoutAnchor.triedRays
+    const dirs = openDirections(bot).sort((a, b) => b.clear - a.clear)
+    const best = dirs.find(d => d && d.clear >= 4 && !triedRays.includes(d.k)) || (triedRays.length === 0 ? dirs[0] : null)
+    let dx = 1, dz = 0
+    if (best && best.clear >= 4) {
+      triedRays.push(best.k)
+      const a = best.k * Math.PI / 4
+      dx = Math.cos(a); dz = Math.sin(a)
+    } else {
+      const turn = typeof bot._ndBreakoutTurn === 'number' ? bot._ndBreakoutTurn : breakoutTurn
+      bot._ndBreakoutTurn = (turn + 1) % axes.length
+      breakoutTurn = bot._ndBreakoutTurn
+      ;[dx, dz] = axes[turn % axes.length]
+    }
+    const tx = Math.round(startPos.x + dx * 24)
+    const tz = Math.round(startPos.z + dz * 24)
+    log('толща: прорыв к открытому пространству Ада', { from: xyz(startPos), to: { x: tx, z: tz }, clear: best ? Math.round(best.clear) : 0 })
+    const w = await legTo(session, ctl, tx, tz, Math.min(deadline, gameClock.now() + 45000), { onOpen: glance, stop: hit })
+    legs.push({ to: { x: tx, z: tz }, breakout: true, ok: !!w.ok, covered: w.covered, error: w.ok ? undefined : w.error, from: xyz(startPos) })
+    let view = w.view && hit(w.view) ? w.view : await glance()
+    const movedFromStart = () => Math.hypot(bot.entity.position.x - startPos.x, bot.entity.position.z - startPos.z) + Math.abs(bot.entity.position.y - startPos.y)
+    let moved = Math.hypot(bot.entity.position.x - startPos.x, bot.entity.position.z - startPos.z)
+    let openNow = openDirections(bot).filter(o => o.clear >= 6).length >= 3
+    if (hit(view) || moved >= 6 || openNow || ctl.aborted || gameClock.now() >= deadline) {
+      return { moved, openNow, v: view }
+    }
+    // W9-2b(1) + W43 (w42-l25-ne-run s4: 60м в толще netherrack на y=62..82): спускаемся ступенями с y > 58 к полости y=52,
+    // чтобы не копать 1300 блоков по потолку, а быстро выйти в основную пещеру Ада.
+    if (bot.entity.position.y > 58) {
+      let D: typeof import('../endportal-descent') | null = null
+      let NC: typeof import('../nether-cover') | null = null
+      try { D = require('../endportal-descent') } catch { D = null }
+      try { NC = require('../nether-cover') } catch { NC = null }
+      if (D && typeof D.stairStep === 'function') {
+        const y0 = bot.entity.position.y
+        let k = (typeof bot._ndBreakoutTurn === 'number' ? bot._ndBreakoutTurn : 0) % 4
+        let stepped = 0
+        const hearLavaBelow = () => {
+          try {
+            return (require('../cast') as typeof import('../cast')).hearLava(bot, { radius: 20 }).some(h => h.below && h.flat <= 8)
+          } catch { return false }
+        }
+        for (let s = 0; s < 14 && !ctl.aborted && gameClock.now() < deadline; s++) {
+          if (bot.entity.position.y <= 52) break
+          const curCell = typeof bot.entity.position.floored === 'function' ? bot.entity.position.floored() : bot.entity.position
+          if (hearLavaBelow() || (NC && typeof NC.onNarrowLedge === 'function' && NC.onNarrowLedge(bot, curCell))) break
+          const r = await D.stairStep(session, ctl, k, { careful: true, noDrop: true }).catch(() => ({ moved: false, k }))
+          if (!r || !r.moved) break
+          k = typeof r.k === 'number' ? r.k : (k + 1) % 4
+          stepped++
+          if (openDirections(bot).filter(o => o.clear >= 6).length >= 3) break
+        }
+        const dropped = Math.max(0, y0 - bot.entity.position.y)
+        if (stepped > 0 || dropped > 0) {
+          legs.push({ breakout: true, descent: true, ok: dropped >= 4, from: xyz(startPos), to: xyz(bot.entity.position), dropped: Math.round(dropped), stepped })
+          log('толща: спуск к открытому ярусу Ада', { fromY: Math.round(y0), toY: Math.round(bot.entity.position.y), stepped })
+          view = await glance()
+          moved = movedFromStart()
+          openNow = openDirections(bot).filter(o => o.clear >= 6).length >= 3
+          if (hit(view) || moved >= 6 || openNow || ctl.aborted || gameClock.now() >= deadline) {
+            return { moved, openNow, v: view }
+          }
+        }
+      }
+    }
+    // W9-2b(2): прямой 16-блочный штрек (nether.bore) по до 2 разным кардинальным осям, обходя застревание closedBore.
+    let boreFn: any = null
+    try { boreFn = (require('../nether') as typeof import('../nether')).bore } catch { boreFn = null }
+    for (let attempt = 0; attempt < 2 && !ctl.aborted && gameClock.now() < deadline; attempt++) {
+      const turn = typeof bot._ndBreakoutTurn === 'number' ? bot._ndBreakoutTurn : breakoutTurn
+      bot._ndBreakoutTurn = (turn + 1) % axes.length
+      breakoutTurn = bot._ndBreakoutTurn
+      const [ax, az] = axes[turn % axes.length]
+      const curPos = bot.entity.position.clone()
+      const bx = Math.round(curPos.x + ax * 28)
+      const bz = Math.round(curPos.z + az * 28)
+      log('толща: запасной пробой по кардинальной оси', { attempt: attempt + 1, from: xyz(curPos), to: { x: bx, z: bz } })
+      let brRes: any = null
+      if (typeof boreFn === 'function') {
+        const minY = curPos.y > 68 ? 58 : curPos.y > 62 ? 52 : 44
+        brRes = await boreFn(session, ctl, { x: bx, z: bz }, { deadline: Math.min(deadline, gameClock.now() + 35000), maxSteps: 28, minY }).catch(e => ({ ok: false, why: e.message }))
+        legs.push({ to: { x: bx, z: bz }, breakout: true, bore: true, ok: !!(brRes && (brRes.ok || (brRes.moved || 0) >= 6)), moved: brRes?.moved, error: brRes?.why, from: xyz(curPos) })
+      } else {
+        const w2 = await legTo(session, ctl, bx, bz, Math.min(deadline, gameClock.now() + 30000), { onOpen: glance, stop: hit })
+        legs.push({ to: { x: bx, z: bz }, breakout: true, alt: true, ok: !!w2.ok, covered: w2.covered, error: w2.ok ? undefined : w2.error, from: xyz(curPos) })
+      }
+      view = await glance()
+      moved = movedFromStart()
+      openNow = openDirections(bot).filter(o => o.clear >= 6).length >= 3
+      if (hit(view) || moved >= 6 || openNow) break
+    }
+    // W47 (w46-l25-ne-run s3@54..60м: застрял в (-10,44,45) с 9 кирками — «2 раз без шага с этой клетки — не копаю» по всем 4 осям!):
+    // если оба пробоя в стороны не сдвинули тело и мы низко (y < 58, карман у лавового моря), пробиваемся ВВЕРХ на 10 блоков (digUp).
+    if (!hit(view) && moved < 6 && !openNow && bot.entity.position.y < 58 && !ctl.aborted && gameClock.now() < deadline - 15000) {
+      let digUpFn: any = null
+      try { digUpFn = (require('../build') as typeof import('../build')).digUp } catch { digUpFn = null }
+      if (typeof digUpFn === 'function') {
+        const y0 = bot.entity.position.y
+        const upRes = await digUpFn(session, ctl, { blocks: 10, mcData: session.mcData }).catch(e => ({ dug: 0, stopped: e?.message }))
+        const rose = Math.max(0, bot.entity.position.y - y0)
+        legs.push({ breakout: true, digUp: true, ok: rose >= 4, rose: Math.round(rose), dug: upRes?.dug, error: upRes?.stopped, from: xyz(startPos) })
+        log('толща: подъём вверх из нижнего кармана (digUp)', { fromY: Math.round(y0), toY: Math.round(bot.entity.position.y), dug: upRes?.dug, stopped: upRes?.stopped })
+        view = await glance()
+        moved = movedFromStart()
+        openNow = openDirections(bot).filter(o => o.clear >= 6).length >= 3
+      }
+    }
+    return { moved, openNow, v: view }
+  }
   while (high && plan.rings && plan.rings.i < plan.rings.wps.length && !ctl.aborted && gameClock.now() < deadline) {
     if (plan.rings.axes && !plan.walk?.to) {
       // Оставшиеся точки осей: ближнее кольцо, больше возможных регионов у луча, шире просвет, ближе к телу.
@@ -436,7 +564,13 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     const to = plan.rings.wps[plan.rings.i]
     // Точка кольца в 48 бл. от увиденных дельт — бастиона там нет: следующая.
     if (forBastion && (bot._ndDeltaSeen || []).some(d => Math.hypot(d.x - to.x, d.z - to.z) < (process.env.ND_NE_DELTA_PASS === '1' ? 24 : 48))) { plan.rings.i++; delete plan.walk; save(); continue }
-    const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: hit, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner',
+    const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
+    const tStart = gameClock.now()
+    // W13-1b: ограничиваем долю одного захода на одну точку кольца (<=180 с, если есть ещё точки),
+    // чтобы одна заблокированная ось/обход бастиона не съедала 66 мин подряд на «точке 1».
+    const hasMoreRings = plan.rings.i + 1 < plan.rings.wps.length
+    const wpDeadline = hasMoreRings && (deadline - tStart) > 180000 ? Math.min(deadline, tStart + 180000) : deadline
+    const r = await walkTo(session, ctl, to, { deadline: wpDeadline, glance, legs, stopWhen: hit, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner',
       // ND_BLZ_AXES: луч выбран нарочно — в сплошной толще (5955: «два отрезка в толще» на каждой оси за 1–6 бл.) до 4 отрезков штрека, не 2.
       blindMax: plan.rings.axes ? 4 : 2,
       // ND_BLZ_AXES: дельты на луче — цена (магмовые кубы, колонны над лавой), не запрет, если есть зелье FR: 5730 — крепость за дельтами
@@ -444,18 +578,64 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       deltasOk: !!plan.rings.axes && !!(require('../blaze/potions') as typeof import('../blaze/potions')).drinkable(bot),
       openLegs: !!plan.rings.axes && process.env.ND_BLZ_OPEN_LEGS === '1' })
     v = r.v
-    if (hit(v)) { stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, rings: plan.rings.i, of: plan.rings.wps.length } } }
-    if (ctl.aborted || gameClock.now() >= deadline) break
+    if (hit(v)) { stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
+    const elapsed = Math.max(0, gameClock.now() - tStart)
+    const dist1 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
+    const gained = dist0 - dist1
+    to.spentMs = (to.spentMs || 0) + elapsed
+    to.totalMs = (to.totalMs || 0) + elapsed
+    const sliceTimedOut = !ctl.aborted && gameClock.now() >= wpDeadline
+    const callTimedOut = !ctl.aborted && gameClock.now() >= deadline
+    if (ctl.aborted || sliceTimedOut) {
+      // W13-1b: не застревать на одной и той же точке между вызовами (wave12-goal слот 1: 45 мин на {-95,-25} и 20 мин на {97,7}).
+      const stalled = gained < 24 || to.spentMs >= 180000 || (to.timeouts || 0) >= 1
+      if (!ctl.aborted && stalled) {
+        if (plan.rings.axes && to.ax !== undefined && (to.tries || 0) < 2 && to.totalMs < 240000) {
+          to.tries = (to.tries || 0) + 1
+          const k = to.tries === 1 ? 1 : -2
+          to.x += Math.abs(to.az) * 32 * k; to.z += Math.abs(to.ax) * 32 * k
+          to.spentMs = 0; to.timeouts = 0
+          log('оси: точка по времени не пройдена — сдвиг вбок', { to, gained: Math.round(gained), totalMs: to.totalMs })
+          delete plan.walk
+          save()
+          if (callTimedOut) break
+          continue
+        }
+        log(forBastion ? 'бастион: точка кольца пропущена по времени' : 'оси: точка пропущена по времени', { i: plan.rings.i, to, gained: Math.round(gained), totalMs: to.totalMs })
+        plan.rings.i++
+        delete plan.walk
+        save()
+        if (callTimedOut) break
+        continue
+      }
+      if (!ctl.aborted) to.timeouts = (to.timeouts || 0) + 1
+      save()
+      if (ctl.aborted || callTimedOut) break
+      continue
+    }
+    // W16-2: если отрезок кольца упёрся в «2/4 отрезка в толще», пробиваемся в открытую пещеру Ада (breakoutFromEnclosed),
+    // а не бросаем поиск в сплошном незераке.
+    if (/отрезка в толще/.test(String(r.stopped || ''))) {
+      const br = await breakoutFromEnclosed()
+      if (br.v && hit(br.v)) { v = br.v; stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
+      if (ctl.aborted || gameClock.now() >= deadline) break
+      if (br.moved >= 6 || br.openNow) {
+        delete plan.walk
+        save()
+        continue
+      }
+    }
     // ND_BLZ_AXES: у точки оси одна ось хода — закрытая прямая (обрыв, лава, два отрезка в толще) бросала луч через 2–5 с (bzM2-s18-1:
     // все 8 точек за 50 с, север к крепости — после 29 бл.). Не дошёл и на половину — та же ось со сдвигом вбок на 32 (сперва в одну
     // сторону, потом в другую), и только потом взгляд и следующий луч.
     if (plan.rings.axes && to.ax !== undefined) {
       const me = bot.entity.position
       const along = (me.x - plan.origin.x) * to.ax + (me.z - plan.origin.z) * to.az
-      if (along < to.R - 24 && (to.tries || 0) < 2) {
+      if (along < to.R - 24 && (to.tries || 0) < 2 && to.totalMs < 240000) {
         to.tries = (to.tries || 0) + 1
         const k = to.tries === 1 ? 1 : -2
         to.x += Math.abs(to.az) * 32 * k; to.z += Math.abs(to.ax) * 32 * k
+        to.spentMs = 0; to.timeouts = 0
         log('оси: прямая закрыта — сдвиг вбок', { to, along: Math.round(along), stopped: r.stopped })
         delete plan.walk
         save()
@@ -468,18 +648,29 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     plan.rings.i++
     delete plan.walk
     save()
-    if (h.v && hit(h.v)) { v = h.v; return { v, stopped: null, plan: { origin: plan.origin, rings: plan.rings.i, of: plan.rings.wps.length } } }
+    if (h.v && hit(h.v)) { v = h.v; return { v, stopped: null, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
   }
   // Бастион виден — пропустить только СВОЙ регион плана: бастион у портала (соседний регион) прежде засчитывал «пройденным» каждый
   // следующий регион за 0 с — 24 региона трёх колец за один вызов, крепость не искалась вовсе (ne01-s13 21.10).
   // A1: a visible template piece can cross a start-region boundary.
   const bastionHere = x => process.env.ND_BLZ_REGION_HINTS !== '1' && !!(x && x.bastion && x.bastion.nearest) && same(regionOf(x.bastion.nearest.x, x.bastion.nearest.z), plan.region)
+  let exhausted = false
   while (!ctl.aborted && gameClock.now() < deadline) {
     if (plan.i >= plan.wps.length || (!forBastion && bastionHere(v))) {
       // Регион пройден, или в нём бастион (одна постройка на регион) — дальше.
-      plan.done.push(plan.region)
-      const next = nextRegion(plan)
-      if (!next) { stopped = `обошёл регионы в трёх кольцах вокруг портала — ${forBastion ? 'бастиона' : 'крепости'} не видел`; break }
+      if (!plan.done.some(r => same(r, plan.region))) plan.done.push(plan.region)
+      let next = nextRegion(plan)
+      if (!next && (Number(plan.maxRing) || 3) < 4) {
+        plan.maxRing = 4
+        next = nextRegion(plan)
+        if (next) log('обход: расширяю поиск на 4-е кольцо регионов', { next, done: plan.done.length })
+      }
+      if (!next) {
+        exhausted = true
+        stopped = `обошёл регионы в ${(Number(plan.maxRing) || 3) >= 4 ? 'четырёх' : 'трёх'} кольцах вокруг портала — ${forBastion ? 'бастиона' : 'крепости'} не видел`
+        save()
+        break
+      }
       plan.region = next
       plan.wps = stripesOf(next[0], next[1], bot.entity.position)
       plan.i = 0
@@ -488,11 +679,62 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       if (high) { const to = plan.wps[plan.i]; const h = await highLook(session, ctl, glance, { walkBlocks: !forBastion && to ? Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z) : null }); if (h.v && hit(h.v)) { v = h.v; stopped = null; break } }
     }
     const to = plan.wps[plan.i]
+    const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
+    const tStart = gameClock.now()
     const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: forBastion ? hit : null, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
     v = r.v
     stopped = r.stopped
     if (hit(v)) { stopped = null; break }
-    if (ctl.aborted || gameClock.now() >= deadline) break
+    const elapsed = Math.max(0, gameClock.now() - tStart)
+    const dist1 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
+    const gained = dist0 - dist1
+    to.spentMs = (to.spentMs || 0) + elapsed
+    if (ctl.aborted || gameClock.now() >= deadline) {
+      if (!ctl.aborted) {
+        to.timeouts = (to.timeouts || 0) + 1
+        // W13-1b: сохраняем до 3 полных заходов на боковые обходы полосы (fortress-search-resume),
+        // но после 3+ подряд тайм-аутов без продвижения (>=24 бл.) на одной точке — сдвигаем курсор.
+        if (to.timeouts >= 3 && gained < 24) {
+          log('обход: точка региона пропущена после повторных тайм-аутов', { region: plan.region, point: plan.i, to, gained: Math.round(gained), timeouts: to.timeouts })
+          plan.i++
+          delete plan.walk
+          if (plan.i >= plan.wps.length) {
+            plan.done.push(plan.region)
+            const next = nextRegion(plan)
+            if (next) {
+              plan.region = next
+              plan.wps = stripesOf(next[0], next[1], bot.entity.position)
+              plan.i = 0
+            }
+          }
+        }
+        save()
+      }
+      break
+    }
+    if (/отрезка в толще/.test(String(r.stopped || ''))) {
+      if (bot.entity.position.distanceTo(blindAnchor) < 6) blindStops++
+      else { blindAnchor = bot.entity.position.clone(); blindStops = 1 }
+      const enclosedNow = openDirections(bot).filter(o => o.clear >= 6).length < 2
+      if (blindStops >= 2 || enclosedNow) {
+        const br = await breakoutFromEnclosed()
+        if (br.v && hit(br.v)) { v = br.v; stopped = null; save(); break }
+        if (ctl.aborted || gameClock.now() >= deadline) break
+        if (br.moved >= 6 || br.openNow) {
+          blindStops = 0
+          blocked = 0
+          blindAnchor = bot.entity.position.clone()
+          delete plan.walk
+          save()
+          continue
+        }
+        stopped = 'в толще: прорыв к открытому пространству не прошёл'
+        break
+      }
+    } else if (bot.entity.position.distanceTo(blindAnchor) >= 6) {
+      blindAnchor = bot.entity.position.clone()
+      blindStops = 0
+    }
     if (r.stopped) blocked++
     else blocked = 0
     plan.i++
@@ -500,10 +742,20 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     save()
     if (blocked >= 4) break
   }
+  const inRings = !!(high && plan.rings && plan.rings.i < plan.rings.wps.length)
   return {
     v,
     stopped,
-    plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, next: plan.wps[plan.i] || null }
+    plan: {
+      origin: plan.origin,
+      region: plan.region,
+      regionsDone: plan.done.length,
+      point: plan.i,
+      of: plan.wps.length,
+      ...(inRings ? { rings: plan.rings.i, ringsOf: plan.rings.wps.length } : {}),
+      ...(exhausted ? { exhausted: true } : {}),
+      next: inRings ? (plan.rings.wps[plan.rings.i] || null) : (plan.wps[plan.i] || null)
+    }
   }
 }
 

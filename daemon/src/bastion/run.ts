@@ -30,6 +30,8 @@ export interface BastionRun {
   onDmg?: (pk: any) => void
   onHp?: () => void
   toolFilter0?: any
+  rawDig0?: any
+  reserve0?: any
   center?: any
   points?: any[]
   idle?: number
@@ -132,13 +134,13 @@ export function memoSave (bx: BastionRun) {
   const { session, bot, st, memoKey, memo } = bx
   if (!memoKey || !st.sealed || !st.sealedState) return
   const old = memo || { pred: new Map(), mined: new Set() }
-  for (const [k, v] of st.pred) old.pred.set(k, { rank: v.rank, piece: v.piece, pos: { x: v.pos.x, y: v.pos.y, z: v.pos.z } })
+  for (const [k, v] of st.pred) old.pred.set(k, { rank: v.rank, piece: v.piece, pos: { x: v.pos.x, y: v.pos.y, z: v.pos.z }, ...(v.wall ? { wall: v.wall } : {}), ...(v.sources ? { sources: v.sources } : {}) })
   for (const [k] of old.pred) if (!st.pred.has(k)) { const b = bot.blockAt(new Vec3(...(k.split(',').map(Number) as [number, number, number]))); if (b && b.name !== 'gold_block') old.mined.add(k) }
   const S = st.sealedState
   const openingMemory = process.env.ND_SEALED_OPENING_MEMORY === '1' ? {
     openings: S.openings, openingFacts: S.openingFacts, openingRetry: S.openingRetry, openingSkips: S.openingSkips
   } : {}
-  MEMO.set(memoKey, { pred: old.pred, mined: old.mined, looted: new Set(st.looted), owner: bot, dimension: worlds.worldOf(bot), own: S.own, filled: S.filled, exposed: S.exposed, entry: S.entry, ...openingMemory, t: gameClock.now() })
+  MEMO.set(memoKey, { pred: old.pred, mined: old.mined, looted: new Set(st.looted), owner: bot, dimension: worlds.worldOf(bot), own: S.own, filled: S.filled, exposed: S.exposed, entry: S.entry, badFloors: S.badFloors, badDigs: S.badDigs, pieces: st.pieces?.length ? st.pieces : old.pieces, hypOrder: st.hypOrder?.size ? st.hypOrder : old.hypOrder, ...openingMemory, t: gameClock.now() })
   const CM: typeof import('./cover-memory') = require('./cover-memory')
   const feet = bot.entity.position.floored()
   const current = st.sealedState.own.has(`${feet.x},${feet.y},${feet.z}`) &&
@@ -198,14 +200,16 @@ export function planGold (bx: BastionRun) {
   bx.batchRound = -1
   st.stopMining = () => {
     if (mode === 'gold') return false
-    // ND_BASTION_HYP_FOCUS: золото гипотезы в 16 бл. от тела (гнёзда стены: 12 + 5 блоков в 14 бл. друг от друга) — добрать, а не к торговцам после
-    // первых двух (nbf47-5408: 2 блока к 4.7 мин, потом 20 мин бартера «ни ямы, ни окна» при 12 блоках рядом).
-    if (HF.on() && HF.clusterLeft(bot, st, 16) > 0) return false
+    // ND_BASTION_HYP_FOCUS + W62 (w61-l2-bastion s1: добрал 11 блоков = 99 сл., и на 11-м «заплатка не встала» → hp5 → DIED!):
+    // добираем соседний кластер в 16 бл., пока золота < 72 слитков (8 блоков); при >=72 слитках выходим торговать целыми!
+    if (HF.on() && spare(bx) < 72 && HF.clusterLeft(bot, st, 16) > 0) return false
     const target = BF.enabled() && st.pred.size && p.gold == null ? batch(bx) : BF.enabled() ? Math.min(144, goldTarget(bx)) : goldTarget(bx)
     // Experiment: buy the first trader/delivery observation with two blocks.
     // При фокусе гипотезы первого пакета (2 блока) нет: торг из штрека встаёт, а ход за торговцами уводит от золота (nbf48-5974).
     const first = process.env.ND_BARTER_FIRST_BATCH === '1' && !HF.on() && st.sealed && !st.pitTrade && p.gold == null
-    return spare(bx) >= (first ? Math.min(18, target) : target)
+    // W61 (w60-l2-bastion s1): уважаем st.minBatchGold из run-trade.ts (63–72 сл.), чтобы повторный пакет не рвался на тике 0 при spare===36!
+    const effectiveBatchTarget = Math.max(first ? Math.min(18, target) : target, Number(st.minBatchGold) || 0)
+    return spare(bx) >= effectiveBatchTarget
   }
   if (BF.enabled()) st.fastSafe = true
   // Золоту — не больше 60% вызова: остальное — бартер (прогон 2 лаборатории
@@ -267,7 +271,73 @@ export function watchDamage (bx: BastionRun) {
   bx.onHp = () => { bx.lastHp = bot.health ?? bx.lastHp }
   bot._client.on('damage_event', bx.onDmg)
   bx.toolFilter0 = bot._ndToolFilter
-  bot._ndToolFilter = (require('.././tunnel') as typeof import('.././tunnel')).makeToolFilter(bot, false)
+  bx.reserve0 = bot._ndBastionSearchReserve
+  bx.rawDig0 = typeof bot.dig === 'function' ? bot.dig : null
+  // W22 + W30 (w29-l25-ne-run s1: D.digCell → items.equipBestTool сунул iron_pickaxe в руку, а tools.ts:116 без
+  // _ndBastionSearchReserve пропустил её на 250 взмахов netherrack/blackstone до поломки в 0 при 3 целых stone_pickaxe!):
+  // резервируем последние 36/16 взмахов iron_pickaxe и принудительно переключаем руку с запрещённой железной кирки
+  // на stone/wooden_pickaxe (и держим _ndBastionSearchReserve=true во время rawDig для кирочных блоков).
+  const tunnelMod: typeof import('.././tunnel') = require('.././tunnel')
+  const isNearGold12 = () => st.pred?.size > 0 && !!bot.entity?.position &&
+    [...st.pred.values()].some((v: any) => v?.pos && Math.hypot(v.pos.x - bot.entity.position.x, v.pos.y - bot.entity.position.y, v.pos.z - bot.entity.position.z) <= 12)
+  const toolFilter = tunnelMod.makeToolFilter(bot, false, {
+    reserve: () => (st.pred.size > 0 || st.gold.size > 0) ? 16 : 36
+  })
+  // W62: сохраняя контракт W22-1c (reserve 16/36), в <=12 бл. от золота шаблона разрешаем пробить 1-блочную пробку cobblestone/netherrack до 12 взмахов.
+  const effectiveToolFilter = (it: any, block: any) =>
+    toolFilter(it, block) || (isNearGold12() && tunnelMod.lowPicks(bot) === 0 && tunnelMod.highPickUses(bot) > 12 && /^(cobblestone|netherrack)$/.test(block?.name || ''))
+  bot._ndToolFilter = effectiveToolFilter
+  if (bx.rawDig0) {
+    const rawDig = bx.rawDig0
+    bot.dig = async function (block: any, ...rest: any[]) {
+      const held = bot.heldItem
+      const nonPick = tunnelMod.isNonPickaxeBlock(block, bx.session?.mcData)
+      if (!nonPick && held && /^(iron|diamond|netherite)_pickaxe$/.test(held.name) && !toolFilter(held, block)) {
+        const low = (bot.inventory?.items?.() || []).find((i: any) => i.name === 'stone_pickaxe') ||
+          (bot.inventory?.items?.() || []).find((i: any) => /^(stone|wooden|golden)_pickaxe$/.test(i.name))
+        if (low) { try { await bot.equip(low, 'hand') } catch {} }
+        else {
+          st.supplyNeeded = true
+          throw new Error(`BASTION_SEARCH_SUPPLY: preserve ${held.name} reserve for bastion gold (block=${block?.name})`)
+        }
+      }
+      const prevRes = bot._ndBastionSearchReserve
+      const hasHigh = (bot.inventory?.items?.() || []).some((i: any) => /^(iron|diamond|netherite)_pickaxe$/.test(i.name))
+      const needsHigh = !!(tunnelMod.NEEDS_HIGH && block?.name && tunnelMod.NEEDS_HIGH.test(block.name))
+      // W52 (откат копки чернита железной киркой из W51: железная кирка сгорала в 0 в s4 и 3/4 l25-ne-run!):
+      // всегда держим _ndBastionSearchReserve=true на не-золотых блоках, чтобы iron_pickaxe береглась под золото.
+      if (!nonPick && hasHigh && !needsHigh) {
+        bot._ndBastionSearchReserve = true
+      } else {
+        bot._ndBastionSearchReserve = false
+      }
+      // W53 (w52-l2-bastion s1: 72 слитка в рюкзаке и mode='barter', но 0 stone_pickaxe + целая iron_pickaxe=242 →
+      // «нужно пополнить каменные кирки» вместо 2 взмахов на будку/выход бартера!):
+      // при mode='barter' или >=36 слитков и запасе iron_pickaxe > 36 разрешаем докопать выход/окно бартера.
+      const barterIronOk = (bx.mode === 'barter' || (countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block')) >= 36) &&
+        !nonPick && hasHigh && !needsHigh && tunnelMod.lowPicks(bot) === 0 && tunnelMod.highPickUses(bot) > 36
+      // W55 + W56 + W58 (w57-l2-bastion s2@(-5,82,107): в углу 48×48 Treasure до top_wall на дальней стене 45 бл. > 40 → no-pick:basalt
+      // при целой iron_pickaxe=250!): при узнанном предсказанном золоте в пределах диагонали бастиона (<= 72 бл.), 0 каменных кирок
+      // и запасе iron_pickaxe > 120 (неприкосновенный резерв 120 взмахов!) разрешаем докопать до золота!
+      const nearPredGold = st.pred?.size > 0 && bot.entity?.position &&
+        [...st.pred.values()].some((v: any) => v?.pos && Math.hypot(v.pos.x - bot.entity.position.x, v.pos.y - bot.entity.position.y, v.pos.z - bot.entity.position.z) <= 72)
+      const finishToGoldIronOk = nearPredGold && !nonPick && hasHigh && !needsHigh &&
+        tunnelMod.lowPicks(bot) === 0 && tunnelMod.highPickUses(bot) > 120
+      // W62 (w61-l2-bastion s2@(3,90,153) внутри top_wall): в активном закрытом штреке в <=12 бл. от золота шаблона
+      // при запасе iron_pickaxe > 60 разрешаем докопать последние метры до золотых блоков (не тратя на слепой поиск!).
+      const closeGoldIronOk = !!st.sealedState && isNearGold12() && !nonPick && hasHigh && !needsHigh &&
+        tunnelMod.lowPicks(bot) === 0 && tunnelMod.highPickUses(bot) > 60
+      if (barterIronOk || finishToGoldIronOk || closeGoldIronOk) bot._ndBastionSearchReserve = false
+      try {
+        return await rawDig.call(this, block, ...rest)
+      } catch (err: any) {
+        if (/BASTION_SEARCH_SUPPLY/.test(String(err?.message || ''))) st.supplyNeeded = true
+        throw err
+      } finally {
+        bot._ndBastionSearchReserve = prevRes
+      }
+    }
+  }
   bot.on('health', bx.onHp)
 }
 
@@ -277,7 +347,9 @@ export function closeRun (bx: BastionRun) {
   try { bot.setControlState('sneak', false) } catch {}
   bot._client.removeListener('damage_event', bx.onDmg)
   bot.removeListener('health', bx.onHp)
+  if (bx.rawDig0) bot.dig = bx.rawDig0
   bot._ndToolFilter = bx.toolFilter0
+  bot._ndBastionSearchReserve = bx.reserve0
   if (st.lavaStrict0 !== undefined) bot._ndLavaStrict = st.lavaStrict0
   // Свои клетки бастиона (штрек к золоту и сундукам, яма) — в общую память штреков (и на диск): обратный путь
   // к порталу идёт по ним, а не вскрытием двора (разбор Codex 30.09: 2 смерти на обратном штреке у бастиона).
@@ -297,14 +369,23 @@ export function finalReport (bx: BastionRun) {
   // «штрек: пути нет» к 26 целям, и кампания пометила бастион выработанным при 24 известных.
   const memLeft = [...st.pred.values()].filter(v => v.piece === 'память').length
   const tplLeft = [...st.pred.entries()].filter(([k, v]) => v.piece !== 'память' && v.piece !== 'видно' && !(st.sealedState && st.sealedState.own && st.sealedState.own.has(k))).length
+  const noTradeGold = spare(bx) < 8 && !countOf(bx.bot, 'gold_block')
+  const hasChestLoot = Array.isArray(st.chests) && st.chests.some((c: any) => c && Object.values(c.took || {}).some((n: any) => Number(n) > 0))
+  let isBlind = false
+  try { isBlind = !!(require('.././nether-cover') as typeof import('.././nether-cover')).blind() } catch {}
   let stopped = null
   if (ctl.aborted) stopped = 'прервано'
   else if (st.notRecognized) stopped = 'бастион не узнан — доступных целей после обзора нет'
   else if (done(bx)) stopped = null
-  else if (spare(bx) <= 0 && leftGold === 0 && memLeft > 0) stopped = `золото по памяти осталось (${memLeft}), пути к нему нет${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
-  // S1f: цели шаблона (predictGold: тип и поворот бастиона узнаны) остались — не «кончилось» (вслепую кампания по этой фразе
-  // помечала бастион выработанным после первого пакета: s1f-B0-1, 18 слитков при 54 целях шаблона).
-  else if (spare(bx) <= 0 && leftGold === 0 && tplLeft > 0 && process.env.ND_BATCH_PHASE !== '0') stopped = `золото по шаблону осталось (${tplLeft}), заход кончился${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
+  // W41 (w40-l2-bastion s2/s3/s4): при st.supplyNeeded (каменные кирки кончились, железная в резерве) не врать
+  // «золото кончилось: видимых блоков больше нет» — иначе кампания помечает 27-золотой бастион выработанным!
+  else if (st.supplyNeeded) stopped = 'нужно пополнить каменные кирки (берегу железную под золото)'
+  else if (noTradeGold && leftGold === 0 && memLeft > 0) stopped = `золото по памяти осталось (${memLeft}), пути к нему нет${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
+  // S1f + W44 (w43-l25-ne-run s4: 1 остаточный слиток маскировал tplLeft под «бартер встал: золота на торг мало (1 сл.)» ×7!):
+  else if (noTradeGold && leftGold === 0 && tplLeft > 0 && process.env.ND_BATCH_PHASE !== '0') stopped = `золото по шаблону осталось (${tplLeft}), заход кончился${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
+  // W44 (w43-l2-bastion s4@3м 30-зол. Treasure & w43-l25-ne-run s3 ×6): вслепую при 0 добытых блоков и 0 лута из сундуков
+  // золото НЕ «кончилось» — бастион просто не был узнан с этой точки (иначе кампания считает сокровищницу пустой).
+  else if (noTradeGold && leftGold === 0 && st.sealed && isBlind && (st.blocks || 0) === 0 && !hasChestLoot) stopped = 'бастион не узнан — доступных целей после обзора нет'
   else if (spare(bx) <= 0 && leftGold === 0) stopped = `золото кончилось: видимых блоков больше нет${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
   else if (gameClock.now() >= deadline - 20000) stopped = 'время вышло — позови ещё раз, продолжу'
   else if (st.lastBarter) stopped = `бартер встал: ${st.lastBarter}`

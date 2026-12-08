@@ -83,6 +83,13 @@ function drinkHold (bot) {
 }
 async function drinkFireResistance (bot, { renew = false }: any = {}) {
   if (hasEffect(bot, 'fire_resistance') && !renew) return 'уже действует'
+  // Не ставим обёртки drinkHold поверх активной чужой аренды reflex-lock: ожидание equip под заблокированной
+  // рукой и заглушенный activate/deactivate у владельца рефлекса дают взаимную блокировку (P0-S3).
+  const sess = bot._ndReflexSession
+  if (sess) {
+    const locks: typeof import('../reflex-lock') = require('../reflex-lock')
+    if (locks.owner(sess) && !locks.allowed(sess)) return 'руки заняты рефлексом'
+  }
   const { potionOf }: typeof import('../pvp') = require('../pvp')
   const pot = bot.inventory.items().find(i => i.name === 'potion' && /fire_resistance$/.test(potionOf(i) || ''))
   if (!pot) {
@@ -90,12 +97,19 @@ async function drinkFireResistance (bot, { renew = false }: any = {}) {
     // в центре облака действие полное (ThrownPotion: 1 − расстояние/4).
     const splash = bot.inventory.items().find(i => i.name === 'splash_potion' && /fire_resistance$/.test(potionOf(i) || ''))
     if (!splash) return null
+    const splashCount = () => bot.inventory.items()
+      .filter(i => i.name === 'splash_potion' && /fire_resistance$/.test(potionOf(i) || ''))
+      .reduce((n, i) => n + (i.count || 1), 0)
+    const beforeSplash = splashCount()
     try {
       await bot.equip(splash, 'hand')
       await bot.look(bot.entity.yaw, -Math.PI / 2, true)
       bot.activateItem()
       await sleep(250)
       bot.deactivateItem()
+      const deadline = gameClock.now() + 800
+      while (gameClock.now() < deadline && !hasEffect(bot, 'fire_resistance') && splashCount() >= beforeSplash) await sleep(50)
+      if (!hasEffect(bot, 'fire_resistance') && splashCount() >= beforeSplash) return 'взрывное не ушло'
       bot._ndFrUntil = gameClock.now() + 3600 * 50 - 2000
       return 'выпил fire_resistance'
     } catch (e) {
@@ -114,7 +128,7 @@ async function drinkFireResistance (bot, { renew = false }: any = {}) {
   try { bot.pathfinder?.setGoal?.(null) } catch {}
   try { if (bot.targetDigBlock) bot.stopDigging() } catch {}
   // Автопилот (еда, «горю → зелье», ведро) на время глотка — в сторону: session.eating его останавливает (cn03-s19-1: в руке ведро).
-  const sess = bot._ndReflexSession, eating0 = sess?.eating
+  const eating0 = sess?.eating
   if (sess) sess.eating = true
   // ND_BLZ_DRINK_HOLD=1: глоток рвали чужие руки (n53–n69, лог who): pathfinder (monitorMovement → equip блока под ноги и «использовать»
   // с зельем), клатч (clutch/guard-fire setQuickBarSlot), щит ne-guard/react и отбой шара swat (deactivateItem). Не выпито — 18–77 смен

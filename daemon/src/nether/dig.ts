@@ -118,13 +118,59 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
   let moved = 0
   let placed = 0
   let lava = 0
+  const D: typeof import('../endportal-descent') = require('../endportal-descent')
+  // Честное восприятие (AGENTS.md): проверяем только видимую грань/клетку (без рентгена скрытой лавы за сплошной стеной).
+  // В лёгких юнит-тестах без bot.registry/world.getColumn падаем на bot.blockAt (как perception/eyes.knownEntities).
+  const readSeen = p => (bot.registry && bot.game && bot.world?.getColumn) ? D.seen(bot, p) : bot.blockAt(p)
   const hot = c => {
-    for (const n of [c, c.offset(1, 0, 0), c.offset(-1, 0, 0), c.offset(0, 0, 1), c.offset(0, 0, -1), c.offset(0, 1, 0)]) {
-      const b = bot.blockAt(n)
-      if (!b) return 'непрогруженный мир'
-      if (HEAT.test(b.name)) return b.name
+    const self = bot.blockAt(c)
+    if (!self) return 'непрогруженный мир'
+    if (HEAT.test(self.name)) return self.name
+    for (const n of [c.offset(1, 0, 0), c.offset(-1, 0, 0), c.offset(0, 0, 1), c.offset(0, 0, -1), c.offset(0, 1, 0), c.offset(0, -1, 0)]) {
+      const b = readSeen(n)
+      if (b && HEAT.test(b.name)) return b.name
     }
     return null
+  }
+  // W15-3a: немедленная проверка и затыкание вскрытой лавы у забоя/пола/потолка (в т.ч. когда lavaNav выкл.).
+  const sealExposedLava = async (faceCells: any[], selfPos: any) => {
+    const wet: any[] = []
+    const seenKeys = new Set<string>()
+    const add = (p: any, direct: boolean) => {
+      const k = `${p.x},${p.y},${p.z}`
+      if (seenKeys.has(k)) return
+      seenKeys.add(k)
+      const b = direct ? bot.blockAt(p) : readSeen(p)
+      if (b && /lava/.test(b.name)) wet.push(p)
+    }
+    for (const c of faceCells) {
+      add(c, true)
+      for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0]]) {
+        const n = c.offset(dx, dy, dz)
+        if (n.x === selfPos.x && n.z === selfPos.z && (n.y === selfPos.y || n.y === selfPos.y + 1)) continue
+        add(n, false)
+      }
+    }
+    if (!wet.length) return false
+    lava++
+    if (lavaNav.on(session)) {
+      await lavaNav.sealOpened(session, ctl, faceCells).catch(() => false)
+      lavaNav.rewind(session)
+    }
+    for (const p of [...wet, ...faceCells]) {
+      if (ctl.aborted) break
+      const curB = bot.blockAt(p)
+      if (!curB || (curB.boundingBox === 'block' && !/lava/.test(curB.name))) continue
+      const put = await placeBlockAt(bot, p, { steady: true, honest: true, timeoutMs: 1200 }).catch(() => ({ ok: false }))
+      if (put && put.ok) placed++
+    }
+    return true
+  }
+  const ghastVisible = () => {
+    try {
+      return (require('../perception/eyes') as typeof import('../perception/eyes')).entities(bot, { radius: 64, rememberMs: 0, hearMs: 0 })
+        .some(e => e.seen && e.name === 'ghast')
+    } catch { return false }
   }
   const out = (ok, extra: any = {}) => ({ ok, dug, moved, placed, lava: lava || undefined, at: xyz(bot.entity.position), ...extra })
   const bruteStep = async p => {
@@ -191,9 +237,8 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
         const cells = dy < 0 ? [head.offset(0, 1, 0), head, feet] : dy > 0 ? [f.offset(0, 2, 0), head, feet] : [head, feet]
         const heat = cells.map(hot).find(Boolean)
         if (heat) { if (/lava/.test(heat)) lava++; why = `у забоя ${heat}`; continue }
-        const floor = bot.blockAt(feet.offset(0, -1, 0))
-        if (!floor) { why = 'непрогруженный мир'; continue }
-        if (HEAT.test(floor.name)) { lava++; why = 'под полом забоя лава'; continue }
+        const floor = readSeen(feet.offset(0, -1, 0))
+        if (floor && HEAT.test(floor.name)) { lava++; why = 'под полом забоя лава'; continue }
         const brick = cells.map(c => bot.blockAt(c)).find(b => b && BRICK.test(b.name))
         // Разведке кирпич — ответ; дороге домой — просто стена (прогон 12:
         // из коридора крепости штрек «находил» её на каждом шаге и не шёл).
@@ -224,6 +269,9 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
               lavaNav.rewind(session)
               return out(false, { why: 'lava-nav: visible lava opened; forward step cancelled' })
             }
+            if (await sealExposedLava(cells, f)) {
+              return out(false, { why: 'лава вскрыта у забоя — заткнул, шаг отменён' })
+            }
             const openedExit = await bruteStep(feet)
             if (openedExit) return out(false, { why: 'память брута: вскрыт опасный выход', bruteExit: openedExit })
             await sleep(60, ctl)
@@ -241,19 +289,30 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
         }
         if (err) { why = err; continue }
         if (ctl.aborted) return out(false, { why: 'прервано' })
-        // Вскрыли лаву копкой — назад не лезем.
+        // Вскрыли лаву копкой — заткнуть и назад, в шаг не идти.
+        if (await sealExposedLava(cells, f)) { why = 'лава вскрыта у забоя — заткнул'; continue }
         const after = cells.map(hot).find(h => h && /lava/.test(h))
         if (after) { lava++; why = `вскрыл ${after}`; continue }
-        const fl = bot.blockAt(feet.offset(0, -1, 0))
+        const fl = readSeen(feet.offset(0, -1, 0)) || bot.blockAt(feet.offset(0, -1, 0))
+        let bridged = false
         if (fl && fl.boundingBox !== 'block') {
-          const below = bot.blockAt(feet.offset(0, -2, 0))
-          if (below && HEAT.test(below.name)) { lava++; why = 'под забоем пустота над лавой'; continue }
-          const r = await placeBlockAt(bot, feet.offset(0, -1, 0), { steady: true }).catch(e => ({ ok: false, reason: e.message }))
+          if (HEAT.test(fl.name)) { lava++; why = 'под полом забоя лава'; continue }
+          const drop = D.visibleDrop(bot, feet)
+          if (drop.bottom && HEAT.test(drop.bottom.name)) { lava++; why = 'под забоем пустота над лавой'; continue }
+          if (ghastVisible()) { why = 'гаст при мосте над обрывом'; continue }
+          bot.setControlState('sneak', true)
+          let r
+          try {
+            r = await placeBlockAt(bot, feet.offset(0, -1, 0), { steady: true, honest: true }).catch(e => ({ ok: false, reason: e.message }))
+          } finally {
+            if (!r || !r.ok) try { bot.setControlState('sneak', false) } catch {}
+          }
           if (!r.ok) { why = `пол забоя не заложить: ${r.reason}`; continue }
           placed++
+          bridged = true
         }
         const exit = await bruteStep(feet)
-        if (exit) return out(false, { why: 'память брута: шаг требует закрытого обхода', bruteExit: exit })
+        if (exit) { if (bridged) try { bot.setControlState('sneak', false) } catch {}; return out(false, { why: 'память брута: шаг требует закрытого обхода', bruteExit: exit }) }
         const brutePrice = bruteMemory?.penalty(bot, feet) || 0
         const t0 = gameClock.now(), from = bot.entity.position.clone()
         const landed = () => {
@@ -261,8 +320,10 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
           return sameCell(p, feet) && bot.entity.onGround && Math.hypot(p.x - feet.x - .5, p.z - feet.z - .5) < .2 && Math.hypot(v.x, v.z) < .03
         }
         try {
+          if (bridged) bot.setControlState('sneak', true)
           while (!ctl.aborted && gameClock.now() - t0 < 1800 && !landed()) {
             if (lavaNav.hazard(session)) { lavaNav.rewind(session); break }
+            if (bot.entity?.isInLava || [feet, head, feet.offset(0, -1, 0)].some(p => { const b = bot.blockAt(p); return !!b && HEAT.test(b.name) })) break
             if (bruteMemory) {
               bruteMemory.observe(bot)
               if (bruteMemory.penalty(bot, feet) > brutePrice + 1) break
@@ -274,7 +335,7 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
             bot.setControlState('jump', dy > 0 && bot.entity.position.y < feet.y)
             await sleep(50)
           }
-        } finally { try { bot.setControlState('forward', false); bot.setControlState('jump', false) } catch {} }
+        } finally { try { bot.setControlState('forward', false); bot.setControlState('jump', false); if (bridged) bot.setControlState('sneak', false) } catch {} }
         if (landed()) { moved++; stepped = true; break }
         if (bot.entity.position.distanceTo(from) > .25) return out(false, { why: 'клетка после шага изменилась — нужен новый обзор' })
         why = 'в забой не шагнуть'

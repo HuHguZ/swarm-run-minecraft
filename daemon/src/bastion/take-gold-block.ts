@@ -62,9 +62,10 @@ function mobs (bot, name, r, from = null) {
 
 const seesMob = (bot, e) => raySees(bot, eyePos(bot), e.position.offset(0, (e.height || 1.9) * 0.6, 0))
 
-function angerSet (bot, feet = null, sneak = true) {
+// 1.21.11 Block.playerWillDestroy → PiglinAi.angerNearbyPiglins(player, false): AABB.inflate(16.0) без луча и без скидки на приседание.
+function angerSet (bot, feet = null, _sneak = true) {
   const at = feet || bot.entity.position
-  const R = (sneak ? 12.8 : 16) + 0.6
+  const R = 16.6
   return mobs(bot, 'piglin', 24, at).filter((e : any) =>
     !isBaby(bot, e) && !admiring(e) && e.position.distanceTo(at) <= R &&
     Math.abs(e.position.x - at.x) <= 16.6 && Math.abs(e.position.z - at.z) <= 16.6 &&
@@ -235,16 +236,19 @@ async function makeIronPick (session, ctl) {
   const pick = () => bot.inventory.items().some(i => GOLD_PICK.test(i.name))
   if (pick()) return true
   const total = () => has('iron_ingot') + has('raw_iron') + 9 * has('iron_block') + Math.floor(has('iron_nugget') / 9)
-  if (total() < 3) return false
+  if (total() < 3 && has('diamond') < 3) return false
   try {
-    if (has('iron_ingot') + 9 * has('iron_block') + Math.floor(has('iron_nugget') / 9) < 3 && has('raw_iron')) {
-      const fuel = bot.inventory.items().find(i => /_planks$/.test(i.name)) ? bot.inventory.items().find(i => /_planks$/.test(i.name)).name : null
+    if (total() >= 3 && has('iron_ingot') + 9 * has('iron_block') + Math.floor(has('iron_nugget') / 9) < 3 && has('raw_iron')) {
+      // W73: crimson_planks / warped_planks не горят в печи в 1.21.11 — выбираем только горючее топливо.
+      const burnable = bot.inventory.items().find(i => /^(coal|charcoal)$|^(oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|bamboo|pale_oak)_planks$/.test(i.name))
+      const fuel = burnable ? burnable.name : null
       await C.smelt(session, ctl, { item: 'raw_iron', count: has('raw_iron'), ...(fuel ? { fuel } : {}), timeoutSeconds: 90 })
     }
     if (has('iron_ingot') < 3 && has('iron_block')) await A.craft(session, ctl, { item: 'iron_ingot', count: 9 })
     if (has('iron_ingot') < 3 && has('iron_nugget') >= 9) await A.craft(session, ctl, { item: 'iron_ingot', count: Math.floor(has('iron_nugget') / 9) })
     if (has('stick') < 2 && bot.inventory.items().some(i => /_planks$/.test(i.name))) await A.craft(session, ctl, { item: 'stick', count: 4 })
     if (has('iron_ingot') >= 3 && has('stick') >= 2) await A.craft(session, ctl, { item: 'iron_pickaxe', count: 1 })
+    if (!pick() && has('diamond') >= 3 && has('stick') >= 2) await A.craft(session, ctl, { item: 'diamond_pickaxe', count: 1 })
   } catch (e) { log('железная кирка: не вышло', { error: e.message }) }
   return pick()
 }
@@ -436,6 +440,10 @@ async function lootChest (session, ctl, pos, st) {
   }
   if (ctl.aborted) return 'aborted'
   if (!canReach(bot, pos, 4.4)) { st.skip.set(key, gameClock.now() + 90000); return 'unreachable' }
+  if (typeof mobs === 'function' && typeof seesMob === 'function' && bot.entities) {
+    const brute = mobs(bot, 'piglin_brute', 14).find(e => seesMob(bot, e))
+    if (brute) { st.skip.set(key, gameClock.now() + 30000); return 'brute' }
+  }
   const eyes = S.piglinsWatching(bot).filter(e => e.name === 'piglin' && !isBaby(bot, e) && !admiring(e))
   if (eyes.length) {
     // Разглядывающих не злит: вручить слитки смотрящим, если их двое-трое рядом.

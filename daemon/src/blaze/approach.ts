@@ -6,17 +6,17 @@ import { goals } from 'mineflayer-pathfinder'
 import { sleep, xyz, stuckGuard, gotoPath } from '../movement'
 import { walkable } from '../walkable'
 import { itemNamed } from '../items'
-import { raySees } from '../perception'
+import { raySees, canSeePoint } from '../perception'
 import { seesMob, ents, isRod, lavaNear, arrowsOnFloor, liveBlazes, watchers } from './targets'
 import { hasEffect } from './potions'
 
 // deep (ND_BLZ_ROD_SWEEP, blz 21.10): и стержни ниже ног до 12 бл. (упали с помоста трона на землю под ним), у лавы — только если
 // лава в самой клетке или вплотную (1 бл.), а не в 3: стержни лежали «ещё N рядом» после боя в 1 из 3 боёв (убил 21 — подобрано 6,
 // ещё 6 лежат; убил 9 — 0 и ещё 4), доля подобранных — 38 % вместо 50 % выпадения.
-async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, stopIf = null, deep = false }: any = {}) {
+async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, stopIf = null, deep = false, skipIds = null, onFail = null }: any = {}) {
   const t0 = gameClock.now()
   let walks = 0
-  const skip = new Set()
+  const skip = new Set<any>(skipIds ? [...skipIds] : [])
   // Опасность посреди вылазки (заряд, шар к нам) — бросить и назад: замер 20,
   // 14.5 хп за одну вылазку с опущенным щитом, смерть.
   const sub = { aborted: false, onAbort: [] }
@@ -26,6 +26,15 @@ async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, 
   if (!stopIf) ctl = ctl
   const outer = ctl
   ctl = stopIf ? { get aborted () { return outer.aborted || sub.aborted }, onAbort: outer.onAbort } : ctl
+  // W26 (w25-l2-blaze s1/s3: 21 убийство, 20.6с/22.9с в «сбор», 0 поднятых стержней!):
+  // включаем спринт и спуск до 4–5 бл. на время подбора, чтобы успевать поднять стержень за 0.7с до следующего залпа.
+  const savedMoves = bot.pathfinder?.movements
+  const prevSprint = savedMoves?.allowSprinting
+  const prevDrop = savedMoves?.maxDropDown
+  if (savedMoves) {
+    savedMoves.allowSprinting = true
+    savedMoves.maxDropDown = Math.max(savedMoves.maxDropDown ?? 3, deep ? 5 : 4)
+  }
   try {
   while (!ctl.aborted && gameClock.now() - t0 < ms && walks < 6) {
     const me = bot.entity.position
@@ -34,7 +43,7 @@ async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, 
     const at = e => { try { return drops.restOf(bot, e) } catch { return e.position } }
     let rod: any = ents(bot)
       .filter((e : any) => e && e.name === 'item' && e.position && at(e).distanceTo(me) <= radius && isRod(e) && !skip.has(e.id))
-      .filter((e : any) => { const p = at(e); if (p.y < me.y - (deep ? 12 : 3) || lavaNear(bot, p, deep ? 1 : 3)) { skip.add(e.id); return false } return true })
+      .filter((e : any) => { const p = at(e); if (p.y < me.y - (deep ? 12 : 7) || lavaNear(bot, p, 1)) { skip.add(e.id); return false } return true })
       .sort((a, b) => at(a).distanceTo(me) - at(b).distanceTo(me))[0]
     if (!rod && arrows) rod = arrowsOnFloor(bot, radius).filter((e : any) => !skip.has(e.id)).sort((a: any, b: any) => a.position.distanceTo(me) - b.position.distanceTo(me))[0]
     if (rod && rod.name === 'arrow') skip.add(rod.id)
@@ -46,13 +55,79 @@ async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, 
     // по-прежнему шагом.
     const left = () => Math.max(1000, ms - (gameClock.now() - t0))
     const go = async (limit) => rod.name === 'item'
-      ? (await drops.pickOne(bot, ctl, { id: rod.id, e: rod }, { timeoutMs: limit })) === 'picked'
-      : (await walkNear(bot, ctl, rod.position.floored(), 1, limit)).ok
-    const ok = await go(left())
-    // Без копки не дойти (стержни в комнате спавнера на 3 блока выше коробки —
-    // двойник мира прохождения, 2026-09-28: 15 убийств, 10 стержней лежат,
-    // подобрано 0): ступеньку — прокопать. Боевые ходы (fightMoves) копать не
-    // дают; на сбор — дают, на 6 с.
+      ? (await drops.pickOne(bot, ctl, { id: rod.id, e: rod }, { timeoutMs: limit }))
+      : ((await walkNear(bot, ctl, rod.position.floored(), 1, limit)).ok ? 'picked' : 'fail')
+    let res: any = null
+    let ok = false
+    // W34 (w33-l2-blaze s1..s4: 17 киллов, 13.3с в «сбор», 0/6 подобранных стержней):
+    // если стержень близко (<=3.6 бл., на том же уровне), виден лучом и по прямой есть твёрдый пол без лавы —
+    // короткий прямой спринт-рывок ДО pathfinder (0.3–0.5с успевает подхватить стержень до следующего залпа!).
+    if (rod.name === 'item' && typeof bot.setControlState === 'function' && typeof bot.look === 'function') {
+      const p0 = at(rod), cur0 = bot.entity.position
+      const flat0 = Math.hypot(p0.x - cur0.x, p0.z - cur0.z)
+      const safeMid = () => {
+        if (typeof bot.blockAt !== 'function') return true
+        for (const frac of [0.35, 0.7, 1.0]) {
+          const mp = new Vec3(cur0.x + (p0.x - cur0.x) * frac, cur0.y, cur0.z + (p0.z - cur0.z) * frac).floored()
+          const b1 = bot.blockAt(mp.offset(0, -1, 0))
+          const b2 = bot.blockAt(mp.offset(0, -2, 0))
+          const foot = bot.blockAt(mp)
+          if (foot && /lava|fire/.test(foot.name)) return false
+          const solid1 = !!(b1 && b1.boundingBox === 'block' && !/lava|fire/.test(b1.name))
+          const solid2 = !!(b2 && b2.boundingBox === 'block' && !/lava|fire/.test(b2.name))
+          if (!solid1 && !solid2) return false
+        }
+        return true
+      }
+      let losOk = false
+      try { losOk = canSeePoint(bot, p0.offset(0, 0.3, 0)) } catch { losOk = false }
+      if (flat0 <= 3.6 && Math.abs(p0.y - cur0.y) <= 1.3 && !lavaNear(bot, p0, 1) && losOk && safeMid()) {
+        const until0 = gameClock.now() + Math.min(550, left())
+        try {
+          while (!ctl.aborted && bot.entities[rod.id] && gameClock.now() < until0) {
+            const c2 = bot.entity.position, dx = p0.x - c2.x, dz = p0.z - c2.z
+            if (Math.hypot(dx, dz) < 0.45) break
+            await bot.look(Math.atan2(-dx, -dz), 0, true).catch(() => {})
+            bot.setControlState('forward', true)
+            bot.setControlState('sprint', true)
+            bot.setControlState('jump', !!bot.entity.isCollidedHorizontally)
+            await sleep(50)
+          }
+        } finally {
+          try { bot.setControlState('forward', false); bot.setControlState('sprint', false); bot.setControlState('jump', false) } catch {}
+        }
+        if (!bot.entities[rod.id]) { ok = true; res = 'picked' }
+      }
+    }
+    if (!ok && !ctl.aborted && bot.entities[rod.id]) {
+      res = await go(left())
+      ok = res === 'picked' || res === 'gone'
+    }
+    // W26: если стержень совсем рядом (<=3.2 бл., на том же уровне), а pathfinder застрял на краю ступени/угла —
+    // короткий прямой рывок к предмету (до 650мс) до тяжёлого обхода с копкой.
+    if (!ok && !ctl.aborted && bot.entities[rod.id] && rod.name === 'item') {
+      const p = at(rod), cur = bot.entity.position
+      const flatD = Math.hypot(p.x - cur.x, p.z - cur.z)
+      if (flatD <= 3.2 && Math.abs(p.y - cur.y) <= 1.2 && !lavaNear(bot, p, 1)) {
+        const until = gameClock.now() + Math.min(650, left())
+        try {
+          while (!ctl.aborted && bot.entities[rod.id] && gameClock.now() < until) {
+            const c2 = bot.entity.position, dx = p.x - c2.x, dz = p.z - c2.z
+            if (Math.hypot(dx, dz) < 0.45) break
+            await bot.look(Math.atan2(-dx, -dz), 0, true).catch(() => {})
+            bot.setControlState('forward', true)
+            bot.setControlState('sprint', true)
+            bot.setControlState('jump', !!bot.entity.isCollidedHorizontally)
+            await sleep(50)
+          }
+        } finally {
+          try { bot.setControlState('forward', false); bot.setControlState('sprint', false); bot.setControlState('jump', false) } catch {}
+        }
+        if (!bot.entities[rod.id]) ok = true
+      }
+    }
+    // Без копки не дойти (стержни за собственными стенами-заслонами или на 3 бл. выше/ниже):
+    // ступеньку или свой заслон — прокопать с включённым спринтом.
     if (!ok && !ctl.aborted && bot.entities[rod.id]) {
       const saved = bot.pathfinder.movements
       try {
@@ -61,18 +136,29 @@ async function collectRods (bot, ctl, radius = 12, ms = 6000, { arrows = false, 
         m.canDig = true
         m.allow1by1towers = false
         m.allowParkour = false
-        m.allowSprinting = false
-        m.maxDropDown = deep ? 4 : 3
+        m.allowSprinting = true
+        m.maxDropDown = deep ? 5 : 4
         try { (require('../worlds') as typeof import('../worlds')).tuneMovements(bot, m) } catch {}
         bot.pathfinder.setMovements(m)
-        const ok2 = await go(Math.min(6000, left()))
-        if (!ok2) skip.add(rod.id)
+        res = await go(Math.min(5000, left()))
+        ok = res === 'picked' || res === 'gone'
       } finally { try { bot.pathfinder.setMovements(saved) } catch {} }
     }
-    if (bot.entities[rod.id] && rod.name === 'item') skip.add(rod.id)
-    await sleep(300)
+    if (!ok && !ctl.aborted && bot.entities[rod.id] && rod.name === 'item') {
+      skip.add(rod.id)
+      try { onFail?.(rod.id, res) } catch {}
+    } else if (bot.entities[rod.id] && rod.name === 'item') {
+      skip.add(rod.id)
+    }
+    await sleep(bot.entities[rod.id] ? 200 : 100)
   }
-  } finally { if (watch) gameClock.clearInterval(watch) }
+  } finally {
+    if (watch) gameClock.clearInterval(watch)
+    if (savedMoves) {
+      if (prevSprint !== undefined) savedMoves.allowSprinting = prevSprint
+      if (prevDrop !== undefined) savedMoves.maxDropDown = prevDrop
+    }
+  }
   return stopIf && sub.aborted ? -walks - 1 : walks
 }
 

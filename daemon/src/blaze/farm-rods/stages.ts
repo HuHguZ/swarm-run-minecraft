@@ -23,10 +23,11 @@ export async function rodsLocate (fr: RodsFarm) {
   if (witherClose(bot)) { fr.phase = 'яма от иссушителя'; await pitFrom(session, ctl, pitOut, witherClose(bot)) }
   fr.spawner = visibleSpawner(bot, mcData, 32)
   // Сразу после входа/телепорта чанки вокруг ещё грузятся: спавнер в трёх
-  // блоках «не виден», и бой шёл к старой записи памяти за 1971 блок
-  // (ферма 2026-09-29, blaze-mainkit-1). Подождать до 4 с.
+  // блоках «не виден», и бой шёл к старой записи памяти за 1971 блок. Подождать до 4 с —
+  // W20-2 (s2@4с): НО если видимый ифрит уже рядом (< 12 бл.), НЕ спать 4с в открытую под ударами — сразу в бой!
   for (let k = 0; !fr.spawner && k < 8 && !ctl.aborted; k++) {
     if (witherClose(bot)) { fr.phase = 'яма от иссушителя'; await pitFrom(session, ctl, pitOut, witherClose(bot)) }
+    if (liveBlazes(bot, fr.dead, 12).some(e => seesMe(bot, e))) break
     await sleep(500); fr.spawner = visibleSpawner(bot, mcData, 32)
   }
   fr.spawnerFrom = fr.spawner ? 'вижу' : null
@@ -105,7 +106,10 @@ export async function rodsApproach (fr: RodsFarm) {
       log('путь к спавнеру по сетке', { ok: rr.ok, why: rr.why, steps: rr.steps, dug: rr.dug, s: rr.seconds, at: xyz(bot.entity.position) })
     }
   }
-  if (fr.spawner && canApproachSpawner(bot, fr.dead) && bot.entity.position.distanceTo(fr.spawner.offset(0.5, 0.5, 0.5)) > SPAWNER_RANGE - 4) {
+  // W37 (w36-l25-ne-run s3@16m): если видимый ифрит уже в 16 бл. — не запускать незащищённый walkNear до
+  // установки session._blazeCombatCtl (иначе тактика рвёт навык до входа в meleeCamp!), сразу входить в бой.
+  const blazeWatchingApproach = liveBlazes(bot, fr.dead, 16).some(e => seesMe(bot, e))
+  if (fr.spawner && !blazeWatchingApproach && canApproachSpawner(bot, fr.dead) && bot.entity.position.distanceTo(fr.spawner.offset(0.5, 0.5, 0.5)) > SPAWNER_RANGE - 4) {
     fr.walked = bot.entity.position.distanceTo(fr.spawner) > 32
       ? await (require('../../nether') as typeof import('../../nether')).walkToward(session, ctl, fr.spawner, Math.min(fr.deadline, gameClock.now() + 150000), { range: 7 })
       : await walkNear(bot, ctl, fr.spawner, 7, Math.max(5000, Math.min(60000, fr.deadline - gameClock.now())), { stopIf: () => !canApproachSpawner(bot, fr.dead) })
@@ -204,7 +208,7 @@ export async function rodsLeave (fr: RodsFarm) {
     const items: typeof import('../../items') = require('../../items')
     const frLeft = bot._ndFrUntil ? bot._ndFrUntil - gameClock.now() : 0
     const safe = frLeft >= 18000 || !liveBlazes(bot, fr.dead, 16).some(e => seesMe(bot, e))
-    if (process.env.ND_BLZ_ROD_SWEEP === '1' && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 6 && safe &&
+    if (process.env.ND_BLZ_ROD_SWEEP !== '0' && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 8 && safe &&
         items.countOf(bot, 'blaze_rod') < fr.want && (require('../targets') as typeof import('../targets')).droppedRods(bot, 16) > 0) {
       const r0 = items.countOf(bot, 'blaze_rod')
       fr.phase = 'сбор стержней перед уходом'
@@ -212,13 +216,30 @@ export async function rodsLeave (fr: RodsFarm) {
       log('сбор перед уходом', { got: items.countOf(bot, 'blaze_rod') - r0, frLeft: Math.round(frLeft / 1000) })
     }
   }
+  // W18-4: перед уходом «под землю от трона» / «в толщу на месте» без FR: если ифрит в ближнем радиусе (< 3.2 бл.),
+  // сначала разорвать дистанцию (disengage) и поставить заслон screenCells (w17c-l2-blaze s1: 8.1 dmg в «под землю от трона»).
+  const shieldBeforeExitDig = async () => {
+    if (hasEffect(bot, 'fire_resistance') || ctl.aborted) return
+    const vis = liveBlazes(bot, fr.dead, 24).filter(e => seesMe(bot, e))
+    if (!vis.length) return
+    const closest = vis.slice().sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+    if (closest && closest.position.distanceTo(bot.entity.position) < 3.2) {
+      await survival.disengage(session, ctl, () => liveBlazes(bot, fr.dead, 12)).catch(() => null)
+    }
+    const W: typeof import('../wall') = require('../wall')
+    await W.placeBlazeScreen(bot, ctl, liveBlazes(bot, fr.dead, 24), { maxTargets: 2, timeoutMs: 500 }).catch(() => null)
+  }
   // ND_BLZ_FR_RESERVE: бой брошен за 25 с до конца последнего FR (frExit) — та же яма и штрек, но под FR, пока шары не жгут.
   const frExit = !!fr.held?.frExit
   if (process.env.ND_BLZ_EXIT_UNDER === '1' && !ctl.aborted && !fr.dugIn && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
       (!hasEffect(bot, 'fire_resistance') || frExit || process.env.ND_BLZ_EXIT_BORE === '1' && (require('../../items') as typeof import('../../items')).countOf(bot, 'blaze_rod') >= fr.want) &&
       liveBlazes(bot, fr.dead, 24).some(e => seesMe(bot, e) || (frExit || process.env.ND_BLZ_EXIT_BORE === '1') && e.position.distanceTo(bot.entity.position) < 12)) {
     fr.phase = 'под землю от трона'
-    fr.dugIn = await digInNear(bot, ctl).catch(e => ({ ok: false, why: e.message }))
+    await shieldBeforeExitDig()
+    fr.dugIn = await digInNear(bot, ctl, 4, { skipScreen: true }).catch(e => ({ ok: false, why: e.message }))
+    if (!fr.dugIn?.ok && !hasEffect(bot, 'fire_resistance') && liveBlazes(bot, fr.dead, 24).some(e => seesMe(bot, e))) {
+      fr.bail = true
+    }
     const portal = (session.journal?.state?.places || {})[worlds.portalKey('the_nether')]
     let away: any = null
     // Яма не встала (помост тонкий: «лава/пусто у ямы» — nS11-s19-1, hC11-s18-1), а FR ещё есть — сразу закрытым штреком: он сам
@@ -237,7 +258,9 @@ export async function rodsLeave (fr: RodsFarm) {
   // Набрал или бросаю бой, а ифриты с лучом рядом — в толщу на месте, а не бег под шарами.
   if (!ctl.aborted && !fr.dugIn && fr.here === 'the_nether' && (bot.health ?? 0) > 0 && liveBlazes(bot, fr.dead, 10).some(e => seesMe(bot, e))) {
     fr.phase = 'в толщу на месте'
-    fr.dugIn = await digInNear(bot, ctl).catch(e => ({ ok: false, why: e.message }))
+    await shieldBeforeExitDig()
+    fr.dugIn = await digInNear(bot, ctl, 4, { skipScreen: true }).catch(e => ({ ok: false, why: e.message }))
+    if (!fr.dugIn?.ok && !hasEffect(bot, 'fire_resistance')) fr.bail = true
     log('в толщу на месте', fr.dugIn)
   }
   if (fr.bail && !(fr.dugIn && fr.dugIn.ok) && !ctl.aborted && (watchers(bot, fr.dead) > 0 || !survival.safeGround(bot))) {

@@ -122,8 +122,10 @@ export function restoreMemo (bx: BastionRun) {
   }
   if (st.sealed && memo && gameClock.now() - memo.t < 3600e3) {
     for (const [k, v] of memo.pred) if (!memo.mined.has(k)) st.pred.set(k, { ...v, pos: new Vec3(v.pos.x, v.pos.y, v.pos.z) })
+    if (Array.isArray(memo.pieces) && memo.pieces.length) st.pieces = memo.pieces.slice()
+    if (memo.hypOrder instanceof Map && memo.hypOrder.size) st.hypOrder = new Map(memo.hypOrder)
     st.towered = 2
-    st.sealedState = { own: memo.own, filled: memo.filled, exposed: memo.exposed, entry: memo.entry, dug: 0, moves: 0, fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
+    st.sealedState = { own: memo.own, filled: memo.filled, exposed: memo.exposed, entry: memo.entry, ...(memo.badFloors ? { badFloors: memo.badFloors } : {}), ...(memo.badDigs ? { badDigs: memo.badDigs } : {}), dug: 0, moves: 0, fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
     if (process.env.ND_SEALED_OPENING_MEMORY === '1') {
       Object.assign(st.sealedState, { openings: memo.openings, openingFacts: memo.openingFacts,
         openingRetry: memo.openingRetry, openingSkips: memo.openingSkips })
@@ -149,41 +151,76 @@ export async function barterOnly (bx: BastionRun) {
   if (!near && rec && !ctl.aborted) {
     const NR: typeof import('.././nether-route') = require('.././nether-route')
     const seconds = Math.min(300, Math.floor((deadline - gameClock.now()) / 1000) - 180)
-    if (!NR.enabled() || !NR.gridOf(session) || seconds < 20) {
+    if (seconds < 20) {
       return { ...report(bx, 'к защищённому бартеру сначала нужен безопасный подход'), barterRetry: 'подход недоступен или бюджет исчерпан' }
     }
-    const rr = await lavaWatched(bot, ctl, sub => NR.routeTo(session, sub,
-      { x: rec.x, y: rec.y, z: rec.z, r: 12, dy: 8, solidFloor: true, timeoutSeconds: seconds, zoneExpo: 14,
-        abortNear: { re: '^(piglin_brute|hoglin)$', r: 10 } }))
-    st.tunnel = { ok: rr.ok, route: true, steps: rr.steps, dug: rr.dug, at: rr.at, why: rr.why }
-    if (!ctl.aborted && session.bot === bot && rr.own?.size) {
-      st.sealedState ||= { own: new Set(), filled: new Set(), exposed: true, dug: 0, moves: 0,
-        fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
-      for (const cell of rr.own) st.sealedState.own.add(cell)
-      ;(require('.././tunnel') as typeof import('.././tunnel')).rememberOwn(session, rr.own)
-    }
-    log('к защищённому бартеру по сетке', st.tunnel)
-    if (!rr.ok || ctl.aborted || session.bot !== bot) {
-      return { ...report(bx, 'подход к защищённому бартеру не завершён'), barterRetry: rr.why || 'подход прерван' }
+    if (NR.enabled() && NR.gridOf(session)) {
+      const rr = await lavaWatched(bot, ctl, sub => NR.routeTo(session, sub,
+        { x: rec.x, y: rec.y, z: rec.z, r: 12, dy: 8, solidFloor: true, timeoutSeconds: seconds, zoneExpo: 14,
+          abortNear: { re: '^(piglin_brute|hoglin)$', r: 10 } }))
+      st.tunnel = { ok: rr.ok, route: true, steps: rr.steps, dug: rr.dug, at: rr.at, why: rr.why }
+      if (!ctl.aborted && session.bot === bot && rr.own?.size) {
+        st.sealedState ||= { own: new Set(), filled: new Set(), exposed: true, dug: 0, moves: 0,
+          fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
+        for (const cell of rr.own) st.sealedState.own.add(cell)
+        ;(require('.././tunnel') as typeof import('.././tunnel')).rememberOwn(session, rr.own)
+      }
+      log('к защищённому бартеру по сетке', st.tunnel)
+      if (!rr.ok || ctl.aborted || session.bot !== bot) {
+        return { ...report(bx, 'подход к защищённому бартеру не завершён'), barterRetry: rr.why || 'подход прерван' }
+      }
+    } else {
+      // Честный режим без сетки копии мира: подход закрытым штреком (nether-cover.coveredTo) без жёсткой зависимости от NR.gridOf.
+      const NC: typeof import('.././nether-cover') = require('.././nether-cover')
+      const cr = await lavaWatched(bot, ctl, sub => NC.coveredTo(session, sub, rec, { deadline: gameClock.now() + seconds * 1000, radius: 16 }))
+      st.tunnel = { ok: !!cr?.ok, covered: true, steps: cr?.moved || 0, dug: cr?.dug || 0, at: cr?.at, why: cr?.why }
+      log('к защищённому бартеру закрытым штреком', st.tunnel)
+      if ((!cr?.ok && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) >= 96) || ctl.aborted || session.bot !== bot) {
+        return { ...report(bx, 'подход к защищённому бартеру не завершён'), barterRetry: cr?.why || 'подход прерван' }
+      }
     }
     near = bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) < 96
   }
   if (process.env.ND_BARTER_VISIBLE_TRADERS === '1') barterTraders(bot, 64)
-  const restored = near && await prepareBarterCover(session, ctl, st, Math.min(deadline - 85000, gameClock.now() + 60000))
+  // W42 (w41-l2-bastion s1: 63 слитка и 0 кирок — prepareBarterCover не может выкопать яму/окно без кирки):
+  // без кирки сразу переходим к открытому торгу / seek в золотой броне, не загоняя тело в тупиковый карман.
+  const hasAnyPick = typeof bot.inventory?.items !== 'function' || (bot.inventory.items() || []).some((i: any) => /_pickaxe$/.test(i.name))
+  const restored = near && hasAnyPick && await prepareBarterCover(session, ctl, st, Math.min(deadline - 85000, gameClock.now() + 60000))
   if (!restored || !restored.ok) {
     const refused = restored && restored.ok === false ? restored : undefined
     // Гибкость (решение пользователя 06.10): укрытие не встало — бартер на открытом, как у спидраннеров, когда риск мал: золото
-    // на теле, хп ≥ 16, взрослые пиглины рядом; бруты/хоглины — отказ самого pearls.barter (bastionThreats). По std-прогонам
+    // на теле, хп ≥ 14, взрослые пиглины рядом; бруты/хоглины — отказ самого pearls.barter (bastionThreats). По std-прогонам
     // «укрытие не подтверждено» — 62 вызова с нулём сделок при золоте в рюкзаке. ND_OPEN_BARTER=0 — выкл.
     const carried = countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block') - keep
-    if (process.env.ND_OPEN_BARTER !== '0' && near && carried >= 8 && goldWorn(bot) && (bot.health ?? 0) >= 16 &&
-      mobs(bot, 'piglin', 16).some(e => !isBaby(bot, e)) && !ctl.aborted && gameClock.now() < deadline - 60000) {
+    const seenBruteOpen = mobs(bot, 'piglin_brute', 18).some(e => (require('./take-gold-block') as typeof import('./take-gold-block')).seesMob(bot, e))
+    const memBruteOpen = (() => { try { return (require('../brute-memory') as typeof import('../brute-memory')).riskNear(bot, bot.entity.position).count > 0 } catch { return false } })()
+    if (process.env.ND_OPEN_BARTER !== '0' && near && carried >= 8 && goldWorn(bot) && (bot.health ?? 0) >= 14 &&
+      mobs(bot, 'piglin', 24).some(e => !isBaby(bot, e)) && !seenBruteOpen && !memBruteOpen && !ctl.aborted && gameClock.now() < deadline - 60000) {
       if (countOf(bot, 'gold_ingot') - keep < carried) await unpackGold(session, ctl, carried)
       const n = countOf(bot, 'gold_ingot') - keep
       const ob: any = await barterRound(session, ctl, st, n, deadline - 30000).catch(e => ({ error: e.message }))
       st.lastBarter = 'на открытом'
       log('бартер на открытом (укрытие не встало)', { ingots: n, spent: ob && ob.spent, pearls: ob && ob.pearls, stopped: ob && (ob.stopped || ob.error), why: refused?.why })
       if (ob && ob.spent > 0) return { ...report(bx, ob.stopped ? 'бартер на открытом: ' + ob.stopped : null), openBarter: { spent: ob.spent, pearls: ob.pearls || 0 } }
+    }
+    // W18-1 + W55 + W59 (w54/w58-l2-bastion s1@18м: barterOnly звал seek, но near=true игнорировал p.avoid → бот шёл в (-108,62,30) под Piglin Brute!):
+    // передаём avoid центра бастиона (r=20) + strictAvoid:true (чтобы зона действовала даже при near=true!).
+    const leftSec = Math.round((deadline - gameClock.now()) / 1000) - 10
+    const seenBruteNear = seenBruteOpen
+    if (process.env.ND_BARTER_SEEK !== '0' && near && carried >= 8 && goldWorn(bot) && (bot.health ?? 0) >= 14 &&
+      !seenBruteNear && leftSec >= 35 && !ctl.aborted) {
+      const { seek }: typeof import('../pearls/seek') = require('../pearls/seek')
+      const avoidSite = rec && Number.isFinite(rec.x) && Number.isFinite(rec.z) ? { x: rec.x, z: rec.z, r: 20 } : undefined
+      const sk: any = await seek(session, ctl, { pearls: Math.max(1, bx.p?.pearls ?? 12), keep, timeoutSeconds: Math.min(180, leftSec), strictAvoid: !!avoidSite, ...(avoidSite ? { avoid: avoidSite } : {}) }).catch(e => ({ spent: 0, pearls: 0, gained: {}, stopped: e.message }))
+      st.lastBarter = 'на открытом (seek)'
+      log('бартер на открытом seek (укрытие не встало)', { spent: sk.spent, pearls: sk.pearls, stopped: sk.stopped, why: refused?.why })
+      if ((sk.spent || 0) > 0) {
+        st.traded = (st.traded || 0) + sk.spent
+        st.gained ||= {}
+        for (const [k, v] of Object.entries<any>(sk.gained || {})) st.gained[k] = (st.gained[k] || 0) + Number(v)
+        st.pitTrade = { spent: sk.spent, pearls: sk.pearls || 0, gained: sk.gained || {}, seconds: sk.seconds || 0 }
+        return { ...report(bx, sk.stopped ? 'бартер на открытом: ' + sk.stopped : null), openBarter: { spent: sk.spent, pearls: sk.pearls || 0 } }
+      }
     }
     return { ...report(bx, 'защищённое укрытие для бартера не подтверждено; выход к торговцам без укрытия запрещён'),
       barterRetry: refused?.why || 'далеко от известного бастиона', barterCover: refused?.diagnostic }

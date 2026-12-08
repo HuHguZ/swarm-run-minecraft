@@ -243,6 +243,7 @@ async function reactBody (session, ctl, opts, h) {
       }
     }
     // A melee hit leaves only the next axe cooldown: close physical walls before another jump-place.
+    // Если коробка не встала вплотную — не стоять в параличе: щит + безопасный шаг назад, нора или бой до конца (P0-S7).
     if (bruteGuard && e.position.distanceTo(bot.entity.position) <= 4.5) {
       out.box = await step(boxIn(bot, e, { ctl }).catch(err => ({ ok: false, why: err.message })))
       if (out.box.ok) {
@@ -250,12 +251,53 @@ async function reactBody (session, ctl, opts, h) {
         out.sat = await step(sit(session, ctl, opts.sitMs ?? 25000, { hitStop: true }))
         if (!out.sat.hit) return { ...out, hp: Math.round(bot.health ?? 0) }
       }
-      return { ...out, failed: true, reason: 'брут вплотную: укрытие не подтверждено', how: 'укрытие не удержало' }
+      const hasShield = bot.inventory.slots?.[45]?.name === 'shield' && gameClock.now() >= (bot._ndShieldDisabledUntil || 0)
+      try {
+        await bot.lookAt(e.position.offset(0, (e.height || 1.9) * 0.8, 0), true)
+        if (hasShield) bot.activateItem(true)
+        const moves: typeof import('../moves') = require('../moves')
+        const backDir = moves.keyDir(bot, 'back')
+        if (moves.stepSafe(bot, backDir)) {
+          bot.setControlState('back', true)
+          await step(sleep(250))
+          bot.setControlState('back', false)
+        }
+      } catch {} finally {
+        try { bot.setControlState('back', false) } catch {}
+        if (hasShield) { try { bot.deactivateItem() } catch {} }
+      }
+      const nearestBruteD = Math.min(...meleeFoes(bot, 12).map((f: any) => f.position.distanceTo(bot.entity.position)), e.position.distanceTo(bot.entity.position))
+      const fastHole = (d: number) => {
+        try { return (require('../tactics/minecraft/observe') as typeof import('../tactics/minecraft/observe')).holeFastEnough(bot, d) }
+        catch { return true }
+      }
+      if (holeFits(bot) && fastHole(nearestBruteD)) {
+        const hd: any = await step(hideDown(session, ctl).catch(err => ({ ok: false, why: err.message })))
+        out.hole = hd
+        if (hd.ok) {
+          if (opts.onOwn && hd.cells) { try { opts.onOwn(hd.cells) } catch {} }
+          out.how = 'нора от брута'
+          out.sat = await step(rest({ swing: !hd.capped }))
+          if (!out.sat.danger && !out.sat.hit) return { ...out, hp: Math.round(bot.health ?? 0) }
+        }
+      }
+      out.how = 'бой от брута'
+      out.duel = await step(duel(session, ctl, e, opts.duelMs ?? 15000, { crowdOk: true, lastStand: true }).catch(err => ({ error: err.message })))
+      out.killed = !!(out.duel && out.duel.killed)
+      out.hp = Math.round(bot.health ?? 0); out.s = Math.round((gameClock.now() - t0) / 1000)
+      log('ответ', out)
+      return out
     }
     // Нора на 2 вниз в толще — быстрее столба (netherrack железной киркой — доли секунды на клетку) и не рвётся отбрасыванием:
     // с глубины 2 ходячий нас рукой не достаёт, а мы бьём его по ногам с края; третья клетка и пробка — от арбалета. Сцена
     // try-lab-ne-piglin 14.10: столб под ударами «не подпрыгнул» (отбросило из клетки), брут убивал за 3 с в 7 из 8 попыток.
-    if (holeFits(bot)) {
+    // На твёрдом чернокамне/базальте при близком пиглине (W9-1b, Slot 1) копка 2 бл. дольше его подбега — пропускаем нору к столбу/коробке/бою.
+    const nearestD = Math.min(...meleeFoes(bot, 12).map((f: any) => f.position.distanceTo(bot.entity.position)), e.position.distanceTo(bot.entity.position))
+    const holeFast = (() => {
+      try { return (require('../tactics/minecraft/observe') as typeof import('../tactics/minecraft/observe')).holeFastEnough(bot, nearestD) }
+      catch { return true }
+    })()
+    if (holeFits(bot) && holeFast) {
       const hd: any = await step(hideDown(session, ctl).catch(err => ({ ok: false, why: err.message })))
       out.hole = hd
       log('нора', { ...hd, hp: Math.round(bot.health ?? 0) })
@@ -289,10 +331,12 @@ async function reactBody (session, ctl, opts, h) {
       out.tower = tw && (tw.reason || tw.why || tw.placed)
     }
     // Коробка: клетка занята сущностью — щит к врагу и ещё раз (до 3 с): моб у рта ямы отходит на полшага.
+    // Без щита при ходячем в <= 3.5 бл. не стоять 3 с под ударами — сразу падать в бой (W9-1b).
     let bx: any = await step(boxIn(bot, e, { ctl }).catch(err => ({ ok: false, why: err.message })))
     const tb = gameClock.now()
     const hasShield = !!(bot.inventory.slots[45] && bot.inventory.slots[45].name === 'shield')
-    while (!bx.ok && !bx.pressure && gameClock.now() - tb < 3000 && !ctl.aborted && (bot.health ?? 0) > 0 && bx.left && bx.left.length) {
+    while (!bx.ok && !bx.pressure && gameClock.now() - tb < 3000 && !ctl.aborted && (bot.health ?? 0) > 0 && bx.left && bx.left.length &&
+      (hasShield || !meleeFoes(bot, 4).some((f: any) => f.position.distanceTo(bot.entity.position) <= 3.5))) {
       try { await bot.lookAt(e.position.offset(0, 1.6, 0), true) } catch {}
       if (hasShield) { try { bot.activateItem(true) } catch {} }
       await step(sleep(250))
@@ -318,9 +362,9 @@ async function reactBody (session, ctl, opts, h) {
       return out
     }
   }
-  if (bruteGuard) return { ...out, failed: true, reason: 'от брута нет подтверждённого укрытия', how: 'укрыться не вышло' }
+  if (bruteGuard && e.position.distanceTo(bot.entity.position) > 6) return { ...out, failed: true, reason: 'от брута нет подтверждённого укрытия', how: 'укрыться не вышло' }
   out.how = 'бой'
-  const f: any = await step(duel(session, ctl, e, opts.duelMs ?? 15000, { crowdOk: big }).catch(err => ({ error: err.message })))
+  const f: any = await step(duel(session, ctl, e, opts.duelMs ?? 15000, { crowdOk: big, lastStand: bruteGuard }).catch(err => ({ error: err.message })))
   out.duel = f
   out.killed = !!(f && f.killed)
   // Бой не задался (толпа, хп) — коробка.

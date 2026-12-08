@@ -14,22 +14,26 @@ const REST_BLOCKS = 10
 // Клетка под коробку: пол под ней и под всеми четырьмя соседями (стенам есть на
 // что встать), над головой и вокруг — воздух или блок (не лава, не огонь), лавы
 // в 3 блоках нет. Ближайшая, кроме той, где не вышло.
+function canBoxAt (bot, pos) {
+  if (!pos || typeof bot.blockAt !== 'function') return true
+  for (const sd of DOOR_SIDES) {
+    const g = bot.blockAt(pos.plus(sd).offset(0, -1, 0))
+    const f = bot.blockAt(pos.plus(sd))
+    const h = bot.blockAt(pos.plus(sd).offset(0, 1, 0))
+    if (!solidB(g) && !solidB(f)) return false
+    if (!(solidB(f) || airB(f)) || !(solidB(h) || airB(h))) return false
+  }
+  const roof = bot.blockAt(pos.offset(0, 2, 0))
+  if (!(solidB(roof) || airB(roof))) return false
+  return true
+}
+
 function boxSpot (bot, not) {
   const nodes = walkable(bot, bot.entity.position, { radius: 10, maxNodes: 1500 })
   for (const { pos, d } of nodes) {
     if (d < 1 || (not && pos.equals(not))) continue
-    let ok = true
-    for (const sd of DOOR_SIDES) {
-      const g = bot.blockAt(pos.plus(sd).offset(0, -1, 0))
-      const f = bot.blockAt(pos.plus(sd))
-      const h = bot.blockAt(pos.plus(sd).offset(0, 1, 0))
-      if (!solidB(g) && !solidB(f)) { ok = false; break }
-      if (!(solidB(f) || airB(f)) || !(solidB(h) || airB(h))) { ok = false; break }
-    }
-    if (!ok) continue
-    const roof = bot.blockAt(pos.offset(0, 2, 0))
-    if (!(solidB(roof) || airB(roof))) continue
-    if (lavaNear(bot, pos, 3)) continue
+    if (!canBoxAt(bot, pos)) continue
+    if (lavaNear(bot, pos, 1)) continue
     return pos
   }
   return null
@@ -54,6 +58,17 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
   // 13:55 основной бот строил её рядом с ифритом, клетки заняты, «другое
   // место» — и три удара 10.7 → 0. Решает вызвавший (бегство, не стройка).
   const underAttack = () => (threat && threat()) || (bot.health ?? 0) <= hp0 - 4
+  // W34 (w33-l2-blaze s1..s4: 7/7 отказов «коробка не закрылась» на краю/ступенях помоста):
+  // если на текущей клетке стены не на что опереть — сразу перейти на ближайшую подходящую клетку (boxSpot)
+  // или вернуть отказ мгновенно (не стоять 1–4с под шарами, пытаясь поставить блоки в пустоту).
+  const curCell = bot.entity?.position?.floored?.()
+  if (curCell && !canBoxAt(bot, curCell)) {
+    const preSpot = boxSpot(bot, curCell)
+    if (!preSpot) return { rested: false, why: 'коробка не закрылась', tries }
+    onPhase('коробка: другое место')
+    await walkNear(bot, ctl, preSpot, 0, 6000)
+    if (!bot.entity.position.floored().equals(preSpot)) return { rested: false, why: 'коробка не закрылась', tries }
+  }
   for (let attempt = 0; attempt < 3 && !ctl.aborted; attempt++) {
     if (underAttack()) return { rested: false, threat: true, why: 'враг вплотную — коробку не строю', tries }
     box = await fortify.boxIn(bot, { toward, roof: true, ctl, timeoutMs: 800, hard: false })
@@ -393,4 +408,4 @@ async function openDoor (bot, b) {
   return (b.shut || []).every(q => airB(bot.blockAt(q)))
 }
 
-export { boxRest, planBunker, planKillBox, buildBunker, shutDoor, openDoor }
+export { boxRest, canBoxAt, boxSpot, planBunker, planKillBox, buildBunker, shutDoor, openDoor }

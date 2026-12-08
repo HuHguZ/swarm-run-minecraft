@@ -9,6 +9,7 @@ import * as miningCycle from '../mining-cycle'
 import { goldWindowOk } from '../brute-risk'
 import { goldExposes, hunker, sealBody } from '../defense'
 import { type SealedRun, type SealTick, type Turn, routeRetryAt } from './state'
+import { freeBastionBag } from './steps'
 
 export async function sgArrive (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const f = tk.feet()
@@ -33,12 +34,26 @@ export async function sgChest (sg: SealedRun, tk: SealTick): Promise<Turn> {
       }
     }
     // Сундук из штрека: нас не видит никто — открыть не злит (ChestBlock: злит видящих).
+    if (typeof freeBastionBag === 'function') await freeBastionBag(sg.bot, 4).catch(() => 0)
     let took = null
     try { took = await (require('../../structures') as typeof import('../../structures')).takeWorth(session, ctl, tk.t.pos, { kind: 'bastion', ...(guarded ? { visibleOnly: true, stay: true } : {}) }) } catch (e) { took = { error: e.message } }
     if (miningCycle.confirmedChestLoot(took, tk.t.pos, ctl.aborted)) st.looted.add(tk.t.k)
     else st.skip.set(tk.t.k, routeRetryAt(60000))
+    // W44 (w43-l2-bastion s1@5.4м & w43-l25-ne-run s1@22.4м): открытие сундука бастиона злит видящих пиглинов на 30с
+    // (ChestBlock -> PiglinAi.angerNearbyPiglins) — фиксируем время, чтобы sgRoute/exitTunnel/seek переждали злость в штреке.
+    if (!ctl.aborted && !(took && took.error) && typeof gameClock === 'object' && typeof gameClock?.now === 'function') {
+      const now = gameClock.now()
+      st.lastBreak = now
+      if (sg.bot) sg.bot._ndGoldBreakAt = now
+    }
     st.chests.push({ at: tk.t.k, took: (took && took.took) || {}, stopped: took && (took.stopped || took.error) })
     log('штрек: сундук', { at: tk.t.k, took: took && took.took, stopped: took && (took.stopped || took.error) })
+    // W43 (w42-l2-bastion s1@8.4м: лутнул сундук с diamond_pickaxe → 4 злых пиглина вломились в открытый проём!):
+    // в 1.21.11 открытие сундука злит видящих пиглинов в 16 бл. даже в золотой броне — сразу заделываем проём штрека.
+    if (typeof sealBody === 'function' && sg.S && sg.SL && !ctl.aborted && sg.SL.exposure(sg.bot, sg.S.own).length) {
+      await sealBody(sg.bot, sg.S).catch(() => null)
+      sg.S.exposed = sg.SL.exposure(sg.bot, sg.S.own).length > 0
+    }
     return 'next'
   }
 }
@@ -111,20 +126,60 @@ export async function sgWindow (sg: SealedRun, tk: SealTick): Promise<Turn> {
     log('штрек: небезопасное вскрытие — пропустил', { at: tk.t.k, foes: exposedFoes.length, win1, dropSafe, strongG, onTop, up: bot.blockAt(upC)?.name, dn: bot.blockAt(dnC)?.name, strong: strongNear.length, hp: Math.round(bot.health ?? 0), filler: SL.fillerCount(bot) })
     return 'next'
   }
-  // Свой ход сам открыт во двор (вход «из открытого со вскрытием», заплатка не встала), а ломка злит всех пиглинов в 16 — сперва
-  // заложиться, иначе отложить. S1d включил по умолчанию по одной смерти (s1d-AB-4 A) без парного A/B — S1e (проверка S1d (д)) вернул
-  // как было: только ND_ANGER_SAFE=1, до A/B на снимках.
-  if (process.env.ND_ANGER_SAFE === '1' && SL.exposure(bot, S.own).length && angerSet(bot, null, true).length) {
+  // Свой ход сам открыт во двор (вход «из открытого со вскрытием», заплатка не встала), а ломка злит всех пиглинов в ±16 — сперва
+  // заложиться за укрытием; если ход остался открыт и пиглин видит нас (или в 12 бл. / ND_ANGER_SAFE=1) — отложить блок.
+  const angryOnBreak = SL.exposure(bot, S.own).length ? angerSet(bot, null, false) : []
+  if (angryOnBreak.length) {
     await sealBody(bot, S).catch(() => null)
     S.exposed = SL.exposure(bot, S.own).length > 0
-    if (S.exposed) {
+    if (S.exposed && (process.env.ND_ANGER_SAFE !== '0' || angryOnBreak.some(p => seesMob(bot, p) || p.position.distanceTo(bot.entity.position) <= 12))) {
       st.skip.set(tk.t.k, routeRetryAt(60000))
-      log('штрек: ход открыт, пиглины в 16 — золото отложил', { at: tk.t.k, n: angerSet(bot, null, true).length })
+      log('штрек: ход открыт, пиглины в 16 — золото отложил', { at: tk.t.k, n: angryOnBreak.length })
       return 'next'
     }
   }
   const watchers = st.fastSafe ? [] : mobs(bot, 'piglin', 16).filter(p => seesMob(bot, p))
   if (watchers.length) { st.skip.set(tk.t.k, gameClock.now() + 20000); log('штрек: золото — видят пиглины, отложил', { at: tk.t.k, n: watchers.length, exposed: S.exposed }); await sleep(500); return 'next' }
+  if (!st.fastSafe && tk.opens && SL.fillerCount(bot) < 3) {
+    st.skip.set(tk.t.k, routeRetryAt(600000))
+    log('штрек: нет блоков на заплатку окна золота — отложил', { at: tk.t.k, filler: SL.fillerCount(bot) })
+    return 'next'
+  }
+  // W50 + W58 (w49/w57-l2-bastion s1@(-97,41,42): 4 злых пиглина-арбалетчика на 13..16 бл. пробивали до hp6 через 4-й блок золота!):
+  // радиус проверки злых пиглинов = 16 бл. (точный радиус PiglinAi.angerNearbyPiglins в 1.21.11).
+  if (!st.fastSafe && tk.opens) {
+    const recentGoldAnger = !!(st.lastBreak && gameClock.now() - st.lastBreak < 31000)
+    const nearPiglins = mobs(bot, 'piglin', 16).filter(e => !isBaby(bot, e) && !admiring(e))
+    const nearStrong = [...mobs(bot, 'piglin_brute', 14), ...mobs(bot, 'hoglin', 14), ...mobs(bot, 'zoglin', 14)]
+    if ((!windowOk && (nearPiglins.length > 0 || nearStrong.length > 0)) || (recentGoldAnger && nearPiglins.length > 0)) {
+      st.skip.set(tk.t.k, gameClock.now() + 35000)
+      log('штрек: вскрытие золота к пиглинам/врагам небезопасно — отложил', { at: tk.t.k, win1, windowOk, recentGoldAnger, piglins: nearPiglins.length, strong: nearStrong.length })
+      return 'next'
+    }
+  }
+  // W60 (w59-l2-bastion s1@3.8м (-97,41,42): st.fastSafe=true (BF.enabled) полностью обходил страж !st.fastSafe,
+  // а через 1×1 окно (windowOk=true) 3 злых арбалетчика стреляли 3×5=15 урона за 1.5с подбора → hp5 → CORNERED DIED!):
+  // при st.fastSafe && tk.opens и активной злости (<31с) откладываем вскрытие 1×1 окна к видящим пиглинам в 16 бл. (или при hp<16).
+  if (st.fastSafe && tk.opens) {
+    const recentGoldAngerFast = !!(st.lastBreak && gameClock.now() - st.lastBreak < 31000)
+    const nearPiglinsFast = mobs(bot, 'piglin', 16).filter(e => !isBaby(bot, e) && !admiring(e))
+    const crossbowRisk = recentGoldAngerFast && nearPiglinsFast.length > 0 &&
+      ((bot.health ?? 20) < 16 || nearPiglinsFast.some((e: any) => raySees(bot, e.position.offset(0, (e.height || 1.95) * 0.85, 0), tk.t.pos.offset(0.5, 0.5, 0.5))))
+    if (crossbowRisk) {
+      st.skip.set(tk.t.k, gameClock.now() + 31000)
+      log('штрек: злые пиглины в 16 бл. могут прострелить 1×1 окно золота — отложил', { at: tk.t.k, piglins: nearPiglinsFast.length, hp: Math.round(bot.health ?? 0) })
+      return 'next'
+    }
+  }
+  // W64 (w63-l25-ne-run s1@31.5м (-106,35,45): с 5 золотыми блоками и активной злостью пиглинов продолжил ломать 6-й блок при падающем хп → hp4 → DIED):
+  // не ломать новый золотой блок (злит пиглинов в ±16 бл.), если хп < 12 или злой пиглин уже вплотную (<=6 бл.) при свежей злости.
+  const recentGoldAngerAny = !!(st.lastBreak && gameClock.now() - st.lastBreak < 31000)
+  const closeAngryPiglins = recentGoldAngerAny ? mobs(bot, 'piglin', 6).filter(e => !isBaby(bot, e) && !admiring(e)) : []
+  if ((bot.health ?? 20) < 12 || closeAngryPiglins.length > 0) {
+    st.skip.set(tk.t.k, gameClock.now() + 31000)
+    log('штрек: мало хп или злой пиглин вплотную — золото отложил', { at: tk.t.k, hp: Math.round(bot.health ?? 0), closePiglins: closeAngryPiglins.length })
+    return 'next'
+  }
   // Ломка вскроет штрек во двор, а брут рядом (сквозь стены он не видит — но пролом увидит): отложить (neF-Pa22-1).
   const brutes = mobs(bot, 'piglin_brute', 16).filter((e : any) => raySees(bot, e.position.offset(0, (e.height || 1.95) * 0.92, 0), tk.t.pos.offset(0.5, 0.5, 0.5)))
   if (brutes.length && goldExposes(bot, S, tk.t.pos)) { st.skip.set(tk.t.k, gameClock.now() + 30000); log('штрек: золото у двора, брут рядом — отложил', { at: tk.t.k, n: brutes.length, d: Math.round(Math.min(...brutes.map((e : any) => e.position.distanceTo(tk.t.pos)))) }); await sleep(500); return 'next' }
@@ -132,6 +187,7 @@ export async function sgWindow (sg: SealedRun, tk: SealTick): Promise<Turn> {
 
 export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, session, ctl, st, S, SL, dimension } = sg
+  if (typeof freeBastionBag === 'function') await freeBastionBag(bot, 3).catch(() => 0)
   const had = countOf(bot, 'gold_block')
   const observed = goldEvidence.on() && bot.blockAt(tk.t.pos)?.name === 'gold_block' &&
     (require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)
@@ -180,12 +236,17 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
     const near0 = candidates.map(it => Math.round(Math.hypot(it.rest.x - me0.x, it.rest.z - me0.z) * 10) / 10)
     const receipt: any = { at: tk.t.k, picked: 0, received: 0, gained: 0, why: '', free: bot.inventory?.emptySlotCount?.(), stacks: candidates.length, d: near0.slice(0, 3),
       inFrame: candidates.filter(it => Drops.inPickup(me0, it.rest)).length }
+    const inFrameNow = candidates.some(it => Drops.inPickup(bot.entity.position, it.rest))
+    const canStepSealed = !tk.opens && candidates.length > 0 && !inFrameNow
     if (!safePickup()) receipt.why = 'подбор отложен: угроза или текущая клетка без подтверждённого воздуха и опоры'
-    else if (!candidates.some(it => Drops.inPickup(bot.entity.position, it.rest))) receipt.why = 'подбор: нет подтверждённой стопки в рамке тела'
+    else if (!inFrameNow && !canStepSealed) receipt.why = 'подбор: нет подтверждённой стопки в рамке тела'
     else {
+      // W60: при открытом окне (tk.opens) с пиглинами в 16 бл. не стоим 1500мс под арбалетами до заплатки —
+      // 250мс быстрый подбор в рамке + мгновенный SL.fillCell (а вытолкнутый блок подхватит повторный подбор после заплатки).
+      const prePatchTimeoutMs = canStepSealed ? 2000 : (tk.opens && typeof mobs === 'function' && mobs(bot, 'piglin', 16).length > 0 ? 250 : 1500)
       receipt.picked = await Drops.collect(bot, ctl, { from: tk.t.pos, radius: 3, match, appearMs: 0,
-        timeoutMs: 1500, allowMovement: false, canContinue: safePickup,
-        onStack: async it => Pack.fits(bot, 'gold_block', 1) && Drops.inPickup(bot.entity.position, it.rest) ? 'go' : 'skip' })
+        timeoutMs: prePatchTimeoutMs, allowMovement: canStepSealed, canContinue: safePickup,
+        onStack: async it => Pack.fits(bot, 'gold_block', 1) && (canStepSealed || Drops.inPickup(bot.entity.position, it.rest)) ? 'go' : 'skip' })
       receipt.received = Drops.pickupDelta(bot, pickupMark)?.gold_block || 0
       receipt.gained = Math.max(0, countOf(bot, 'gold_block') - had)
       if (!receipt.received || !receipt.gained) receipt.why = 'подбор золота сервером не подтверждён'
@@ -201,6 +262,11 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
     const closed = await SL.fillCell(bot, tk.t.pos)
     if (!closed || !fullCover(bot.blockAt(tk.t.pos))) {
       await hunker(session, ctl, st, 'золото: заплатка не встала')
+      // W62 (w61-l2-bastion s1@(-97,41,43)): если заплатка и hunker не замкнули проём — дополнительно закрываем тело sealBody до выхода!
+      if (typeof sealBody === 'function' && !ctl.aborted && SL.exposure(bot, S.own).length) {
+        await sealBody(bot, S).catch(() => null)
+        S.exposed = SL.exposure(bot, S.own).length > 0
+      }
       S.fails.push('золото: заплатка не встала'); return 'stop'
     }
     S.own.delete(tk.t.k); S.fills++; (S.filled || (S.filled = new Set())).add(tk.t.k)
@@ -214,12 +280,33 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
     }
   }
   if (!st.fastSafe) {
-    for (let i = 0; i < 15 && countOf(bot, 'gold_block') <= had; i++) await sleep(100)
-    if (countOf(bot, 'gold_block') <= had) await pickUp(bot, ctl, 3, 2500)
+    // W48 (w43/w45/w47-l2-bastion s1@(-97,41,42): 3× смерть от Piglin при !st.fastSafe!):
+    // при вскрытии двора (tk.opens) НИКОГДА не бежать в pickUp через открытый пролом до заделки:
+    // ждём <= 360мс на месте, СРАЗУ ставим заплатку (выталкивает блок в наш штрек), при отказе — hunker + stop!
+    if (tk.opens) {
+      for (let i = 0; i < 4 && countOf(bot, 'gold_block') <= had; i++) await sleep(90)
+      const closed = await SL.fillCell(bot, tk.t.pos)
+      if (closed && fullCover(bot.blockAt(tk.t.pos))) {
+        S.own.delete(tk.t.k); S.fills++; (S.filled || (S.filled = new Set())).add(tk.t.k)
+        S.exposed = SL.exposure(bot, S.own).length > 0
+      } else if (SL.exposure(bot, S.own).length) {
+        await hunker(session, ctl, st, 'золото: заплатка не встала')
+        S.fails.push('золото: заплатка не встала'); return 'stop'
+      }
+      for (let i = 0; i < 8 && countOf(bot, 'gold_block') <= had; i++) await sleep(100)
+    } else {
+      for (let i = 0; i < 15 && countOf(bot, 'gold_block') <= had; i++) await sleep(100)
+      if (countOf(bot, 'gold_block') <= had) await pickUp(bot, ctl, 3, 2500)
+    }
   }
   // Золото касалось чужого воздуха — закрыть его клетку.
   if (SL.exposure(bot, S.own).length) {
     if (await SL.fillCell(bot, tk.t.pos)) { S.own.delete(tk.t.k); S.fills++; (S.filled || (S.filled = new Set())).add(tk.t.k) }
+    S.exposed = SL.exposure(bot, S.own).length > 0
+  }
+  // W43 (w42-l2-bastion s1@8.4м): если после ломки золота штрек остался открыт (злые пиглины в 16 бл.), немедленно запечатать проём.
+  if (S.exposed && !ctl.aborted && typeof sealBody === 'function') {
+    await sealBody(bot, S).catch(() => null)
     S.exposed = SL.exposure(bot, S.own).length > 0
   }
   log('штрек: золото', { at: tk.t.k, blocks: countOf(bot, 'gold_block'), left: st.pred.size, hp: Math.round(bot.health ?? 0), exposed: S.exposed })

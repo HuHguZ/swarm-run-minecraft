@@ -121,7 +121,95 @@ function diggable (bot, mcData, p) {
   return !missingHarvestTool(bot, b, mcData)
 }
 
+// W32 (w31-l3-fullrun slot-4: выкопал 13 золотых блоков и выторговал 99 слитков пиглинам, но 36/36 слотов забились
+// бартерным мусором — ВСЕ выпавшие жемчужины и огнестойкость остались лежать на полу!):
+// мгновенный сброс бартерного мусора прямо во время бартера (перед броском золота, в цикле ожидания и перед подбором).
+const BARTER_KEEP_RE = /^(ender_pearl|ender_eye|blaze_rod|blaze_powder|potion|splash_potion|lingering_potion|obsidian|string|fire_charge|flint_and_steel|flint|gold_ingot|gold_block|gold_nugget|raw_gold|iron_ingot|iron_block|raw_iron|diamond|emerald|water_bucket|bucket|lava_bucket|shield|bow|crossbow|arrow|crafting_table|furnace|torch|stick|wheat|golden_(helmet|chestplate|leggings|boots))$|_(pickaxe|sword|axe|shovel|bed|planks|log|stem|hyphae)$|^(cooked_|bread$|steak$|apple$|golden_apple$|enchanted_golden_apple$|carrot$|golden_carrot$|baked_potato$|melon_slice$|mushroom_stew$|rabbit_stew$|suspicious_stew$|sweet_berries$|glow_berries$|beetroot$|beetroot_soup$|pumpkin_pie$|cookie$)/
+const BARTER_JUNK_TIER1_RE = /^(leather|quartz|nether_brick|nether_bricks|soul_sand|soul_soil|crying_obsidian|magma_cream|enchanted_book|iron_nugget|dried_ghast|iron_boots|rotten_flesh|bone|spider_eye|gunpowder|basalt|smooth_basalt|polished_blackstone_bricks|cracked_polished_blackstone_bricks|chiseled_polished_blackstone|magma_block|nether_wart_block|warped_wart_block|lantern|chain|leaf_litter|wheat_seeds|beetroot_seeds|sand|sandstone|dirt|tuff|andesite|diorite|granite)$/
+const BARTER_FILLER_RE = /^(blackstone|netherrack|cobbled_deepslate|cobblestone)$/
+
+function barterFreeSlots (bot): number {
+  if (typeof bot?.inventory?.emptySlotCount === 'function') {
+    try { return bot.inventory.emptySlotCount() } catch {}
+  }
+  const items = bot?.inventory?.items?.() || []
+  return Math.max(0, 36 - items.length)
+}
+
+function isBarterJunkItem (name: string, hasLighter: boolean): boolean {
+  if (!name || BARTER_KEEP_RE.test(name)) return false
+  if (BARTER_JUNK_TIER1_RE.test(name)) return true
+  if (name === 'gravel' && hasLighter) return true
+  return false
+}
+
+async function dropBarterJunk (bot, minFree = 6, opts: { awayFrom?: any, maxDrops?: number } = {}): Promise<string[]> {
+  if (!bot?.inventory || typeof bot.inventory.items !== 'function') return []
+  if (barterFreeSlots(bot) >= minFree) return []
+  const maxDrops = opts.maxDrops ?? 16
+  const items0 = () => (bot.inventory.items() || []) as any[]
+  const hasLighter = () => items0().some(i => /^(flint_and_steel|fire_charge|flint)$/.test(i.name || ''))
+  const dropped: string[] = []
+  let turned = false
+  const turnAway = async () => {
+    if (turned || !bot.entity) return
+    turned = true
+    try {
+      if (opts.awayFrom && bot.entity.position && typeof bot.lookAt === 'function') {
+        const me = bot.entity.position
+        const dx = me.x - opts.awayFrom.x, dz = me.z - opts.awayFrom.z
+        const L = Math.hypot(dx, dz) || 1
+        const awayPos = typeof me.offset === 'function'
+          ? me.offset((dx / L) * 4, 1.3, (dz / L) * 4)
+          : { x: me.x + (dx / L) * 4, y: me.y + 1.3, z: me.z + (dz / L) * 4 }
+        await bot.lookAt(awayPos, true)
+      } else if (typeof bot.look === 'function' && Number.isFinite(bot.entity.yaw)) {
+        await bot.look(bot.entity.yaw + Math.PI, 0.15, true)
+      }
+    } catch {}
+  }
+  const tossOne = async (it: any) => {
+    if (!it || BARTER_KEEP_RE.test(it.name || '')) return false
+    await turnAway()
+    try {
+      if (typeof bot.tossStack === 'function') await bot.tossStack(it)
+      else if (typeof bot.toss === 'function') await bot.toss(it.type, it.metadata ?? null, it.count)
+      else return false
+      dropped.push(`${it.name}×${it.count ?? 1}`)
+      return true
+    } catch { return false }
+  }
+  // Tier 1: pure barter/nether junk stacks first (never drops pearls, FR potions, obsidian, string, fire_charge, gold, tools, food, armor).
+  for (const it of items0().slice()) {
+    if (barterFreeSlots(bot) >= minFree || dropped.length >= maxDrops) break
+    if (!isBarterJunkItem(it.name, hasLighter())) continue
+    await tossOne(it)
+  }
+  // Tier 2: excess spectral_arrow (> 32 kept) and excess filler blocks (> 64 total filler kept).
+  if (barterFreeSlots(bot) < minFree && dropped.length < maxDrops) {
+    const specStacks = items0().filter(i => i.name === 'spectral_arrow').sort((a, b) => (a.count || 0) - (b.count || 0))
+    let specTotal = specStacks.reduce((n, i) => n + (i.count || 0), 0)
+    for (const it of specStacks) {
+      if (barterFreeSlots(bot) >= minFree || dropped.length >= maxDrops) break
+      if (specTotal - (it.count || 0) < 32) continue
+      if (await tossOne(it)) specTotal -= (it.count || 0)
+    }
+  }
+  if (barterFreeSlots(bot) < minFree && dropped.length < maxDrops) {
+    const fillerStacks = items0().filter(i => BARTER_FILLER_RE.test(i.name || ''))
+      .sort((a, b) => (a.name === 'netherrack' ? 0 : 1) - (b.name === 'netherrack' ? 0 : 1) || (a.count || 0) - (b.count || 0))
+    let fillerTotal = fillerStacks.reduce((n, i) => n + (i.count || 0), 0)
+    for (const it of fillerStacks) {
+      if (barterFreeSlots(bot) >= minFree || dropped.length >= maxDrops) break
+      if (fillerTotal - (it.count || 0) < 64) continue
+      if (await tossOne(it)) fillerTotal -= (it.count || 0)
+    }
+  }
+  if (dropped.length) log('dropBarterJunk', { free: barterFreeSlots(bot), dropped })
+  return dropped
+}
+
 export {
   SWING_MS, POKE_R, HOLDABLE, FOX_AVOID, clamp, log, meta, seesMob, ents, walkTo, pickUp, CARDINAL, digCell,
-  hazardNear, stepInto, solidAt, diggable
+  hazardNear, stepInto, solidAt, diggable, barterFreeSlots, isBarterJunkItem, dropBarterJunk
 }

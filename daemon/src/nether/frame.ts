@@ -312,8 +312,13 @@ async function portal (session, ctl, p: any = {}) {
   }
 
   // --- 3. otherwise pick a site.
+  // W17-3c: если в базовом радиусе (4 бл.) места нет (неровный рельеф Ада/штрек), расширяем поиск до 8 бл.
   if (!plan) {
-    const site = planPortal(read, me, { axis: p.axis || null, radius: Math.max(2, Math.min(8, p.radius ?? PLACE_RADIUS)) })
+    const baseRadius = Math.max(2, Math.min(8, p.radius ?? PLACE_RADIUS))
+    let site = planPortal(read, me, { axis: p.axis || null, radius: baseRadius })
+    if (!site.ok && baseRadius < 8) {
+      site = planPortal(read, me, { axis: p.axis || null, radius: 8 })
+    }
     if (!site.ok) {
       return {
         mode: 'build',
@@ -411,6 +416,10 @@ async function portal (session, ctl, p: any = {}) {
 
   const blocked = plan.inner.find(c => { const b = bot.blockAt(c); return !b || !PORTAL_EMPTY.test(b.name) })
   if (blocked) return { mode: 'build', built: true, lit: false, stopped: `отверстие рамы не расчищено: ${blocked.x},${blocked.y},${blocked.z}` }
+  // W17-3c: после постройки верхних блоков бот мог отойти — подойти к plan.stand, чтобы поджиг (огниво/fire_charge) достал до низа рамы.
+  if (eyes(bot).distanceTo(centre(plan.frame[0])) > REACH && !ctl.aborted) {
+    await walkNear(session, ctl, plan.stand, 0)
+  }
   const fire = await ignite(session, ctl, plan)
   await sleep(300, ctl)
   const portalBlocks = countLit(bot, plan)

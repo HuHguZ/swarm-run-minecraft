@@ -20,32 +20,46 @@ import { tour } from './tour'
 async function digDownTo (session, ctl, sp, deadline) {
   const bot = session.bot
   const SL: typeof import('../sealed') = require('../sealed')
+  const D: typeof import('../endportal-descent') = require('../endportal-descent')
+  const lavaNav: typeof import('../lava-nav') = require('../lava-nav')
   const fireproof = () => !!(bot.entity.effects && (Object.values(bot.entity.effects) as any[]).some((e : any) => e && (e.id === 12 || /fire_resistance/.test(String(e.name || '')))))
-  const lavaAt = v => { const b = bot.blockAt(v); return !!b && /lava/.test(b.name) }
+  // Честное восприятие (AGENTS.md): без рентгена скрытых слоёв под ногами — только видимые блоки, слух лавы и спуск честной ступенью.
+  const lavaHeardBelow = () => { try { return (require('../cast') as typeof import('../cast')).hearLava(bot, { radius: 12 }).some(h => h.below && h.flat <= 6) } catch { return false } }
   let dug = 0
+  let kDir = 0
   for (let k = 0; k < 40 && !ctl.aborted && gameClock.now() < deadline; k++) {
     const f = bot.entity.position.floored()
     if (f.y <= sp.y + 1) return { ok: true, dug }
+    if (!fireproof() && lavaHeardBelow()) return { ok: false, dug, why: 'лава слышна ниже' }
     const c = f.offset(0, -1, 0)
-    const b1 = bot.blockAt(c)
+    const b1 = D.seen(bot, c)
     if (!b1) return { ok: false, dug, why: 'непрогруженный мир' }
     if (/lava|water|fire/.test(b1.name)) return { ok: false, dug, why: `под ногами ${b1.name}` }
     if (b1.boundingBox === 'empty') { await sleep(300); continue }
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) if (lavaAt(c.offset(dx, 0, dz))) return { ok: false, dug, why: 'лава у шахты' }
-    let depth = 0; let land = null
-    for (let d = 2; d <= 14; d++) {
-      const b = bot.blockAt(f.offset(0, -d, 0))
-      if (!b) break
-      if (b.boundingBox !== 'empty' || /lava|water/.test(b.name)) { land = b; break }
-      depth++
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const adj = D.seen(bot, c.offset(dx, 0, dz))
+      if (adj && /lava/.test(adj.name)) return { ok: false, dug, why: 'лава у шахты' }
     }
-    if (land && /lava/.test(land.name) && !fireproof()) return { ok: false, dug, why: 'под колонной лава' }
-    // Падение глубже 6 — только с полным здоровьем (урон = высота − 3: до 9 при 11 клетках воздуха под копкой).
-    const maxDepth = (bot.health ?? 20) >= 18 ? 11 : 6
-    if (!land || depth > maxDepth) return { ok: false, dug, why: `падение ${land ? depth : depth + '+'}` }
+    // Спуск честной ступенью (endportal-descent.stairStep), не 1×1 вслепую в пропасть/зал с ифритами.
+    const step = await D.stairStep(session, ctl, kDir, { careful: true, noDrop: true, early: true, bricks: /^spawner$/, throughBricks: true })
+    dug += step.dug || 0
+    if (lavaNav.on(session) && await lavaNav.sealOpened(session, ctl, [f.offset(0, -1, 0)])) {
+      lavaNav.rewind(session)
+      return { ok: false, dug, why: 'лава у ступени' }
+    }
+    if (step.moved) { kDir = step.k; continue }
+    // Если ступень не вышла, копать под собой можно лишь при подтверждённом видимом дне не глубже 5 бл. (без 11-бл. прыжка в зал).
+    const drop = D.visibleDrop(bot, c)
+    const maxDepth = 5
+    if (!drop.bottom || drop.fall == null || drop.fall > maxDepth) return { ok: false, dug, why: step.why || `неизвестное дно или падение > ${maxDepth}` }
+    if (/lava/.test(drop.bottom.name) && !fireproof()) return { ok: false, dug, why: 'под колонной лава' }
     const r = await SL.digCell(bot, c, { allowGuard: false })
     if (r !== 'ok' && r !== 'air') return { ok: false, dug, why: `копка: ${r}` }
     dug++
+    if (lavaNav.on(session) && await lavaNav.sealOpened(session, ctl, [c])) {
+      lavaNav.rewind(session)
+      return { ok: false, dug, why: 'вскрыта лава под ногами' }
+    }
     for (let i = 0; i < 30 && !bot.entity.onGround; i++) await sleep(100)
     await sleep(150)
   }
@@ -53,30 +67,28 @@ async function digDownTo (session, ctl, sp, deadline) {
 }
 
 // Тело у зала в толще (штрек/ноги довели «на уровень» в 2–9 бл.), а спавнер не виден: прямой ход 1×2 к клетке
-// помоста рядом со спавнером (MonsterThrone: помост 5×5 вокруг спавнера, ноги — на его высоте). neF-XF21-2 03.10: тело
-// в 5 бл. (120,67,69 при спавнере 123,67,73) за стеной зала — 3 боя по 400 с «ифриты за стеной», 0 убийств.
-// Копает только клетки хода (лицо впереди — его видно), у лавы и над обрывом — стоп. Вкл. — ND_SPAWNER_BREACH=1.
+// помоста рядом со спавнером (только по видимому, с немедленной заделкой вскрытой лавы).
 async function breachToSpawner (session, ctl, sp, deadline) {
   const bot = session.bot
   const SL: typeof import('../sealed') = require('../sealed')
+  const D: typeof import('../endportal-descent') = require('../endportal-descent')
+  const lavaNav: typeof import('../lava-nav') = require('../lava-nav')
   const seesSp = () => { try { const b = bot.blockAt(sp); return !!b && bot.canSeeBlock(b) } catch { return false } }
   const solid = b => !!b && b.boundingBox === 'block'
   const hot = b => !!b && /lava|fire|magma/.test(b.name)
   const me0 = bot.entity.position.floored()
-  // Цель — соседняя со спавнером клетка помоста, ближняя к телу (ноги на sp.y, под ногами — твёрдое, не лава).
-  const goals0 = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [1, -1], [-1, 1], [-1, -1]]
+  // Цель — соседняя со спавнером клетка на его уровне (без рентгена по скрытому полу: пол проверяется глазами после вскрытия).
+  const goal = [[1, 0], [-1, 0], [0, 1], [0, -1]]
     .map(([dx, dz]) => sp.offset(dx, 0, dz))
-    .filter(c => !hot(bot.blockAt(c.offset(0, -1, 0))) && solid(bot.blockAt(c.offset(0, -1, 0))))
-    .sort((a, b) => a.distanceTo(me0) - b.distanceTo(me0))
-  const goal = goals0[0] || sp.offset(Math.sign(me0.x - sp.x) || 1, 0, 0)
+    .sort((a, b) => a.distanceTo(me0) - b.distanceTo(me0))[0]
   const out: any = { ok: false, steps: 0, dug: 0, goal: xyz(goal) }
-  const lavaAround = c => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]].some(([x, y, z]) => { const b = bot.blockAt(c.offset(x, y, z)); return !!b && /lava/.test(b.name) })
+  const seenLavaAround = c => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+    .some(([x, y, z]) => { const b = D.seen(bot, c.offset(x, y, z)); return !!b && /lava/.test(b.name) })
   for (let s = 0; s < 16 && !ctl.aborted && gameClock.now() < deadline; s++) {
     if (seesSp()) { out.ok = true; break }
     const f = bot.entity.position.floored()
     if (f.equals(goal)) break
     const dx = goal.x - f.x; const dz = goal.z - f.z; const dy = goal.y - f.y
-    // Сперва по высоте (ступенью), потом по длинной оси.
     let step
     if (Math.abs(dx) >= Math.abs(dz) && dx !== 0) step = [Math.sign(dx), 0]
     else if (dz !== 0) step = [0, Math.sign(dz)]
@@ -84,28 +96,34 @@ async function breachToSpawner (session, ctl, sp, deadline) {
     const up = dy > 0 ? 1 : dy < 0 ? -1 : 0
     if (!step[0] && !step[1] && !up) break
     const next = f.offset(step[0], up, step[1])
-    // Клетки хода: ноги и голова следующей клетки; ступень вверх — ещё над своей головой.
     const cells = [next.offset(0, 1, 0), next]
     if (up > 0) cells.unshift(f.offset(0, 2, 0))
     if (up < 0) cells.unshift(next.offset(0, 2, 0))
     let bad = ''
     for (const c of cells) {
-      const b = bot.blockAt(c)
-      if (!b) { bad = 'не прогружено'; break }
-      if (/lava/.test(b.name) || lavaAround(c)) { bad = 'лава у хода'; break }
+      const b = D.seen(bot, c)
+      if (!b) { bad = 'клетка не видна'; break }
+      if (/lava/.test(b.name) || seenLavaAround(c)) { bad = 'лава у хода'; break }
       if (b.boundingBox === 'empty') continue
       if (c.equals(sp)) { bad = 'спавнер на пути'; break }
       const r = await SL.digCell(bot, c)
-      if (r === 'ok' || r === 'air') { out.dug++; continue }
+      if (r === 'ok' || r === 'air') {
+        out.dug++
+        if (lavaNav.on(session) && await lavaNav.sealOpened(session, ctl, [c])) {
+          lavaNav.rewind(session)
+          bad = 'лава вскрыта копкой'
+          break
+        }
+        continue
+      }
       bad = `${b.name}: ${r}`; break
     }
     if (bad) { out.why = bad; break }
-    // Пол под следующей клеткой: воздух — обрыв (через ограду зала не прыгать), лава — нельзя.
-    const floor = bot.blockAt(next.offset(0, -1, 0))
-    if (!floor || hot(floor)) { out.why = 'пол у хода — лава'; break }
+    const floor = D.seen(bot, next.offset(0, -1, 0))
+    if (!floor || hot(floor)) { out.why = floor ? 'пол у хода — лава' : 'пол у хода не виден'; break }
     if (floor.boundingBox === 'empty') {
-      const f2 = bot.blockAt(next.offset(0, -2, 0))
-      if (!solid(f2) || hot(f2)) { out.why = 'обрыв у хода'; break }
+      const drop = D.visibleDrop(bot, next)
+      if (!drop.bottom || drop.fall == null || drop.fall > 1 || hot(drop.bottom)) { out.why = 'обрыв у хода'; break }
     }
     const moved = await SL.stepMove(bot, ctl, { kind: up > 0 ? 'up' : 'flat', to: next })
     out.steps++
@@ -241,23 +259,58 @@ async function swLegs (sb: SpawnerWalk) {
   // каждого — искать спавнер. goto «по прямой» отрезками в 64 от портала
   // кончился огнём и лавой на y=41-58 (2026-09-27, 08:49).
   sb.fort = placeOf(session, PLACE)
+  // W50: if a previous tour already penetrated deeper along the fortress deck before a TACTICAL interrupt,
+  // resume from that deepest deck coordinate instead of marching 60 bl. back to the entrance edge!
+  const deepest = session._ndFortressDeepest?.world === 'the_nether' ? session._ndFortressDeepest.pos : null
+  const approachTarget = sb.fort && deepest && Math.hypot(deepest.x - bot.entity.position.x, deepest.z - bot.entity.position.z) < Math.hypot(sb.fort.x - bot.entity.position.x, sb.fort.z - bot.entity.position.z) + 24
+    ? { x: Math.round(deepest.x), y: Math.round(deepest.y), z: Math.round(deepest.z), dimension: 'the_nether' }
+    : sb.fort
   sb.spawnerNear = () => {
     const me = bot.entity.position
     const got = (require('../perception/eyes') as typeof import('../perception/eyes')).locate(bot, ['spawner'], { radius: 160, max: 6, filter: p => p.y >= 40 })
     got.sort((a, b) => a.distanceTo(me) - b.distanceTo(me))
     return got[0] || null
   }
-  for (let i = 0; !sb.sp && sb.fort && worlds.worldOfRecord(sb.fort) === 'the_nether' && i < 40 && !ctl.aborted && gameClock.now() < deadline; i++) {
+  let legStalls = 0
+  // W51 (w50-l25-ne-run slot-2 seq 27: swLegs burned 328.9s/332s reaching 29 bl. from fortress, starving swTour):
+  // when close enough for swTour (flat <= 80) on a timed call (>=180s), reserve up to 120s (35%) so swTour always runs!
+  const legsStartMs = gameClock.now()
+  const totalBudgetMs = Number.isFinite(deadline) ? Math.max(0, deadline - legsStartMs) : Infinity
+  const tourReserveMs = Number.isFinite(totalBudgetMs) && totalBudgetMs >= 180_000
+    ? Math.min(120_000, Math.round(totalBudgetMs * 0.35))
+    : 0
+  for (let i = 0; !sb.sp && approachTarget && worlds.worldOfRecord(approachTarget) === 'the_nether' && i < 40 && !ctl.aborted && gameClock.now() < deadline; i++) {
     const me = bot.entity.position
     const before = me.clone()
-    const flat = Math.hypot(sb.fort.x - me.x, sb.fort.z - me.z)
+    const flat = Math.hypot(approachTarget.x - me.x, approachTarget.z - me.z)
     if (flat <= 24) break
+    if (tourReserveMs > 0 && flat <= 80 && gameClock.now() >= deadline - tourReserveMs) break
     const k = Math.min(1, 24 / flat)
-    const w = await legTo(session, ctl, Math.round(me.x + (sb.fort.x - me.x) * k), Math.round(me.z + (sb.fort.z - me.z) * k), deadline)
+    let tx = Math.round(me.x + (approachTarget.x - me.x) * k)
+    let tz = Math.round(me.z + (approachTarget.z - me.z) * k)
+    // W36 + W40 (w35/w39-l25-ne-run slot-4: стоял в 114–170 бл. на y=72..80 и упирался в обрыв):
+    // если прямой отрезок встал вдалеке (>80 бл.), на 1-м стопе пробуем закрытый штрек прямо к крепости (cover: true),
+    // затем касательный обход ±90° на 24 бл. (сохраняя контракт W36-2: legStalls < 2).
+    if (legStalls > 0) {
+      const sign = legStalls % 2 === 1 ? 1 : -1
+      const ux = (approachTarget.x - me.x) / flat, uz = (approachTarget.z - me.z) / flat
+      tx = Math.round(me.x + (-uz) * 24 * sign)
+      tz = Math.round(me.z + ux * 24 * sign)
+    }
+    let w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false })
+    if (flat > 80 && legStalls === 0 && !w.ok && !w.fought && bot.entity.position.distanceTo(before) < 0.8 && !ctl.aborted && gameClock.now() < deadline) {
+      bot._ndCoverStall = null
+      w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false, cover: true })
+    }
     sb.legs.push({ ok: !!w.ok, at: xyz(bot.entity.position), error: w.ok ? undefined : w.error })
     if (w.fought && (bot.health ?? 0) < 10) return { found: false, reached: false, stopped: `бой по дороге к крепости, хп ${Math.round(bot.health ?? 0)}`, legs: sb.legs }
     sb.sp = sb.spawnerNear()
-    if (process.env.ND_FORTRESS_FRONTIER !== '0' && !sb.sp && !w.fought && bot.entity.position.distanceTo(before) < 0.8) break
+    const moved = bot.entity.position.distanceTo(before)
+    if (moved >= 0.8) { legStalls = 0; continue }
+    if (process.env.ND_FORTRESS_FRONTIER !== '0' && !sb.sp && !w.fought) {
+      if (flat > 80 && legStalls < 2) { legStalls++; continue }
+      break
+    }
   }
   if (!sb.sp) sb.sp = sb.spawnerNear()
 }
@@ -269,8 +322,15 @@ async function swTour (sb: SpawnerWalk) {
   // спавнер не виден и «пирог» отсюда молчит — обход крепости по видимому кирпичу (палубы мостов 48–75) с «пирогом» и слухом
   // ифритов на каждой остановке (tour pie), как игрок с F3. ND_TOUR_PIE=0 — без обхода (прежнее «не видно»).
   sb.toured = null
+  // W36 + W37 (w35-l25-ne-run slot-4 на 171 бл.; w36-l3-fullrun slot-3 на 87–89 бл.):
+  // не запускать 14-остановочный обход крепости, если до неё ещё > 96 бл. и кирпича вообще не видно.
+  const fortFlat = sb.fort ? Math.hypot(sb.fort.x - bot.entity.position.x, sb.fort.z - bot.entity.position.z) : 0
+  const fortVisibleHere = !sb.fort || fortFlat <= 96 || (require('./look') as typeof import('./look')).look(bot, session.mcData, { radius: 64 }).seen > 0
+  if (!sb.sp && sb.fort && !fortVisibleHere) {
+    return { found: false, reached: false, stopped: `до крепости не дошёл (${Math.round(fortFlat)} бл., кирпича не видно)`, legs: sb.legs }
+  }
   if (!sb.sp && sb.fort && worlds.worldOfRecord(sb.fort) === 'the_nether' && process.env.ND_TOUR_PIE !== '0' && !ctl.aborted && gameClock.now() < deadline - 20000) {
-    sb.toured = await tour(session, ctl, { deadline: Math.min(deadline - 10000, gameClock.now() + 300000), hops: 14, pie: true })
+    sb.toured = await tour(session, ctl, { deadline: Math.min(deadline - 10000, gameClock.now() + 300000), hops: 28, pie: true })
     if (sb.toured.spawners && sb.toured.spawners.length) sb.sp = new Vec3(sb.toured.spawners[0].x, sb.toured.spawners[0].y, sb.toured.spawners[0].z)
     if (!sb.sp) sb.sp = sb.spawnerNear()
     sb.legs.push({ ok: !!sb.sp, tour: (sb.toured.hops || []).length, deckSteps: sb.toured.deckSteps, deckVisited: sb.toured.deckVisited, at: xyz(bot.entity.position) })
@@ -279,19 +339,28 @@ async function swTour (sb: SpawnerWalk) {
   // ни одного MonsterThrone): три обхода подряд у этой крепости, а пирог/слух ни разу не подсказали спавнер и ифритов не видно — как
   // спидраннер, бросить её: забыть «крепость (ад)», регион — в «крепости без трона» (обход осями его не считает), и искать другую
   // (bzT2-s18-1: 30 мин обхода крепости C, 0 подсказок). Новая найдена — следующий вызов mode=spawner идёт к ней.
-  if (!sb.sp && sb.fort && sb.toured && process.env.ND_BLZ_NO_THRONE === '1' && !ctl.aborted && gameClock.now() < deadline - 30000) {
+  // ND_BLZ_NO_THRONE + W66 + W74 (w73-l3 s4: 5+29+22+5=61 остановка, но 3 из 4 обходов не засчитались из-за !ctl.aborted / deadline-30s!):
+  // всегда копим счётчик обходов с реальными остановками (hops > 0), даже при тактическом прерывании или в конце таймера;
+  // немедленный scout запускаем только при наличии времени и без отмены.
+  const touredHops = (sb.toured?.hops || []).length
+  if (!sb.sp && sb.fort && sb.toured && touredHops > 0 && process.env.ND_BLZ_NO_THRONE !== '0') {
     const { regionOf }: typeof import('./sweep') = require('./sweep')
     const reg = regionOf(sb.fort.x, sb.fort.z), key = reg.join(',')
-    const acc = ((session._ndThroneTours ||= {})[key] ||= { tours: 0, hints: 0, blazes: 0 })
+    const acc = ((session._ndThroneTours ||= {})[key] ||= { tours: 0, hops: 0, hints: 0, blazes: 0 })
     acc.tours++
+    acc.hops = (acc.hops || 0) + touredHops
     acc.hints += (sb.toured.hops || []).filter(h => h.hint || h.blaze || (h.by && h.by !== 'кирпич')).length
     acc.blazes += sb.toured.blazes?.seen || 0
     log('крепость: обход без трона', { region: reg, ...acc })
-    if (acc.tours >= 3 && !acc.hints && !acc.blazes) {
+    if (acc.hops >= 40 && acc.tours < 3) acc.tours = 3
+    if (acc.tours >= 3 && acc.hops >= 12 && !acc.hints && !acc.blazes) {
       session.journal.patch(st => { if (st.places) delete st.places[PLACE]; (st.thronelessRegions ||= []).push(reg) })
       bot._ndSkipFortRegions = [...(bot._ndSkipFortRegions || []), reg]
       log('крепость без трона — ищу другую', { region: reg, fort: { x: sb.fort.x, z: sb.fort.z } })
-      const r: any = await (require('./scout') as typeof import('./scout')).scout(session, ctl, { timeoutSeconds: Math.max(20, Math.round((deadline - gameClock.now()) / 1000) - 10), high: true })
+      const canScoutNow = !ctl.aborted && gameClock.now() < deadline - 25000
+      const r: any = canScoutNow
+        ? await (require('./scout') as typeof import('./scout')).scout(session, ctl, { timeoutSeconds: Math.max(20, Math.round((deadline - gameClock.now()) / 1000) - 10), high: true })
+        : { found: false, stopped: 'перенесу поиск другой крепости на следующий шаг' }
       return { found: false, throneless: { region: reg }, search: r?.found ? { found: true, fortress: r.fortress } : { found: false, stopped: r?.stopped }, stopped: `крепость без трона (регион ${key}) — ${r?.found ? 'нашёл другую' : 'другой пока не нашёл'}`, legs: sb.legs }
     }
   }
@@ -530,7 +599,7 @@ async function swWalkFr (sb: SpawnerWalk, tk: SpawnerTick) {
   const B: typeof import('../blaze') = require('../blaze')
   if (!B.hasEffect(bot, 'fire_resistance')) { sb.walkDrinks++; const d = await B.drinkFireResistance(bot).catch(e => e.message); for (let q = 0; q < 40 && !B.hasEffect(bot, 'fire_resistance'); q++) await sleep(100); console.log('[fortress] ногами к спавнеру: огнестойкость', JSON.stringify({ d, left: sb.frCount() })) }
   const k = 24 / tk.flat
-  tk.w = await legTo(session, ctl, Math.round(tk.me.x + (sb.sp.x - tk.me.x) * k), Math.round(tk.me.z + (sb.sp.z - tk.me.z) * k), deadline)
+  tk.w = await legTo(session, ctl, Math.round(tk.me.x + (sb.sp.x - tk.me.x) * k), Math.round(tk.me.z + (sb.sp.z - tk.me.z) * k), deadline, { preserveIron: false })
   if (!tk.w.ok) sb.frWalkFails++
 }
 
@@ -569,7 +638,7 @@ async function swWalkFar (sb: SpawnerWalk, tk: SpawnerTick) {
   }
   // Отрезок в 24 блока к спавнеру (ноги, штрек — legTo).
   const k = 24 / tk.flat
-  tk.w = await legTo(session, ctl, Math.round(tk.me.x + (sb.sp.x - tk.me.x) * k), Math.round(tk.me.z + (sb.sp.z - tk.me.z) * k), deadline)
+  tk.w = await legTo(session, ctl, Math.round(tk.me.x + (sb.sp.x - tk.me.x) * k), Math.round(tk.me.z + (sb.sp.z - tk.me.z) * k), deadline, { preserveIron: false })
 }
 
 async function swFloor (sb: SpawnerWalk, tk: SpawnerTick) {

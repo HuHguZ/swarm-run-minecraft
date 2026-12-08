@@ -5,7 +5,7 @@ import { xyz } from '../movement'
 import { placeBlockAt, pickFiller } from '../build'
 import { itemNamed, countOf } from '../items'
 import * as worlds from '../worlds'
-import { FRAME_BLOCK, IGNITERS, isFluid, PROTECTED, reader, neighbours, sameCell } from './shape'
+import { FRAME_BLOCK, IGNITERS, isFluid, PROTECTED, REACH, eyes, centre, reader, neighbours, sameCell } from './shape'
 import { findFrames, rememberPortal, igniterShortfall } from './plan'
 import { sleep, walkNear, inReach, clearCells } from './dig'
 import { walkToward } from './walk'
@@ -119,7 +119,24 @@ async function prepareDoorway (session, ctl, door, deadline) {
     if (!plan) continue
     if (plan.floor) {
       if (!pickFiller(bot, { steady: true })) { result.stopped = 'нет блока для пола у портала'; break }
-      const put = await placeBlockAt(bot, plan.floor, { steady: true, honest: true, timeoutMs: 2000 })
+      let put = await placeBlockAt(bot, plan.floor, { steady: true, honest: true, timeoutMs: 2000 })
+      // W13-1c: висячий порог над воздухом — если прямой клик по грани обсидиана не прошёл с текущего угла,
+      // пробуем сначала поставить 1 опорный блок ступеньки (под порогом или снаружи от рамы), затем сам порог.
+      if (!put.ok && !ctl.aborted && gameClock.now() <= deadline && pickFiller(bot, { steady: true })) {
+        const outDir = d.pos.minus(d.cell)
+        const supports = [plan.floor.offset(0, -1, 0), plan.floor.plus(outDir)]
+        for (const sup of supports) {
+          const sb = read(sup)
+          if (!sb || !/^(air|cave_air|void_air)$/.test(sb.name)) continue
+          if (eyes(bot).distanceTo(centre(sup)) > REACH + 0.5) continue
+          const sp = await placeBlockAt(bot, sup, { steady: true, honest: true, timeoutMs: 2000 })
+          if (sp.ok) {
+            if (!sp.already) result.placed++
+            put = await placeBlockAt(bot, plan.floor, { steady: true, honest: true, timeoutMs: 2000 })
+            if (put.ok) break
+          }
+        }
+      }
       if (!put.ok) { result.stopped = put.reason; continue }
       if (!put.already) result.placed++
     }
@@ -247,7 +264,10 @@ function enGate (en: EnterRun) {
   // ND_OW_ENTER_LOWHP=1: и в Ад из верхнего мира без еды при сытости < 18 — лечиться нечем и здесь, ожидание хп не прибавит, а ночная охота
   // с 9 хп дороже входа (прибытие сразу в укрытие). owN4-owC12-07: портал на 4-й мин, «на 9 хп в портал не шагаю» до конца прогона.
   const noHeal = process.env.ND_OW_ENTER_LOWHP === '1' && worlds.worldOf(bot) === 'overworld' && hp >= 6 && foodless() && (bot.food ?? 20) < 18
-  if (hp < MIN_ENTER_HP && !noHeal && !(process.env.ND_NE_NO_GIVEUP === '1' && p.noGiveupReturn === true && en.from === 'the_nether') && !(worlds.worldOf(bot) === 'the_nether' && hp >= 4 && foodless())) {
+  // Выход из Ада домой в Верхний мир разрешён при любом живом хп (> 0): в Аду без еды лечиться нечем, а блокировка по
+  // MIN_ENTER_HP при хп 1–3 запирает бота у собственного портала навечно (wave3-ab слот 4: 257 отказов «На 2 хп в портал не шагаю»).
+  const leavingNether = (en.from === 'the_nether' || worlds.worldOf(bot) === 'the_nether') && (bot.health ?? 0) > 0
+  if (!leavingNether && hp < MIN_ENTER_HP && !noHeal) {
     return {
       ...en.base,
       went: false,
@@ -281,22 +301,42 @@ async function enFind (en: EnterRun) {
   let walked = null
   if (!en.door && en.rec) {
     const target = new Vec3(en.rec.x, en.rec.y, en.rec.z)
+    const nearScan = Math.max(en.scan, 32)
+    const nearEnoughForClose = () => {
+      const p0 = bot.entity.position
+      return Math.hypot(target.x - p0.x, target.z - p0.z) <= 24 && Math.abs(target.y - p0.y) <= 28
+    }
     if (bot.entity.position.distanceTo(target) > en.scan - 2) {
-      walked = await walkToward(session, ctl, target, en.deadline)
+      // W9-2a / W10-1b: если бот уже в радиусе closeApproach (<=24 по XZ, <=28 по Y, как слот 1 на 21 бл. под порталом),
+      // оставляем половину бюджета времени для безопасного подъёма/моста/прокопа в enThreshold.
+      const walkBudget = nearEnoughForClose()
+        ? Math.min(en.deadline, gameClock.now() + Math.min(45000, Math.max(15000, Math.floor((en.deadline - gameClock.now()) * 0.5))))
+        : en.deadline
+      walked = await walkToward(session, ctl, target, walkBudget)
       if (ctl.aborted) return { ...en.base, went: false, stopped: 'прервано по дороге к порталу' }
       if (!walked.ok) {
-        return {
-          ...en.base,
-          went: false,
-          walked,
-          awayBlocks: Math.round(bot.entity.position.distanceTo(target)),
-          stopped: `до портала из памяти («${en.key}» на ${en.rec.x},${en.rec.y},${en.rec.z}) не дошёл: ${walked.error}. ` +
-            'Подойди ближе mc_goto и позови снова.'
+        const nearDoor = nearEnoughForClose() && gameClock.now() < en.deadline
+          ? findLitPortal(bot, mcData, nearScan, recV)
+          : null
+        if (nearDoor && ours(nearDoor)) {
+          en.door = nearDoor
+        } else {
+          return {
+            ...en.base,
+            went: false,
+            walked,
+            awayBlocks: Math.round(bot.entity.position.distanceTo(target)),
+            stopped: `до портала из памяти («${en.key}» на ${en.rec.x},${en.rec.y},${en.rec.z}) не дошёл: ${walked.error}. ` +
+              'Подойди ближе mc_goto и позови снова.'
+          }
         }
       }
     }
-    en.door = findLitPortal(bot, mcData, en.scan, recV)
-    if (!ours(en.door)) { en.base.foreignPortal = xyzOf(en.door.origin); en.door = null }
+    if (!en.door) {
+      en.door = findLitPortal(bot, mcData, en.scan, recV) ||
+        (nearEnoughForClose() ? findLitPortal(bot, mcData, nearScan, recV) : null)
+      if (!ours(en.door)) { en.base.foreignPortal = xyzOf(en.door.origin); en.door = null }
+    }
   }
   en.lit = null
   if (!en.door) {
@@ -322,6 +362,277 @@ async function enFind (en: EnterRun) {
 async function enThreshold (en: EnterRun) {
   const { bot, session, ctl } = en
   // --- 2. На порог.
+  const closeApproach = async (goalPos: any, targetSpots: any[], opts: { stopAtReach?: boolean } = {}) => {
+    if (!goalPos || !bot?.entity?.position || typeof bot.blockAt !== 'function') return null
+    const floorVec = (p: any) => new Vec3(Math.floor(p.x), Math.floor(p.y + 1e-6), Math.floor(p.z))
+    const f0 = floorVec(bot.entity.position)
+    if (!en.read(f0.offset(0, -1, 0))) return null
+    const distXZ0 = Math.hypot(goalPos.x - f0.x, goalPos.z - f0.z)
+    const absDy0 = Math.abs(goalPos.y - f0.y)
+    // W9-2a / W10-1b: расширено до <=24 по XZ и <=28 по Y (wave9-ab слот 1 был ровно в 21 бл. под порталом (27,47,-40) → (26,68,-41)).
+    if (distXZ0 > 24 || absDy0 > 28) return null
+    const hasWorld = !!(bot.registry && bot.game && bot.world?.getColumn)
+    const readVisible = (p: any) => {
+      const b = en.read(p)
+      if (!b) return null
+      if (!hasWorld) return b
+      const cf = floorVec(bot.entity.position)
+      if (p.x === cf.x && p.z === cf.z && p.y >= cf.y - 1 && p.y <= cf.y + 1) return b
+      try { return (require('../sight') as typeof import('../sight')).seesBlock(bot, b) ? b : null } catch { return b }
+    }
+    const isEmpty = (b: any) => !!b && b.boundingBox === 'empty' && !/lava|water|bubble_column|fire|soul_fire|portal|gateway/.test(b.name)
+    const isSolidSafe = (b: any) => !!b && b.boundingBox === 'block' && !/lava|water|bubble_column|magma_block|campfire|fire|soul_fire/.test(b.name)
+    const hasSolidSupport = (c: any) => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+      .some(([nx, ny, nz]) => isSolidSafe(readVisible(c.offset(nx, ny, nz))))
+    const isLiquid = (b: any) => !!b && /^(lava|water|bubble_column)$/.test(b.name)
+    const isHazard = (b: any) => !!b && /^(lava|water|bubble_column|fire|soul_fire|magma_block|campfire)$/.test(b.name)
+    const protRe = typeof PROTECTED !== 'undefined' ? PROTECTED : /^(bedrock|spawner|chest|trapped_chest|barrel|end_portal|end_portal_frame)$/
+    const diggableSafe = (c: any) => {
+      if (goalPos && c.x === goalPos.x && c.y === goalPos.y - 1 && c.z === goalPos.z) return false
+      const b = readVisible(c)
+      if (!b) return false
+      if (isEmpty(b)) return true
+      if (b.diggable === false || b.name === 'obsidian' || b.name === 'bedrock' || b.name === 'nether_portal' || isHazard(b) || protRe.test(b.name)) return false
+      for (const [nx, ny, nz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+        const nb = readVisible(c.offset(nx, ny, nz))
+        if (nb && isLiquid(nb)) return false
+      }
+      return true
+    }
+    const digTimeMs = (b: any) => {
+      if (!b || isEmpty(b)) return 0
+      try {
+        const t = (require('../tools') as typeof import('../tools')).bestFor(bot, b)
+        if (Number.isFinite(t.ms)) return t.ms
+      } catch {}
+      try {
+        if (typeof bot.digTime === 'function') {
+          const ms = bot.digTime(b)
+          if (Number.isFinite(ms)) return ms
+        }
+      } catch {}
+      return Math.max(250, (b.hardness ?? 2) * 5000)
+    }
+    const meleeThreatNear = () => {
+      try {
+        const { HOSTILES } = require('../combat') as typeof import('../combat')
+        const { canSeePoint } = require('../perception') as typeof import('../perception')
+        const meNow = bot.entity.position
+        return (Object.values(bot.entities || {}) as any[]).some((e: any) =>
+          e && e !== bot.entity && e.position && HOSTILES.has(e.name) &&
+          /^(piglin_brute|hoglin|zoglin|wither_skeleton|blaze)$/.test(e.name) &&
+          e.position.distanceTo(meNow) <= 6 &&
+          (!hasWorld || canSeePoint(bot, e.position.offset(0, (e.height || 1) * 0.6, 0))))
+      } catch { return false }
+    }
+    const visibleSafeDrop = (startAir: any) => {
+      for (let fall = 0; fall <= 3; fall++) {
+        const c = startAir.offset(0, -fall, 0)
+        const b = readVisible(c)
+        if (!b || isHazard(b)) return null
+        if (b.boundingBox === 'block') return isSolidSafe(b) ? { landY: c.y + 1, fall } : null
+        if (!isEmpty(b)) return null
+      }
+      const under = readVisible(startAir.offset(0, -4, 0))
+      return isSolidSafe(under) ? { landY: startAir.y - 3, fall: 3 } : null
+    }
+    const pickSoftBlock = () => {
+      const items = (bot.inventory?.items?.() || []) as any[]
+      const hasPick = items.some(i => /^(stone|iron|diamond|netherite)_pickaxe$/.test(i.name) && (!i.maxDurability || i.maxDurability - (i.durabilityUsed || 0) >= 15))
+      const pref = hasPick
+        ? ['netherrack', 'dirt', 'coarse_dirt', 'soul_soil', 'cobblestone', 'stone', 'andesite', 'diorite', 'granite', 'tuff']
+        : ['netherrack', 'dirt', 'coarse_dirt', 'soul_soil', 'gravel', 'sand', 'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'crimson_planks', 'warped_planks']
+      for (const n of pref) {
+        const found = items.find(i => i.name === n && i.count > 0)
+        if (found) return found
+      }
+      return pickFiller(bot, { steady: true }) || null
+    }
+    const digCellDirect = async (c: any) => {
+      const b = en.read(c)
+      if (!b || isEmpty(b)) return true
+      if (!diggableSafe(c)) return false
+      const ms = digTimeMs(b)
+      if (!Number.isFinite(ms) || ms > Math.min(25000, Math.max(0, en.deadline - gameClock.now()))) return false
+      try { await (require('../tools') as typeof import('../tools')).equipFastest(bot, b) } catch {}
+      if (ctl.aborted) return false
+      try { if (typeof bot.lookAt === 'function') await bot.lookAt(c.offset(0.5, 0.5, 0.5), true) } catch {}
+      try {
+        await Promise.race([Promise.resolve(bot.dig(b, true)), sleep(ms + 2500, ctl)])
+      } catch { return false }
+      await sleep(60, ctl)
+      const after = en.read(c)
+      return !!after && isEmpty(after)
+    }
+    const matchedSpot = () => targetSpots.find(s => sameCell(bot.entity.position, s.pos)) || null
+    const visited = new Set<string>()
+    const failedCells = new Set<string>()
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+    for (let step = 0; step < 64 && !ctl.aborted && gameClock.now() < en.deadline; step++) {
+      const hit = matchedSpot()
+      if (hit) return hit
+      // W13-1c: в режиме подвода на дистанцию постановки порога останавливаемся сразу в досягаемости,
+      // не шагая впустую к висячей клетке без пола (wave12-goal слот 1: падения y=66→61 у портала 0,66,7).
+      if (opts.stopAtReach && (eyes(bot).distanceTo(centre(goalPos.offset(0, -1, 0))) <= REACH || eyes(bot).distanceTo(centre(goalPos)) <= REACH)) {
+        return null
+      }
+      if (meleeThreatNear() && (bot.health ?? 20) < 14) break
+      const f = floorVec(bot.entity.position)
+      const dx = goalPos.x - f.x
+      const dz = goalPos.z - f.z
+      const dy = goalPos.y - f.y
+      const distBefore = Math.hypot(dx, dz) + Math.abs(dy) * 1.8
+      // Close enough at same Y to restore missing doorstep floor, clear, or step straight onto the doorway.
+      if (Math.abs(dy) <= 1 && Math.hypot(dx, dz) <= 1.5 && targetSpots.some(s => s.pos.equals(goalPos))) {
+        const floorCell = goalPos.offset(0, -1, 0)
+        const floorNow = en.read(floorCell)
+        if (isEmpty(floorNow) && pickSoftBlock()) {
+          await placeBlockAt(bot, floorCell, { steady: true, honest: true, timeoutMs: 2000, ctl }).catch(() => ({ ok: false }))
+        }
+        const directClear = [goalPos.offset(0, 1, 0), goalPos]
+        if (directClear.every(diggableSafe)) {
+          let okClear = true
+          for (const c of directClear) if (!(await digCellDirect(c))) { okClear = false; break }
+          if (okClear && clearStand(en.read, goalPos)) {
+            if (dy === 1) try { bot.setControlState('jump', true) } catch {}
+            try { await stepTo(bot, ctl, goalPos.offset(0.5, 0, 0.5), { ms: 2000 }) } finally { try { bot.setControlState('jump', false) } catch {} }
+            const hit2 = matchedSpot()
+            if (hit2) return hit2
+          }
+        }
+      }
+      const stepDys = dy < 0 ? [-1, 0] : dy > 0 ? [1, 0] : [0, -1, 1]
+      const options: any[] = []
+      for (const [sx, sz] of dirs) {
+        for (const sdy of stepDys) {
+          const next = f.offset(sx, sdy, sz)
+          const nk = `${next.x},${next.y},${next.z}`
+          if (visited.has(nk) || failedCells.has(nk)) continue
+          const clearList = sdy < 0
+            ? [f.offset(sx, 1, sz), f.offset(sx, 0, sz), f.offset(sx, -1, sz)]
+            : sdy > 0
+              ? [f.offset(0, 2, 0), f.offset(sx, 2, sz), f.offset(sx, 1, sz)]
+              : [f.offset(sx, 1, sz), f.offset(sx, 0, sz)]
+          if (!clearList.every(diggableSafe)) continue
+          let landY = next.y
+          let fall = 0
+          let needsBridge = false
+          let checkFloorAfterDig = false
+          const floorB = readVisible(next.offset(0, -1, 0))
+          const diggingWall = clearList.some(c => {
+            const cb = readVisible(c)
+            return !!cb && !isEmpty(cb)
+          })
+          if (isSolidSafe(floorB)) {
+            landY = next.y
+          } else if (isEmpty(floorB)) {
+            const bridgeCell = next.offset(0, -1, 0)
+            if (sdy <= 0 && dy < 0) {
+              const drop = visibleSafeDrop(bridgeCell)
+              if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= 3) {
+                landY = drop.landY
+                fall = drop.fall + 1
+              } else if (pickSoftBlock() && hasSolidSupport(bridgeCell)) {
+                needsBridge = true
+              } else continue
+            } else if (pickSoftBlock() && hasSolidSupport(bridgeCell)) {
+              needsBridge = true
+            } else continue
+          } else if (!floorB && diggingWall) {
+            // Честное зрение: пол за сплошной стеной не виден до вскрытия забоя — проверяем его сразу ПОСЛЕ копки, до шага.
+            checkFloorAfterDig = true
+          } else {
+            continue
+          }
+          const digMs = clearList.reduce((acc, c) => acc + digTimeMs(en.read(c)), 0)
+          const distAfter = Math.hypot(goalPos.x - next.x, goalPos.z - next.z) + Math.abs(goalPos.y - landY) * 1.8
+          const score = (distAfter - distBefore) * 10 + (digMs / 1000) * 1.5 + (sdy === Math.sign(dy) && dy !== 0 ? -4 : 0) + fall * 0.5 + (needsBridge ? 2 : 0) + (checkFloorAfterDig ? 1 : 0)
+          options.push({ next, nk, sdy, clearList, needsBridge, checkFloorAfterDig, score })
+        }
+      }
+      // W10-1b / W13-1c: вертикальный подъём столбом под себя (включая dy === 1 к висячему порогу).
+      if (dy >= 1 && Math.hypot(dx, dz) <= 6 && pickSoftBlock()) {
+        const upNext = f.offset(0, 1, 0)
+        const upKey = `${upNext.x},${upNext.y},${upNext.z}`
+        const headUp = f.offset(0, 2, 0)
+        if (!visited.has(upKey) && !failedCells.has(upKey) && diggableSafe(headUp)) {
+          const digMs = digTimeMs(en.read(headUp))
+          const distAfter = Math.hypot(goalPos.x - upNext.x, goalPos.z - upNext.z) + Math.abs(goalPos.y - upNext.y) * 1.8
+          const score = (distAfter - distBefore) * 10 + (digMs / 1000) * 1.5 + 4
+          options.push({ next: upNext, nk: upKey, sdy: 1, pillarUp: true, clearList: [headUp], needsBridge: false, checkFloorAfterDig: false, score })
+        }
+      }
+      options.sort((a, b) => a.score - b.score)
+      const pickOpt = options[0]
+      if (!pickOpt) break
+      let dugOk = true
+      for (const c of pickOpt.clearList) {
+        if (!(await digCellDirect(c))) { dugOk = false; break }
+      }
+      if (!dugOk) { failedCells.add(pickOpt.nk); continue }
+      if (pickOpt.pillarUp) {
+        const filler = pickSoftBlock()
+        if (!filler) { failedCells.add(pickOpt.nk); continue }
+        try { bot.setControlState('jump', true) } catch {}
+        let put: any = { ok: false }
+        try {
+          await sleep(140, ctl)
+          put = await placeBlockAt(bot, f, { item: filler.name, steady: true, honest: true, timeoutMs: 1500, ctl }).catch(() => ({ ok: false }))
+          await sleep(120, ctl)
+        } finally {
+          try { bot.setControlState('jump', false) } catch {}
+        }
+        for (let t = 0; t < 12 && !ctl.aborted && !bot.entity.onGround; t++) await sleep(50, ctl)
+        const fUp = floorVec(bot.entity.position)
+        if (!put.ok || fUp.y <= f.y) { failedCells.add(pickOpt.nk); continue }
+        visited.add(`${f.x},${f.y},${f.z}`)
+        const hitUp = matchedSpot()
+        if (hitUp) return hitUp
+        continue
+      }
+      let needBridgeNow = pickOpt.needsBridge
+      if (pickOpt.checkFloorAfterDig) {
+        const floorAfter = readVisible(pickOpt.next.offset(0, -1, 0))
+        if (isSolidSafe(floorAfter)) {
+          needBridgeNow = false
+        } else if (isEmpty(floorAfter)) {
+          const drop = pickOpt.sdy <= 0 && dy < 0 ? visibleSafeDrop(pickOpt.next.offset(0, -1, 0)) : null
+          if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= 3) needBridgeNow = false
+          else if (pickSoftBlock()) needBridgeNow = true
+          else { failedCells.add(pickOpt.nk); continue }
+        } else {
+          failedCells.add(pickOpt.nk)
+          continue
+        }
+      }
+      if (needBridgeNow) {
+        const filler = pickSoftBlock()
+        if (!filler) { failedCells.add(pickOpt.nk); continue }
+        const put = await placeBlockAt(bot, pickOpt.next.offset(0, -1, 0), { item: filler.name, steady: true, honest: true, timeoutMs: 1500, ctl }).catch(() => ({ ok: false }))
+        if (!put.ok) { failedCells.add(pickOpt.nk); continue }
+      }
+      visited.add(`${f.x},${f.y},${f.z}`)
+      if (pickOpt.sdy > 0) try { bot.setControlState('jump', true) } catch {}
+      try {
+        await stepTo(bot, ctl, pickOpt.next.offset(0.5, 0, 0.5), { ms: 2200 })
+      } finally {
+        if (pickOpt.sdy > 0) try { bot.setControlState('jump', false) } catch {}
+      }
+      for (let t = 0; t < 12 && !ctl.aborted && !bot.entity.onGround; t++) await sleep(50, ctl)
+      const fAfter = floorVec(bot.entity.position)
+      if (fAfter.x === f.x && fAfter.y === f.y && fAfter.z === f.z) { failedCells.add(pickOpt.nk); continue }
+      const hitNow = matchedSpot()
+      if (hitNow) return hitNow
+      // Once close to the portal's Y level, let walkNear finish the final few cells if possible.
+      if (Math.abs(fAfter.y - goalPos.y) <= 1 && Math.hypot(fAfter.x - goalPos.x, fAfter.z - goalPos.z) <= 6 && targetSpots.length) {
+        await walkNear(session, ctl, goalPos, 0)
+        const hitWalk = matchedSpot()
+        if (hitWalk) return hitWalk
+      }
+    }
+    return matchedSpot()
+  }
+
   const me = bot.entity.position
   let spots = doorways(en.door).filter(d => clearStand(en.read, d.pos))
     .sort((a, b) => a.pos.distanceTo(me) - b.pos.distanceTo(me))
@@ -329,6 +640,33 @@ async function enThreshold (en: EnterRun) {
     en.base.access = await prepareDoorway(session, ctl, en.door, Math.min(en.deadline, gameClock.now() + 30000))
     spots = doorways(en.door).filter(d => clearStand(en.read, d.pos))
       .sort((a, b) => a.pos.distanceTo(bot.entity.position) - b.pos.distanceTo(bot.entity.position))
+  }
+  // If doorway was walled off or hanging over air AND bot was vertically/laterally separated,
+  // approach within reach of each candidate doorway, place 1-2 threshold blocks / clear 1x2, and enter cleanly.
+  if (!spots.length && !ctl.aborted && gameClock.now() < en.deadline) {
+    const rawDoors = doorways(en.door).sort((a, b) => {
+      const pa = doorwayPlan(en.read, a.pos) ? 0 : 1
+      const pb = doorwayPlan(en.read, b.pos) ? 0 : 1
+      return pa - pb || a.pos.distanceTo(bot.entity.position) - b.pos.distanceTo(bot.entity.position)
+    })
+    for (const rd of rawDoors.slice(0, 4)) {
+      if (ctl.aborted || gameClock.now() >= en.deadline) break
+      if (eyes(bot).distanceTo(centre(rd.pos.offset(0, -1, 0))) > REACH) {
+        await closeApproach(rd.pos, [], { stopAtReach: true })
+      }
+      en.base.access = await prepareDoorway(session, ctl, en.door, Math.min(en.deadline, gameClock.now() + 20000))
+      spots = doorways(en.door).filter(d => clearStand(en.read, d.pos))
+        .sort((a, b) => a.pos.distanceTo(bot.entity.position) - b.pos.distanceTo(bot.entity.position))
+      if (spots.length) break
+      // If prepareDoorway refused hard blocks or needed a direct floor placement + step, let closeApproach finish it.
+      if (!ctl.aborted && gameClock.now() < en.deadline) {
+        const directDoor = await closeApproach(rd.pos, rawDoors)
+        spots = doorways(en.door).filter(d => clearStand(en.read, d.pos))
+          .sort((a, b) => a.pos.distanceTo(bot.entity.position) - b.pos.distanceTo(bot.entity.position))
+        if (directDoor && directDoor.pos && clearStand(en.read, directDoor.pos) && !spots.some(s => s.pos.equals(directDoor.pos))) spots.unshift(directDoor)
+        if (spots.length) break
+      }
+    }
   }
   if (!spots.length) {
     return {
@@ -350,6 +688,10 @@ async function enThreshold (en: EnterRun) {
     }
     if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
   }
+  if (!en.spot && !ctl.aborted && gameClock.now() < en.deadline) {
+    const descended = await closeApproach(spots[0].pos, spots)
+    if (descended) en.spot = descended
+  }
   if (!en.spot) {
     return {
       ...en.base,
@@ -360,24 +702,98 @@ async function enThreshold (en: EnterRun) {
   }
 }
 
+// W17-2a: видимые опасные враги во время 4с-ожидания внутри портала и при выходе из портала прибытия.
+function portalThreatList (bot, radius = 12): any[] {
+  const me = bot?.entity?.position
+  if (!me) return []
+  let wornGold = false
+  try {
+    const slots = bot.inventory?.slots || []
+    wornGold = [5, 6, 7, 8].some(i => /^golden_(helmet|chestplate|leggings|boots)$/.test(slots[i]?.name || ''))
+  } catch {}
+  let canSee: ((b: any, pt: any) => boolean) | null = null
+  try { canSee = (require('../perception') as typeof import('../perception')).canSeePoint } catch {}
+  const hasWorld = !!(bot.registry && bot.game && bot.world?.getColumn)
+  const out: any[] = []
+  for (const e of (Object.values(bot.entities || {}) as any[])) {
+    if (!e || e === bot.entity || !e.position || e.isValid === false) continue
+    const nm = String(e.name || '')
+    const isHostile = /^(piglin_brute|hoglin|zoglin|blaze|wither_skeleton|skeleton|ghast|magma_cube|zombie|creeper|spider|drowned|witch)$/.test(nm) ||
+      (nm === 'piglin' && (!wornGold || e.aggressive === true))
+    if (!isHostile) continue
+    const d = e.position.distanceTo(me)
+    if (d > radius) continue
+    if (hasWorld && canSee && !canSee(bot, e.position.offset(0, (e.height || 1.6) * 0.6, 0))) continue
+    out.push({ e, name: nm, dist: d, pos: e.position })
+  }
+  return out.sort((a, b) => a.dist - b.dist)
+}
+
 async function enHold (en: EnterRun) {
   const { bot, session, ctl } = en
   // --- 3. Шаг внутрь и стояние. Переход засчитывается только по смене мира.
+  // W17-2a: во время 4с-ожидания в портале защищаемся от видимых врагов (wave15-goal с3: пиглин бил в портале 13→5 hp
+  // и прошёл следом в OW): поднимаем щит лицом к угрозе или ставим 1–2 блока прикрытия на пороге со стороны врага.
   en.seq0 = session.worldChange ? session.worldChange.seq : 0
   const changed = () => portalChanged(session, bot, en.from, en.seq0)
   const centre = en.spot.cell.offset(0.5, 0, 0.5)
   const t0 = gameClock.now()
   let inAt = null
   let steps = 0
-  while (!changed()) {
-    if (ctl.aborted || gameClock.now() > en.deadline || gameClock.now() - t0 > HOLD_LIMIT_MS) break
-    if (!insidePortal(bot, en.door)) {
-      if (steps >= 4) break
-      steps++
-      await stepTo(bot, ctl, centre, { ms: 2500 })
+  let shielding = false
+  let pluggedSide = false
+  const hasShield = () => bot.inventory?.slots?.[45]?.name === 'shield' && gameClock.now() >= (bot._ndShieldDisabledUntil || 0)
+  try {
+    while (!changed()) {
+      if (ctl.aborted || gameClock.now() > en.deadline || gameClock.now() - t0 > HOLD_LIMIT_MS) break
+      if (!insidePortal(bot, en.door)) {
+        if (shielding) { try { bot.deactivateItem() } catch {} ; shielding = false }
+        if (steps >= 4) break
+        steps++
+        await stepTo(bot, ctl, centre, { ms: 2500 })
+      }
+      if (inAt === null && insidePortal(bot, en.door)) inAt = gameClock.now()
+      if (insidePortal(bot, en.door)) {
+        const threats = portalThreatList(bot, 12)
+        const foe = threats[0] || null
+        if (foe) {
+          // Если щита нет (или ближний моб уже в <=6 бл.) и мы уходим из Ада — закрыть порог со стороны врага,
+          // чтобы пиглин не добил в портале и не зашёл в портал за нами.
+          if (!pluggedSide && en.from === 'the_nether' && (!hasShield() || foe.dist <= 6) &&
+              /^(piglin|piglin_brute|hoglin|zoglin|wither_skeleton|blaze|magma_cube)$/.test(foe.name)) {
+            const filler = pickFiller(bot, { steady: true })
+            if (filler) {
+              const sideDoors = doorways(en.door).filter(d => {
+                const toFoe = foe.pos.minus(bot.entity.position)
+                const toDoor = d.pos.offset(0.5, 0, 0.5).minus(bot.entity.position)
+                return toFoe.x * toDoor.x + toFoe.z * toDoor.z > 0
+              })
+              const blockCell = sideDoors[0]?.pos || en.spot.pos
+              for (const c of [blockCell, blockCell.offset(0, 1, 0)]) {
+                if (changed() || ctl.aborted) break
+                const b = en.read(c)
+                if (b && b.boundingBox === 'empty' && !en.door.keys.has(cellKey(c))) {
+                  await placeBlockAt(bot, c, { item: filler.name, steady: true, honest: true, timeoutMs: 800, ctl }).catch(() => null)
+                }
+              }
+              pluggedSide = true
+            }
+          }
+          if (hasShield() && !changed() && !ctl.aborted) {
+            try {
+              await bot.lookAt(foe.pos.offset(0, (foe.e.height || 1.8) * 0.75, 0), true)
+              if (!shielding) { bot.activateItem(true); shielding = true }
+            } catch {}
+          }
+        } else if (shielding) {
+          try { bot.deactivateItem() } catch {}
+          shielding = false
+        }
+      }
+      await sleep(100, ctl)
     }
-    if (inAt === null && insidePortal(bot, en.door)) inAt = gameClock.now()
-    await sleep(100, ctl)
+  } finally {
+    if (shielding) { try { bot.deactivateItem() } catch {} }
   }
   en.heldSeconds = inAt ? Math.round((gameClock.now() - inAt) / 100) / 10 : 0
   if (!changed()) {
@@ -388,6 +804,8 @@ async function enHold (en: EnterRun) {
       went: false,
       heldSeconds: en.heldSeconds,
       steps,
+      shielded: shielding || undefined,
+      plugged: pluggedSide || undefined,
       out: !insidePortal(bot, en.door),
       stopped: ctl.aborted
         ? `прервано: простоял в портале ${en.heldSeconds}с, мир тот же — вышел обратно на порог`
@@ -449,8 +867,18 @@ async function enExit (en: EnterRun) {
   en.out = null
   if (en.arrival) {
     const here = bot.entity.position
+    const exitThreats = portalThreatList(bot, 10)
+    const minThreatDist = (pos: any) => exitThreats.length ? Math.min(...exitThreats.map(t => t.pos.distanceTo(pos))) : Infinity
+    // W17-2a: при выходе из портала прибытия выбираем сторону ПОДАЛЬШЕ от видимых врагов (пиглин/зомби у рамы),
+    // чтобы не шагнуть с низким HP прямо под удар.
     const exits = doorways(en.arrival).filter(d => clearStand(en.read, d.pos))
-      .sort((a, b) => a.pos.distanceTo(here) - b.pos.distanceTo(here))
+      .sort((a, b) => {
+        if (exitThreats.length) {
+          const da = minThreatDist(a.pos), db = minThreatDist(b.pos)
+          if (Math.abs(db - da) > 0.5) return db - da
+        }
+        return a.pos.distanceTo(here) - b.pos.distanceTo(here)
+      })
     for (const e of exits.slice(0, 4)) {
       await stepTo(bot, { aborted: false }, e.pos.offset(0.5, 0, 0.5), { ms: 2500 })
       if (!insidePortal(bot, en.arrival)) { en.out = bot.entity.position.floored(); break }
@@ -552,5 +980,5 @@ async function enter (session, ctl, p: any = {}) {
 
 export {
   describePortal, notForeign, findLitPortal, clearStand, doorwayPlan, prepareDoorway, doorways, portalChanged,
-  enter
+  portalThreatList, enter
 }

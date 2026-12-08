@@ -31,6 +31,13 @@ async function lavaWatched (bot, ctl, fn) {
 async function barterRound (session, ctl, st, count, deadline, options: any = {}) {
   const bot = session.bot
   const pearls: typeof import('.././pearls') = require('.././pearls')
+  try {
+    const PC: typeof import('.././pearls/common') = require('.././pearls/common')
+    if (PC.barterFreeSlots(bot) < 6) {
+      const dropped = await PC.dropBarterJunk(bot, 6)
+      if (dropped.length) st.tossed.push(...dropped)
+    }
+  } catch {}
   const secs = Math.max(20, Math.min(180, Math.round((deadline - gameClock.now()) / 1000) - 5))
   const r = await pearls.barter(session, ctl, { ...options, count, timeoutSeconds: secs, force: options.openSite ? false : !BF.enabled() })
   if (options.openSite) r.accepted = (r.handed || 0) + (options.acceptedGold?.() || 0)
@@ -48,7 +55,7 @@ function nextToBlock (f, t) {
 }
 
 function bruteComing (bot) {
-  return mobs(bot, 'piglin_brute', 10).some(e => aggressive(bot, e) && seesMob(bot, e))
+  return mobs(bot, 'piglin_brute', 12).some(e => seesMob(bot, e) && (e.position.distanceTo(bot.entity.position) < 7 || aggressive(bot, e)))
 }
 
 async function walkUnlessBrute (session, ctl, goal, ms, opts) {

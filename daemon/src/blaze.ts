@@ -32,7 +32,7 @@
 // сбор стержней, отдых; radar — шары и прицел; post — пост и яма; bunker — бункер и коробка; hold — бой у спавнера
 // (holdSpawner); camp — стрельба из лунки; farm-rods — farmRods, оркестр этапа.
 export {
-  droppedRods, liveBlazes, sweepRisk, rodsShort, bystanderOnLine, reachTo, nearestBlaze, visibleSpawner,
+  droppedRods, liveBlazes, sweepRisk, neutralBlockingHit, rodsShort, bystanderOnLine, reachTo, nearestBlaze, visibleSpawner,
   EYES_WANTED, SPAWNER_PLACE
 } from './blaze/targets'
 export { drinkable, drinkFireResistance, hasEffect, frSpendOk, frCount } from './blaze/potions'

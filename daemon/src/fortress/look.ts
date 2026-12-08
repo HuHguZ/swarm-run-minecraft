@@ -97,8 +97,14 @@ function look (bot, mcData, { radius = 64, perKind = 400, rayBudget = 500 }: any
     if (b && seesBlock(bot, b)) seen.push(p)
   }
   const spawnerId = mcData.blocksByName.spawner.id
-  const spawners = bot.findBlocks({ matching: [spawnerId], maxDistance: Math.min(radius, 48), count: 16 })
+  const spawners = bot.findBlocks({ matching: [spawnerId], maxDistance: Math.min(radius, 64), count: 16 })
     .filter(p => { const b = bot.blockAt(p); return b && seesBlock(bot, b) })
+  if (!spawners.length) {
+    try {
+      const mem = (require('../perception/eyes') as typeof import('../perception/eyes')).locate(bot, ['spawner'], { radius: Math.min(radius, 64), max: 4, filter: p => p.y >= 40 })
+      for (const p of mem) spawners.push(p)
+    } catch {}
+  }
   const blazes = (Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'blaze' && e.position &&
     e.position.distanceTo(me) <= radius && canSeePoint(bot, e.position.offset(0, 0.9, 0)))
   const out: any = { candidates: found, rayChecked: pick.length, seen: seen.length, seenList: seen }
@@ -183,13 +189,22 @@ function bastionSpentNear (session, p) {
 // Узнать бастион издалека в момент, когда он виден (с вышки разведки обзор лучше, чем с подхода): predictGold радиусом 112
 // → гипотезы старта (тип, поворот, сдвиг) — в запись бастиона; bastion() по ним сразу знает золото (p.starts).
 async function recognizeFar (session, ctl) {
+  const bot = session.bot
+  // W53 (w52-l3-fullrun slot-2@119m fell from a high place during predictGoldAsync):
+  // never run multi-tick predictGoldAsync mid-air or un-sneaked on a ledge/pillar.
+  if (!bot?.entity || bot.entity.onGround === false) return null
   try {
+    bot.clearControlStates?.()
+    bot.setControlState?.('sneak', true)
     // S1e: predictGold — в bastion/predict-gold (прослойка ./bastion его не отдаёт: «predictGold is not a function» в каждом прогоне
     // s1e-B0/M2 — бастион издалека не узнавался, гипотезы старта шаблона не доходили до bastion()).
-    const pg = await (require('../bastion/predict-gold') as typeof import('../bastion/predict-gold')).predictGoldAsync(session.bot, 112, ctl)
+    const pg = await (require('../bastion/predict-gold') as typeof import('../bastion/predict-gold')).predictGoldAsync(bot, 112, ctl)
     const all = pg && pg.start && pg.start.all
     if (all && all.length) { log('бастион узнан издалека', { starts: all, basalt: pg.basalt, chests: pg.chests }); return all }
   } catch (e) { if (ctl.aborted) throw e; log('бастион издалека', { error: e.message }) }
+  finally {
+    try { bot.setControlState?.('sneak', false) } catch {}
+  }
   return null
 }
 async function rememberBastion (session, b, ctl) {
@@ -206,6 +221,11 @@ async function rememberBastion (session, b, ctl) {
     s.places[key] = { ...b.nearest, dimension: 'the_nether', note }
   })
   session.journal.append(key, `похоже на бастион: ${b.seen} видимых блоков блэкстоун-кирпича, ближайший ${b.nearest.x},${b.nearest.y},${b.nearest.z}`, new Vec3(b.nearest.x, b.nearest.y, b.nearest.z))
+  // W53: while perched on a 1x1 highLook pillar, defer slow multi-tick recognizeFar until safely back on ground!
+  if (session.bot?._ndOnHighTower) {
+    session._ndDeferredBastionKey = key
+    return
+  }
   const starts = await recognizeFar(session, ctl)
   if (starts) session.journal.patch(s => { if (s.places?.[key]) s.places[key] = { ...s.places[key], starts } })
 }
@@ -230,10 +250,11 @@ function rememberSpawner (session, sp) {
   session.journal.append(SPAWNER_PLACE, `видел спавнер в крепости на ${sp.x},${sp.y},${sp.z}`, new Vec3(sp.x, sp.y, sp.z))
 }
 
-// Взгляд сверху (как игрок с вышки): столб до +20 (под потолком Ада не выше 118), взгляд, вниз — разбирая свой столб.
+// Взгляд сверху (как игрок с вышки): столб до +14 (W53: было +20 — падение с 20 бл. смертельно, 14 бл. переживается),
+// под потолком Ада не выше 118, взгляд с зажатым sneak (без многотикового predictGoldAsync на 1×1 столбе), вниз — разбирая свой столб.
 // Мост крепости (y 48–70) и вал бастиона над лавовым морем с высоты видны через полкарты, с земли — нет: на новых мирах
 // 02.10 разведка 5 мин «кирпича не видно» в 4 мирах из 6 (крепость в 250–415 бл.). Только где над головой открыто ≥ 8.
-async function highLook (session, ctl, glance, { up = 20, walkBlocks = null }: any = {}): Promise<{ skipped?: string; price?: any; up?: number; placed?: number; seen?: number; bastion?: boolean; v?: any; shot?: boolean }> {
+async function highLook (session, ctl, glance, { up = 14, walkBlocks = null }: any = {}): Promise<{ skipped?: string; price?: any; up?: number; placed?: number; seen?: number; bastion?: boolean; v?: any; shot?: boolean }> {
   const bot = session.bot
   const { towerUp }: typeof import('../build') = require('../build')
   const base = bot.entity.position.floored()
@@ -245,8 +266,9 @@ async function highLook (session, ctl, glance, { up = 20, walkBlocks = null }: a
   // Без золотой вещи открытый столб — цена выше пользы (c19-5-1, d4-5-1: вышка у портала, арбалеты, смерть на 1-й мин): обзор —
   // из устьев закрытого штрека и «пирогом» (Codex q5/q9).
   // ND_GRAPH2_OPEN_WALK=1: поиск идёт ногами (устьев штрека нет) — вышка и без золота, если пиглинов не видно (стрелки ниже) и не слышно ближе 16.
-  if (!goldWorn && process.env.ND_NE_COVER !== '0' && (process.env.ND_GRAPH2_OPEN_WALK !== '1' ||
-    (require('../perception/senses') as typeof import('../perception/senses')).heard(bot, { sinceMs: 10000 }).some(h => h.who === 'piglin' && h.band !== 'далеко'))) return { skipped: 'без золота вышку не строю — обзор из устьев штрека' }
+  // Без золотой вещи открытый столб — смерть от пиглинов/арбалетов (в т.ч. live Slot 4): проверяем и при ND_NE_COVER=0.
+  const piglinsHeard = (require('../perception/senses') as typeof import('../perception/senses')).heard(bot, { sinceMs: 10000 }).some(h => /^piglin/.test(h.who || '') && h.band !== 'далеко')
+  if (!goldWorn && (piglinsHeard || (process.env.ND_NE_COVER !== '0' && process.env.ND_GRAPH2_OPEN_WALK !== '1'))) return { skipped: 'без золота вышку не строю — обзор из устьев штрека' }
   const shootersNow = () => (require('../perception/eyes') as typeof import('../perception/eyes')).entities(bot, { radius: 48 }).filter(e => e.seen && e.dist != null && (
     (e.name === 'piglin' && !goldWorn && e.dist <= 24) || (/^(skeleton|blaze|piglin_brute)$/.test(e.name) && e.dist <= 24) || (e.name === 'ghast' && e.dist <= 48)))
   const shooters = shootersNow()
@@ -285,14 +307,33 @@ async function highLook (session, ctl, glance, { up = 20, walkBlocks = null }: a
   }).catch(e => ({ ok: false, reason: e.message }))
   const top = bot.entity.position.floored()
   const shot = !!t && (t.why || []).includes('стрелки рядом')
-  const v = shot ? { seen: 0 } : await glance()
-  for (let i = 0; i < n + 6 && !ctl.aborted; i++) {
-    const f = bot.entity.position.floored()
-    if (f.y <= base.y) break
-    const below = bot.blockAt(f.offset(0, -1, 0))
-    if (!below || below.boundingBox !== 'block') { await sleep(300); continue }
-    try { await bot.dig(below, true) } catch { break }
-    await sleep(250)
+  let v: any = { seen: 0 }
+  session._ndDeferredBastionKey = null
+  // W53 (w52-l3-fullrun slot-2@119m fell from a high place during highLook -> glance -> predictGoldAsync):
+  // keep sneak locked across top glance AND pillar dig-down, and defer multi-tick recognizeFar until safely back on ground!
+  bot._ndOnHighTower = true
+  try {
+    bot.clearControlStates?.()
+    bot.setControlState?.('sneak', true)
+    v = shot ? { seen: 0 } : await glance()
+    for (let i = 0; i < n + 6 && !ctl.aborted; i++) {
+      bot.setControlState?.('sneak', true)
+      const f = bot.entity.position.floored()
+      if (f.y <= base.y) break
+      const below = bot.blockAt(f.offset(0, -1, 0))
+      if (!below || below.boundingBox !== 'block') { await sleep(300); continue }
+      try { await bot.dig(below, true) } catch { break }
+      await sleep(250)
+    }
+  } finally {
+    bot._ndOnHighTower = false
+    try { bot.setControlState?.('sneak', false) } catch {}
+  }
+  const deferredKey = session._ndDeferredBastionKey
+  session._ndDeferredBastionKey = null
+  if (deferredKey && !ctl.aborted && (bot.health ?? 20) > 0) {
+    const starts = await recognizeFar(session, ctl)
+    if (starts) session.journal.patch(s => { if (s.places?.[deferredKey]) s.places[deferredKey] = { ...s.places[deferredKey], starts } })
   }
   return { up: top.y - base.y, placed: t && t.placed, seen: v.seen, bastion: !!(v as any).bastion, v: shot ? undefined : v, shot: shot || undefined, ...(price ? { price } : {}) }
 }

@@ -5,10 +5,11 @@ import { goals } from 'mineflayer-pathfinder'
 import { sleep, xyz } from '../../movement'
 import { countOf, itemNamed } from '../../items'
 import { canUseRanged } from '../../play-policy'
-import { log, reachTo, seesMob, ents, liveBlazes, bystanderOnLine, OTHER_FOES, arrowsHave } from '../targets'
+import { log, reachTo, seesMob, ents, liveBlazes, bystanderOnLine, OTHER_FOES, arrowsHave, blocksHave } from '../targets'
 import { makeTrack, walkNear } from '../approach'
 import { MELEE, swingMs, BOW_MIN, BOW_MAX, NEAR, myEye, floorBelow, aimFrac, blazeEye, seesMe } from '../radar'
 import { buildBunker } from '../bunker'
+import { screenCells, witherLintelCells } from '../wall'
 import {
   type HoldState, type Tick, type Turn, p0, fireproof, lockOwner, equipSword, swingFor, setShield, stopWalking, inBunker,
   meleeThreat, checkSafety, dangersNow, faceFor
@@ -79,6 +80,25 @@ export async function stepOtherFoes (hs: HoldState, t: Tick): Promise<Turn> {
     e.position.distanceTo(bot.entity.position) <= 6 && seesMob(bot, e))
   if (foes.length) {
     const f: any = foes.sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+    // Против иссушителя (рост 2.4 бл.): поставить 1–2 блока перемычки на y+2, если есть опора — игрок 1.8 бл. бьёт из-под неё безопасно.
+    if (f.name === 'wither_skeleton' && gameClock.now() > (hs.lintelRetryAt || 0) && blocksHave(bot) >= 1) {
+      const cells = witherLintelCells(p => bot.blockAt(p), bot.entity.position, f.position)
+      if (cells.length) {
+        hs.lintelRetryAt = gameClock.now() + 3000
+        await setShield(hs, false)
+        const build: typeof import('../../build') = require('../../build')
+        let placed = 0
+        for (const c of cells) {
+          const pr = await build.placeBlockAt(bot, c, { steady: true, honest: true, timeoutMs: 800, ctl })
+          if (pr.ok && !pr.already) placed++
+        }
+        if (placed > 0) {
+          out.lintels = (out.lintels || 0) + placed
+          log('перемычка от иссушителя', { placed, at: xyz(cells[0]) })
+        }
+        await equipSword(hs)
+      }
+    }
     // Иссушитель бьёт 8 (в железе 4.5) дважды в секунду под огнём шаров —
     // замер 10: смерть с 11.5 хп за 3 с. Мало хп — сперва коробка.
     // Без огнестойкости бой с иссушителем под шарами блейзов — тир по нам (ферма 02.10 neF-blz-2: «slain by Wither
@@ -120,10 +140,48 @@ export async function stepOtherFoes (hs: HoldState, t: Tick): Promise<Turn> {
   }
 }
 
+// Быстрый заслон (1–2 блока на луче глаз → глаз ифрита): когда без FR, вне бункера и полная коробка недоступна
+// либо залп без щита / от нескольких ифритов сразу — рвём линию видимости и сбрасываем 60-тиковый заряд ифрита.
+export async function tryQuickBlazeScreen (hs: HoldState, t: Tick, { urgent = false }: { urgent?: boolean } = {}): Promise<boolean> {
+  const { bot, ctl, radar, out, setPhase } = hs
+  const { now, vis = [] } = t
+  if (fireproof(hs) || inBunker(hs) || !vis.length) return false
+  if (now <= (hs.screenRetryAt || 0) || radar.incoming(now).length || blocksHave(bot) < 2) return false
+  const threat = vis.slice().sort((a: any, b: any) => radar.untilDanger(a, now) - radar.untilDanger(b, now))[0]
+  if (!threat) return false
+  const until = radar.untilDanger(threat, now)
+  const hasShield = !!itemNamed(bot, 'shield') || (bot.inventory?.slots?.[45]?.name === 'shield')
+  const needScreen = urgent
+    ? (!hasShield || vis.length >= 2) && until < 2500
+    : (!hs.bunker && (!hs.boxPlan || hs.boxTries >= 4) && until < 2500 && until > 600)
+  if (!needScreen) return false
+  const cells = screenCells(p => bot.blockAt(p), bot.entity.position, blazeEye(threat))
+  if (!cells.length) return false
+  hs.screenRetryAt = now + 2500
+  stopWalking(hs)
+  await setShield(hs, false)
+  setPhase('заслон от ифрита')
+  const build: typeof import('../../build') = require('../../build')
+  let placed = 0
+  for (const c of cells) {
+    const pr = await build.placeBlockAt(bot, c, { steady: true, honest: true, timeoutMs: 800, ctl })
+    if (pr.ok && !pr.already) placed++
+    else if (!pr.ok) break
+  }
+  await equipSword(hs)
+  if (placed > 0) {
+    out.screens = (out.screens || 0) + placed
+    log('заслон от ифрита', { placed, vis: vis.length, shield: hasShield, at: xyz(cells[0]) })
+    return true
+  }
+  return false
+}
+
 export async function stepDangers (hs: HoldState, t: Tick): Promise<Turn> {
   const { bot, radar, setPhase } = hs
   const { now, blazes, vis } = t
   const dangers = dangersNow(hs, vis, now)
+  if (dangers.length && await tryQuickBlazeScreen(hs, t, { urgent: true })) return 'next'
   // Опасен тот, кого достаёт меч, и шаров к нам не летит: бить его, а не
   // стоять за щитом (замер 23: блейз в 1.3 блока, заряжен, 0 взмахов за 20 с).
   if (dangers.length && gameClock.now() - hs.lastSwing >= swingMs(bot) && !radar.incoming(now).length) {
@@ -146,10 +204,11 @@ export async function stepDangers (hs: HoldState, t: Tick): Promise<Turn> {
   }
 }
 
-// --- достроить коробку в тишине.
+// --- достроить коробку в тишине (или быстрый заслон 1–2 блоками без FR, если полная коробка не встаёт).
 export async function stepBoxRetry (hs: HoldState, t: Tick): Promise<Turn> {
   const { session, ctl, radar, out, setPhase } = hs
   const { now, vis } = t
+  if (await tryQuickBlazeScreen(hs, t, { urgent: false })) return 'next'
   if (!hs.bunker && hs.boxPlan && hs.boxTries < 4 && now > hs.boxRetryAt && !meleeThreat(hs) &&
       !vis.some(e => radar.untilDanger(e, now) < 2500)) {
     hs.boxTries++

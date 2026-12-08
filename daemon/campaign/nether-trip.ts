@@ -2,18 +2,154 @@
 // Поход в Ад: вход, прибытие, золото, отказ и смена причины, пополнение запаса.
 import { only } from './flags'
 import { strategyInterrupted, state, sit, died, known, fightGearWanted, netherSearchFailure, homeForGearState,
-  setHomeForGearState } from './state'
+  setHomeForGearState, ironChestTried } from './state'
 import { log } from './log'
-import { have, dim, RAW, LOGS, planksFor, goldOn, shieldOn, lighter, fireResReady } from './queries'
+import { have, dim, FOOD, RAW, LOGS, planksFor, goldOn, shieldOn, lighter, fireResReady } from './queries'
 import { sense, refresh, readMemory } from './observe'
 import { READY, fightReady, owFastTrack } from './stages/table'
 import { noteNetherRecovery, rodsWanted, netherRetryState, netherFailureState, netherSupply, netherSupplyState } from './nether-plan'
 import { act } from './act'
-import { goToward, returnFromNether } from './travel'
+import { goToward, returnFromNether, walkAway } from './travel'
 import { eatTo, craft, sticks, smeltAll } from './kit'
 import { cook } from './food'
 import { intelligence } from './strategy-bridge'
 import * as gameClock from '../src/game-clock'
+// W25 (w24-l3-fullrun slot-4@136.3m): огнестойкие мягкие блоки → огнестойкий камень (при кирке >=15) →
+// горючие доски Верхнего мира только в крайнем случае, чтобы не запечатывать себя горючим дубом у лавы/огня портала.
+const HAND_SOFT_SEAL_BLOCKS = [
+  'dirt', 'coarse_dirt', 'soul_soil', 'soul_sand',
+  'crimson_planks', 'warped_planks'
+]
+const FIREPROOF_SOFT_SEAL_BLOCKS = ['netherrack', ...HAND_SOFT_SEAL_BLOCKS]
+const FLAMMABLE_SEAL_BLOCKS = [
+  'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks',
+  'acacia_planks', 'dark_oak_planks'
+]
+const SOFT_SEAL_BLOCKS = [...FIREPROOF_SOFT_SEAL_BLOCKS, ...FLAMMABLE_SEAL_BLOCKS]
+const PICK_SEAL_BLOCKS = ['cobblestone', 'stone', 'andesite', 'diorite', 'granite', 'tuff']
+const HARD_SEAL_BLOCKS_RE = /^(cobbled_deepslate|deepslate|obsidian|crying_obsidian|blackstone|polished_blackstone|polished_blackstone_bricks|cracked_polished_blackstone_bricks|basalt|polished_basalt|nether_bricks|cracked_nether_bricks|red_nether_bricks|end_stone)$/
+
+function hasActiveNetherThreat (s: any = state, si: any = sit): boolean {
+  return (si?.foes ?? 0) > 0 || (s?.tactics?.threatLevel ?? 0) >= 2 || ((si?.fight?.order?.length ?? 0) > 0)
+}
+
+function chooseBurrowSealBlock (inventory: Record<string, number> = state.inventory || {}, pickSwings?: number): string | null {
+  const sw = pickSwings ?? (netherSupplyState().pickSwings || 0)
+  // W30 (w29-l25-ne-run slot-4): without a pickaxe (sw < 15), prefer genuinely hand-breakable blocks
+  // (dirt/soul_soil/soul_sand/planks) BEFORE netherrack (which requires a pickaxe to break out cleanly).
+  if (sw < 15) {
+    for (const name of HAND_SOFT_SEAL_BLOCKS) {
+      if ((inventory[name] || 0) > 0) return name
+    }
+    for (const name of FLAMMABLE_SEAL_BLOCKS) {
+      if ((inventory[name] || 0) > 0) return name
+    }
+    if ((inventory.netherrack || 0) > 0) return 'netherrack'
+    return null
+  }
+  for (const name of FIREPROOF_SOFT_SEAL_BLOCKS) {
+    if ((inventory[name] || 0) > 0) return name
+  }
+  for (const name of PICK_SEAL_BLOCKS) {
+    if ((inventory[name] || 0) > 0) return name
+  }
+  for (const name of FLAMMABLE_SEAL_BLOCKS) {
+    if ((inventory[name] || 0) > 0) return name
+  }
+  return null
+}
+
+function shouldBurrowInNether (opts: {
+  why?: string
+  requireThreat?: boolean
+  inventory?: Record<string, number>
+  pickSwings?: number
+  threat?: boolean
+  onFire?: boolean
+} = {}): { allow: boolean; reason: 'ok' | 'no-threat' | 'no-soft-seal-block' | 'in-lava' | 'in-fire'; sealBlock: string | null } {
+  if (sit.inLava) return { allow: false, reason: 'in-lava', sealBlock: null }
+  if (opts.onFire ?? sit.onFire) return { allow: false, reason: 'in-fire', sealBlock: null }
+  const requireThreat = opts.requireThreat !== false
+  const threat = opts.threat ?? hasActiveNetherThreat()
+  if (requireThreat && !threat) return { allow: false, reason: 'no-threat', sealBlock: null }
+  const inv = opts.inventory ?? (state.inventory || {})
+  const sw = opts.pickSwings ?? (netherSupplyState().pickSwings || 0)
+  const sealBlock = chooseBurrowSealBlock(inv, sw)
+  // W30 (w29-l25-ne-run slot-4): on failed return home ('домой не вышло') with 0 pickaxes and ONLY netherrack,
+  // never self-entomb inside a netherrack box that blocks explore/goto for 19 minutes!
+  if (sw < 15 && sealBlock === 'netherrack' && /домой не вышло/.test(String(opts.why || ''))) {
+    return { allow: false, reason: 'no-soft-seal-block', sealBlock: null }
+  }
+  // Without a usable pickaxe (or low durability), never plug yourself in with hard stone (cobbled_deepslate/obsidian/blackstone).
+  if (!sealBlock && sw < 15) {
+    const hasOnlyHardOrNone = Object.entries(inv).every(([k, v]) => !v || HARD_SEAL_BLOCKS_RE.test(k) || !SOFT_SEAL_BLOCKS.includes(k))
+    if (hasOnlyHardOrNone) return { allow: false, reason: 'no-soft-seal-block', sealBlock: null }
+  }
+  return { allow: true, reason: 'ok', sealBlock }
+}
+
+let lastIronPickRecoveryKey = ''
+async function tryNetherPickRecovery (opts: { wantIron?: boolean } = {}): Promise<{ recovered: boolean; crafted?: string; tried: boolean }> {
+  const PICK = opts.wantIron ? /^(iron|diamond|netherite)_pickaxe$/ : /^(stone|iron|diamond|netherite)_pickaxe$/
+  if (dim() !== 'the_nether' || died || have(PICK) > 0) return { recovered: have(PICK) > 0, tried: false }
+  const hasDiamond = have('diamond') >= 3
+  const hasIron = have('iron_ingot') >= 3
+  const hasStone = !opts.wantIron && (have('cobblestone') >= 3 || have('cobbled_deepslate') >= 3 || have('blackstone') >= 3)
+  if (!hasDiamond && !hasIron && !hasStone) return { recovered: false, tried: false }
+  const totalPlanks = () => have(/_planks$/) + 4 * have(/_(log|stem|wood|hyphae)$/)
+  const needTable = have('crafting_table') < 1
+  const needSticks = have('stick') < 2
+  const minPlanks = (needTable ? 4 : 0) + (needSticks ? 2 : 0)
+  const craftNow = async (): Promise<{ recovered: boolean; crafted?: string; tried: boolean }> => {
+    for (const [item, cnt] of Object.entries(state.inventory || {})) {
+      if (/_(log|stem|wood|hyphae)$/.test(item) && (cnt as number) > 0) {
+        const target = item.replace(/^stripped_/, '').replace(/_(log|stem|wood|hyphae)$/, '_planks')
+        await craft(target, (cnt as number) * 4)
+        await refresh()
+      }
+    }
+    if (have('crafting_table') < 1 && have(/_planks$/) >= 4) { await craft('crafting_table', 1); await refresh() }
+    if (have('stick') < 2 && have(/_planks$/) >= 2) { await sticks(2); await refresh() }
+    const want = have('diamond') >= 3 ? 'diamond_pickaxe' : have('iron_ingot') >= 3 ? 'iron_pickaxe' : 'stone_pickaxe'
+    if (have('crafting_table') >= 1 && have('stick') >= 2) {
+      if (await craft(want, 1)) {
+        await refresh()
+        if (have(PICK) > 0) {
+          log(`восстановление кирки в Аду: скрафтил ${want} из переносимых ресурсов`)
+          return { recovered: true, crafted: want, tried: true }
+        }
+      }
+    }
+    return { recovered: have(PICK) > 0, tried: true }
+  }
+  if (totalPlanks() >= minPlanks) return craftNow()
+  // W26 (w25-l2-bastion slot-3): в Аду без кирки при cobblestone>=3 / iron_ingot>=3 / diamond>=3 добрать 1-2 стебля на верстак/палки и кирку!
+  // W61 (w59-l25-ne-run slot-1@46.5m): не рубить стебли в огне/лаве, при угрозе, hp<12 или без золотой брони в биоме пиглинов / у бастиона.
+  const safeStemRec = !sit.onFire && !sit.inLava && (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 1 &&
+    (goldOn() || (!/crimson_forest|nether_wastes/.test(String(state.biome || '')) &&
+      !(typeof nearKnownBastion === 'function' && nearKnownBastion(64))))
+  if ((!hasDiamond && !hasIron && !hasStone) || (state.health ?? 20) < 12 || hasActiveNetherThreat() || !safeStemRec) return { recovered: false, tried: false }
+  const stemsNeed = Math.max(1, Math.min(2, Math.ceil((minPlanks - totalPlanks()) / 4)))
+  const recKey = `${opts.wantIron ? 'iron:' : ''}${state.pos ? `${Math.round(state.pos.x / 8)},${Math.round(state.pos.y / 8)},${Math.round(state.pos.z / 8)}` : '?'}|${totalPlanks()}|${have('iron_ingot')}|${have('stick')}`
+  if (recKey === lastIronPickRecoveryKey) return { recovered: false, tried: false }
+  lastIronPickRecoveryKey = recKey
+  log(`в Аду есть ${hasDiamond ? `алмазов ${have('diamond')}` : hasIron ? `слитков железа ${have('iron_ingot')}` : 'камень'} без ${opts.wantIron ? 'железной ' : ''}кирки — добираю ${stemsNeed} стебл.`)
+  await act('mine', { block: 'crimson_stem,warped_stem', count: stemsNeed, radius: 32, dry: true, timeoutSeconds: 45 })
+  await refresh()
+  if (died || dim() !== 'the_nether') return { recovered: false, tried: true }
+  if (totalPlanks() < minPlanks) {
+    await act('explore', { block: 'crimson_stem,warped_stem', radius: 32, stepDistance: 24, newView: true, dry: true, timeoutSeconds: 45 })
+    await refresh()
+    if (!died && dim() === 'the_nether' && totalPlanks() < minPlanks) {
+      await act('mine', { block: 'crimson_stem,warped_stem', count: stemsNeed, radius: 32, dry: true, timeoutSeconds: 45 })
+      await refresh()
+    }
+  }
+  if (died || dim() !== 'the_nether') return { recovered: false, tried: true }
+  if (totalPlanks() >= minPlanks) return craftNow()
+  return { recovered: false, tried: true }
+}
+
 async function enterNether () {
   if (!lighter()) log('огнива нет и сделать не из чего — вхожу без него (погасший портал = возврат через кровать)')
   await refresh()
@@ -24,15 +160,152 @@ async function enterNether () {
     if (died || strategyInterrupted) return { status: 'interrupted', detail: { went: false } }
   }
   if (known.portal && state.pos && dim() === 'overworld' && state.pos.y < (known.portal.y ?? 64) - 5) {
-    log(`к порталу из-под земли (y ${Math.round(state.pos.y)}) — сперва наверх`)
-    await act('surface', { timeoutSeconds: 120, hand: false, preferPillar: true })
-    await refresh()
-    for (let k = 0; k < 3 && !died; k++) if (await goToward(known.portal, 4)) break
+    if ((known.portal.y ?? 64) < 10) {
+      log(`к подземному порталу (y ${Math.round(state.pos.y)} → ${Math.round(known.portal.y)}) — на поверхность не лезу`)
+      for (let k = 0; k < 3 && !died; k++) if (await goToward(known.portal, 4)) break
+    } else {
+      log(`к порталу из-под земли (y ${Math.round(state.pos.y)}) — сперва наверх`)
+      await act('surface', { timeoutSeconds: 120, hand: false, preferPillar: true })
+      await refresh()
+      for (let k = 0; k < 3 && !died; k++) if (await goToward(known.portal, 4)) break
+    }
   }
-  // Дешёвое снаряжение на Ад до входа: щит (слиток + доски) и золото, если есть из чего (cl-ab 14.10: вход на 25-й мин без щита
-  // при слитке в рюкзаке — у бастиона «нет брони», у крепости «нет щита», обратно домой через 7 мин).
+  // W33 (w32-l3-fullrun slot-2@143..149m): staged approach for far/deep OW portals so portal enter(120s)
+  // doesn't time out 4x in a row trying to walk 320 blocks horizontally + descend 116 blocks in one RPC call!
+  if (known.portal && state.pos && dim() === 'overworld' && !died && !strategyInterrupted) {
+    const horizDist = () => state.pos && known.portal ? Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) : 0
+    // W38-1 (w37-l3-fullrun slot-3@93..99m drowned): never break out of a night surface box (y>=50, sit.night)
+    // to march >24 bl. horizontally across dark night terrain/oceans to a distant portal!
+    if (typeof sit !== 'undefined' && sit.night && (sit.surface || state.pos.y >= 50) && horizDist() > 24) {
+      log(`в Ад: ночь на поверхности (y ${Math.round(state.pos.y)}), до портала ${Math.round(horizDist())} бл. — ночью по поверхности не бегу, жду рассвета`)
+      return { status: 'interrupted', detail: { went: false, nightFarPortal: true } }
+    }
+    if (horizDist() > 24 && typeof goToward === 'function') {
+      log(`к далёкому порталу ${known.portal.x},${known.portal.y},${known.portal.z} (гориз. ~${Math.round(horizDist())} бл.) — подхожу поэтапно`)
+      for (let hop = 0; hop < 4 && !died && !strategyInterrupted && dim() === 'overworld' && horizDist() > 24; hop++) {
+        const beforeH = horizDist()
+        await goToward({ x: known.portal.x, y: state.pos.y, z: known.portal.z }, 8)
+        await refresh()
+        if (horizDist() > beforeH - 6) break
+      }
+    }
+    const dyDown = () => state.pos && known.portal ? state.pos.y - (known.portal.y ?? state.pos.y) : 0
+    if (!died && !strategyInterrupted && dim() === 'overworld' && horizDist() <= 24 && dyDown() > 12 && have(/_pickaxe$/) > 0) {
+      log(`над глубоким порталом ${known.portal.x},${known.portal.y},${known.portal.z} (y ${Math.round(state.pos.y)} → ${Math.round(known.portal.y)}) — спускаюсь поэтапно`)
+      for (let step = 0; step < 3 && !died && !strategyInterrupted && dim() === 'overworld' && dyDown() > 10; step++) {
+        const beforeY = state.pos.y
+        const down = Math.min(48, Math.max(4, Math.round(dyDown() - 2)))
+        const sh = await act('tunnel', { direction: 'down', length: down, timeoutSeconds: 120 })
+        await refresh()
+        if (sh && (sh.status === 'interrupted' || sh.code === 'TACTICAL')) break
+        if (state.pos.y >= beforeY - 2) {
+          await act('dig_down', { mode: 'stairs', depth: Math.min(16, Math.max(4, Math.round(dyDown() - 2))), torchEvery: 0, timeoutSeconds: 120 })
+          await refresh()
+          if (state.pos.y >= beforeY - 2) break
+        }
+      }
+    }
+  }
+  // Дешёвое снаряжение на Ад до входа: W26 + W35 (w34-l3-fullrun slot-4 вошёл в Ад без iron_pickaxe -> 0 золота в бастионе!).
+  // Всегда обеспечиваем целую iron_pickaxe до входа в Ад (даже на 1-м входе до открытия бастионов):
+  // если железа 0..2 и мы под землёй в спокойной пещере у портала — 20с быстрый добор видимой руды со стен, затем плавка и крафт!
+  const ironChestFlag = typeof ironChestTried !== 'undefined' && !!ironChestTried
+  const highPicks = have(/^(iron|diamond|netherite)_pickaxe$/)
+  const wornOnlyIronPick = highPicks === 1 && !have(/^(diamond|netherite)_pickaxe$/) &&
+    typeof sit !== 'undefined' && Number.isFinite(sit.pickLeft) && sit.pickLeft < 60
+  const hasEntryContext = ironChestFlag || (known.bastions?.length ?? 0) > 0 || !!(known && known.portal) || !!(state && state.pos)
+  const bastionNeedsIronPick = hasEntryContext && (!highPicks || wornOnlyIronPick)
+  const foodCountNow = () => (typeof FOOD !== 'undefined' ? have(FOOD) : 0) + (typeof RAW !== 'undefined' ? have(RAW) : 0)
+  // W37-2 (w36-l3-fullrun slot-3@80..86m): break 17x portal ping-pong!
+  // If we JUST entered Nether within the last 180s with 0 food and ReturnHomeForSupply sent us right back to OW
+  // (still 0 food, hp<=16 or hunger<=15) because FindFood broke immediately on ND_OW_PREP_NEAR=1, walk 64 bl.
+  // away from the barren portal chunk to find animals instead of bouncing back into the portal!
+  if (hasEntryContext && dim() === 'overworld' && !died) {
+    const nowMs = typeof gameClock !== 'undefined' ? gameClock.now() : 0
+    const prevEntry = (enterNether as any)._lastEntry as { at: number; food: number; hp: number; hunger: number } | undefined
+    const hungryEmpty = foodCountNow() === 0 && ((state.health ?? 20) <= 16 || (state.food ?? 20) <= 15)
+    if (prevEntry && nowMs > 0 && nowMs - prevEntry.at < 180000 && prevEntry.food === 0 && hungryEmpty) {
+      log('в Ад: защита от пинг-понга портала — только что вернулся с 0 еды, не прыгаю обратно с пустыми руками')
+      if (typeof sit !== 'undefined' && sit.surface && !sit.night && !sit.dusk && !sit.foes && typeof walkAway === 'function') {
+        const angle = ((enterNether as any)._ppAngle || 0)
+        ;(enterNether as any)._ppAngle = angle + Math.PI / 2
+        await walkAway(64, angle)
+        if (!died) await act('observe', { radius: 64 })
+      }
+      return { status: 'interrupted', detail: { went: false, pingPongBlocked: true } }
+    }
+  }
+  // W37-1a + W77: always cook carried raw meat before stepping into Nether when ready FOOD < 6 or hunger < 18
+  // (so ReturnHomeForSupply doesn't immediately bounce us back for food when carrying raw meat + 1 cooked meal).
+  if (hasEntryContext && !fastEntry && process.env.ND_NETHER_COOK !== '1' && dim() === 'overworld' && !died &&
+      !sit.foes && have(RAW) > 0 && (typeof FOOD === 'undefined' || have(FOOD) < 6 || (state.food ?? 20) < 18) &&
+      typeof cook === 'function') {
+    await cook()
+    await refresh()
+    if (died || strategyInterrupted) return { status: 'interrupted', detail: { went: false } }
+  }
+  // W77 (w76-l3-fullrun slot-4@77..132m: entered Nether with 1 nearly-dead stone_pickaxe + 88 cobble + 1 stick ->
+  // broke pick in 2m -> bounced back to OW y=-54 -> 49m bare-handed climb): before portal ore-mining or stepping in,
+  // craft spare stone_pickaxe(s) right from bag cobble+wood so we enter with >=2 picks (260+ swings) instead of snapping the last one.
+  const canCraftPickWood = () => (have('crafting_table') > 0 || have(/_planks$/) + 4 * have(LOGS) >= 4) &&
+    (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1)
+  const ensureTableForPick = async () => {
+    if (have('crafting_table') >= 1) return true
+    if (have(/_planks$/) < 4 && have(LOGS) >= 1) {
+      const p = planksFor(); if (p) { await craft(p, 4); await refresh() }
+    }
+    if (!died && have(/_planks$/) >= 4) { await craft('crafting_table'); await refresh() }
+    return have('crafting_table') >= 1
+  }
+  if (hasEntryContext && !fastEntry && dim() === 'overworld' && !died && !highPicks &&
+      have('stone_pickaxe') < 2 && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 && canCraftPickWood()) {
+    if (await ensureTableForPick()) {
+      for (let sp = 0; sp < 2 && !died && have('stone_pickaxe') < 2 && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 &&
+          (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1); sp++) {
+        if (have('stick') < 2) { await sticks(4); await refresh() }
+        if (!died && have('stick') >= 2 && await craft('stone_pickaxe')) {
+          await refresh()
+          log('в Ад: скрафтил запасную stone_pickaxe из рюкзака до входа (чтобы кирка не сломалась за 2 мин в Аду)')
+        } else break
+      }
+    }
+  }
+  if (bastionNeedsIronPick && dim() === 'overworld' && !died) {
+    const ironTotalNow = () => have('iron_ingot') + have('raw_iron') + Math.floor(have('iron_nugget') / 9)
+    // W77: do NOT snap a lone worn stone_pickaxe (<45 swings) mining wall iron_ore when we have no wood to craft a spare!
+    const pickSafeForWallIron = have(/^(stone|iron|diamond|netherite)_pickaxe$/) >= 2 ||
+      have(/^(iron|diamond|netherite)_pickaxe$/) >= 1 ||
+      (typeof sit !== 'undefined' && (!Number.isFinite(sit.pickLeft) || sit.pickLeft >= 45)) ||
+      canCraftPickWood()
+    if (ironTotalNow() < 3 && typeof sit !== 'undefined' && !sit.surface && !sit.foes && (state.health ?? 20) >= 14 &&
+        have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && pickSafeForWallIron) {
+      log(`в Ад: нет целой iron_pickaxe (железа ${ironTotalNow()}/3) — проверяю видимую железную руду у портала`)
+      await act('mine', { block: 'iron_ore,deepslate_iron_ore', count: 3 - ironTotalNow(), radius: 16, dry: true, timeoutSeconds: 20 })
+      await refresh()
+    }
+    if (!died && ironTotalNow() >= 3) {
+      if (have('iron_ingot') < 3 && have('iron_nugget') >= 9) {
+        await craft('iron_ingot', Math.floor(have('iron_nugget') / 9))
+        await refresh()
+      }
+      if (have('iron_ingot') < 3 && have('iron_ingot') + have('raw_iron') >= 3) {
+        await smeltAll('raw_iron', 'iron_ingot', { max: 3 - have('iron_ingot') })
+        await refresh()
+      }
+      if (have('iron_ingot') >= 3) {
+        await ensureTableForPick()
+        if (have('stick') < 2) await sticks(2)
+        if (have('stick') >= 2 && await craft('iron_pickaxe')) {
+          await refresh()
+          log(`в Ад: скрафтил ${wornOnlyIronPick ? 'свежую запасную ' : ''}iron_pickaxe перед входом (под золото бастиона)`)
+        }
+      }
+    }
+  }
   if (!fastEntry && dim() === 'overworld' && !died) {
-    if (!shieldOn() && !have('shield') && have('iron_ingot') >= 1) {
+    const reserveIronForPick = !have(/^(iron|diamond|netherite)_pickaxe$/) &&
+      (ironChestFlag || (known.bastions?.length ?? 0) > 0) && have('iron_ingot') + have('raw_iron') <= 3
+    if (!reserveIronForPick && !shieldOn() && !have('shield') && have('iron_ingot') >= 1) {
       if (have(/_planks$/) < 6) { const p = planksFor(); if (p) await craft(p, 8) }
       if (have(/_planks$/) >= 6 && await craft('shield')) await act('armor')
     }
@@ -60,9 +333,75 @@ async function enterNether () {
       await refresh()
     }
     if (!died && have('stick') < 8) await sticks(8)
+    // W28: при входе/возврате в Ад без железной/алмазной кирки с принесённым камнем и палками — докрафтить до 2 каменных кирок из рюкзака
+    // (262 взмаха >= 260), чтобы не входить в Ад с 1 деревянной/изношенной киркой и не бежать обратно домой!
+    if (!have(/^(iron|diamond|netherite)_pickaxe$/)) {
+      const stoneHead = () => have('cobblestone') + have('cobbled_deepslate') + have('blackstone')
+      for (let p = 0; p < 2 && !died && have(/^(stone|iron|diamond|netherite)_pickaxe$/) < 2 && stoneHead() >= 3 && have('stick') >= 2; p++) {
+        if (!(await craft('stone_pickaxe'))) break
+        await refresh()
+      }
+    }
     await refresh()
   }
-  return act('portal', { mode: 'enter', timeoutSeconds: 120, ...(lighter() ? {} : { noIgniter: true }) })
+  // W37-1b (w36-l3-fullrun slot-4@113..115m): entered Nether with 5 nearly-broken stone_pickaxes (42/260 swings total)
+  // and 0 sticks because stone_pickaxe/sticks prep only ran when ND_OW_NETHER_STICKS=1 (unset in try-lab-fresh!).
+  // Only runs when total pick swings < 260 (never touches prepared planks/sticks when pickaxes are already ready,
+  // nor during fastEntry / ND_OW_NETHER_STICKS=1).
+  if (hasEntryContext && !fastEntry && process.env.ND_OW_NETHER_STICKS !== '1' && dim() === 'overworld' && !died) {
+    const swingsNow = () => typeof netherSupplyState === 'function'
+      ? (netherSupplyState().pickSwings || 0)
+      : (have(/^(iron|diamond|netherite)_pickaxe$/) * 250 + have('stone_pickaxe') * 130)
+    const stoneHead = () => have('cobblestone') + have('cobbled_deepslate') + have('blackstone')
+    if (swingsNow() < 260) {
+      if (typeof sit !== 'undefined' && sit.surface && !sit.night && !sit.foes && (state.health ?? 20) >= 14 &&
+          swingsNow() < 200 && have('stick') < 4 && have(LOGS) === 0 && have(/_planks$/) < 4 && !have(/^(iron|diamond|netherite)_pickaxe$/)) {
+        log(`в Ад: кирок мало (~${swingsNow()} уд.) и нет дерева — быстрый добор 2 брёвен у портала`)
+        await act('mine', { block: 'any_log', count: 2, radius: 24, dry: true, timeoutSeconds: 30, netherWood: true })
+        await refresh()
+      }
+      if (!died && have('stick') < 8 && (have(LOGS) > 0 || have(/_planks$/) >= 2) && typeof sticks === 'function') {
+        await sticks(8)
+        await refresh()
+      }
+      if (!died && typeof craft === 'function') {
+        for (let p = 0; p < 2 && !died && stoneHead() >= 3 && have('stick') >= 2; p++) {
+          const sw = swingsNow()
+          if (sw >= 260) break
+          if (!(await craft('stone_pickaxe'))) break
+          await refresh()
+          log(`в Ад: скрафтил свежую stone_pickaxe перед входом (взмахов ${sw} → +131)`)
+        }
+      }
+    }
+  }
+  const res = await act('portal', { mode: 'enter', timeoutSeconds: 120, ...(lighter() ? {} : { noIgniter: true }) })
+  if (dim() === 'the_nether') {
+    ;(enterNether as any)._timeouts = 0
+    ;(enterNether as any)._key = ''
+    const nowMs = typeof gameClock !== 'undefined' ? gameClock.now() : 0
+    ;(enterNether as any)._lastEntry = {
+      at: nowMs,
+      food: foodCountNow(),
+      hp: Math.round(state.health ?? 20),
+      hunger: Math.round(state.food ?? 20)
+    }
+  } else if (known.portal && state.pos && dim() === 'overworld' && !died) {
+    const stopWhy = String((res && res.detail && res.detail.stopped) || (res && res.error) || '')
+    const dist3 = Math.hypot(known.portal.x - state.pos.x, (known.portal.y ?? state.pos.y) - state.pos.y, known.portal.z - state.pos.z)
+    if (/не дошёл.*время вышло|время вышло/i.test(stopWhy) && dist3 > 32) {
+      const key = `${known.portal.x},${known.portal.y},${known.portal.z}`
+      const timeouts = key === (enterNether as any)._key ? ((enterNether as any)._timeouts || 0) + 1 : 1
+      ;(enterNether as any)._timeouts = timeouts
+      ;(enterNether as any)._key = key
+      if (timeouts >= 2 && have('water_bucket') > 0 && lighter()) {
+        log(`в Ад: далёкий портал ${key} (${Math.round(dist3)} бл.) не достигнут ${timeouts}× подряд при наборе литья — сбрасываю метку для отливки ближнего`)
+        known.portal = null
+        ;(enterNether as any)._timeouts = 0
+      }
+    }
+  }
+  return res
 }
 
 // Пиглинам хватает любой золотой вещи: ботинки — 4 слитка, шлем — 5 (броня 1 против 2); из 4 слитков — ботинки, а не ещё одна руда.
@@ -77,19 +416,72 @@ async function wearGold () {
 // гаст в 40) — смерть за 2–6 мин на открытом (b0-6-1, b2-5-2, b3-6-1 14.10). Назад в портал не лечит: чанки Ада без игрока стоят,
 // у рамы те же мобы (ревью Codex 14.10). Поэтому — из-под удара в толщу (закрытый карман), затем закрытым штреком на 32 бл. прочь
 // от их середины; дальше дело начинается не у их стаи.
+function nearKnownBastion (radius = 48): boolean {
+  if (typeof known === 'undefined' || !state.pos || !known || !Array.isArray(known.bastions)) return false
+  return known.bastions.some((b: any) => b && Number.isFinite(b.x) && Number.isFinite(b.z) &&
+    Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= radius)
+}
+
 async function netherArrival () {
   if (dim() !== 'the_nether' || died) return
   await refresh()
+  // W55 (w53-l25-ne-run slot-4@16..17m): if a stage (e.g. bastion) already entered the Nether and walked >24 bl.
+  // away from the Nether portal (or into a bastion) before returning to loop.ts, do NOT trigger a stale arrival
+  // ne_gold_first right next to a bastion's piglins!
+  const knownRef = typeof known !== 'undefined' ? known : null
+  if (knownRef?.netherPortal && state.pos && Number.isFinite(knownRef.netherPortal.x) && Number.isFinite(knownRef.netherPortal.z)) {
+    const portalDist = Math.hypot(state.pos.x - knownRef.netherPortal.x, state.pos.z - knownRef.netherPortal.z)
+    if (portalDist > 24) {
+      log(`прибытие: тело уже в ${Math.round(portalDist)} бл. от портала Ада — пропускаю повторное прибытие/ne_gold_first`)
+      return
+    }
+  }
+  const nearBast = !!(knownRef && Array.isArray(knownRef.bastions) && state.pos &&
+    knownRef.bastions.some((b: any) => b && Number.isFinite(b.x) && Number.isFinite(b.z) &&
+      Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= 48))
+  if (nearBast) {
+    log('прибытие: рядом известный бастион — пропускаю открытое прибытие/ne_gold_first')
+    return
+  }
+  const hp0 = state.health ?? 20
+  // W25 (w24-l3-fullrun slot-4@136.3m): если портал вывел прямо в огонь/лаву или уже горим — сначала выбраться из огня,
+  // а не оглядываться на золото и не запечатываться в коробку на огне!
+  if (sit.inLava || sit.onFire) {
+    log(`прибытие: у портала ${sit.inLava ? 'лава' : 'огонь'} — сначала выхожу из огня`)
+    await act('escape_fire')
+    await refresh()
+    if (died || dim() !== 'the_nether') return
+  }
   // Без золотой вещи — сразу в укрытие (план координатора 14.10): вслепую ne_burrow закрывает видимые проёмы у тела или уводит
   // ступенями в толщу (nether-cover.coverHere); дальше поиск идёт закрытым штреком из этой клетки.
   // И с золотыми ботинками: бруты, хоглины и гасты бьют при любом золоте (h1: брут на 1.7 мин у портала, ботинки на ногах).
   // ND_NE_GOLD_FIRST: до укрытия — оглядеться (руда на стенах видна только снаружи кармана), дальше золото — по памяти глаз.
-  if (process.env.ND_NE_GOLD_FIRST === '1' && !goldOn()) await act('ne_gold_first', { look: true, timeoutSeconds: 10 })
-  if (process.env.ND_NE_COVER !== '0') {
-    const c = await act('ne_burrow', { why: 'прибытие: сразу в укрытие' })
+  if (process.env.ND_NE_GOLD_FIRST === '1' && !goldOn() && !sit.inLava && !sit.onFire && (state.health ?? 20) >= 16) {
+    await act('ne_gold_first', { look: true, timeoutSeconds: 10 })
     await refresh()
-    log(`прибытие: укрытие — ${(c.detail && (c.detail.how || c.detail.why)) || c.error || c.status}`)
     if (died || dim() !== 'the_nether') return
+    if (sit.inLava || sit.onFire || (state.health ?? 20) < hp0 - 1) {
+      log(`прибытие: урон у портала (хп ${Math.round(hp0)}→${Math.round(state.health ?? 0)}) — выхожу из огня`)
+      await act('escape_fire')
+      await refresh()
+      if (died || dim() !== 'the_nether') return
+    }
+  }
+  if (process.env.ND_NE_COVER !== '0') {
+    const burrow = shouldBurrowInNether({ why: 'прибытие: сразу в укрытие', requireThreat: false })
+    if (burrow.allow) {
+      const c = await act('ne_burrow', { why: 'прибытие: сразу в укрытие', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
+      await refresh()
+      log(`прибытие: укрытие — ${(c.detail && (c.detail.how || c.detail.why)) || c.error || c.status}`)
+      if (died || dim() !== 'the_nether') return
+    } else if (burrow.reason === 'in-lava' || burrow.reason === 'in-fire') {
+      log(`прибытие: ${burrow.reason === 'in-lava' ? 'в лаве' : 'в огне'} — не закапываюсь, выхожу из огня`)
+      await act('escape_fire')
+      await refresh()
+      if (died || dim() !== 'the_nether') return
+    } else {
+      log('прибытие: без кирки и мягких блоков в коробку не закрываюсь')
+    }
   }
   const o = await act('observe', { radius: 40 })
   const ents = ((o.detail && o.detail.entities) || []).filter(e => e && e.pos)
@@ -97,21 +489,48 @@ async function netherArrival () {
   const foes = ents.filter(e => {
     const n = nm(e), d = e.dist ?? 99
     if (/^(hoglin|piglin_brute|magma_cube|wither_skeleton|blaze)$/.test(n)) return d <= 16
-    if (n === 'piglin') return !goldOn() && d <= 16
+    // W30 (w29-l3-fullrun slot-3@31m): unarmored Piglin pack at 14..24 bl. aggroes as soon as goldFirstStep descends;
+    // detect within 24 bl. on arrival and tunnel 32 bl. away BEFORE goldFirstStep!
+    if (n === 'piglin') return !goldOn() && d <= 24
     if (n === 'ghast') return d <= 40
     return false
   })
   if (!foes.length || !state.pos) { await goldFirstStep(); return }
   log(`опасное прибытие: ${foes.map(e => `${nm(e)} ${Math.round(e.dist)}`).join(', ')} — в толщу и штреком прочь`)
-  await act('ne_burrow', { why: 'опасное прибытие' })
+  const threatBurrow = shouldBurrowInNether({ why: 'опасное прибытие', requireThreat: false })
+  if (threatBurrow.allow) await act('ne_burrow', { why: 'опасное прибытие', ...(threatBurrow.sealBlock ? { item: threatBurrow.sealBlock, preferSoft: true } : {}) })
   await refresh()
   if (died || dim() !== 'the_nether' || !state.pos) return
   const cx = foes.reduce((n, e) => n + e.pos.x, 0) / foes.length, cz = foes.reduce((n, e) => n + e.pos.z, 0) / foes.length
   const dx = state.pos.x - cx, dz = state.pos.z - cz, len = Math.hypot(dx, dz) || 1
-  const to = { x: Math.round(state.pos.x + dx / len * 32), z: Math.round(state.pos.z + dz / len * 32) }
-  const t = await act('nether_tunnel', { x: to.x, z: to.z, radius: 4, timeoutSeconds: 120 })
-  await refresh()
-  log(`прибытие: штрек прочь к ${to.x},${to.z} — ${(t.detail && t.detail.note) || t.error || t.status}`)
+  const p0 = { x: state.pos.x, z: state.pos.z }
+  const tryDirs = [[dx / len, dz / len], [-dz / len, dx / len], [dz / len, -dx / len]]
+  let moved = 0
+  let escapeBlocked = false
+  for (let i = 0; i < tryDirs.length && !died && dim() === 'the_nether' && state.pos; i++) {
+    const [vx, vz] = tryDirs[i]
+    const to = { x: Math.round(state.pos.x + vx * 32), z: Math.round(state.pos.z + vz * 32) }
+    const t = await act('nether_tunnel', { x: to.x, z: to.z, radius: 4, timeoutSeconds: 120 })
+    await refresh()
+    const tNote = String((t.detail && (t.detail.note || t.detail.stopped)) || t.error || t.status || '')
+    log(`прибытие: штрек прочь к ${to.x},${to.z} — ${tNote}`)
+    moved = state.pos ? Math.hypot(state.pos.x - p0.x, state.pos.z - p0.z) : 0
+    escapeBlocked = moved < 6 && (t.status !== 'done' || /встал|stopped|прервано|не прошёл|opening/i.test(tNote))
+    if (!escapeBlocked) break
+  }
+  if (died || dim() !== 'the_nether') return
+  // W32 (w31-l25-ne-run slot-2@0.6m): if escape tunnel away from arrival Piglins stopped early (< 6 bl.) and we still have
+  // no gold armor with Piglins nearby, burrow cleanly and skip walking straight out into ne_gold_first -> Piglin pack!
+  if (escapeBlocked && !goldOn() && ((sit.foes ?? 0) > 0 || foes.some(e => nm(e) === 'piglin'))) {
+    if (typeof sense === 'function') await sense()
+    const b = shouldBurrowInNether({ why: 'прибытие: штрек прочь не прошёл, пиглины рядом', requireThreat: false })
+    if (b.allow) {
+      await act('ne_burrow', { why: 'прибытие: штрек прочь не прошёл, пиглины рядом', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) })
+      await refresh()
+    }
+    log('прибытие: от пиглинов штреком уйти не вышло — пропускаю открытый ne_gold_first, работаю из укрытия')
+    return
+  }
   await goldFirstStep()
 }
 
@@ -119,10 +538,22 @@ async function netherArrival () {
 // (ne_gold_first). Полный проход приносит каменную кирку без золота и брони: пиглины бьют с первой секунды (int7: 4 из 10 смертей).
 async function goldFirstStep () {
   if (process.env.ND_NE_GOLD_FIRST !== '1' || died || dim() !== 'the_nether' || goldOn()) return
+  const nearBast = typeof nearKnownBastion === 'function' && nearKnownBastion(48)
+  if (sit.inLava || sit.onFire || (state.health ?? 20) < 16 || (sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1 || nearBast) {
+    log(`прибытие: золото первым отложено (${sit.inLava ? 'лава' : sit.onFire ? 'огонь' : nearBast ? 'рядом бастион' : (sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1 ? 'угроза рядом' : `хп ${Math.round(state.health ?? 0)}`})`)
+    return
+  }
   if (have('gold_ingot') + 9 * have('gold_block') + Math.floor(have('gold_nugget') / 9) >= 4) { await wearGold(); await refresh(); if (goldOn()) return }
   const g = await act('ne_gold_first', { timeoutSeconds: 480 })
   await refresh()
   log(`прибытие: золото первым — ${(g.detail && g.detail.note) || g.error || g.status}`)
+  if (!died && dim() === 'the_nether' && !goldOn() && (g.status === 'interrupted' || g.code === 'TACTICAL')) {
+    const cover = shouldBurrowInNether({ why: 'золото первым прервано тактикой', requireThreat: true })
+    if (cover.allow) {
+      await act('ne_burrow', { why: 'золото первым прервано тактикой', ...(cover.sealBlock ? { item: cover.sealBlock, preferSoft: true } : {}) })
+      await refresh()
+    }
+  }
 }
 
 // Золото Ада — по пути, не отдельной фазой (пользователь 14.10: «можно по пути накопать, пока идёшь к нужным структурам в аду»):
@@ -131,6 +562,9 @@ async function goldFirstStep () {
 // (Block.playerWillDestroy, 1.21.11) — враги в 24 бл. на виду, значит не трогать; без брони в бастион — закрытым штреком.
 // Самородки — в слитки, броня — как хватит на 4 слитка. Пустая попытка — пауза 2 игр. мин.
 let netherGoldNext = -Infinity
+let nearGoldBootsAt = -Infinity
+let nearGoldDryAt = -Infinity
+let nearGoldDryPos = null
 // ND_BAST_GOLD_ON=1 (поток bast 27.10, выкл.): золото в рюкзаке в любом виде (самородки, блок, слитки) → золотые ботинки до торга и
 // хода к бастиону. Граф торговал (pearls seek) без брони: 32 слитка в рюкзаке, ботинок нет — пиглины бьют (sr27-bast-b0f слот 12:
 // хп 20 → 7, «домой» и смерть в огне); 43 самородка лежали не сплавленными (b0s слот 13).
@@ -140,6 +574,58 @@ async function goldUp () {
   if (have('gold_ingot') < 4 && have('gold_nugget') >= 9) await craft('gold_ingot', Math.floor(have('gold_nugget') / 9))
   if (have('gold_ingot') < 4 && have('gold_block')) await craft('gold_ingot', 9)
   if (have('gold_ingot') >= 4) { await wearGold(); await refresh() }
+  return goldOn()
+}
+
+// W9-1a: без золотой брони при >= 18 самородках (wave8-ab слот 4 носил 35/36 и пошёл к пиглинам без брони — смерть) —
+// сначала добрать 1–2 видимые золотые руды / скрафтить golden_boots до выхода в зону пиглинов.
+async function ensureNearGoldBoots (): Promise<boolean> {
+  if (dim() !== 'the_nether' || died || goldOn() || sit.inLava || sit.onFire || (state.tactics?.threatLevel ?? 0) >= 1 || (sit.foes ?? 0) > 0 || hasActiveNetherThreat()) return goldOn()
+  if (have(/^golden_(helmet|chestplate|leggings|boots)$/)) {
+    await act('armor')
+    await refresh()
+    return goldOn()
+  }
+  const totalNuggets = () => have('gold_nugget') + 9 * have('gold_ingot') + 81 * have('gold_block')
+  if (totalNuggets() >= 36) return await goldUp()
+  if (totalNuggets() < 18 || have(/^(stone|iron|diamond|netherite)_pickaxe$/) < 1 || (state.health ?? 20) < 12) return false
+  // W55 (w54-l25-ne-run slot-2@31..32m at y=40 above lava sea; w53 slot-4 near bastion):
+  // never launch open ne_gold_first at lava-sea edge (y<=40) or right beside a known bastion (<=48 bl.)!
+  if ((state.pos?.y ?? 64) <= 40 || (typeof nearKnownBastion === 'function' && nearKnownBastion(48))) return false
+  // W14-1c: если предыдущий добор не принёс ни одного самородка на этом месте (wave13-goal слот 3: 20× спам 60с на 35/36),
+  // не повторять, пока тело не сдвинулось >= 16 бл. ИЛИ не прошло >= 300с.
+  if (nearGoldDryPos && state.pos) {
+    const movedDry = Math.hypot(state.pos.x - nearGoldDryPos.x, state.pos.y - nearGoldDryPos.y, state.pos.z - nearGoldDryPos.z)
+    if (movedDry < 16 && gameClock.now() - nearGoldDryAt < 300000) return false
+  }
+  if (gameClock.now() - nearGoldBootsAt < 120000) return false
+  nearGoldBootsAt = gameClock.now()
+  const beforeNuggets = totalNuggets()
+  log(`золотые ботинки почти готовы (${beforeNuggets}/36 самородков) — добираю 1–2 золотые руды до выхода к пиглинам`)
+  const g = await act('ne_gold_first', { timeoutSeconds: 60 })
+  await refresh()
+  if (g && (g.status === 'interrupted' || g.code === 'TACTICAL')) {
+    nearGoldDryAt = gameClock.now()
+    nearGoldDryPos = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+    return goldOn()
+  }
+  if (!died && dim() === 'the_nether' && !goldOn() && totalNuggets() < 36 && !hasActiveNetherThreat() && (state.health ?? 20) >= 12) {
+    const o = await act('observe', { radius: 32 })
+    const foes = ((o.detail && o.detail.entities) || []).filter(e => /^(piglin|piglin[ _]brute|hoglin)$/i.test(String(e.name || '')) && (e.dist ?? 99) <= 20)
+    if (!foes.length && !died && dim() === 'the_nether') {
+      const needOres = Math.max(1, Math.min(3, Math.ceil((36 - totalNuggets()) / 3)))
+      await act('mine', { block: 'nether_gold_ore,gilded_blackstone', count: needOres, radius: 24, avoidPiglinAggro: true, timeoutSeconds: 30 })
+      await refresh()
+    }
+  }
+  if (!died && dim() === 'the_nether' && !goldOn() && totalNuggets() >= 36) await goldUp()
+  if (!goldOn() && totalNuggets() <= beforeNuggets) {
+    nearGoldDryAt = gameClock.now()
+    nearGoldDryPos = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+  } else {
+    nearGoldDryAt = -Infinity
+    nearGoldDryPos = null
+  }
   return goldOn()
 }
 
@@ -199,7 +685,9 @@ const netherRecoveryActions = new Map()
 // q11: физические действия тела сравниваются до повторного большого поиска/пути домой.
 // Неизвестность, noPath и прерывание не являются доказательством невозможности.
 let netherRecoverySeconds = 90
-const recoveryTrail: Array<{ x: number, y: number, z: number, t: number }> = []
+const recoveryTrail: Array<{ x: number, y: number, z: number, t: number, key?: string }> = []
+let noGiveupEmptyStreak = 0
+const noGiveupTunnelDirs = new Map<string, string[]>()
 async function noGiveupNether (onProgress = (_why: string) => {}) {
   const r = await act('ne_recover', { portal: known.netherPortal || null, timeoutSeconds: netherRecoverySeconds })
   await refresh(); await readMemory()
@@ -214,16 +702,121 @@ async function noGiveupNether (onProgress = (_why: string) => {}) {
     process.exitCode = 2
     return false
   }
-  // Изменение на месте (копка туда-обратно на 1 бл., nbs35-5974: 2012 вызовов ne_recover за 9 игр. мин между (15,62,-17) и
-  // (14,62,-17); nbs33-6185 — 1016, nbs32-5408 — 1726) — не прогресс: паузы этапов не снимать, переждать 10 с в своей клетке.
-  const here = state.pos && { x: state.pos.x, y: state.pos.y, z: state.pos.z, t: gameClock.now() }
+  // Изменение на месте (копка туда-обратно или ручная долбёжка одного и того же блока по 18.5 с):
+  // окно 3 игровые минуты (180 с), не 60 с — иначе 18.5 с цикл не успевал набрать 5 точек за минуту.
+  const here = state.pos && { x: state.pos.x, y: state.pos.y, z: state.pos.z, t: gameClock.now(), key: d.chosen?.key }
   if (here) recoveryTrail.push(here)
   while (recoveryTrail.length > 6) recoveryTrail.shift()
-  const churn = here && recoveryTrail.filter(p => here.t - p.t < 60000 && Math.hypot(p.x - here.x, p.y - here.y, p.z - here.z) <= 3).length >= 5
-  if (churn) {
-    log('восстановление Ада: изменения на месте (5 из 6 в 3 бл. за минуту) — не прогресс, жду 10 с')
-    await act('wait', { seconds: 10 })
-    recoveryTrail.length = 0
+  const nearCount = here ? recoveryTrail.filter(p => here.t - p.t < 180000 && Math.hypot(p.x - here.x, p.y - here.y, p.z - here.z) <= 3).length : 0
+  const repeatSameDig = here && d.chosen?.kind === 'dig' && recoveryTrail.filter(p => here.t - p.t < 180000 && p.key && p.key === d.chosen.key).length >= 2
+  const churn = nearCount >= 4 || !!repeatSameDig
+  if (!d.progressed || churn) noGiveupEmptyStreak++
+  else noGiveupEmptyStreak = 0
+  // W25 (w24-l3-fullrun slot-3 & w24-l2-bastion slot-3,4): при осцилляции в 3 бл. или 2+ пустых ne_recover подряд
+  // не ждать по 10 с в той же клетке до «12 циклов восстановления» — пробить закрытый штрек 32 бл. в новую сторону (или скрафтить кирку/отойти explore),
+  // и при реальном сдвиге >= 6 бл. сбросить паузы этапов (onProgress)!
+  if (churn || noGiveupEmptyStreak >= 2) {
+    if (churn) log(`восстановление Ада: топтание на месте (${repeatSameDig ? `повтор ${d.chosen.key}` : `${nearCount} в 3 бл. за 3 мин`}) — не прогресс`)
+    const P = known.netherPortal
+    const portalClose = !!(P && state.pos && Math.hypot(P.x - state.pos.x, P.z - state.pos.z) <= 24 && Math.abs((P.y ?? state.pos.y) - state.pos.y) <= 16)
+    if (churn && portalClose && !hasActiveNetherThreat()) {
+      log(`восстановление Ада: портал рядом (${P.x},${P.y},${P.z}) — пробую прямой безопасный вход`)
+      await act('portal', { mode: 'enter', noGiveupReturn: true, timeoutSeconds: 120 })
+      await refresh()
+      if (dim() !== 'the_nether' || died) { recoveryTrail.length = 0; noGiveupEmptyStreak = 0; return true }
+    }
+    // W27 (w26-l2-bastion slot-4@22..24m & slot-2@17..18m):
+    // 1) закрытый nether_tunnel разрешён и при угрозе снаружи стены (piglin_brute на 82,79,17!), причём первым
+    //    выбирается направление ПРОЧЬ от заблокированной клетки d.chosen.target;
+    // 2) при 0 кирок внутри запечатанного кармана (explore: «пути нет») вызываем unstuck для выхода наружу.
+    if (here && !sit.inLava && !sit.onFire && (state.health ?? 20) >= 12 && process.env.ND_NE_TUNNEL_RECOVER !== '0') {
+      if (have(/^(stone|iron|diamond|netherite)_pickaxe$/) === 0 && !hasActiveNetherThreat()) {
+        const rec = await tryNetherPickRecovery().catch(() => ({ recovered: false, tried: false }))
+        if (rec.recovered) {
+          recoveryTrail.length = 0; noGiveupEmptyStreak = 0
+          noteNetherRecovery()
+          onProgress('восстановление Ада: скрафтил кирку в Аду')
+          return true
+        }
+        // W30 (w29-l25-ne-run slot-1,2): if 0 pickaxes and no stone/iron, craft an emergency wooden_pickaxe
+        // from carried table + planks/sticks so the bot can break out of basalt/netherrack pockets!
+        if (have(/^wooden_pickaxe$/) === 0 && have('crafting_table') > 0) {
+          const stickNeed = have('stick') >= 2 ? 0 : 2
+          const planksNow = have(/_planks$/) + 4 * have(/_(log|stem|wood|hyphae)$/)
+          if (planksNow >= 3 + stickNeed) {
+            if (have('stick') < 2) { await sticks(2); await refresh() }
+            if (have('stick') >= 2 && await craft('wooden_pickaxe', 1)) {
+              await refresh()
+              if (have(/^wooden_pickaxe$/) > 0) {
+                log('восстановление Ада: скрафтил аварийную wooden_pickaxe для выхода из кармана')
+                recoveryTrail.length = 0; noGiveupEmptyStreak = 0
+                noteNetherRecovery()
+                onProgress('восстановление Ада: аварийная деревянная кирка')
+                return true
+              }
+            }
+          }
+        }
+      }
+      if (have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0) {
+        const cell = `${Math.round(here.x / 16)},${Math.round(here.z / 16)}`
+        let tried = noGiveupTunnelDirs.get(cell) || []
+        const dirs: Array<[number, number]> = [[1, 0], [0, 1], [-1, 0], [0, -1]]
+        const blockedTgt = d.chosen?.target
+        if (blockedTgt && Number.isFinite(blockedTgt.x) && Number.isFinite(blockedTgt.z)) {
+          const bx = blockedTgt.x - here.x, bz = blockedTgt.z - here.z
+          dirs.sort((a, b) => (a[0] * bx + a[1] * bz) - (b[0] * bx + b[1] * bz))
+        }
+        if (tried.length >= dirs.length) tried = []
+        const pickDir = dirs.find(([dx, dz]) => !tried.includes(`${dx},${dz}`)) || dirs[0]
+        tried.push(`${pickDir[0]},${pickDir[1]}`)
+        noGiveupTunnelDirs.set(cell, tried)
+        const to = { x: Math.round(here.x + pickDir[0] * 32), y: Math.round(here.y), z: Math.round(here.z + pickDir[1] * 32) }
+        log(`восстановление Ада: осцилляция (${noGiveupEmptyStreak}×) — пробиваю закрытый штрек к ${to.x},${to.y},${to.z}`)
+        await act('nether_tunnel', { ...to, radius: 4, timeoutSeconds: 180 })
+        await refresh(); await readMemory()
+        if (dim() !== 'the_nether' || died) { recoveryTrail.length = 0; noGiveupEmptyStreak = 0; return true }
+        const moved = state.pos ? Math.hypot(state.pos.x - here.x, state.pos.y - here.y, state.pos.z - here.z) : 0
+        if (moved >= 6) {
+          log(`восстановление Ада: закрытый штрек вывел из осцилляции (+${Math.round(moved)} бл.)`)
+          recoveryTrail.length = 0; noGiveupEmptyStreak = 0
+          noteNetherRecovery()
+          onProgress('восстановление Ада: закрытый штрек вывел из осцилляции')
+          return true
+        }
+      }
+      if (!hasActiveNetherThreat()) {
+        await act('explore', { block: 'crimson_stem,warped_stem,warped_nylium,crimson_nylium', newView: true, radius: 48, stepDistance: 20, timeoutSeconds: 60 })
+        await refresh(); await readMemory()
+        if (dim() !== 'the_nether' || died) { recoveryTrail.length = 0; noGiveupEmptyStreak = 0; return true }
+        const movedExp = state.pos ? Math.hypot(state.pos.x - here.x, state.pos.y - here.y, state.pos.z - here.z) : 0
+        if (movedExp >= 6) {
+          log(`восстановление Ада: обзор вывел из осцилляции (+${Math.round(movedExp)} бл.)`)
+          recoveryTrail.length = 0; noGiveupEmptyStreak = 0
+          noteNetherRecovery()
+          onProgress('восстановление Ада: обзор вывел из осцилляции')
+          return true
+        }
+        if (have(/^(stone|iron|diamond|netherite)_pickaxe$/) === 0) {
+          log('восстановление Ада: 0 кирок и нет пешего выхода — пробую unstuck из запертого кармана')
+          await act('unstuck', P ? { x: P.x, y: P.y, z: P.z } : {}).catch(() => null)
+          await refresh(); await readMemory()
+          if (dim() !== 'the_nether' || died) { recoveryTrail.length = 0; noGiveupEmptyStreak = 0; return true }
+          const movedUnstuck = state.pos ? Math.hypot(state.pos.x - here.x, state.pos.y - here.y, state.pos.z - here.z) : 0
+          if (movedUnstuck >= 3) {
+            log(`восстановление Ада: unstuck вывел из запертого кармана (+${Math.round(movedUnstuck)} бл.)`)
+            recoveryTrail.length = 0; noGiveupEmptyStreak = 0
+            noteNetherRecovery()
+            onProgress('восстановление Ада: вышел из запертого кармана (unstuck)')
+            return true
+          }
+        }
+      }
+    }
+    if (churn) {
+      await act('wait', { seconds: 10 })
+      recoveryTrail.length = 0
+    }
     return true
   }
   if (d.progressed) {
@@ -238,7 +831,8 @@ async function changeNetherCause (onProgress = (_why: string) => {}) {
   if ((state.tactics?.threatLevel ?? 0) >= 2) {
     const cover = netherRecoveryActions.get('threatCover')
     if (!cover || cover.observed !== netherRetryState(cover.origin) || (state.health ?? 20) <= cover.hp - 3) {
-      await act('ne_burrow', { why: 'реальная угроза перед сменой подхода' })
+      const burrow = shouldBurrowInNether({ why: 'реальная угроза перед сменой подхода', requireThreat: false })
+      if (burrow.allow) await act('ne_burrow', { why: 'реальная угроза перед сменой подхода', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
       await refresh()
       netherRecoveryActions.set('threatCover', { observed: netherRetryState(), origin: state.pos && { ...state.pos }, hp: state.health ?? 20 })
     }
@@ -306,11 +900,29 @@ async function changeNetherCause (onProgress = (_why: string) => {}) {
 async function replenishNetherSupply () {
   let interrupted = false
   return netherSupply.replenishNetherTools({
-    observe: async () => { await refresh(); await sense(); return netherSupplyState() },
-    act: async (method, params) => { const result = await act(method, params); interrupted ||= result.status === 'interrupted' }, craft,
+    observe: async () => { await refresh(); await sense(); return { ...netherSupplyState(), pos: state.pos ? { ...state.pos } : null } },
+    act: async (method, params) => {
+      // W61 (w59-l25-ne-run slot-1@46.5m: speared by Piglin during open mine crimson_stem from replenishNetherSupply):
+      // guard open stem mining/exploration with safeForStemMine (no fire/lava/foes/threat, hp>=12, gold armor in Piglin biomes/near bastion).
+      if ((method === 'mine' || method === 'explore') && /crimson_stem|warped_stem/.test(String(params?.block || ''))) {
+        const safeForStemMine = !died && !sit.onFire && !sit.inLava && (sit.foes ?? 0) === 0 &&
+          (state.tactics?.threatLevel ?? 0) < 1 && (state.health ?? 20) >= 12 &&
+          (goldOn() || (!/crimson_forest|nether_wastes/.test(String(state.biome || '')) &&
+            !(typeof nearKnownBastion === 'function' && nearKnownBastion(64)) &&
+            !(sit.fight?.order || []).some((o: any) => o && /piglin|hoglin|blaze|ghast/i.test(String(o.name || '')))))
+        if (!safeForStemMine) {
+          log(`пополнение в Аду: рубка стеблей небезопасна (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}, биом ${state.biome || '?'}, золото ${goldOn() ? 'да' : 'нет'}) — пропускаю`)
+          return { status: 'failed', code: 'UNSAFE', error: 'рубка стеблей небезопасна' }
+        }
+      }
+      const result = await act(method, params)
+      interrupted ||= result.status === 'interrupted'
+      return result
+    },
+    craft,
     now: () => gameClock.now(), interrupted: () => interrupted || strategyInterrupted || died, log
   })
 }
 
-export { enterNether, wearGold, goldUp, netherArrival, netherGold, fedForBlazes, continueFortressChoice, changeNetherCause,
-  replenishNetherSupply }
+export { enterNether, wearGold, goldUp, ensureNearGoldBoots, netherArrival, goldFirstStep, netherGold, fedForBlazes, continueFortressChoice, changeNetherCause, noGiveupNether,
+  replenishNetherSupply, hasActiveNetherThreat, chooseBurrowSealBlock, shouldBurrowInNether, tryNetherPickRecovery }

@@ -120,7 +120,14 @@ async function foxDropIn (bot, fox) {
 async function foxRoof (bot, fox) {
   const { placeBlockAt }: typeof import('../../build') = require('../../build')
   let r = null
-  for (let k = 0; k < 3 && !(r && r.ok); k++) r = await placeBlockAt(bot, fox.R, { timeoutMs: 1500 }).catch(e => ({ ok: false, reason: e.message }))
+  // W39 (w38-l3-fullrun slot-3@120m: «крыша не встала: это моя же клетка»): если тело вылезло из ямы fox.H на fox.P
+  // во время замены стенок, голова занимает клетку крыши fox.R — сначала опускаемся обратно в fox.H и центрируемся!
+  if (!bot.entity.position.floored().equals(fox.H)) await foxDropIn(bot, fox)
+  for (let k = 0; k < 3 && !(r && r.ok); k++) {
+    if (!bot.entity.position.floored().equals(fox.H)) await foxDropIn(bot, fox)
+    r = await placeBlockAt(bot, fox.R, { timeoutMs: 1500 }).catch(e => ({ ok: false, reason: e.message }))
+    if (r && !r.ok && /моя же клетка/.test(String(r.reason || ''))) await foxDropIn(bot, fox)
+  }
   return solidAt(bot, fox.R) ? { ok: true } : { ok: false, why: `крыша не встала: ${r ? r.reason : '?'}` }
 }
 

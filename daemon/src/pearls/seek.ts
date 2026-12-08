@@ -5,7 +5,7 @@
 // торговца и место без брутов: видимые взрослые не злые пиглины, брутов/хоглинов в 20 бл. нет (видимых и запомненных), иначе —
 // прочь от них; никого не видно — на звук пиглина, потом по румбам обход. Знание — глаза (луч) и слух, без карты и рентгена.
 import * as gameClock from '../game-clock'
-import { countOf } from '../items'
+import { countOf, countItems, diffItems } from '../items'
 import * as worlds from '../worlds'
 import { walkTo, log } from './common'
 import { barter } from './barter'
@@ -13,6 +13,20 @@ import { barter } from './barter'
 const DIRS = [[1, 0], [0.7071, 0.7071], [0, 1], [-0.7071, 0.7071], [-1, 0], [-0.7071, -0.7071], [0, -1], [0.7071, -0.7071]]
 const FOES = /^(piglin_brute|hoglin|zoglin)$/
 const FOE_R = 20 // barter.bastionThreats: брут в 20 по лучу — сделки не начинаются
+// W42 (w41-l2-bastion s1: 63 слитка в hoglin_stable, 0 сделок): согласовываем радиус врага с barter.bastionThreats
+// (piglin_brute <= 20, hoglin/zoglin <= 12), чтобы хоглины за 13–20 бл. в конюшнях не блокировали всех пиглинов!
+const foeRadius = (f: { name?: string }) => f?.name === 'piglin_brute' ? FOE_R : 12
+// W44 (w43-l25-ne-run s1@22.4м: погиб от злого пиглина в seek с 36 слитками):
+// видимые злые пиглины (e.angry) — тоже угроза (радиус 14), не идти на них, а отходить/обрывать seek до укрытия!
+export const isSeekFoe = (e: { name?: string, angry?: boolean } | null | undefined): boolean =>
+  !!e && (FOES.test(String(e.name || '')) || (e.name === 'piglin' && !!e.angry))
+export const seekFoeRadius = (f: { name?: string }) => f?.name === 'piglin' ? 14 : foeRadius(f)
+const pickSwingsLeft = (bot: any): number => {
+  try {
+    const TN: typeof import('../tunnel') = require('../tunnel')
+    return (TN.lowUses?.(bot) || 0) + (TN.highPickUses?.(bot) || 0)
+  } catch { return 0 }
+}
 
 export const enabled = () => process.env.ND_BARTER_SEEK !== '0'
 // Неудачные торговцы — между вызовами (кампания зовёт seek снова и снова: nbk34-3818 — те же 5 пиглинов за мостом в каждом вызове).
@@ -36,45 +50,72 @@ const gold = bot => countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block')
 
 // ND_BASTION_HYP_FOCUS: тело в своём закрытом штреке бастиона (золото стены) — сперва к его входу (клетка, с которой штрек начался из
 // открытого: bot._ndBastionExit, пишет bastion в конце вызова), по своим клеткам; оттуда — поиск торговцев как обычно.
-async function leaveTunnel (session, ctl, bot) {
+async function leaveTunnel (session, ctl, bot, deadline: number) {
   const o = bot._ndBastionOrigin
   const ex = o && o.world === bot.world ? o : bot._ndBastionExit
   if (process.env.ND_BASTION_HYP_FOCUS === '0' || !ex || ex.world !== bot.world) return
+  if (deadline - gameClock.now() < 45000) return
   const SL: typeof import('../sealed') = require('../sealed')
   const own = (require('../tunnel') as typeof import('../tunnel')).ownSet(session)
   const f = SL.bodyCells(bot)[0]
   const d = Math.hypot(f.x - ex.at.x, f.y - ex.at.y, f.z - ex.at.z)
-  // Своя клетка — по памяти штреков; память могла не записаться (закладки, новый вызов) — тогда признак штрека: над головой твёрдое.
+  // Своя клетка — по памяти штреков; память могла не записаться (закладки, новый вызов) — тогда признак штрека: над головой твёрдое
+  // И хотя бы 2 из 4 боковых стен закрыты (W59: не путать с обычным козырьком/пещерой Ада, иначе seek копает 150 бл. чернита обратно в бастион!).
   const head = bot.blockAt(f.offset(0, 2, 0), false)
-  if (d < 2 || d > 96 || !(own.has(SL.key(f.x, f.y, f.z)) || head?.boundingBox === 'block')) { log('seek: выход из штрека не нужен', { d: Math.round(d), own: own.has(SL.key(f.x, f.y, f.z)), head: head?.name }); return }
+  const walledSides = [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([dx, dz]) => bot.blockAt(f.offset(dx, 0, dz), false)?.boundingBox === 'block' && bot.blockAt(f.offset(dx, 1, dz), false)?.boundingBox === 'block').length
+  if (d < 2 || d > 96 || !(own.has(SL.key(f.x, f.y, f.z)) || (head?.boundingBox === 'block' && walledSides >= 2))) { log('seek: выход из штрека не нужен', { d: Math.round(d), own: own.has(SL.key(f.x, f.y, f.z)), head: head?.name, walledSides }); return }
   const mv = bot.pathfinder?.movements
   const keep = mv && { s: mv.scafoldingBlocks, t: mv.allow1by1towers }
   if (mv) { mv.scafoldingBlocks = []; mv.allow1by1towers = false }
   const floor0 = bot._ndNetherFloor
   bot._ndNetherFloor = Math.min(floor0 ?? 40, f.y - 1, ex.at.y - 1)
   try {
-    // ND_SEEK_OWN_EXIT: брут/хоглин в виду в 16 — ходьбу оборвать (дальше — ветка врагов seek), не идти на него: nl71b, nlo74b, nlo75a/c —
-    // смерть на выходе из стены (12.9 + 8). Свой след назад (n74/n77) не держит путь: «No path» и livelock seek↔bastion↔ne_recover.
+    // W17B-1: по умолчанию вкл. (ND_SEEK_OWN_EXIT !== '0'): брут/хоглин в виду в 16 — ходьбу оборвать;
+    // выход из закрытого штрека бастиона — через tunnelTo, а не «No path» и livelock seek↔bastion.
+    const ownExit = process.env.ND_SEEK_OWN_EXIT !== '0'
     const E: typeof import('../perception/eyes') = require('../perception/eyes')
-    const foe = process.env.ND_SEEK_OWN_EXIT === '1' ? () => E.entities(bot, { radius: 16, rememberMs: 0, hearMs: 0 }).some(e => e.seen && FOES.test(e.name)) : null
-    // Ходьба к месту прихода из стены идёт этажом брутов (nlo78i/l-5408: «опасность рядом» сработала, брут всё равно 12.9 + 7.7): к нему —
-    // закрытым штреком по Аду (tunnel.tunnelTo: план по толще, вскрытие — не у брутов/хоглинов), как ходит кампания nether_tunnel.
-    if (process.env.ND_SEEK_OWN_EXIT === '1') {
+    const foe = ownExit ? () => E.entities(bot, { radius: 16, rememberMs: 0, hearMs: 0 }).some(e => e.seen && FOES.test(e.name)) : null
+    const stepCap = Math.min(deadline - 25000, gameClock.now() + 30000)
+    if (ownExit && d <= 48 && pickSwingsLeft(bot) > 12 && stepCap > gameClock.now() + 5000) {
       const T: typeof import('../tunnel') = require('../tunnel')
-      const tr: any = await T.tunnelTo(session, ctl, ex.at, { radius: 3, deadline: gameClock.now() + 150000 }).catch(e => ({ ok: false, why: e.message }))
+      const tr: any = await T.tunnelTo(session, ctl, ex.at, { radius: 3, deadline: stepCap }).catch(e => ({ ok: false, why: e.message }))
       log('seek: из стены закрытым штреком', { from: f, to: ex.at, ok: tr.ok, why: tr.why, dug: tr.dug, at: tr.at })
       if (tr.ok) return
     }
-    const r = await walkTo(bot, ctl, ex.at, 2, 90000, foe)
-    log('seek: из штрека к его входу', { from: f, to: ex.at, ok: r.ok, why: r.error, at: SL.bodyCells(bot)[0] })
+    const leftMs = Math.min(25000, Math.max(3000, deadline - gameClock.now() - 25000))
+    if (leftMs >= 5000) {
+      const r = await walkTo(bot, ctl, ex.at, 2, leftMs, foe)
+      log('seek: из штрека к его входу', { from: f, to: ex.at, ok: r.ok, why: r.error, at: SL.bodyCells(bot)[0] })
+    }
   } finally { bot._ndNetherFloor = floor0; if (mv) { mv.scafoldingBlocks = keep.s; mv.allow1by1towers = keep.t } }
 }
 
 // Выбор торговца — чистая функция (тест): ближайший видимый взрослый не злой пиглин, вокруг которого нет врага в FOE_R.
 export function pickTrader (seen, foes, skip: { has: (id: any) => boolean } = new Set()) {
   const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
-  return seen.filter(e => e.name === 'piglin' && !e.baby && !e.angry && !skip.has(e.id) && !foes.some(f => d(f.pos, e.pos) < FOE_R))
+  return seen.filter(e => e.name === 'piglin' && !e.baby && !e.angry && !skip.has(e.id) && !foes.some(f => d(f.pos, e.pos) < seekFoeRadius(f)))
     .sort((a, b) => a.dist - b.dist)[0] || null
+}
+
+// W18-1: проверка попадания точки в зону брута с учётом разницы этажей (|Δy| <= 6):
+// брут, запомненный на верхнем ярусе бастиона (y=63), не должен навечно запрещать пиглинов на нижнем (y=41).
+export function inZone3d (q: { x: number, y?: number, z: number }, zs: Array<{ x: number, y?: number, z: number, r: number }>, fallbackY?: number) {
+  const qy = q.y ?? fallbackY
+  return zs.some(z => {
+    if (Math.hypot(q.x - z.x, q.z - z.z) >= z.r) return false
+    if (z.y != null && qy != null && Math.abs(qy - z.y) > 6) return false
+    return true
+  })
+}
+
+// W18-1: фильтрация запомненных (невидимых) брутов из BM.spots:
+// без луча они актуальны только 45с, на том же этаже (|Δy| <= 6) и в радиусе 16 бл.,
+// иначе старая память брута за стеной 120с подряд держит seek в бесконечном бегстве «прочь от врагов».
+export function recentMemoryFoes (spots: any[], me: { x: number, y: number, z: number }, now: number) {
+  return (spots || [])
+    .filter(s => s && now - s.seenAt < 45000 && Math.abs((s.y ?? me.y) - me.y) <= 6)
+    .map(s => ({ id: s.id, name: 'piglin_brute', pos: s, dist: Math.hypot(me.x - s.x, me.y - (s.y ?? me.y), me.z - s.z) }))
+    .filter(f => f.dist <= 16)
 }
 
 export async function seek (session, ctl, p: any = {}) {
@@ -86,133 +127,282 @@ export async function seek (session, ctl, p: any = {}) {
   const t0 = gameClock.now()
   const deadline = t0 + Math.max(30, Math.min(600, p.timeoutSeconds ?? 360)) * 1000
   const want = Math.max(1, p.pearls ?? 12), keep = Math.max(0, p.keep ?? 0)
+  const gold0 = gold(bot)
+  const bag0 = typeof countItems === 'function' ? countItems(bot) : {}
   const out: any = { mode: 'seek', spent: 0, pearls0: countOf(bot, 'ender_pearl'), rounds: 0, walks: 0, wander: 0, retreats: 0, gained: {} }
   if (worlds.worldOf(bot) !== 'the_nether') return { ...out, stopped: 'пиглины — в Аду' }
   if (!C.goldWorn(bot) && !(await C.wearGold(bot))) return { ...out, stopped: 'без золотой брони к пиглинам не иду' }
-  const skip = { has: (id: number) => (skipUntil.get(id) || 0) > gameClock.now(), add: (id: number) => skipUntil.set(id, gameClock.now() + 120000) }
+  const skip = { has: (id: number) => (skipUntil.get(id) || 0) > gameClock.now(), add: (id: number) => skipUntil.set(id, gameClock.now() + 35000) }
   // Злость от сломанного золота: PiglinAi.angerNearbyPiglins(player, false) — все праздные пиглины в ±16 без луча, ANGRY_AT 600 тиков
   // (30 с). Выйти к торговцам раньше — к злым (nbf52-5408: 31 слиток, удары пиглина 7.9 ×2). Ждать в своём закрытом штреке.
   const since = gameClock.now() - (bot._ndGoldBreakAt ?? -1e12)
   if (process.env.ND_BASTION_HYP_FOCUS !== '0' && since < 33000) { log('seek: пиглины злы от золота — жду в штреке', { s: Math.round((33000 - since) / 1000) }); await gameClock.sleep(33000 - since) }
-  await leaveTunnel(session, ctl, bot)
+  // W18-1: распаковать gold_block → gold_ingot сразу в инвентаре (2×2 крафт без верстака),
+  // чтобы при виде первого пиглина слитки уже были в руках (w17c-l2-bastion s1: gold_block×4 не распакованы за 1098с).
+  if ((countOf(bot, 'gold_ingot') - keep) < 9 && countOf(bot, 'gold_block') > 0 && !ctl.aborted) {
+    const unpacked = await C.unpackGold(session, ctl, Math.min(36, gold(bot) - keep)).catch(() => 0)
+    if (unpacked > 0) log('seek: распаковал блоки золота заранее', { unpacked, ingots: countOf(bot, 'gold_ingot') })
+  }
+  await leaveTunnel(session, ctl, bot, deadline)
   let stuck = 0, from = bot.entity.position.clone()
   const visited: Array<{ x: number, z: number }> = []
-  let dirK = Math.floor(Math.random() * 8), blind = 0
+  let dirK = Math.floor(Math.random() * 8), blind = 0, seekBores = 0, returnedTradeSpot = false, heardFails = 0, failedDirRetries = 0
   const look = () => E.entities(bot, { radius: 48, rememberMs: 0, hearMs: 6000 }).map(e => {
     const ent = bot.entities[e.id]
     return { ...e, baby: !!ent && C.isBaby(bot, ent), angry: !!ent && e.name === 'piglin' && C.aggressive(bot, ent) }
   })
-  const foesOf = all => [...all.filter(e => e.seen && e.pos && FOES.test(e.name)).map(e => ({ id: e.id, name: e.name, pos: e.pos, dist: e.dist })),
-    ...BM.spots(bot).filter(s => gameClock.now() - s.seenAt < 120000).map(s => ({ id: s.id, name: 'piglin_brute', pos: s, dist: bot.entity.position.distanceTo(s as any) }))]
+  const foesOf = all => [...all.filter(e => e.seen && e.pos && isSeekFoe(e)).map(e => ({ id: e.id, name: e.name, pos: e.pos, dist: e.dist })),
+    ...recentMemoryFoes(BM.spots(bot), bot.entity.position, gameClock.now())]
   const threatNear = () => { try { return foesOf(look()).some(f => f.dist <= 14) } catch { return false } }
   const stopped = why => { out.stopped = why; return why }
   // Брутов не видно — ещё не значит, что их нет: бастион (место записи) и их дома (где впервые увидены) — не место для торга и обхода
   // (nbs37-5408: 27 слитков, поиск из-под бастиона вывел к бруту из-за угла — смерть). Бруты держатся дома (PiglinBruteAi).
-  // ND_SEEK_BASTION_PIGLINS=1 (поток ne 21.10, выкл.): торговцы бастиона — тоже торговцы (у спидраннера это главные), запрет — только
-  // дома брутов (память брутов) и брут в 20 от торговца (pickTrader); блуждание — в 48 бл. от начала, а не прочь от бастиона:
-  // seek 87.7 мин → 20 жемчуга (4.4 мин/жемчуг), тело уходило на 100+ бл. от бастиона («пиглинов не нашёл»).
-  const near = process.env.ND_SEEK_BASTION_PIGLINS === '1'
+  // W17B-1: торговцы бастиона по умолчанию включены (ND_SEEK_BASTION_PIGLINS !== '0'): при золотой броне они главные
+  // торговцы спидраннера; бруты по-прежнему строго отсекаются через pickTrader (FOE_R=20) и память домов брутов (BM.spots r=12, |Δy|<=6).
+  const near = process.env.ND_SEEK_BASTION_PIGLINS !== '0'
   const home0 = bot.entity.position.clone()
-  const zones = () => [...(!near && p.avoid && Number.isFinite(p.avoid.x) ? [{ x: p.avoid.x, z: p.avoid.z, r: p.avoid.r ?? 20 }] : []),
-    ...BM.spots(bot).map(s => ({ x: s.assumedPatrolAnchor.x, z: s.assumedPatrolAnchor.z, r: 16 })),
+  // W59 (w58-l2-bastion s1@18м: погиб от Piglin Brute в (-108,62,30) в mode='barter' после 8м seek!):
+  // 1) в 1.21.11 бруты НЕ деспаунятся и не уходят с поста — держим память домов брутов BM.spots 15 мин (900000 мс, r=16) вместо 60с;
+  // 2) при p.strictAvoid (напр. фолбэк barterOnly после отказа укрытия) соблюдаем p.avoid даже при near=true!
+  const zones = () => [...((!near || p.strictAvoid) && p.avoid && Number.isFinite(p.avoid.x) ? [{ x: p.avoid.x, z: p.avoid.z, r: p.avoid.r ?? 20 }] : []),
+    ...BM.spots(bot).filter(s => gameClock.now() - s.seenAt < 900000).map(s => ({ x: s.assumedPatrolAnchor.x, y: s.assumedPatrolAnchor.y, z: s.assumedPatrolAnchor.z, r: 16 })),
     // ND_NE_BRUTE_POSTS: и посты брутов шаблона (у сундуков стен и валов) — не место для торга и обхода.
-    ...(process.env.ND_NE_BRUTE_POSTS === '1' ? (require('../bastion/hyp-focus') as typeof import('../bastion/hyp-focus')).brutePosts(bot).map(v => ({ x: v.x, z: v.z, r: 10 })) : [])]
-  const inZone = (q, zs = zones()) => zs.some(z => Math.hypot(q.x - z.x, q.z - z.z) < z.r)
+    ...(process.env.ND_NE_BRUTE_POSTS === '1' ? (require('../bastion/hyp-focus') as typeof import('../bastion/hyp-focus')).brutePosts(bot).map(v => ({ x: v.x, y: v.y, z: v.z, r: 10 })) : [])]
+  const inZone = (q, zs = zones()) => inZone3d(q, zs, bot.entity.position.y)
   let zsNow = zones()
   const zoneCost = q => inZone(q, zsNow) ? 30 : 0 // A* зовёт на каждую клетку — зоны снимком на оборот, не пересчёт
   while (!ctl.aborted && gameClock.now() < deadline - 15000) {
     if (countOf(bot, 'ender_pearl') >= want) { stopped('жемчуга хватает'); break }
     if (gold(bot) <= keep) { stopped('золото кончилось'); break }
-    if ((bot.health ?? 20) < 10) { stopped(`хп ${Math.round(bot.health ?? 0)} — лечиться`); break }
+    if ((bot.health ?? 20) < 12) { stopped(`хп ${Math.round(bot.health ?? 0)} — лечиться`); break }
     if (C.inLava(bot)) { stopped('в лаве'); break }
     // Тело не сдвигается (ни шага, ни сделки за 4 захода) — не крутить те же цели: кампания решит другое.
+    // W51 + W53 + W56 (w50/w52/w55-l2-bastion s1: замурован с 72 слитками в polished_blackstone_bricks при целой iron_pickaxe!):
+    // берём лучшую кирку (каменную или железную с резервом >36 взмахов), сначала выбиваем 1-блочную пробку, иначе 1 шаг стены наружу.
+    const noLowPickSeek = !(bot.inventory?.items?.() || []).some((i: any) => /^(stone|wooden|golden)_pickaxe$/.test(i.name))
+    const doPlugBreak = async () => {
+      out.plugBreaks = (out.plugBreaks || 0) + 1
+      try {
+        const inv = bot.inventory?.items?.() || []
+        const pickToUse = inv.find((i: any) => /^(stone|wooden|golden)_pickaxe$/.test(i.name)) ||
+          inv.find((i: any) => /^(iron|diamond|netherite)_pickaxe$/.test(i.name) && ((i.maxDurability || 250) - (i.durabilityUsed || 0)) > 36)
+        if (pickToUse && bot.heldItem?.name !== pickToUse.name) await bot.equip(pickToUse, 'hand').catch(() => null)
+        const f0 = bot.entity.position.floored()
+        const plugDirs: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+        const safeDig = (b: any) => !!(b && b.boundingBox === 'block' && !/obsidian|bedrock|lava|water/.test(b.name || '') && (b.hardness ?? 99) <= (pickToUse ? 4 : 2.5))
+        let broke = false
+        for (const [dx, dz] of plugDirs) {
+          const b0 = bot.blockAt(f0.offset(dx, 0, dz)), b1 = bot.blockAt(f0.offset(dx, 1, dz))
+          const o0 = bot.blockAt(f0.offset(dx * 2, 0, dz * 2)), o1 = bot.blockAt(f0.offset(dx * 2, 1, dz * 2))
+          const fl = bot.blockAt(f0.offset(dx * 2, -1, dz * 2))
+          if (!o0 || o0.boundingBox !== 'empty' || !o1 || o1.boundingBox !== 'empty' || !fl || fl.boundingBox !== 'block' || /lava|fire/.test(fl.name || '')) continue
+          if (safeDig(b1)) { await bot.dig(b1, true).catch(() => null); broke = true }
+          if (safeDig(b0)) { await bot.dig(b0, true).catch(() => null); broke = true }
+          if (broke) { log('seek: выбил 1-блочную пробку', { n: out.plugBreaks, dir: [dx, dz], tool: pickToUse?.name || 'hand' }); stuck = 0; break }
+        }
+        if (!broke && pickToUse) {
+          for (const [dx, dz] of plugDirs) {
+            const b0 = bot.blockAt(f0.offset(dx, 0, dz)), b1 = bot.blockAt(f0.offset(dx, 1, dz))
+            const fl = bot.blockAt(f0.offset(dx, -1, dz))
+            const adjLava = [f0.offset(dx * 2, 0, dz * 2), f0.offset(dx * 2, 1, dz * 2), f0.offset(dx, 2, dz)]
+              .some(p => /lava|fire/.test(bot.blockAt(p)?.name || ''))
+            if (adjLava || !fl || fl.boundingBox !== 'block' || /lava|fire/.test(fl.name || '')) continue
+            if (!safeDig(b1) && !safeDig(b0)) continue
+            if (safeDig(b1)) { await bot.dig(b1, true).catch(() => null); broke = true }
+            if (safeDig(b0)) { await bot.dig(b0, true).catch(() => null); broke = true }
+            if (broke) { log('seek: пробил стену из кармана киркой', { n: out.plugBreaks, dir: [dx, dz], tool: pickToUse.name }); stuck = 0; break }
+          }
+        }
+      } catch {}
+    }
+    if (stuck >= 2 && pickSwingsLeft(bot) <= 0 && (out.plugBreaks || 0) < 2 && !ctl.aborted) {
+      await doPlugBreak()
+    } else if (stuck >= 2 && noLowPickSeek && (out.plugBreaks || 0) < 2 && !ctl.aborted) {
+      await doPlugBreak()
+    }
     if (bot.entity.position.distanceTo(from) < 1.5) { if (++stuck > 4) { stopped('не сдвинуться с места' + (out.lastWalk ? `: ${out.lastWalk}` : '')); break } } else { stuck = 0; from = bot.entity.position.clone() }
     BM.observe(bot, true)
     const all = look(), foes = foesOf(all), me = bot.entity.position
-    const near = foes.filter(f => f.dist <= FOE_R)
+    const near = foes.filter(f => f.dist <= seekFoeRadius(f))
     if (near.length) {
       // Вплотную (< 10) уходить спиной поздно: брут догонял в штреке, 12.9 + 7.1 за 1 с (nbs37-5408 — 27 слитков, смерть на
       // отходе). Тут — тактика (укрытие/бой) и защищённый бартер бастиона, а не ходьба.
       if (Math.min(...near.map(f => f.dist)) < 10) { stopped(`${near[0].name} вплотную — не отворачиваюсь`); break }
       // Прочь от врагов: точка в 24 бл. от их середины (по видимому — путь строит pathfinder по прогруженному миру).
       out.retreats++
+      // W20-1: не кружить у брута 380с до TIMEOUT (w19-l2-bastion s1) — после 4 отходов подряд выходить из seek,
+      // чтобы кампания отвела тело на 32 бл. к порталу/краю бастиона в чистую зону без брутов!
+      if (out.retreats > 4) { stopped(`${near[0].name} мешает торговать здесь — нужно отойти дальше`); break }
       const cx = near.reduce((n, f) => n + f.pos.x, 0) / near.length, cz = near.reduce((n, f) => n + f.pos.z, 0) / near.length
       let dx = me.x - cx, dz = me.z - cz; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l
       log('seek: прочь от врагов', { foes: near.map(f => `${f.name} ${Math.round(f.dist)}`) })
-      const r = await walk(bot, ctl, me.offset(dx * 24, 0, dz * 24).floored(), 4, 15000, null, true)
+      const awayTarget = me.offset(dx * 24, 0, dz * 24).floored()
+      const r = await walk(bot, ctl, awayTarget, 4, Math.min(15000, Math.max(3000, deadline - gameClock.now() - 20000)), null, true)
       out.lastWalk = r.ok ? null : `прочь от врагов: ${String(r.error || '').slice(0, 60)}`
-      if (!r.ok && out.retreats > 6) { stopped(`от врагов не отойти: ${r.error}`); break }
+      if (!r.ok && !ctl.aborted && process.env.ND_SEEK_OWN_EXIT !== '0' && seekBores < 2 && pickSwingsLeft(bot) > 12 && deadline - gameClock.now() > 25000) {
+        seekBores++
+        const NC: typeof import('../nether-cover') = require('../nether-cover')
+        await NC.closedBore(session, ctl, { x: awayTarget.x, z: awayTarget.z }, {
+          deadline: Math.min(deadline - 20000, gameClock.now() + 15000), maxSteps: 10, minY: 36
+        }).catch(() => null)
+      }
       continue
     }
     const zs = zsNow = zones()
     const seen = all.filter(e => e.seen && e.pos && !inZone(e.pos, zs))
     const pg = pickTrader(seen, foes, skip)
     if (pg) {
-      // ND_SEEK_LURE=1 (поток ne 21.10, выкл.): торговец в 4–12 бл. — сперва приманка: слиток на пол в 2.5 бл. к нему (пиглин идёт к
-      // видимому золоту в 9 бл., GoToWantedItem; добыча летит к видимому игроку). Ходьба к торговцам в бастионе рвётся: «застрял … за 8 с»,
-      // «время вышло» (nbB64-5408-2: 5 из 6 подходов). Не взяли за 12 с — прежний подход ногами.
-      if (process.env.ND_SEEK_LURE === '1' && pg.dist > 4 && pg.dist <= 12 && gold(bot) > keep) {
+      // W17B-1: приманка по умолчанию вкл. (ND_SEEK_LURE !== '0'): торговец в 3.5–12 бл. — бросок слитка в 2.5 бл. к нему
+      // (GoToWantedItem 9 бл.), пиглин сам подходит даже через сломанный пол/ступеньки бастиона.
+      if (process.env.ND_SEEK_LURE !== '0' && pg.dist > 3.5 && pg.dist <= 12 && gold(bot) > keep) {
         const L: typeof import('./lure') = require('./lure')
         const SL: typeof import('../sealed') = require('../sealed')
         const me = bot.entity.position, to = bot.entities[pg.id]?.position || pg.pos
         const l = Math.hypot(to.x - me.x, to.z - me.z) || 1
         const drop = me.offset((to.x - me.x) / l * 2.5, 0, (to.z - me.z) / l * 2.5)
+        const PC: typeof import('./common') = require('./common')
+        const cleanJunk = async () => { if (typeof PC?.barterFreeSlots === 'function' && typeof PC?.dropBarterJunk === 'function' && PC.barterFreeSlots(bot) < 6) await PC.dropBarterJunk(bot, 6, { awayFrom: to }) }
+        await cleanJunk()
         if ((countOf(bot, 'gold_ingot') - keep) < 1) await C.unpackGold(session, ctl, Math.min(27, gold(bot) - keep))
-        const lt = await L.lureTrade(session, ctl, bot, drop, SL.bodyCells(bot)[0], deadline - 15000, keep, want, 12000)
-        out.lures = (out.lures || 0) + 1; out.spent += lt.taken; out.lureTaken = (out.lureTaken || 0) + lt.taken
-        log('seek: приманка', { id: pg.id, dist: Math.round(pg.dist), tossed: lt.tossed, taken: lt.taken, pearls: lt.pearls, stopped: lt.stopped, s: lt.seconds })
-        if (lt.taken > 0) { stuck = 0; from = bot.entity.position.clone(); blind = 0; continue }
+        const goldBeforeLure = gold(bot)
+        const lt = await L.lureTrade(session, ctl, bot, drop, SL.bodyCells(bot)[0], Math.min(deadline - 15000, gameClock.now() + 60000), keep, want, 12000)
+        await cleanJunk()
+        const lureRealSpent = Math.max(0, goldBeforeLure - gold(bot))
+        out.lures = (out.lures || 0) + 1; out.spent += lureRealSpent; out.lureTaken = (out.lureTaken || 0) + lureRealSpent
+        log('seek: приманка', { id: pg.id, dist: Math.round(pg.dist), tossed: lt.tossed, taken: lt.taken, realSpent: lureRealSpent, pearls: lt.pearls, stopped: lt.stopped, s: lt.seconds })
+        if (lureRealSpent > 0) {
+          bot._ndLastTradeSpot = { world: bot.world, pos: bot.entity.position.clone(), at: gameClock.now() }
+          stuck = 0; from = bot.entity.position.clone(); blind = 0; continue
+        }
       }
       out.walks++
       if (pg.dist > 5) {
         const r = await walk(bot, ctl, bot.entities[pg.id]?.position?.floored() || pg.pos, 3, 20000, threatNear, false, zoneCost)
-        if (!r.ok && r.error !== 'опасность рядом') { skip.add(pg.id); log('seek: к пиглину не дошёл', { id: pg.id, why: r.error }); continue }
+        if (!r.ok && r.error !== 'опасность рядом') {
+          // W49 (w48-l2-bastion s1: 50 слитков остались при No path через уступ к видимым пиглинам):
+          // перед занесением в skip пробуем приманку (lureTrade) для видимого пиглина в <= 15 бл.
+          if (process.env.ND_SEEK_LURE !== '0' && pg.dist <= 15 && gold(bot) > keep && !ctl.aborted && !threatNear()) {
+            const L: typeof import('./lure') = require('./lure')
+            const SL: typeof import('../sealed') = require('../sealed')
+            const meW = bot.entity.position, toW = bot.entities[pg.id]?.position || pg.pos
+            const lW = Math.hypot(toW.x - meW.x, toW.z - meW.z) || 1
+            const dropW = meW.offset((toW.x - meW.x) / lW * Math.min(2.5, Math.max(1.2, lW * 0.6)), 0, (toW.z - meW.z) / lW * Math.min(2.5, Math.max(1.2, lW * 0.6)))
+            const gBefore = gold(bot)
+            const ltW = await L.lureTrade(session, ctl, bot, dropW, SL.bodyCells(bot)[0], Math.min(deadline - 15000, gameClock.now() + 45000), keep, want, 10000)
+            const realW = Math.max(0, gBefore - gold(bot))
+            out.lures = (out.lures || 0) + 1; out.spent += realW; out.lureTaken = (out.lureTaken || 0) + realW
+            if (realW > 0) { bot._ndLastTradeSpot = { world: bot.world, pos: bot.entity.position.clone(), at: gameClock.now() }; stuck = 0; from = bot.entity.position.clone(); blind = 0; continue }
+          }
+          skip.add(pg.id); log('seek: к пиглину не дошёл', { id: pg.id, why: r.error }); continue
+        }
         if (!r.ok) continue
       }
-      const left = Math.round((deadline - gameClock.now()) / 1000) - 10
-      if (left < 25) break
+      const left = Math.round((deadline - gameClock.now()) / 1000) - 20
+      if (left < 20) break
+      const PC2: typeof import('./common') = require('./common')
+      const cleanJunk2 = async () => { if (typeof PC2?.barterFreeSlots === 'function' && typeof PC2?.dropBarterJunk === 'function' && PC2.barterFreeSlots(bot) < 6) await PC2.dropBarterJunk(bot, 6, { awayFrom: bot.entities[pg.id]?.position || pg.pos }) }
+      await cleanJunk2()
       await C.unpackGold(session, ctl, Math.min(64, gold(bot) - keep))
       const count = countOf(bot, 'gold_ingot') - keep
       if (count <= 0) { stopped('слитки не распаковались'); break }
-      const r: any = await barter(session, ctl, { timeoutSeconds: Math.min(180, left), count })
+      const r: any = await barter(session, ctl, { timeoutSeconds: Math.min(120, left), count })
+      await cleanJunk2()
       out.rounds++
       out.spent += r.spent || 0
       for (const [k, v] of Object.entries<any>(r.gained || {})) out.gained[k] = (out.gained[k] || 0) + v
       log('seek: бартер', { spent: r.spent, pearls: r.pearls, stopped: r.stopped, seconds: r.seconds })
-      if (!(r.spent > 0)) skip.add(pg.id); else { stuck = 0; from = bot.entity.position.clone() }
+      // W18-1: если пиглин был близко (<= 12 бл.), но barter() не отдал ни слитка (напр. разрыв пола/ступенька 1 бл. — !reachable),
+      // попробовать бросок приманкой (lureTrade) до того, как занести пиглина в skip на 120с.
+      if (!(r.spent > 0) && process.env.ND_SEEK_LURE !== '0' && pg.dist <= 12 && gold(bot) > keep && !ctl.aborted && !threatNear()) {
+        const L: typeof import('./lure') = require('./lure')
+        const SL: typeof import('../sealed') = require('../sealed')
+        const meNow = bot.entity.position, toNow = bot.entities[pg.id]?.position || pg.pos
+        const lNow = Math.hypot(toNow.x - meNow.x, toNow.z - meNow.z) || 1
+        const dropNow = meNow.offset((toNow.x - meNow.x) / lNow * Math.min(2.5, Math.max(1.2, lNow * 0.6)), 0, (toNow.z - meNow.z) / lNow * Math.min(2.5, Math.max(1.2, lNow * 0.6)))
+        const goldBeforeLure2 = gold(bot)
+        const lt2 = await L.lureTrade(session, ctl, bot, dropNow, SL.bodyCells(bot)[0], Math.min(deadline - 15000, gameClock.now() + 45000), keep, want, 10000)
+        const lureRealSpent2 = Math.max(0, goldBeforeLure2 - gold(bot))
+        out.lures = (out.lures || 0) + 1; out.spent += lureRealSpent2; out.lureTaken = (out.lureTaken || 0) + lureRealSpent2
+        log('seek: приманка после 0 сделок barter', { id: pg.id, dist: Math.round(pg.dist), tossed: lt2.tossed, taken: lt2.taken, realSpent: lureRealSpent2, pearls: lt2.pearls, stopped: lt2.stopped })
+        if (lureRealSpent2 > 0) {
+          bot._ndLastTradeSpot = { world: bot.world, pos: bot.entity.position.clone(), at: gameClock.now() }
+          stuck = 0; from = bot.entity.position.clone(); blind = 0; continue
+        }
+      }
+      if (!(r.spent > 0)) skip.add(pg.id); else {
+        bot._ndLastTradeSpot = { world: bot.world, pos: bot.entity.position.clone(), at: gameClock.now() }
+        stuck = 0; from = bot.entity.position.clone()
+      }
       blind = 0
       continue
     }
-    // Никого не видно: на звук пиглина, иначе следующий румб, где ещё не были (шаг 20 бл.).
-    const heard = all.find(e => e.name === 'piglin' && !e.seen && e.heard)
+    // W45 (w44-l2-bastion s1: 64 слитка в сумке, «пиглинов не нашёл» рядом с местом прошлого бартера):
+    // 1) если все видимые спокойные пиглины просто в skip, после 2 промахов сбросить skip и попробовать снова;
+    // 2) вернуться к последней удачной точке торга (_ndLastTradeSpot), прежде чем бродить вслепую;
+    // 3) чередовать короткий шаг 10 бл. и 20 бл., чтобы без кирки (swings=0) не упираться в No path на дальних прыжках.
+    if (blind >= 2 && seen.some(e => e.name === 'piglin' && !e.baby && !e.angry && skip.has(e.id))) {
+      skipUntil.clear()
+      continue
+    }
+    const heard = heardFails < 2 ? all.find(e => e.name === 'piglin' && !e.seen && e.heard) : null
     let to = heard ? S.hearPoint(bot, heard.heard) : null
     if (to && inZone(to, zs)) to = null
+    const spot = !to && !returnedTradeSpot ? bot._ndLastTradeSpot : null
+    if (spot && spot.world === bot.world && gameClock.now() - spot.at < 300000 && !inZone(spot.pos, zs)) {
+      const sd = Math.hypot(me.x - spot.pos.x, me.z - spot.pos.z)
+      if (sd >= 6 && sd <= 48) { to = { x: spot.pos.x, y: spot.pos.y, z: spot.pos.z }; returnedTradeSpot = true }
+    }
     // Сам в зоне бастиона/брутов — сперва прочь из неё (от ближайшей зоны на её радиус + 12).
     const z0 = zs.find(z => Math.hypot(me.x - z.x, me.z - z.z) < z.r)
     if (!to && z0) { const dx = me.x - z0.x, dz = me.z - z0.z, l = Math.hypot(dx, dz) || 1; to = { x: z0.x + dx / l * (z0.r + 12), y: me.y, z: z0.z + dz / l * (z0.r + 12) } }
     if (!to) {
+      const stepLen = blind % 2 === 1 ? 10 : 20
+      const wanderDist = blind >= 4 ? 32 : stepLen
       for (let k = 0; k < 8 && !to; k++) {
-        const d = DIRS[(dirK + k) % 8], q = { x: me.x + d[0] * 20, y: me.y, z: me.z + d[1] * 20 }
-        if (visited.some(v => Math.hypot(v.x - q.x, v.z - q.z) < 12) || BM.riskNear(bot, q).cost > 2 || inZone(q, zs)) continue
-        if (near && Math.hypot(q.x - home0.x, q.z - home0.z) > 48) continue
+        const d = DIRS[(dirK + k) % 8], q = { x: me.x + d[0] * wanderDist, y: me.y, z: me.z + d[1] * wanderDist }
+        if (visited.some(v => Math.hypot(v.x - q.x, v.z - q.z) < (wanderDist < 15 ? 6 : 12)) || BM.riskNear(bot, q).cost > 2 || inZone(q, zs)) continue
+        if (near && Math.hypot(q.x - home0.x, q.z - home0.z) > 120) continue
         to = q; dirK = (dirK + k) % 8
       }
     }
-    if (!to || ++blind > 12) { stopped('пиглинов не нашёл'); break }
+    if (!to || ++blind > 6) { stopped('пиглинов не нашёл'); break }
     visited.push({ x: me.x, z: me.z })
     out.wander++
     const pigSeen = () => { try { return !!pickTrader(look().filter(e => e.seen && e.pos && !inZone(e.pos, zs)), [], skip) || threatNear() } catch { return false } }
-    const r = await walk(bot, ctl, { x: Math.floor(to.x), y: Math.floor(to.y), z: Math.floor(to.z) }, 3, 15000, pigSeen, true, zoneCost)
+    // W51 (w50-l2-bastion s1: seek сжёг последние 20 взмахов кирки на обходе → 0 кирок и ловушка в чернокамне с 72 слитками!):
+    // при <= 15 взмахах идём без копки (бережем кирку на выход и бартер).
+    const canDigSeek = pickSwingsLeft(bot) > 15
+    const r = await walk(bot, ctl, { x: Math.floor(to.x), y: Math.floor(to.y), z: Math.floor(to.z) }, 3, 15000, pigSeen, canDigSeek, zoneCost)
+    if (heard) { if (r.ok) heardFails = 0; else heardFails++ }
     out.lastWalk = r.ok ? null : `${z0 ? 'из зоны' : heard ? 'на звук' : 'обход'} → ${Math.floor(to.x)},${Math.floor(to.z)}: ${String(r.error || '').slice(0, 60)}`
-    // ND_SEEK_OWN_EXIT: ногами не вышло (пути нет, застрял) — туда же закрытым штреком (tunnel.tunnelTo: план по толще): из бастиона/зоны
-    // постов ногами выхода нет, и seek кончался «не сдвинуться с места» за секунды (c92-int10-s21: 0 сделок, слитки в рюкзаке).
-    if (!r.ok && r.error !== 'опасность рядом' && process.env.ND_SEEK_OWN_EXIT === '1' && bot.entity.position.distanceTo(from) < 1.5) {
-      const T: typeof import('../tunnel') = require('../tunnel')
-      const tr: any = await T.tunnelTo(session, ctl, new (require('vec3').Vec3)(Math.floor(to.x), Math.floor(to.y), Math.floor(to.z)), { radius: 3, deadline: Math.min(deadline - 15000, gameClock.now() + 60000) }).catch(e => ({ ok: false, why: e.message }))
-      log('seek: ногами не вышло — штреком', { to: { x: Math.floor(to.x), z: Math.floor(to.z) }, ok: tr.ok, why: tr.why, dug: tr.dug })
-      if (!tr.ok) out.lastWalk += ` | штрек: ${String(tr.why || '').slice(0, 40)}`
+    // W18-1 + W42 + W49: короткий пробой closedBore — до 2 раз при запасе кирки > 12 взмахов (в т.ч. к слышимому пиглину за углом <= 14 бл.!).
+    const heardCloseBlocked = !!heard && !r.ok && Math.hypot(to.x - me.x, to.z - me.z) <= 14
+    if (!r.ok && r.error !== 'опасность рядом' && process.env.ND_SEEK_OWN_EXIT !== '0' && seekBores < 2 && pickSwingsLeft(bot) > 12 && (bot.entity.position.distanceTo(from) < 1.5 || heardCloseBlocked) && !ctl.aborted) {
+      seekBores++
+      const NC: typeof import('../nether-cover') = require('../nether-cover')
+      const br: any = await NC.closedBore(session, ctl, { x: Math.floor(to.x), z: Math.floor(to.z) }, {
+        deadline: Math.min(deadline - 15000, gameClock.now() + 15000), maxSteps: 6, minY: 36,
+        onOpen: async () => ({ seen: !!pickTrader(look().filter(e => e.seen && e.pos && !inZone(e.pos, zs)), foesOf(look()), skip), threat: threatNear() }),
+        stop: v => !!(v && (v.seen || v.threat))
+      }).catch(e => ({ ok: false, why: e.message }))
+      log('seek: пробой из стены (closedBore)', { to: { x: Math.floor(to.x), z: Math.floor(to.z) }, ok: br.ok, moved: br.moved, dug: br.dug, why: br.why })
+      if (!br.ok) out.lastWalk += ` | пробой: ${String(br.why || '').slice(0, 40)}`
     }
-    if (!r.ok && r.error !== 'опасность рядом') dirK = (dirK + 1) % 8
+    if (!r.ok && r.error !== 'опасность рядом') {
+      dirK = (dirK + 1) % 8
+      // W59 (w58-l2-bastion s1@9..17м): непроходимый обрыв/стена каньона (No path без сдвига) не должен сжигать лимит обхода blind за 20с!
+      if (bot.entity.position.distanceTo(from) < 1.5 && failedDirRetries < 6 && deadline - gameClock.now() > 45000) {
+        failedDirRetries++
+        blind = Math.max(0, blind - 1)
+      }
+    }
+  }
+  // W20-1 + W59: учесть реальную убыль золота только если бот ЖИВ (при смерти пустой рюкзак не считается «слитков пиглинам 72»!).
+  const bagSpent = (bot.health ?? 0) > 0 ? Math.max(0, gold0 - gold(bot)) : 0
+  if (bagSpent > out.spent) out.spent = bagSpent
+  const bagDiff = typeof countItems === 'function' && typeof diffItems === 'function' ? diffItems(bag0, countItems(bot)) : {}
+  for (const [k, v] of Object.entries<any>(bagDiff)) {
+    if (v > 0 && k !== 'gold_ingot' && k !== 'gold_block' && (out.gained[k] || 0) < v) out.gained[k] = v
   }
   out.pearls = countOf(bot, 'ender_pearl') - out.pearls0
   out.ingotsLeft = gold(bot)

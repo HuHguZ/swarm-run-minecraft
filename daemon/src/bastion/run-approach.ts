@@ -30,7 +30,9 @@ export async function approachSite (bx: BastionRun) {
   const { session, p, bot, st, mode, rec, memo } = bx
   // Дойти до бастиона (издалека — отрезками по Аду).
   const inOwnTunnel = !!(st.sealedState && st.sealedState.own && st.sealedState.own.has(`${Math.floor(bot.entity.position.x)},${Math.floor(bot.entity.position.y)},${Math.floor(bot.entity.position.z)}`))
-  const nearMemo = !!memo && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) < 96
+  // W44 (w43-l25-ne-run s3: на 88 бл. от бастиона при пустой memo.pred nearMemo (< 96) пропускал подход → 6× «золото кончилось»):
+  // если в памяти нет оставшихся целей шаблона (st.pred.size === 0), считаем себя рядом только в пределах 40 бл. (обзор predictGold=56).
+  const nearMemo = !!memo && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) < (st.pred.size > 0 ? 96 : 40)
   if (inOwnTunnel || nearMemo) log('подход не нужен', { inOwnTunnel, nearMemo })
   // Золото бастиона известно (карта копии этого мира — разрешено пользователем 30.09): цель подхода — гуще
   const KG0 = (p.knownGold || []).map(([x, y, z]) => ({ x, y, z }))
@@ -84,15 +86,76 @@ async function approachFar (bx: BastionRun, KG0: any[], nearG0: any) {
   if (nearG0 ? leftNow > 72 : leftNow > 48) return report(bx, `до бастиона не дошёл: ${Math.round(leftNow)} блоков`)
 }
 
-// Сторож лавы: в лаве — оборвать ходьбу (свой ctl), выбраться, идти дальше.
+function isAggressivePiglin (bot, e): boolean {
+  if (!e) return false
+  if (e.aggressive === true) return true
+  try {
+    const keys = bot.registry?.entitiesByName?.[e.name]?.metadataKeys
+    const idx = Array.isArray(keys) ? keys.indexOf('mob_flags') : -1
+    if (idx >= 0 && ((Number(e.metadata?.[idx]) || 0) & 4) !== 0) return true
+  } catch {}
+  return false
+}
+
+// Враги подхода к бастиону: брут/хоглин/зоглин опасны ВСЕГДА (золотой шлем от них не спасает),
+// пиглин — без золота на теле, агрессивный или в течение 35 с после ломки золота/руды.
+export function approachFoeNear (bot, radius = 14): any {
+  const me = bot?.entity?.position
+  if (!me) return null
+  const recentGoldBreak = !!(bot._ndGoldBreakAt && gameClock.now() - bot._ndGoldBreakAt < 35000)
+  const worn = goldWorn(bot)
+  const ents = Object.values(bot.entities || {}) as any[]
+  return ents.find(e => {
+    if (!e || !e.position || e.isValid === false) return false
+    const name = String(e.name || '')
+    const d = typeof e.position.distanceTo === 'function'
+      ? e.position.distanceTo(me)
+      : Math.hypot(e.position.x - me.x, e.position.y - me.y, e.position.z - me.z)
+    if (d > radius) return false
+    if (/^(piglin_brute|hoglin|zoglin)$/.test(name)) return true
+    if (name === 'piglin') return !worn || isAggressivePiglin(bot, e) || recentGoldBreak
+    return false
+  }) || null
+}
+
+// Сторож лавы и врагов: в лаве — оборвать ходьбу (свой ctl), выбраться, идти дальше; вслепую — остановиться на периметре бастиона (24 бл.) и укрыться от брута/хоглина/злого пиглина.
 async function walkLava (bx: BastionRun, a: Approach, ms, to = null) {
   const { session, ctl, bot, st, rec, deadline } = bx
   const { goal, V } = a
+  const blind = (require('.././nether-cover') as typeof import('.././nether-cover')).blind()
   const sub = { aborted: false, onAbort: [] as Array<() => void>, waitReflex: () => ctl.waitReflex?.() }
   const cut = () => { if (sub.aborted) return; sub.aborted = true; for (const fn of sub.onAbort) { try { fn() } catch {} } }
-  const watch = gameClock.setInterval(() => { if (ctl.aborted || inLava(bot)) cut() }, 100)
-  try { await a.walkToward(session, sub, to || goal, Math.min(deadline, gameClock.now() + ms), to ? { range: 8, xz: true } : goal === rec || V ? { range: V ? 4 : 6 } : { range: 6, xz: true }) } finally { gameClock.clearInterval(watch) }
+  let foeSpotted: any = null
+  const watch = gameClock.setInterval(() => {
+    // W45 + W63 (w62-l3-fullrun s1@93.6м: doomed to fall by Ghast на открытом подходе к бастиону):
+    // рвём пеший подход при падении хп < 12, горении (в т.ч. entity.isOnFire) или видимом гасте (<=44 бл.) / фаерболе (<=18 бл.)!
+    const burningNow = !!(bot.entity?.isOnFire || bot.entity?.onFire || (bot as any).isOnFire)
+    if (ctl.aborted || inLava(bot) || (bot.health ?? 20) < 12 || (burningNow && (bot.health ?? 20) < 15) || ((bot as any).isOnFire && (bot.health ?? 20) < 15)) { cut(); return }
+    if (blind && !to) {
+      const f = approachFoeNear(bot, 14)
+      if (f) { foeSpotted = f; cut(); return }
+      const mePos = bot?.entity?.position
+      const ghastThreat = mePos && (Object.values(bot.entities || {}) as any[]).find(e => {
+        if (!e || !e.position || e.isValid === false) return false
+        const nm = String(e.name || '')
+        const d = typeof e.position.distanceTo === 'function'
+          ? e.position.distanceTo(mePos)
+          : Math.hypot(e.position.x - mePos.x, e.position.y - mePos.y, e.position.z - mePos.z)
+        return (nm === 'ghast' && d <= 44) || (nm === 'fireball' && d <= 18)
+      })
+      if (ghastThreat) { foeSpotted = ghastThreat; cut() }
+    }
+  }, 100)
+  const walkOpts = to ? { range: 8, xz: true }
+    : (blind && goal === rec && !V) ? { range: 24, xz: true }
+    : goal === rec || V ? { range: V ? 4 : 6 } : { range: 6, xz: true }
+  try { await a.walkToward(session, sub, to || goal, Math.min(deadline, gameClock.now() + ms), walkOpts) } finally { gameClock.clearInterval(watch) }
   if (inLava(bot)) { try { bot.pathfinder.setGoal(null) } catch {} ; if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); st.lavaEscapes = (st.lavaEscapes || 0) + 1; return true }
+  if (foeSpotted && !ctl.aborted) {
+    log('подход к бастиону: враг на пути — укрываюсь', { foe: foeSpotted.name })
+    await burrow(session, ctl, st, `враг ${foeSpotted.name} на подходе к бастиону`)
+    return false
+  }
   return false
 }
 
@@ -139,10 +202,10 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
     // Вход штрека подхода — клетка, откуда он начат: без него exitTunnel отвечал «входа нет», и после бастиона тело
     // оставалось в своём штреке под лавовым морем (neF-mB26-1 02.10: y 21, все шаги к спавнеру и порталу — на месте).
     let tStart = bot.entity.position.floored()
-    const tOpts = () => ({ band: p.band ?? 40, radius: nearG ? 10 : 5, noBreachNear: rec ? { x: rec.x, z: rec.z, r: 48 } : null, deadline: Math.min(deadline - 240000, gameClock.now() + 90000 + far1 * 3000), log: (w, d) => log(w, d) })
+    const tOpts = () => ({ band: p.band ?? 40, radius: nearG ? 10 : NC.blind() ? 20 : 5, noBreachNear: rec ? { x: rec.x, z: rec.z, r: 48 } : null, deadline: Math.min(deadline - 240000, gameClock.now() + 90000 + far1 * 3000), log: (w, d) => log(w, d) })
     let tr = await lavaWatched(bot, ctl, sub => tunnelTo(session, sub, goal, tOpts()))
-    // Штрек не начался (тело на открытом, «со старта не войти»): закопаться и снова.
-    if (!tr.ok && !tr.segs && (tr.dug || 0) < 8 && !ctl.aborted && process.env.ND_BURROW !== '0') {
+    // Штрек не начался (тело на открытом или coveredTo вернул segs=1, moved=0 после пробы устьев): закопаться и снова.
+    if (!tr.ok && (!tr.segs || !(tr.moved > 0)) && (tr.dug || 0) <= 12 && !ctl.aborted && process.env.ND_BURROW !== '0') {
       const bw = await burrow(session, ctl, st, 'штрек к бастиону не начался')
       if (bw.ok) { tStart = bot.entity.position.floored(); tr = await lavaWatched(bot, ctl, sub => tunnelTo(session, sub, goal, tOpts())) } else log('закопаться не вышло', { why: bw.why })
     }
@@ -150,6 +213,43 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
     log('штрек к бастиону', st.tunnel)
     // Дальше — тем же закрытым штреком: его клетки — «свои» для sealedGold (без «ко входу» пешком).
     if (nearG && tr.own && tr.own.size) st.sealedState = { own: tr.own, exposed: !!tr.exposed, entry: { x: tStart.x, y: tStart.y, z: tStart.z }, dug: 0, moves: 0, fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
+    // Вслепую (RSG без карты золота): если coveredTo встал в тупике/кармане (stalled или > 44 бл. от видимого бастиона),
+    // делаем до 3 осторожных сдвигов (0°, +45°, -45° в обход кармана) под сторожем лавы и брутов/хоглинов/пиглинов, затем снова штрек.
+    if (NC.blind() && !nearG && !tr.ok && !tr.danger && !ctl.aborted) {
+      const shiftAngles = [0, Math.PI / 4, -Math.PI / 4]
+      for (let k = 0; k < shiftAngles.length && !tr.ok && !ctl.aborted && gameClock.now() < deadline - 180000 && (bot.health ?? 20) >= 12; k++) {
+        const me1 = bot.entity.position
+        const d1 = Math.hypot(goal.x - me1.x, goal.z - me1.z)
+        const d1Rec = bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z))
+        if (d1Rec <= 44 && !tr.stalled) break
+        // W28: без золотой брони ближе 56 бл. от бастиона не выходить на открытый пеший сдвиг (ловит пиглинов → срыв подхода).
+        if (!goldWorn(bot) && d1Rec <= 56) break
+        const stepDist = Math.min(28, Math.max(12, d1 - 24))
+        const baseAngle = Math.atan2(goal.z - me1.z, goal.x - me1.x)
+        const angle = baseAngle + shiftAngles[k]
+        const mid = { x: Math.round(me1.x + Math.cos(angle) * stepDist), y: Math.round(me1.y), z: Math.round(me1.z + Math.sin(angle) * stepDist) }
+        const sub = { aborted: false, onAbort: [] as Array<() => void>, waitReflex: () => ctl.waitReflex?.() }
+        const cut = () => { if (sub.aborted) return; sub.aborted = true; for (const fn of sub.onAbort) { try { fn() } catch {} } }
+        let foeSpotted: any = null
+        const watch = gameClock.setInterval(() => {
+          if (ctl.aborted || inLava(bot) || (bot.health ?? 20) < 12 || ((bot as any).isOnFire && (bot.health ?? 20) < 15)) { cut(); return }
+          const f = approachFoeNear(bot, 14)
+          if (f) { foeSpotted = f; cut() }
+        }, 150)
+        try { await a.walkToward(session, sub, mid, Math.min(deadline - 120000, gameClock.now() + 45000), { range: 6, xz: true }) } finally { gameClock.clearInterval(watch) }
+        if (inLava(bot)) { try { bot.pathfinder.setGoal(null) } catch {} ; if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); st.lavaEscapes = (st.lavaEscapes || 0) + 1 }
+        if (foeSpotted && !ctl.aborted) await burrow(session, ctl, st, `${foeSpotted.name} на сдвиге к бастиону`)
+        const d2 = Math.hypot(goal.x - bot.entity.position.x, goal.z - bot.entity.position.z)
+        const d2Rec = bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z))
+        log('вслепую: сдвиг к бастиону перед повторным штреком', { k, mid, was: Math.round(d1), left: Math.round(d2), dist3d: Math.round(d2Rec), foeSpotted: foeSpotted ? foeSpotted.name : false })
+        if (d2Rec <= 44) break
+        const tr2 = await lavaWatched(bot, ctl, sSub => tunnelTo(session, sSub, goal, tOpts()))
+        st.tunnel = { ok: tr2.ok, why: tr2.why, segs: (tr.segs || 0) + (tr2.segs || 0), dug: (tr.dug || 0) + (tr2.dug || 0), at: tr2.at, shifted: k + 1 }
+        log('штрек к бастиону (после сдвига)', st.tunnel)
+        tr = tr2
+        if (tr2.ok || tr2.danger || (k >= 1 && d2 > d1 - 4)) break
+      }
+    }
     // Известное золото, а штрек встал далеко («пути нет»: лавовые озёра по дороге — neF-map26-1 02.10: 145 бл. до
     for (let k = 0; k < 2 && nearG && !tr.ok && !ctl.aborted && gameClock.now() < deadline - 300000; k++) {
       const me1 = bot.entity.position
@@ -192,8 +292,8 @@ async function walkToSite (bx: BastionRun, a: Approach) {
     const openOk = !((require('.././nether-cover') as typeof import('.././nether-cover')).blind() && !goldWorn(bot))
     let again = openOk && !nearG && left() > (goal === rec ? 40 : 12) ? await walkLava(bx, a, 180000 + (p.tripSeconds || 0) * 1000) : false
     // Второй заход (бой по дороге, обрыв: booth-2 — «не дошёл: 76 блоков» за 38 с; вынырнули из лавы).
-    for (let k = 0; k < 3 && openOk && !nearG && !ctl.aborted && (again || left() > (goal === rec ? 48 : 20)) && gameClock.now() < deadline - 300000; k++) {
-      if ((bot.health ?? 20) < 12) await eatIfHungry(session, ctl)
+    for (let k = 0; k < 3 && openOk && !nearG && !ctl.aborted && (bot.health ?? 20) >= 12 && (again || left() > (goal === rec ? 48 : 20)) && gameClock.now() < deadline - 300000; k++) {
+      if ((bot.health ?? 20) < 12) break
       again = await walkLava(bx, a, 150000)
     }
   } finally { bot._ndLavaStrict = a.strict0 }

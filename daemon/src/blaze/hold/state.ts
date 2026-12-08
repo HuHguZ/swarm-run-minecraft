@@ -77,6 +77,8 @@ export interface HoldState {
   boxPlan: any
   boxTries: number
   boxRetryAt: number
+  screenRetryAt?: number
+  lintelRetryAt?: number
   noShot: Map<any, number>
   startedFireproof: boolean
   blockedCorner: any

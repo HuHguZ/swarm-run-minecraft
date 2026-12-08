@@ -17,6 +17,28 @@ import {
 } from './state'
 import { restNow } from './rest'
 
+const FOOD_POINTS: Record<string, number> = {
+  cooked_beef: 8, cooked_porkchop: 8, golden_carrot: 6, cooked_mutton: 6, cooked_salmon: 6,
+  cooked_chicken: 6, bread: 5, cooked_cod: 5, baked_potato: 5, mushroom_stew: 6, rabbit_stew: 10,
+  golden_apple: 8, enchanted_golden_apple: 10, apple: 4, carrot: 3, melon_slice: 2, sweet_berries: 2
+}
+
+export function foodPointsOf (items: any[]): number {
+  return (items || []).filter(i => i && FOOD_RE.test(i.name)).reduce((n, i) => n + (FOOD_POINTS[i.name] ?? 4) * (i.count || 1), 0)
+}
+
+// Гибкая оценка еды без FR (вместо жёсткого «<= 2 штуки и хп < 18»): 2 стейка = 16 очков сытости — бояться нечего;
+// при 1 оставшемся стержне порог ещё ниже. Уход — только когда еды реально не хватит на отлёжку при текущем хп.
+export function noFrFoodBail ({ hp, items, rodsLeft }: { hp: number, items: any[], rodsLeft: number }): boolean {
+  if (rodsLeft <= 0) return false
+  const list = (items || []).filter(i => i && FOOD_RE.test(i.name))
+  const count = list.reduce((n, i) => n + (i.count || 1), 0)
+  const pts = foodPointsOf(list)
+  if (count === 0) return hp < (rodsLeft <= 1 ? 10 : 15)
+  if (pts < 6) return hp < (rodsLeft <= 1 ? 8 : 12)
+  return false
+}
+
 // Набрал — но ифриты с лучом к нам рядом: под огнестойкостью добить их здесь (до 60 с), а не уходить из навыка под удары —
 // выход из боя после «набрал» убивал (s1-LG-3 06.10: 5 стержней на 6-й мин, «закопаться» под ифритами 17 → 2 хп, смерть).
 export function stepEnough (hs: HoldState, t: Tick): Turn {
@@ -120,9 +142,9 @@ export async function stepGuard (hs: HoldState, t: Tick): Promise<Turn> {
     }
   }
   if (await witherPit(hs)) { await equipSword(hs); return 'next' }
-  // Без FR бой держится на отдыхе с едой; еда кончается — закончить заход в толще, а не дойти до «нечем восстановить здоровье»
-  // и бега под залпами (s1c-F-9 06.10: без FR 110.9 урона за бой, отдыхи в коробке, еда кончилась — бег, смерть).
-  if (!fireproof(hs) && bot.inventory.items().filter(i => FOOD_RE.test(i.name)).reduce((n, i) => n + i.count, 0) <= 2 && (bot.health ?? 20) < 18) {
+  // Без FR бой держится на отдыхе с едой; еда кончается — закончить заход в толще, оценив очки сытости, хп и остаток стержней.
+  const rodsLeft = Math.max(0, hs.want - countOf(bot, 'blaze_rod'))
+  if (!fireproof(hs) && noFrFoodBail({ hp: bot.health ?? 20, items: bot.inventory.items(), rodsLeft })) {
     hs.stopped = 'без огнестойкости еда кончается — заход заканчиваю в толще'
     hs.bail = true
     return 'stop'

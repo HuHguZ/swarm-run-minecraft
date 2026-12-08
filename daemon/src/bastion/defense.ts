@@ -3,6 +3,32 @@ const { log, sleep, xyz, mobs, seesMob, goals, walkGoal, gameClock, inOwnTunnel,
 const { eatIfHungry }: typeof import('./predict-gold') = require('./predict-gold')
 const { goldMode }: typeof import('./gold-mode') = require('./gold-mode')
 
+// W17B-2: 1–2 клетки вертикального барьера (y и y+1) между телом и брутом (рост 1.95 бл.),
+// чтобы физически перекрыть путь и удар топора брута (13 урона + отключение щита) при провале норы/коробки.
+function bruteBarrierCells (blockAt: (p: any) => any, pos: any, brutePos: any): any[] {
+  if (typeof blockAt !== 'function' || !pos || !brutePos) return []
+  const dx = brutePos.x - pos.x, dz = brutePos.z - pos.z
+  const dh = Math.hypot(dx, dz)
+  if (dh < 1.1 || dh > 6.5 || Math.abs(brutePos.y - pos.y) > 2.5) return []
+  const ux = dx / dh, uz = dz / dh
+  const feet = pos.floored()
+  const hitsBody = (c: any) => c.x < pos.x + 0.3 && c.x + 1 > pos.x - 0.3 && c.z < pos.z + 0.3 && c.z + 1 > pos.z - 0.3 && c.y < pos.y + 1.8 && c.y + 1 > pos.y
+  const free = (b: any) => !!b && b.boundingBox === 'empty' && !/lava|fire|water/.test(b.name)
+  const solid = (b: any) => !!b && b.boundingBox === 'block'
+  for (let t = 0.9; t <= Math.min(2.6, dh - 0.4); t += 0.3) {
+    const cx = Math.floor(pos.x + ux * t), cz = Math.floor(pos.z + uz * t)
+    const c0 = feet.offset(cx - feet.x, 0, cz - feet.z)
+    if (hitsBody(c0)) continue
+    if (!free(blockAt(c0))) continue
+    const below = c0.offset(0, -1, 0)
+    const sides = [below, c0.offset(1, 0, 0), c0.offset(-1, 0, 0), c0.offset(0, 0, 1), c0.offset(0, 0, -1)]
+    if (!sides.some(q => !hitsBody(q) && solid(blockAt(q)))) continue
+    const c1 = c0.offset(0, 1, 0)
+    return free(blockAt(c1)) && !hitsBody(c1) ? [c0, c1] : [c0]
+  }
+  return []
+}
+
 async function bruteDefense (session, ctl, st, forced = null) {
   const bot = session.bot
   const pick: typeof import('.././pick') = require('.././pick')
@@ -14,14 +40,16 @@ async function bruteDefense (session, ctl, st, forced = null) {
   // Видит нас в своём штреке (пролом) — заложиться, а не столб.
   if (!forced && inOwnTunnel(bot, st.sealedState)) {
     const seer: any = mobs(bot, 'piglin_brute', 12).find(e => seesMob(bot, e))
-    // ND_BRUTE_HUNKER=1: ход закрыт (пробоев нет), брут виден сквозь щель/неполный блок — пути к нам у него нет, и
-    // закладывать нечего (D6-22 03.10: 19 раз «заложился» с n 0, exposed false — 13 мин стояния до конца этапа).
-    if (seer && process.env.ND_BRUTE_HUNKER === '1' && seer.position.distanceTo(bot.entity.position) > 3.5 && !(require('.././sealed') as typeof import('.././sealed')).exposure(bot, st.sealedState.own).length) return false
+    // Ход закрыт (пробоев нет), брут виден сквозь щель/неполный блок — пути к нам у него нет, и закладывать нечего.
+    if (seer && process.env.ND_BRUTE_HUNKER !== '0' && seer.position.distanceTo(bot.entity.position) > 3.5 && !(require('.././sealed') as typeof import('.././sealed')).exposure(bot, st.sealedState.own).length) return false
     if (seer && await hunker(session, ctl, st, 'брут видит в штреке', seer)) return true
   }
   const brute = forced || mobs(bot, 'piglin_brute', 12).find((e : any) => {
     const d = e.position.distanceTo(me0)
     if (d < 6) return true
+    // W17B-2: видимый брут ближе 10 бл. — реагируем сразу (без задержки 2.5с на замер приближения,
+    // за которую брут со скоростью ~5 бл/с успевает добежать и нанести 13 урона топором).
+    if (seesMob(bot, e) && d < 10) return true
     if (!aggressive(bot, e) || !seesMob(bot, e)) return false
     // Идёт к нам: за последнюю секунду ближе на 1+ блок (st.bruteSeen — прошлые расстояния).
     const prev = st.bruteSeen.get(e.id)
@@ -32,26 +60,76 @@ async function bruteDefense (session, ctl, st, forced = null) {
   st.brutes++
   const t0 = gameClock.now()
   const base = bot.entity.position.floored()
-  let pil = null
-  try { pil = await (require('.././pearls') as typeof import('.././pearls')).emergencyPillar(bot, ctl) } catch (e) { pil = { ok: false, why: e.message } }
-  if (!pil || !pil.ok) {
-    // Столба не вышло (потолок, лава) — уйти от него.
-    if (process.env.ND_GUARD !== '0') {
-      const G: typeof import('.././ne-guard') = require('.././ne-guard')
-      const bx: Awaited<ReturnType<typeof G.boxIn>> = await G.boxIn(bot, brute, { ctl }).catch(e => ({ ok: false, why: e.message }))
-      if (bx.ok) {
-        const sat = await G.sit(session, ctl, 25000)
-        log('брут: коробка вместо столба', { placed: bx.placed, sat, hp: Math.round(bot.health ?? 0) })
+  const bruteDist = brute.position.distanceTo(me0)
+  // Сначала нора/коробка/щит: столб под ударами вплотную рвётся отбрасыванием (7/8 смертей).
+  if (process.env.ND_GUARD !== '0') {
+    const G: typeof import('.././ne-guard') = require('.././ne-guard')
+    if (G.holeFits && G.holeFits(bot)) {
+      const hd: any = await G.hideDown(session, ctl).catch(e => ({ ok: false, why: e.message }))
+      if (hd && hd.ok) {
+        if (st.sealedState?.own && hd.cells) { for (const k of hd.cells) st.sealedState.own.add(k) }
+        const sat = await G.sit(session, ctl, 25000, { swing: !hd.capped, hitStop: true })
+        log('брут: нора вместо столба', { dug: hd.dug, capped: hd.capped, sat, hp: Math.round(bot.health ?? 0) })
         return true
       }
-      log('брут: коробки нет', { why: bx.why, left: bx.left })
+    }
+    let bx: any = await G.boxIn(bot, brute, { ctl }).catch(e => ({ ok: false, why: e.message, placed: 0 }))
+    const hasShield = !!(bot.inventory.slots[45] && bot.inventory.slots[45].name === 'shield')
+    if (!bx.ok && !bx.pressure && bx.left?.length && hasShield && !ctl.aborted && (bot.health ?? 0) > 0) {
+      const retryUntil = gameClock.now() + 1500
+      while (!bx.ok && gameClock.now() < retryUntil && !ctl.aborted && (bot.health ?? 0) > 0) {
+        try { await bot.lookAt(brute.position.offset(0, 1.5, 0), true); bot.activateItem(true) } catch {}
+        await sleep(250)
+        try { bot.deactivateItem() } catch {}
+        const nb: any = await G.boxIn(bot, brute, { ctl }).catch(e => ({ ok: false, why: e.message, placed: 0 }))
+        bx = { ...nb, placed: (bx.placed || 0) + (nb.placed || 0) }
+      }
+    }
+    if (bx.ok) {
+      const sat = await G.sit(session, ctl, 25000, { hitStop: true })
+      log('брут: коробка вместо столба', { placed: bx.placed, sat, hp: Math.round(bot.health ?? 0) })
+      return true
+    }
+    log('брут: нора/коробка не вышли', { why: bx.why, left: bx.left, dist: Math.round(bruteDist * 10) / 10 })
+  }
+  let pil = null
+  if (bruteDist >= 6.5) {
+    try { pil = await (require('.././pearls') as typeof import('.././pearls')).emergencyPillar(bot, ctl) } catch (e) { pil = { ok: false, why: e.message } }
+  }
+  if (!pil || !pil.ok) {
+    // W17B-2: прежде чем вставать в смертельный lastStand-дуэль с 50-HP брутом (топор пробивает щит на 5с и сносит 13 хп),
+    // при наличии блоков пробуем поставить 1–2 блока барьера прямо между нами и брутом и отойти на 12 бл.
+    const fillerHave = (bot.inventory?.items?.() || []).filter(i => /^(cobblestone|cobbled_deepslate|netherrack|blackstone|basalt|stone|dirt|nether_bricks|polished_blackstone_bricks|cracked_polished_blackstone_bricks)$/.test(i.name)).reduce((n, i) => n + i.count, 0)
+    if (typeof bot.blockAt === 'function' && fillerHave >= 2 && brute.position.distanceTo(bot.entity.position) <= 5.5 && !ctl.aborted) {
+      const barrier = bruteBarrierCells(p => bot.blockAt(p), bot.entity.position, brute.position)
+      if (barrier.length) {
+        const build: typeof import('.././build') = require('.././build')
+        let placed = 0
+        for (const c of barrier) {
+          const pr = await build.placeBlockAt(bot, c, { steady: true, honest: true, timeoutMs: 700, ctl }).catch(() => ({ ok: false }))
+          if (pr && pr.ok) placed++
+        }
+        if (placed > 0) {
+          log('брут: барьер и отход', { placed, dist: Math.round(brute.position.distanceTo(bot.entity.position) * 10) / 10 })
+          const meB = bot.entity.position, dxB = meB.x - brute.position.x, dzB = meB.z - brute.position.z, nB = Math.hypot(dxB, dzB) || 1
+          await walkGoal(session, ctl, new goals.GoalNearXZ(Math.round(meB.x + dxB / nB * 14), Math.round(meB.z + dzB / nB * 14), 3), 8000, { dig: false }).catch(() => null)
+          return true
+        }
+      }
+    }
+    // Брут вплотную, укрытия нет — щит и бой/отход, а не беспомощная стойка или слепой бег с обрыва.
+    if (process.env.ND_GUARD !== '0' && brute.position.distanceTo(bot.entity.position) <= 4.5) {
+      const G: typeof import('.././ne-guard') = require('.././ne-guard')
+      log('брут вплотную без укрытия — щит/бой до конца', { hp: Math.round(bot.health ?? 0) })
+      await G.duel(session, ctl, brute, 15000, { crowdOk: true, lastStand: true }).catch(() => null)
+      return true
     }
     const me = bot.entity.position
     const dx = me.x - brute.position.x
     const dz = me.z - brute.position.z
     const n = Math.hypot(dx, dz) || 1
-    log('брут: столба нет — отхожу', { why: pil && pil.why })
-    await walkGoal(session, ctl, new goals.GoalNearXZ(Math.round(me.x + dx / n * 16), Math.round(me.z + dz / n * 16), 3), 12000)
+    log('брут: укрытия нет — отхожу', { why: pil && pil.why })
+    await walkGoal(session, ctl, new goals.GoalNearXZ(Math.round(me.x + dx / n * 16), Math.round(me.z + dz / n * 16), 3), 12000, { dig: false })
     return true
   }
   const sword = bot.inventory.items().filter(i => /_sword$/.test(i.name)).sort((a, c) => (/netherite/.test(c.name) ? 4 : /diamond/.test(c.name) ? 3 : /iron/.test(c.name) ? 2 : 1) - (/netherite/.test(a.name) ? 4 : /diamond/.test(a.name) ? 3 : /iron/.test(a.name) ? 2 : 1))[0]
@@ -199,6 +277,7 @@ async function burrow (session, ctl, st, why = '') {
   if ((require('.././nether-cover') as typeof import('.././nether-cover')).blind()) return (require('.././nether-cover') as typeof import('.././nether-cover')).coverHere(session, ctl)
   const bot = session.bot
   const SL: typeof import('.././sealed') = require('.././sealed')
+  if ((require('.././tactics/lava-escape') as typeof import('.././tactics/lava-escape')).inLava(bot)) return { ok: false, why: 'тело в лаве — сначала выход из жидкости' }
   if (SL.fillerCount(bot) < 2) return { ok: false, why: 'нечем заложить шахту' }
   if (!bot.entity.onGround) return { ok: false, why: 'не на земле' }
   const me = bot.entity.position.floored()
@@ -237,6 +316,11 @@ async function burrow (session, ctl, st, why = '') {
   for (let i = 1; i <= 3; i++) {
     if (safe && (ctl.aborted || (bot.health ?? 20) <= 0)) return { ok: false, why: 'закопаться: прервано' }
     const v = f.offset(0, -i, 0)
+    const below = bot.blockAt(f.offset(0, -i - 1, 0))
+    const belowCls = SL.classOf(below)
+    if (!(belowCls === SL.SOLID || belowCls === SL.HARD || belowCls === SL.GUARD)) {
+      return { ok: false, why: `под клеткой ${xyz(v).x},${xyz(v).y},${xyz(v).z} нет твёрдой опоры` }
+    }
     const r = await SL.digCell(bot, v)
     if (r !== 'ok' && r !== 'air') return { ok: false, why: `копка ${xyz(v).x},${xyz(v).y},${xyz(v).z}: ${r}` }
     for (let k = 0; k < 20 && bot.entity.position.y > v.y + 0.2; k++) await sleep(50)
@@ -259,10 +343,9 @@ async function answerAttack (session, ctl, st) {
   const combat: typeof import('.././combat') = require('.././combat')
   const a = combat.liveAttacker(session)
   if (!a || !a.position || a.position.distanceTo(bot.entity.position) > 8) {
-    // ND_BRUTE_HUNKER=1: брут ближе 9 бл., а ход вскрыт — заложиться до удара (D6-24 03.10: выход штреком после
-    // бартера, брут — 3 удара за 2 с, 20 → 0; ответ на удар запаздывает). Не чаще раза в 8 с.
+    // Брут ближе 9 бл., а ход вскрыт — заложиться до удара по умолчанию (ND_BRUTE_HUNKER=0 — выкл.).
     const S = st.sealedState
-    if (process.env.ND_BRUTE_HUNKER === '1' && S && S.exposed && gameClock.now() - (st.bruteHunkAt || 0) > 8000 && inOwnTunnel(bot, S)) {
+    if (process.env.ND_BRUTE_HUNKER !== '0' && S && S.exposed && gameClock.now() - (st.bruteHunkAt || 0) > 8000 && inOwnTunnel(bot, S)) {
       const b: any = mobs(bot, 'piglin_brute', 9).sort((x: any, y: any) => x.position.distanceTo(bot.entity.position) - y.position.distanceTo(bot.entity.position))[0]
       if (b) {
         st.bruteHunkAt = gameClock.now()
@@ -277,8 +360,13 @@ async function answerAttack (session, ctl, st) {
   const close = a.position.distanceTo(bot.entity.position) < 2.5
   // Скелет (долина песка душ у бастиона) стреляет в наш ход: бой с ним из штрека — 25 с без удара (он ниже/за углом), 10
   // стрел за 27 с, 20 → 0 (neF-Sc26-2 02.10). Заложиться — луча нет, стрел нет.
-  if (/^(piglin_brute|piglin|hoglin|zoglin|skeleton)$/.test(a.name || '') && !(a.name === 'piglin' && close) && inOwnTunnel(bot, st.sealedState) && await hunker(session, ctl, st, 'удар ' + a.name, a)) return true
+  if (/^(piglin_brute|piglin|hoglin|zoglin|skeleton|magma_cube)$/.test(a.name || '') && !(a.name === 'piglin' && close) && inOwnTunnel(bot, st.sealedState) && await hunker(session, ctl, st, 'удар ' + a.name, a)) return true
   if (a.name === 'piglin_brute') { await bruteDefense(session, ctl, st, a); return true }
+  // W38 (w37-l25-ne-run slot-2@40m, slot-4@45m): большой/дробящийся куб магмы на низком хп или толпой — столб/укрытие вместо ближнего боя.
+  if (a.name === 'magma_cube' && ((bot.health ?? 20) <= 14 || mobs(bot, 'magma_cube', 8).length >= 2)) {
+    await bruteDefense(session, ctl, st, a)
+    return true
+  }
   if (process.env.ND_GUARD !== '0') {
     const G: typeof import('.././ne-guard') = require('.././ne-guard')
     if (G.HIDE_FROM.test(a.name || '') || G.meleeFoes(bot, 6).length >= 3 || (bot.health ?? 20) < 9) {
@@ -330,4 +418,4 @@ async function sealBody (bot, S, keep: any = [], open: any = [], mouth = null, c
   return { n, left, risky, breaches: SL.exposure(bot, S.own).length }
 }
 
-export { bruteDefense, goldExposes, hunker, burrowColumn, burrow, answerAttack, sealBody }
+export { bruteDefense, bruteBarrierCells, goldExposes, hunker, burrowColumn, burrow, answerAttack, sealBody }
