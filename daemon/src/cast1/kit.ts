@@ -31,7 +31,7 @@ export interface OneCast {
   pc?: any
   used?: Set<string>
   digKeys?: Set<string>
-  shifted?: Set<number>
+  shifted?: Set<string | number>
 }
 
 export function late (ox: OneCast) { return gameClock.now() > ox.deadline || ox.ctl.aborted }
@@ -98,7 +98,7 @@ export async function placeOne (ox: OneCast, q, depth = 0) {
   return false
 }
 
-function isOwn (ox: OneCast, q) { return ox.own.has(keyOf(q)) || (q.x === ox.pc.x && q.z === ox.pc.z && q.y < ox.pc.y + ox.h) }
+export function isOwn (ox: OneCast, q) { return ox.own.has(keyOf(q)) || (q.x === ox.pc.x && q.z === ox.pc.z && q.y < ox.pc.y + ox.h) }
 
 // Прицел в грань refs (жидкость ляжет в expect); луч упёрся в постороннее ближе грани — выкопать и ещё раз (rt-L1:
 // невыкопанная клетка жёлоба, порода над берегом в пещере).
@@ -226,6 +226,8 @@ export async function climb (ox: OneCast, want) {
   const { ctl, bot, report } = ox
   let fails = 0
   while (ox.h < want && !late(ox)) {
+    const threat = hazard(ox, bot.entity.position)
+    if (threat) return `CAST_UNSAFE: ${threat.name}`
     await C().dryFeet(bot, ctl, 2500)
     // Потолок над головой (клетка столба не выкопалась с земли) — выкопать до прыжка.
     const f0 = bot.entity.position.floored()

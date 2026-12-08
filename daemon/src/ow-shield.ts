@@ -3,10 +3,11 @@ import pick = require('./pick')
 import * as read from './read'
 import route = require('./route')
 
-export const enabled = (bot?: any): boolean => process.env.ND_OW_SHIELD !== '0' && (!bot || bot.game?.dimension === 'overworld')
+export const enabled = (bot?: any, allDimensions = false): boolean => process.env.ND_OW_SHIELD !== '0' && (allDimensions || !bot || bot.game?.dimension === 'overworld')
 const ARCHER = /^(skeleton|stray|bogged|parched)$/
-const WALKER = /^(zombie|zombie_villager|husk|drowned)$/
-const ORDINARY = /^(skeleton|stray|bogged|parched|drowned|zombie|zombie_villager|husk|spider|cave_spider|creeper)$/
+const CROSSBOW = /^(piglin|pillager)$/
+const WALKER = /^(zombie|zombie_villager|husk|drowned|wither_skeleton|piglin|zombified_piglin|spider|cave_spider)$/
+const ORDINARY = /^(skeleton|stray|bogged|parched|pillager|piglin|wither_skeleton|zombified_piglin|drowned|zombie|zombie_villager|husk|spider|cave_spider|creeper)$/
 export const RAISE_TICKS = 5 // Items.BLOCKS_ATTACKS .25s; one delivery tick is added only to the ETA below.
 const ATTACK_TICKS = 20 // MeleeAttackGoal.resetAttackCooldown; spear goals are separate.
 const REACH = Math.sqrt(Math.fround(2.04)) - Math.fround(.6) // Mob.DEFAULT_ATTACK_REACH
@@ -30,28 +31,46 @@ export function price({ inventory: inv, shield = false, hp = 20, night = false, 
 }
 
 export interface GuardPoint { id: number; point: { x: number; y: number; z: number }; kind: string }
-export function rangedGuard(bot: any, entities: any[], incoming: any[] | null = null): GuardPoint | null | undefined {
-  if (!enabled(bot) || entities.some(e => !!e.username || e.player)) { draws.delete(bot); return undefined }
+export function rangedGuard(bot: any, entities: any[], incoming: any[] | null = null,
+  opts: { store?: WeakMap<object, { id: number; from: any; to: any; until?: number }>; allDimensions?: boolean } = {}): GuardPoint | null | undefined {
+  const store = opts.store || draws
+  if (!enabled(bot, !!opts.allDimensions) || entities.some(e => !!e.username || e.player)) { store.delete(bot); return undefined }
   incoming ??= (require('./threats') as typeof import('./threats')).incoming(bot) as any[]
   const shot = incoming.find(p => /^(arrow|spectral_arrow|trident)$/.test(p.name) && p.ticks <= 10)
   const mobs = entities.map(e => bot.entities[e.id] || e).filter(e => ORDINARY.test(e.name || e.kind || ''))
   let drawing: GuardPoint | null = null
   for (const e of mobs) {
-    if (!ARCHER.test(e.name) || e.isValid === false || !e.position || !pick.aim(bot, e, { range: 32 })?.point || read.aimAngle(bot, e) > 90) continue
-    const keys = bot.registry.entitiesByName[e.name]?.metadataKeys || []
+    const isArcher = ARCHER.test(e.name), isCrossbow = CROSSBOW.test(e.name)
+    if ((!isArcher && !isCrossbow) || e.isValid === false || !e.position || !pick.aim(bot, e, { range: 32 })?.point || read.aimAngle(bot, e) > 90) continue
+    const keys = bot.registry?.entitiesByName?.[e.name]?.metadataKeys || []
     const flags = e.metadata?.[keys.indexOf('living_entity_flags')]
     const hand = e.equipment?.[typeof flags === 'number' && flags & 2 ? 1 : 0]?.name
-    if (typeof flags === 'number' && flags & 1 && hand === 'bow') {
+    if (isArcher && typeof flags === 'number' && flags & 1 && hand === 'bow') {
       drawing = { id: e.id, point: e.position.offset(0, (e.height || 1.8) * .75, 0), kind: hand }
-      draws.set(bot, { id: e.id, from: e.position.offset(0, 1.64, 0), to: bot.entity.position.clone() })
+      store.set(bot, { id: e.id, from: e.position.offset(0, 1.64, 0), to: bot.entity.position.clone() })
       break
     }
+    if (isCrossbow) {
+      const hasCrossbow = e.equipment?.[0]?.name === 'crossbow' || e.equipment?.[1]?.name === 'crossbow'
+      const chargeIdx = keys.indexOf('is_charging_crossbow')
+      const mobFlagsIdx = keys.indexOf('mob_flags')
+      const charging = (chargeIdx >= 0 && e.metadata?.[chargeIdx] === true) || (typeof flags === 'number' && !!(flags & 1) && hasCrossbow)
+      const aggressiveAim = hasCrossbow && typeof e.metadata?.[mobFlagsIdx] === 'number' && !!(e.metadata[mobFlagsIdx] & 4) && e.position.distanceTo(bot.entity.position) <= 16
+      if (charging || aggressiveAim) {
+        drawing = { id: e.id, point: e.position.offset(0, (e.height || 1.8) * .75, 0), kind: 'crossbow' }
+        store.set(bot, { id: e.id, from: e.position.offset(0, 1.64, 0), to: bot.entity.position.clone() })
+        break
+      }
+    }
   }
-  if (shot) { if (!drawing) draws.delete(bot); return { id: shot.entity.id, point: shot.entity.position.clone(), kind: shot.name } }
+  if (shot) { if (!drawing) store.delete(bot); return { id: shot.entity.id, point: shot.entity.position.clone(), kind: shot.name } }
   if (drawing) return drawing
-  const release = draws.get(bot), source = release && bot.entities[release.id]
-  const flags = source?.metadata?.[bot.registry.entitiesByName[source?.name]?.metadataKeys?.indexOf('living_entity_flags')]
-  if (release && !(typeof flags === 'number' && flags & 1) && source?.isValid !== false && source?.position && pick.aim(bot, source, { range: 32 })?.point) {
+  const release = store.get(bot), source = release && bot.entities[release.id]
+  const sourceKeys = bot.registry?.entitiesByName?.[source?.name]?.metadataKeys || []
+  const flags = source?.metadata?.[sourceKeys.indexOf('living_entity_flags')]
+  const chargeIdx = sourceKeys.indexOf('is_charging_crossbow')
+  const stillDrawing = (typeof flags === 'number' && !!(flags & 1)) || (chargeIdx >= 0 && source?.metadata?.[chargeIdx] === true)
+  if (release && !stillDrawing && source?.isValid !== false && source?.position && pick.aim(bot, source, { range: 32 })?.point) {
     const dx = release.to.x - release.from.x, dz = release.to.z - release.from.z, d = Math.hypot(dx, dz)
     const across = d ? Math.abs((bot.entity.position.x - release.from.x) * dz - (bot.entity.position.z - release.from.z) * dx) / d : 0
     if (release.until === undefined) {
@@ -62,13 +81,13 @@ export function rangedGuard(bot: any, entities: any[], incoming: any[] | null = 
     }
     if (across <= .9 && clock.now() < release.until!) return { id: release.id, point: release.from, kind: 'unmeasured bow flight' }
   }
-  draws.delete(bot)
-  if (!mobs.length) return undefined
+  store.delete(bot)
+  if (!mobs.length || bot.game?.dimension !== 'overworld') return undefined
   return null
 }
 
 export function meleeGuard(bot: any, e: any, lastSwingAt = 0, holding = false): boolean | null {
-  if (!enabled(bot) || e.username || !WALKER.test(e.name) || /spear$|_axe$|^trident$/.test(e.equipment?.[0]?.name || '')) return null
+  if (!enabled(bot, true) || e.username || !WALKER.test(e.name) || /spear$|_axe$|^trident$/.test(e.equipment?.[0]?.name || '')) return null
   if (!pick.aim(bot, e, { range: 16 })?.point) return false
   const lead = RAISE_TICKS + 1, me = bot.entity, p = me.position, q = e.position
   const vx = (e.velocity?.x || 0) - (me.velocity?.x || 0), vz = (e.velocity?.z || 0) - (me.velocity?.z || 0)

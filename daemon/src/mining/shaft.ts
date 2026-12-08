@@ -2,10 +2,10 @@
 import * as gameClock from '../game-clock'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { sleep, xyz } from '../movement'
-import { equipBestTool, missingHarvestTool, countItems, diffItems } from '../items'
+import { missingHarvestTool, countItems, diffItems } from '../items'
 import { withTimeout } from '../build'
 import { reachOf } from '../reach'
-import { MAX_LENGTH, MOB_RADIUS, LOW_HEALTH, at, isLava, isWater, clamp, quickBreak } from './dig-core'
+import { MAX_LENGTH, MOB_RADIUS, LOW_HEALTH, at, isLava, isWater, clamp, quickBreak, equipBestDigTool } from './dig-core'
 import { hostilesWithin } from './seal'
 
 // ---------------------------------------------------------------- shaft down
@@ -82,7 +82,8 @@ async function shaftDown (session, ctl, { length = 16, timeoutSeconds = 180, nig
       if (w.price({ ...v, hp: bot.health, fight: (require('../assess') as typeof import('../assess')).plan(bot, { radius: 16 }) }, 3.25) > 3.25) { stopped = 'NIGHT_RISK: открытый или опасный колодец'; break }
     }
     if (gameClock.now() > deadline) { stopped = `время вышло на ${startY - feet.y}-м уровне`; break }
-    if ((bot.health ?? 20) <= LOW_HEALTH) { stopped = `хп ${Math.round(bot.health ?? 0)} — колодец бросаю`; break }
+    const rawHp = bot.health ?? 20
+    if (rawHp <= LOW_HEALTH) { stopped = `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0} — колодец бросаю`; break }
     // Моб — помеха, только если может до нас добраться (reach.reachOf: удар, выстрел, путь) или стоит прямо под
     // колодцем (вскроем его следующим ударом). Крипер в пещере за камнем в 5 блоках ниже — фон (ow-L2 02.10, слот 12:
     // десять «колодец бросаю» за секунду на одном месте).
@@ -146,7 +147,7 @@ async function shaftDown (session, ctl, { length = 16, timeoutSeconds = 180, nig
     const problem = quickBreak(bot, below) ? null : missingHarvestTool(bot, below, mcData)
     if (problem) { stopped = problem; break }
     try {
-      await equipBestTool(bot, below)
+      await equipBestDigTool(bot, below)
       await withTimeout(bot.dig(below, true, new Vec3(0, 1, 0)), 8000, 'не копается')
       dug++
     } catch (e) { stopped = `не копается ${below.name}: ${e.message}`; break }
@@ -176,7 +177,7 @@ async function shaftDown (session, ctl, { length = 16, timeoutSeconds = 180, nig
 // копается, если надо, с проверкой жидкости за ним; прыжок и блок под ноги, towerUp). Нужен глубокому пути: вода
 // штреками у y 16 не нашлась (ow-P1: 2 из 8 прогонов без воды до конца), а поверху она почти всегда видна — подняться
 // своим колодцем, зачерпнуть и снова вниз. toY — до какой высоты ног (устье колодца); моб, который дотянется, — стоп.
-async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY = null, nightWork = false }: any = {}) {
+async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY = null, nightWork = false, allowLowHp = false }: any = {}) {
   const bot = session.bot
   const mcData = session.mcData
   const build: typeof import('../build') = require('../build')
@@ -184,6 +185,7 @@ async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY =
   const deadline = gameClock.now() + clamp(timeoutSeconds, 10, 600, 120) * 1000
   const from = xyz(bot.entity.position)
   const startY = bot.entity.position.y
+  const startHp = bot.health ?? 20
   let stopped = null
   const guard = () => {
     const m = hostilesWithin(bot, MOB_RADIUS).find(e => { try { const r = reachOf(bot, e); return r && r.reaches } catch { return false } })
@@ -198,7 +200,10 @@ async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY =
       if (w.price({ ...v, hp: bot.health, fight: (require('../assess') as typeof import('../assess')).plan(bot, { radius: 16 }) }, 3.25) > 3.25) { stopped = 'NIGHT_RISK: открытый или опасный подъём'; break }
     }
     if (gameClock.now() > deadline) { stopped = `время вышло на +${Math.round(y - startY)}`; break }
-    if ((bot.health ?? 20) <= LOW_HEALTH) { stopped = `хп ${Math.round(bot.health ?? 0)} — подъём бросаю`; break }
+    const rawHp = bot.health ?? 20
+    if (!allowLowHp && rawHp <= LOW_HEALTH) { stopped = `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0} — подъём бросаю`; break }
+    if (allowLowHp && (rawHp <= 0 || rawHp < startHp)) { stopped = `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0} после урона — подъём бросаю`; break }
+    if (allowLowHp && guard()) { stopped = 'рядом враг — подъём бросаю'; break }
     const r = await build.digUp(bot, ctl, { blocks: 1, mcData, tower: true, guard })
     if (bot.entity.position.y - y < 0.5) { stopped = r.stopped || 'выше не поднимаюсь'; break }
   }

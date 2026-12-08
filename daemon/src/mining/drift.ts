@@ -1,11 +1,11 @@
 'use strict'
 import * as gameClock from '../game-clock'
 import { xyz, describeStall } from '../movement'
-import { missingHarvestTool, itemNamed, countItems, diffItems, resolveBlockIds, toolBudget, toolShortfall, SWINGS_PER_CELL } from '../items'
+import { missingHarvestTool, itemNamed, countItems, diffItems, resolveBlockIds, SWINGS_PER_CELL } from '../items'
 import { placeBlockAt } from '../build'
 import { plugWaterEnabled, plugBudget, plugVisibleLiquids } from './dig-water'
 import { reachOf, sceneryOf } from '../reach'
-import { MAX_LENGTH, MOB_RADIUS, MOB_RADIUS_HURT, LOW_HEALTH, at, flatDist, clamp, resolveDirection, danger, firstSolidAhead, fillerCount, digColumn, walkTo, axisLine, axisSign, sweepDrops, quickBreak } from './dig-core'
+import { MAX_LENGTH, MOB_RADIUS, MOB_RADIUS_HURT, LOW_HEALTH, at, flatDist, clamp, resolveDirection, danger, firstSolidAhead, fillerCount, digColumn, walkTo, hasUnsafeDrop, edgeNearDrop, axisLine, axisSign, sweepDrops, quickBreak, pickaxeBudget, pickaxeShortfall } from './dig-core'
 import { hostilesWithin, mobVerdict, freeDirections, nearestScenery, reachWords, throughWallsCounter, sealOff, inDrift } from './seal'
 import { shaftDown, shaftUp } from './shaft'
 import { noteExposedOre, scanOres, stamp, ledgerOf, rememberOre } from './ore-ledger'
@@ -51,11 +51,12 @@ async function tunnel (session, ctl, {
   torchEvery = 8,
   timeoutSeconds = 180,
   toY = null,
-  nightWork = false
+  nightWork = false,
+  allowLowHp = false
 }: any = {}) {
   // Вниз — колодец со своим чутьём (см. shaftDown); вверх — своим колодцем столбом (shaftUp).
   if (direction === 'down' || direction === 'вниз') return shaftDown(session, ctl, { length, timeoutSeconds, nightWork })
-  if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork })
+  if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork, allowLowHp })
   const ctx = startDrift(session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork })
   for (let step = 1; step <= ctx.len; step++) {
     if (await driftStep(ctx, step) === 'stop') break
@@ -178,8 +179,9 @@ async function holdDriftAxis (ctx: DriftCtx) {
 // digging rather than one whole column.
 function watchDrift (ctx: DriftCtx) {
   const { bot, dir, tall, scenery } = ctx
-  const health = Math.round(bot.health ?? 20)
-  const hurt = health < LOW_HEALTH
+  const rawHealth = bot.health ?? 20
+  const health = rawHealth > 0 ? Math.ceil(rawHealth) : 0
+  const hurt = rawHealth < LOW_HEALTH
   const near = hostilesWithin(bot, hurt ? MOB_RADIUS_HURT : MOB_RADIUS)
   // One block read per cell for the whole look, however many mobs share it.
   const cache = new Map()
@@ -305,10 +307,10 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
   // of them per block. Stopping here with forty swings left is what pays for
   // the walk back to the mouth; stopping when the pickaxe is already gone
   // pays for nothing — that is the y=-58 shape exactly.
-  const worn = toolShortfall(bot, mcData, { need: tall * SWINGS_PER_CELL })
+  const worn = pickaxeShortfall(bot, mcData, { need: tall * SWINGS_PER_CELL })
   if (worn) {
     ctx.stopped = worn
-    ctx.need = { what: 'кирка', count: 1, have: 0, swingsLeft: toolBudget(bot, 'pickaxe') }
+    ctx.need = { what: 'кирка', count: 1, have: 0, swingsLeft: pickaxeBudget(bot) }
     return 'stop'
   }
 
@@ -336,7 +338,14 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
   const floorPos = cell.offset(0, -1, 0)
   const floor = bot.blockAt(floorPos)
   if (!floor || floor.boundingBox !== 'block') {
-    const bridge = await placeBlockAt(bot, floorPos, { timeoutMs: 4000 })
+    const dropInfo = hasUnsafeDrop(bot, cell, 3)
+    try { bot.setControlState('sneak', true) } catch {}
+    let bridge
+    try {
+      bridge = await placeBlockAt(bot, floorPos, { timeoutMs: 4000, honest: true, steady: true, ctl })
+    } finally {
+      try { bot.setControlState('sneak', false) } catch {}
+    }
     if (!bridge.ok) {
       // "нечем строить" told the brain nothing it could act on: dug 0 walked 4
       // and no idea what to pack. An estimate of the whole rest of the drift
@@ -345,7 +354,9 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
       const rest = Math.max(1, len - ctx.walked)
       const have = fillerCount(bot)
       ctx.need = { what: 'любые блоки на засыпку пола', count: rest, have }
-      ctx.stopped = `под ногами дыра на ${at(floorPos)}: нужно ~${rest} блоков на засыпку, в рюкзаке ${have} (${bridge.reason})`
+      ctx.stopped = dropInfo.unsafe
+        ? `под шагом обрыв (дыра на ${at(floorPos)}): нужно ~${rest} блоков на засыпку, в рюкзаке ${have} (${bridge.reason})`
+        : `под ногами дыра на ${at(floorPos)}: нужно ~${rest} блоков на засыпку, в рюкзаке ${have} (${bridge.reason})`
       return 'stop'
     }
   }
@@ -362,7 +373,23 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
     ctx.stopped = `${work.stopped}; ${cover || 'проход закрыт перед собой'}`
     return 'stop'
   }
-  const moved = await walkTo(bot, ctl, cell)
+  // W15-3b: re-verify honest solid non-collapsing floor right before stepping (after prepareStep / block updates!),
+  // and sneak onto any cell bordering an open cliff drop so 400-TPS walk momentum can never overshoot into a cavern!
+  let floorNow = bot.blockAt(floorPos)
+  if (!floorNow || floorNow.boundingBox !== 'block') {
+    try { bot.setControlState('sneak', true) } catch {}
+    try { await placeBlockAt(bot, floorPos, { timeoutMs: 3000, honest: true, steady: true, ctl }) } finally {
+      try { bot.setControlState('sneak', false) } catch {}
+    }
+    floorNow = bot.blockAt(floorPos)
+  }
+  const finalFloor = hasUnsafeDrop(bot, cell, 3)
+  if (!floorNow || floorNow.boundingBox !== 'block' || finalFloor.unsafe) {
+    ctx.stopped = `под шагом обрыв на ${at(floorPos)}${finalFloor.reason === 'unstable_falling' ? ` (${floorNow?.name} над пустотой)` : ''}`
+    return 'stop'
+  }
+  const sneakStep = edgeNearDrop(bot, cell, dir, 2)
+  const moved = await walkTo(bot, ctl, cell, undefined, { sneak: sneakStep })
   if (!moved) {
     const stall = describeStall(bot)
     ctx.stopped = `не смог шагнуть в ${at(cell)}: в ногах ${stall.legs}, в голове ${stall.head}, под ногами ${stall.ground}`

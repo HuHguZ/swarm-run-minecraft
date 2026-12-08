@@ -3,7 +3,8 @@
 // блока из хотбара, решение «вода / клатч / ничего» и копия состояния физики для прогноза. Чистые функции.
 
 const IDLE = Object.freeze({ forward: false, back: false, left: false, right: false, jump: false, sprint: false, sneak: false })
-const FILLER = /^(cobblestone|cobbled_deepslate|dirt|netherrack|stone|deepslate|andesite|diorite|granite|tuff|blackstone|nether_bricks|basalt|obsidian|crying_obsidian|[a-z_]+_planks)$/
+const STEADY_STRUCTURE = /^(sandstone|smooth_sandstone|cut_sandstone|stone_bricks|smooth_stone|polished_blackstone|nether_bricks|end_stone)$/
+const FILLER = /^(cobblestone|cobbled_deepslate|dirt|netherrack|stone|deepslate|andesite|diorite|granite|tuff|blackstone|polished_blackstone|nether_bricks|basalt|sandstone|smooth_sandstone|cut_sandstone|stone_bricks|smooth_stone|end_stone|obsidian|crying_obsidian|[a-z_]+_planks)$/
 // Arena steady blocks under ND_SCAFFOLD_ANY=1 (never falling sand/red_sand/gravel).
 const ARENA_STEADY = /^(sandstone|red_sandstone|smooth_sandstone|cut_sandstone|chiseled_sandstone|smooth_red_sandstone|smooth_quartz|quartz_block|chiseled_quartz_block|quartz_pillar|quartz_bricks|stone_bricks|smooth_stone|.*_terracotta|.*_concrete)$/
 function isFiller (name: string): boolean {
@@ -35,7 +36,7 @@ function intersects (cell, pos, width = 0.6, height = 1.8) {
 // Паутина — последней (пользователь 14.10: «паутину себе могут ставить, когда в обрыв летят, если ничего другого нет —
 // погасит скорость»): твёрдого блока нет — паутина под ноги; в ней скорость падения ×0.05 и fallDistance сброшен (тег
 // FALLDAMAGE_RESETTING), а дальше клатч молчит (climbing).
-const rank = n => LAST.test(n) ? 2 : /_planks$/.test(n) ? 1 : 0
+const rank = n => LAST.test(n) ? 2 : (/_planks$/.test(n) || STEADY_STRUCTURE.test(n)) ? 1 : 0
 function selectBlock (slots: any, reserve: any = 0, pending: any = 0) {
   return selectOf(slots, isFiller, reserve, pending) || selectOf(slots, n => n === 'cobweb', 0, pending)
 }

@@ -89,6 +89,7 @@ export function diagnose (bot, toward = null) {
   f.buried = overlapsBody(bot, hb) || overlapsBody(bot, fb) || [fb, hb].some(b => b && /^(powder_snow|cobweb)$/.test(b.name))
   f.water = !!e.isInWater || waterB(fb) || waterB(hb) || !!(fb && fb.getProperties && (fb.getProperties() || {}).waterlogged)
   f.lava = !!e.isInLava || lavaB(fb) || lavaB(hb)
+  f.burning = !!(e.metadata?.[0] & 1)
   let blocked = 0
   const open = []
   for (const d of DIRS) {
@@ -111,7 +112,8 @@ export function diagnose (bot, toward = null) {
     f.softAhead = (ff && SOFT.test(ff.name)) || (fh && SOFT.test(fh.name))
   }
   f.soft = [fb, hb, gb].some(b => b && SOFT.test(b.name)) || !!f.softAhead
-  f.cls = f.digFlag ? 'dig-flag' : f.buried ? 'buried' : f.lava ? 'lava' : f.water ? 'water' : f.enclosed ? 'enclosed' : f.wallAhead ? 'wall' : f.soft ? 'soft' : 'open'
+  // Lava deals 4 HP / 0.5s (4x faster than in_wall): prioritize lava over buried so unstuck quenches with water_bucket instead of digging into lava (W13-3a).
+  f.cls = f.digFlag ? 'dig-flag' : f.lava ? 'lava' : f.buried ? 'buried' : f.water ? 'water' : f.enclosed ? 'enclosed' : f.wallAhead ? 'wall' : f.soft ? 'soft' : 'open'
   return f
 }
 

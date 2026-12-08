@@ -6,7 +6,7 @@ import { carriedBread } from '../campaign/bread'
 import { deepLavaPrice, lavaSearchSeconds } from '../campaign/deep-lava'
 import { endPrepOffers } from '../campaign/end-prep'
 import { foodMeal, foodUnits, foodPoints } from '../play-policy'
-import { pickCraftable } from '../campaign/nether-supply'
+import { pickCraftable, hasWoodForNetherPick } from '../campaign/nether-supply'
 
 export interface SpeedrunOptions {
   eyes?: number; beds?: number; iron?: number; structureBudgetMs?: number; costs?: CostModel[]
@@ -31,7 +31,46 @@ const TARGETS: Record<string, [string, Dimension]> = {
   VillageIron: ['village', 'overworld'], ShipwreckIron: ['shipwreck', 'overworld'], TreasureIron: ['treasure', 'overworld'],
   RuinedPortal: ['ruined_portal', 'overworld'], LavaPoolPortal: ['lava', 'overworld'], FindStronghold: ['stronghold', 'overworld'],
   BastionBarter: ['bastion', 'the_nether'], AcquireGold: ['bastion', 'the_nether'], AcquireFireResistance: ['bastion', 'the_nether'],
-  GetBlazeRods: ['fortress', 'the_nether']
+  GetBlazeRods: ['fortress', 'the_nether'], ReturnHomeForSupply: ['nether_portal', 'the_nether']
+}
+const SURFACE_EXPOSED = new Set(['AcquireWood', 'FindFood', 'ScoutStructures', 'VillageIron', 'ShipwreckIron', 'TreasureIron', 'ScoutLava', 'LavaPoolPortal', 'RuinedPortal', 'FindStronghold'])
+const HUNGER_SENSITIVE = new Set(['MineIron', 'LavaPoolPortal', 'BastionBarter', 'GetBlazeRods'])
+function stateTod(s: WorldState): number | null {
+  if (typeof s.tod === 'number' && Number.isFinite(s.tod)) return s.tod
+  const f = s.facts.tod
+  return f?.status === 'known' && Number.isFinite(Number(f.value)) ? Number(f.value) : null
+}
+function targetPos(s: WorldState, id: string): { x: number; y: number; z: number } | null {
+  const target = TARGETS[id]
+  const at = target && s.facts[`${target[0]}_position`]
+  if (!target || !at || s.dimension !== target[1] || at.status !== 'known' || !at.value || typeof at.value !== 'object') return null
+  return at.value
+}
+/** Projected dusk/night surface exposure surcharge when timeOfDay is known (0 when tod unknown). */
+function duskExposureRisk(s: WorldState, id: string, stepTicks: number): number {
+  if (s.dimension !== 'overworld' || !SURFACE_EXPOSED.has(id)) return 0
+  const tod = stateTod(s)
+  if (tod === null) return 0
+  const endTod = (tod + Math.round(Math.max(0, stepTicks))) % 24000
+  const inNight = (t: number) => t >= 11840 && t <= 23459
+  if (!inNight(tod) && !inNight(endTod)) return 0
+  const exposedTicks = inNight(tod) ? Math.min(stepTicks, Math.max(0, 23460 - tod)) : Math.max(0, endTod - 11840)
+  return Math.min(0.15, (exposedTicks / 1200) * 0.03)
+}
+/** Hunger/no-food surcharge on risky mining & combat steps when bot cannot regenerate HP. */
+function hungerExposureRisk(s: WorldState, id: string): number {
+  if (!HUNGER_SENSITIVE.has(id)) return 0
+  return s.hunger <= 12 && amount(s, 'food') < 1 ? 0.015 : 0
+}
+/** Realistic surface ascent ticks when deep underground (y < 10, e.g. DeepLavaPortal at y=-54) to hunt surface animals. */
+function deepSurfaceAscentTicks(s: WorldState): number {
+  if (s.dimension !== 'overworld' || !s.position || s.position.y >= 10) return 0
+  return Math.max(0, 64 - s.position.y) * 2.5 * 20
+}
+/** Extra climb/cave/night exposure risk when ascending from deep underground to hunt on the surface. */
+function deepSurfaceAscentRisk(s: WorldState): number {
+  if (s.dimension !== 'overworld' || !s.position || s.position.y >= 10) return 0
+  return Math.min(0.25, 0.08 + Math.max(0, 10 - s.position.y) * 0.0025)
 }
 /** Travel to the strategy's known target in the current dimension, in ticks. */
 export function travelTicks(s: WorldState, id: string): number {
@@ -148,9 +187,24 @@ function speedrunContext(options: SpeedrunOptions) {
     (amount(s, 'bucket') < buckets || amount(s, 'lighter') < 1) && amount(s, 'stone_tool') >= 1
   const structureAvailable = (s: WorldState, name: string) => knows(s, name) && !knows(s, `${name}_exhausted`) && s.structureSearchMs < structureBudgetMs
   const add = (id: string, skill: string, preconditions: Strategy['preconditions'], expectedEffects: Strategy['expectedEffects'], seconds: number,
-    successCondition: Strategy['successCondition'], risk = 0.01, extra: Partial<Strategy> = {}) => registry.register({ id, skill, version: 1, preconditions,
-      expectedEffects, estimateCost: s => seconds * 20 + travelTicks(s, id) + doubtTicks(s, id), travelTicks: s => travelTicks(s, id),
-      estimateRisk: s => Math.min(1, risk * healthExposure(s)), timeoutMs: Math.max(120000, seconds * 4000), successCondition, ...extra })
+    successCondition: Strategy['successCondition'], risk = 0.01, extra: Partial<Strategy> = {}) => {
+    const baseCost = (s: WorldState) => seconds * 20 + travelTicks(s, id) + doubtTicks(s, id)
+    const stateExtraRisk = (s: WorldState) => duskExposureRisk(s, id, (extra.estimateCost ?? baseCost)(s)) + hungerExposureRisk(s, id)
+    const wrappedEffects: Strategy['expectedEffects'] = TARGETS[id]
+      ? (s: WorldState) => {
+          const e = typeof expectedEffects === 'function' ? expectedEffects(s) : expectedEffects
+          const pos = e.position === undefined ? targetPos(s, id) : e.position
+          return pos ? { ...e, position: pos } : e
+        }
+      : expectedEffects
+    const baseExtraRisk = extra.extraRisk
+    const baseEstimateRisk = extra.estimateRisk ?? ((s: WorldState) => Math.min(1, risk * healthExposure(s)))
+    return registry.register({ id, skill, version: 1, preconditions,
+      expectedEffects: wrappedEffects, estimateCost: baseCost, travelTicks: s => travelTicks(s, id),
+      timeoutMs: Math.max(120000, seconds * 4000), successCondition, ...extra,
+      extraRisk: s => (baseExtraRisk?.(s) ?? 0) + stateExtraRisk(s),
+      estimateRisk: s => Math.min(1, baseEstimateRisk(s) + stateExtraRisk(s)) })
+  }
   const has = (key: string, n = 1) => (_before: WorldState, after: WorldState) => amount(after, key) >= n
   const achieved = (key: string) => (_before: WorldState, after: WorldState) => knows(after, key)
   const meal = (s: WorldState) => {
@@ -181,8 +235,17 @@ function addOverworldBasics(ctx: SpeedrunContext): void {
     (pearlsNeeded(s) || rodsNeeded(s)), s => ({ atLeast: { wood: 8 },
       ...(Number(s.facts.nether_pick_swings?.value) >= 260 ? { facts: { nether_tools_ready: true } } : {}) }), 90,
     (before, after) => woodPlanks(after) >= 8 &&
-      (Number(before.facts.nether_pick_swings?.value) < 260 || knows(after, 'nether_tools_ready')), 0.01)
-  add('AcquireStoneTools', 'stone', s => ow(s) && amount(s, 'wood') >= 1 && !amount(s, 'stone_tool'), { atLeast: { stone_tool: 1, blocks: 24 } }, 90, has('stone_tool'))
+      (Number(before.facts.nether_pick_swings?.value) < 260 || knows(after, 'nether_tools_ready')), 0.01,
+    // W8-3a: from a deep underground portal (y < 10, e.g. DeepLavaPortal at y=-54), climbing 118 blocks up for
+    // surface wood and back down pays realistic round-trip ascent ticks + climb/cave risk, so EnterNether wins immediately.
+    { travelTicks: s => travelTicks(s, 'RecoverNetherWood') + 2 * deepSurfaceAscentTicks(s),
+      estimateCost: s => 90 * 20 + travelTicks(s, 'RecoverNetherWood') + 2 * deepSurfaceAscentTicks(s),
+      extraRisk: s => deepSurfaceAscentRisk(s),
+      estimateRisk: s => Math.min(1, 0.01 * ctx.healthExposure(s) + deepSurfaceAscentRisk(s)) })
+  add('AcquireStoneTools', 'stone', s => ow(s) && amount(s, 'wood') >= 1 && !amount(s, 'stone_tool'),
+    s => ({ atLeast: { stone_tool: 1, blocks: 24 },
+      ...(knows(s, 'portal') && toolsUnavailable(s) ? { facts: { nether_tools_ready: true, nether_pick_swings: 260 } } : {}) }),
+    90, has('stone_tool'))
   add('PrepareBread', 'prepareBread', s => !!carriedBread(s.inventory), s => {
     const inventory = carriedBread(s.inventory)!.plan.inventory
     const count = (items: Record<string, number>, pattern: RegExp) => Object.entries(items).reduce((n, [name, quantity]) => n + (pattern.test(name) ? quantity : 0), 0)
@@ -194,7 +257,13 @@ function addOverworldBasics(ctx: SpeedrunContext): void {
   // shortcut: use the existing local-craft prior until bread receipts supply a measured duration.
   { progressCondition: (before, after) => (after.inventory.wheat ?? 0) > (before.inventory.wheat ?? 0) })
   // The hunt is an overworld skill (foodRun: toSurface, animals): in the Nether it climbed to the roof (sr27 graph) — not offered there.
-  add('FindFood', 'food', s => s.dimension !== 'the_end' && s.dimension !== 'the_nether' && amount(s, 'food') < 3 && (!knows(s, 'end_ready') || options.endPrepPrice === true), { atLeast: { food: 8, food_points: 16 } }, 90, has('food', 3), 0.025)
+  // From deep underground (y < 10, e.g. DeepLavaPortal at y=-54), hunting surface animals pays realistic ascent ticks + climb/night risk.
+  add('FindFood', 'food', s => s.dimension !== 'the_end' && s.dimension !== 'the_nether' && amount(s, 'food') < 3 && (!knows(s, 'end_ready') || options.endPrepPrice === true), { atLeast: { food: 8, food_points: 16 } }, 90, has('food', 3), 0.025,
+    { travelTicks: s => travelTicks(s, 'FindFood') + deepSurfaceAscentTicks(s),
+      estimateCost: s => 90 * 20 + travelTicks(s, 'FindFood') + deepSurfaceAscentTicks(s),
+      extraRisk: s => deepSurfaceAscentRisk(s),
+      estimateRisk: s => Math.min(1, 0.025 * ctx.healthExposure(s) + deepSurfaceAscentRisk(s)),
+      progressCondition: (before, after) => amount(after, 'food') > amount(before, 'food') || amount(after, 'food_points') > amount(before, 'food_points') || amount(after, 'beds') > amount(before, 'beds') })
   add('EatFood', 'eatFood', s => s.hunger < 20 && amount(s, 'food_points') > 0,
     s => { const eaten = meal(s); return { hunger: eaten.hunger, inventory: eaten.inventory,
       resources: { food: -eaten.units, food_points: -eaten.points } } }, 1.6,
@@ -248,7 +317,9 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
     { estimateCost: s => deepLavaPrice(s).seconds * 20, modelCost: true, timeoutMs: 960000,
       estimateRisk: s => Math.min(1, (.06 + (amount(s, 'water') ? 0 : .015)) * 20 / Math.max(1, Math.min(20, s.health))),
       command: s => ({ skill: 'deepLavaCast', strategy: 'DeepLavaPortal', params: { budgetSeconds: Math.min(900, Math.ceil(deepLavaPrice(s).seconds * 1.5)) } }),
-      progressCondition: (a, b) => !!a.position && !!b.position && b.position.y < a.position.y - 4 || amount(b, 'water') > amount(a, 'water'),
+      progressCondition: (a, b) => (!!a.position && !!b.position && (b.position.y < a.position.y - 4 ||
+        (a.position.y <= -50 && Math.hypot(b.position.x - a.position.x, b.position.z - a.position.z) >= 8))) ||
+        amount(b, 'water') > amount(a, 'water'),
       retryCondition: (a, b) => a.dimension === b.dimension && (!!a.position && !!b.position &&
         Math.hypot(b.position.x-a.position.x, b.position.y-a.position.y, b.position.z-a.position.z) >= 8 ||
         ['torch', 'stone_pickaxe', 'iron_pickaxe', 'water_bucket'].some(k => (b.inventory[k] || 0) > (a.inventory[k] || 0))) })
@@ -263,23 +334,65 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
   add('AcquireDiamondPick', 'diamond', s => ow(s) && !knows(s, 'portal') && eyesOwed(s) && amount(s, 'iron') >= 3 && !amount(s, 'diamond_pick'),
     { resources: { iron: -3 }, atLeast: { diamond_pick: 1 } }, Math.round(900 / ((9 + 1) / (46 + 2))), has('diamond_pick'), (16 + 1) / (46 + 2))
   add('MineObsidian', 'obsidian', s => ow(s) && !knows(s, 'portal') && amount(s, 'diamond_pick') >= 1 && amount(s, 'water') >= 1 && amount(s, 'obsidian') < 10,
-    { atLeast: { obsidian: 10 } }, Math.round(720 / ((3 + 1) / (8 + 2))), has('obsidian', 10), (0 + 1) / (8 + 2))
+    { atLeast: { obsidian: 10 } }, Math.round(720 / ((3 + 1) / (8 + 2))), has('obsidian', 10), (0 + 1) / (8 + 2),
+    // W10-2: credit carried partial obsidian (>=4) and deep aquifer proximity (y<=-20) with diamond_pick + water
+    // so the planner finishes the last few obsidian (9.4s each) instead of wandering 50m chasing stale lava.
+    { modelCost: true,
+      estimateCost: s => {
+        const missing = Math.max(1, 10 - amount(s, 'obsidian'))
+        const deep = !!s.position && s.position.y <= -20
+        const hasPartial = amount(s, 'obsidian') >= 4
+        if (deep || (hasPartial && knows(s, 'lava'))) {
+          const searchSec = knows(s, 'lava') ? 20 : 90
+          return (searchSec + missing * 12) * 20
+        }
+        if (hasPartial) {
+          const descentSec = s.position ? Math.max(0, s.position.y + 54) * 2.5 : 150
+          return (descentSec + 90 + missing * 12) * 20
+        }
+        return Math.round(720 / ((3 + 1) / (8 + 2))) * 20
+      },
+      estimateRisk: s => {
+        const deep = !!s.position && s.position.y <= -20
+        const hasPartial = amount(s, 'obsidian') >= 4
+        const base = (deep && hasPartial) ? 0.03 : (deep || hasPartial) ? 0.05 : (0 + 1) / (8 + 2)
+        return Math.min(1, base * ctx.healthExposure(s))
+      },
+      progressCondition: (before, after) => amount(after, 'obsidian') > amount(before, 'obsidian') })
   add('ObsidianPortal', 'portal', s => ow(s) && !knows(s, 'portal') && amount(s, 'obsidian') >= 10 && amount(s, 'lighter') >= 1,
     { resources: { obsidian: -10 }, facts: { portal: true } }, 90, achieved('portal'), 0.01)
   // ND_GRAPH_ENTER_HUNGRY (graph sr27, по просьбе ow; выкл.): запас еды на вход (nether_ready ← netherFoodNeed) — не физика. Вход с
   // меньшим запасом — риск: по 0.03 за недостающую до 4 порцию и 0.03 при сытости < 10 (в Аду не лечиться); сборы PrepareNether несут
   // и риск охоты (FindFood), а не только её время. Кирка остаётся условием: без неё в Аду ни укрытия, ни пополнения.
+  // Deep underground lit portals (y < 10, e.g. DeepLavaPortal at y=-54) or nearby lit portals (<=24 bl. with blocks & hp>=14) always
+  // offer direct priced entry so A* does not abandon a lit underground portal to climb 120+ blocks for surface food.
+  const portalPos = (s: WorldState): { x: number; y: number; z: number } | null => {
+    const at = s.facts.portal_position
+    return at?.status === 'known' && at.value && typeof at.value === 'object' ? at.value as { x: number; y: number; z: number } : null
+  }
+  const isDeepPortal = (s: WorldState): boolean => {
+    const p = portalPos(s)
+    return (!!s.position && s.position.y < 10) || (p !== null && p.y < 10)
+  }
+  const directPortalEntry = (s: WorldState): boolean => {
+    if (!ow(s) || !knows(s, 'portal') || amount(s, 'stone_tool') < 1 || s.health < 14) return false
+    if (isDeepPortal(s)) return true
+    if (process.env.ND_GRAPH_ENTER_HUNGRY === '0') return false
+    const p = portalPos(s)
+    return !!s.position && !!p && Math.hypot(p.x - s.position.x, p.z - s.position.z) <= 24 && amount(s, 'blocks') >= 16
+  }
   const enterHungry = process.env.ND_GRAPH_ENTER_HUNGRY === '1'
   const hungerRisk = (s: WorldState) => knows(s, 'nether_ready') ? 0 : 0.03 * Math.max(0, 4 - amount(s, 'food')) + (s.hunger < 10 ? 0.03 : 0)
   add('PrepareNether', 'prep', s => ow(s) && knows(s, 'portal') && !knows(s, 'nether_ready'), { facts: { nether_ready: true }, atLeast: { food: 6, food_points: 12 } },
     90, achieved('nether_ready'), 0.01,
     { estimateCost: s => 90 * 20 + (amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateCost(s) : 0), modelCost: true,
-      ...(enterHungry ? { extraRisk: (s: WorldState) => amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0,
-        estimateRisk: (s: WorldState) => 0.01 + (amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0) } : {}) })
-  add('EnterNether', 'enterNether', s => ow(s) && knows(s, 'portal') && (knows(s, 'nether_ready') || enterHungry && amount(s, 'stone_tool') >= 1) &&
+      extraRisk: (s: WorldState) => (enterHungry || directPortalEntry(s)) && amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0,
+      estimateRisk: (s: WorldState) => Math.min(1, 0.01 + ((enterHungry || directPortalEntry(s)) && amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0)) })
+  add('EnterNether', 'enterNether', s => ow(s) && knows(s, 'portal') && (knows(s, 'nether_ready') || (enterHungry && amount(s, 'stone_tool') >= 1) || directPortalEntry(s)) &&
     (pearlsNeeded(s) || amount(s, 'rods') * 2 + amount(s, 'powder') + amount(s, 'eyes') < eyes),
     { dimension: 'the_nether', facts: { entered_nether: true } }, 30, (_b, a) => a.dimension === 'the_nether', 0.01,
-    enterHungry ? { extraRisk: hungerRisk, estimateRisk: s => Math.min(1, 0.01 + hungerRisk(s)) } : {})
+    { extraRisk: (s: WorldState) => (enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0,
+      estimateRisk: (s: WorldState) => Math.min(1, 0.01 * ctx.healthExposure(s) + ((enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0)) })
 }
 /** Pearls in the Nether: bastions, barter (with the gold economy when enabled) and the endermen hunt. */
 function addPearlStrategies(ctx: SpeedrunContext): void {
@@ -376,8 +489,9 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
   const { eyes, nether, pearlsNeeded, rodsNeeded, toolsUnavailable, hpPrice, blazeAllowed, fireResHeld, blazeRisk, add, has, achieved } = ctx
   add('AcquireNetherTools', 'netherTools', s => nether(s) &&
     (rodsNeeded(s) || pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted')) && toolsUnavailable(s) && (hpPrice || s.health >= 12) &&
+    !(knows(s, 'nether_portal') && s.health <= 4 && s.hunger <= 2 && amount(s, 'food') <= 0) &&
     !(pearlsNeeded(s) && amount(s, 'gold') >= 8),
-    { facts: { nether_tools_ready: true }, atLeast: { stone_tool: 1 } }, 180, achieved('nether_tools_ready'), 0.03,
+    { facts: { nether_tools_ready: true, nether_pick_swings: 260 }, atLeast: { stone_tool: 1 } }, 180, achieved('nether_tools_ready'), 0.03,
     { timeoutMs: 300000, retryCondition: netherSupplyImproved })
   // Fire resistance is an option, not a gate: the planner buys it only when its trip (travel + 180 s + risk) costs less than the
   // risk it removes from GetBlazeRods (blazeRisk with vs without FR).
@@ -395,6 +509,20 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
   add('CraftEyes', 'eyes', s => amount(s, 'eyes') < eyes && amount(s, 'pearls') >= eyes - amount(s, 'eyes') && amount(s, 'rods') * 2 + amount(s, 'powder') >= eyes - amount(s, 'eyes'),
     s => ({ resources: { pearls: -(eyes - amount(s, 'eyes')), rods: -Math.ceil(Math.max(0, eyes - amount(s, 'eyes') - amount(s, 'powder')) / 2) }, atLeast: { eyes } }), 10, has('eyes', eyes), 0)
   add('LeaveNether', 'leaveNether', s => nether(s) && amount(s, 'eyes') >= eyes, { dimension: 'overworld' }, 60, (_b, a) => a.dimension === 'overworld', 0.015)
+  // Priced retreat home when stuck/low in Nether (W16-2 + W37: don't yank a healthy hp>=16, hunger>=14 bot home
+  // solely for food=1, and price ReturnHomeForSupply with realistic round-trip overhead when healthy & non-starving).
+  const lowSupplyHome = (s: WorldState) =>
+    amount(s, 'food') <= 0 ||
+    (amount(s, 'food') < 2 && (s.health < 16 || s.hunger < 14)) ||
+    (amount(s, 'food') <= 0 && s.hunger <= 10) ||
+    toolsUnavailable(s) ||
+    (ctx.swings(s) <= 60 && !pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: ctx.swings(s) })) ||
+    s.health < 12
+  add('ReturnHomeForSupply', 'leaveNether', s => nether(s) && knows(s, 'nether_portal') &&
+    lowSupplyHome(s) && (pearlsNeeded(s) || rodsNeeded(s)),
+    { dimension: 'overworld', facts: { portal: true } }, 90, (_b, a) => a.dimension === 'overworld', 0.03,
+    { estimateCost: s => (90 + (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 180 : 0)) * 20 + travelTicks(s, 'ReturnHomeForSupply') + doubtTicks(s, 'ReturnHomeForSupply'),
+      extraRisk: s => (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 0.04 : 0) })
 }
 /** The End: preparation, the stronghold, entry and the dragon. */
 function addEndStrategies(ctx: SpeedrunContext): void {
@@ -414,8 +542,22 @@ function addEndStrategies(ctx: SpeedrunContext): void {
       ...(endOrder ? { retryCondition: (failed: WorldState, current: WorldState) => !knows(failed, 'end_portal') && knows(current, 'end_portal') } : {}) })
   add('FindStronghold', 'stronghold', s => ow(s) && amount(s, 'eyes') >= eyes && (endOrder || knows(s, 'end_ready')) && !knows(s, 'end_portal'),
     { facts: { stronghold: true, end_portal: true } }, 300, achieved('end_portal'), 0.03)
-  add('EnterEnd', 'enterEnd', s => ow(s) && knows(s, 'end_portal') && knows(s, 'end_ready'), { dimension: 'the_end', resources: { eyes: -eyes } },
+  // Flexible End entry (Wave 17A / AGENTS.md 06.10): full dragon kit is priced (PrepareEnd 120s / 0.02 risk), not a permanent
+  // deadlock gate once PrepareEnd is exhausted at the portal. Entering under-equipped pays a priced surcharge (> PrepareEnd)
+  // so PrepareEnd is always preferred while available, but EnterEnd remains reachable whenever the bot can hurt the dragon.
+  const gearPrice = process.env.ND_END_GEAR_PRICE !== '0'
+  const hasInv = (s: WorldState, re: RegExp) => Object.entries(s.inventory).some(([k, v]) => v > 0 && re.test(k))
+  const canHurtDragon = (s: WorldState) =>
+    amount(s, 'beds') > 0 ||
+    hasInv(s, /_bed$|_(sword|axe)$/) ||
+    (hasInv(s, /^bow$/) && hasInv(s, /^(arrow|spectral_arrow|tipped_arrow)$/))
+  add('EnterEnd', 'enterEnd',
+    s => ow(s) && knows(s, 'end_portal') && (knows(s, 'end_ready') || (endOrder && gearPrice && canHurtDragon(s))),
+    { dimension: 'the_end', resources: { eyes: -eyes } },
     30, (_b, a) => a.dimension === 'the_end', 0.01)
+  surcharge(ctx.registry, 'EnterEnd',
+    s => knows(s, 'end_ready') ? 0 : 450 * 20,
+    s => knows(s, 'end_ready') ? 0 : 0.16)
   // S5c (COORD 01:20): 31 fights at 750 + precision window, keep_inventory=false — kills 25/31 = 0.81, deaths 2/31 (95 % bound 0.19),
   // platform→kill p50 ~200 s. Risk 0.12 between the point estimate and the bound.
   if (!options.dragonVariants) add('KillDragon', 'dragon', s => s.dimension === 'the_end' && !knows(s, 'dragon_dead'), { facts: { dragon_dead: true } }, 200, achieved('dragon_dead'), 0.12,
@@ -460,16 +602,59 @@ function addGraphPrices(ctx: SpeedrunContext): void {
     const tools = registry.get('AcquireNetherTools')
     if (tools) {
       tools.modelCost = true
-      tools.estimateCost = s => 20 * (pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: swings(s) }) ? 15
-        : knows(s, 'nether_wood_seen') ? 120 : 600)
+      tools.estimateCost = s => {
+        const ns = { dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: swings(s) }
+        return 20 * (pickCraftable(ns) ? 15
+          : hasWoodForNetherPick(ns) ? 45
+            : knows(s, 'nether_wood_seen') ? 120 : 600)
+      }
     }
   }
-  if (process.env.ND_GRAPH_SEARCH_RETURN === '1') {
+  // W28 + W30 (w27-l3-fullrun slot-1@16m, w29-l25-ne-run slot-1,2,4): realistic OW round-trip surcharge on
+  // ReturnHomeForSupply when healthy & fed (hp>=12 && food>=2), plus a no-pickaxe Nether trek surcharge when
+  // 0 pickaxes and >40 bl. from the portal (bare-hand trek through basalt/blackstone hits NO_PATH), so local
+  // AcquireNetherTools is always attempted before abandoning a bastion, while starving/low-HP retreats stay instant.
+  const noPickFarPortal = (s: WorldState): boolean => {
+    if (s.dimension !== 'the_nether' || s.health < 12 || amount(s, 'food') < 2) return false
+    const hasPick = swings(s) > 0 || amount(s, 'stone_tool') > 0 || amount(s, 'iron_pick') > 0 || amount(s, 'diamond_pick') > 0
+    if (hasPick) return false
+    const at = s.facts.nether_portal_position
+    if (!s.position || at?.status !== 'known' || !at.value || typeof at.value !== 'object') return false
+    const p = at.value as { x: number; z: number }
+    return Math.hypot(p.x - s.position.x, p.z - s.position.z) > 40
+  }
+  // W77 (w76-l3 s4@77..132м, AGENTS.md гибкость): при полном хп (>=16), сытости (>=14) и рабочей цели в Аду
+  // (бастион, золото >=8 или крепость с FR) не срываться в 45-минутный ReturnHomeForSupply лишь из-за food<2, пока есть кирка.
+  const healthyActiveNether = (s: WorldState): boolean =>
+    s.dimension === 'the_nether' && s.health >= 16 && s.hunger >= 14 && amount(s, 'food') < 2 &&
+    (swings(s) > 60 || amount(s, 'iron_pick') > 0 || amount(s, 'diamond_pick') > 0) &&
+    ((knows(s, 'bastion') && !knows(s, 'bastions_exhausted')) || amount(s, 'gold') >= 8 || (knows(s, 'fortress') && ctx.fireResHeld(s)))
+  surcharge(registry, 'ReturnHomeForSupply',
+    s => (s.health >= 12 && amount(s, 'food') >= 2 ? (knows(s, 'bastion') && !knows(s, 'bastions_exhausted') ? 480 : 360) * 20 : 0) +
+      (healthyActiveNether(s) ? 360 * 20 : 0) +
+      (noPickFarPortal(s) ? 240 * 20 : 0),
+    s => (s.health >= 12 && amount(s, 'food') >= 2 ? 0.06 : 0) + (healthyActiveNether(s) ? 0.05 : 0) + (noPickFarPortal(s) ? 0.05 : 0))
+  // W7-1a / W13-1a: on by default (opt-out with ND_GRAPH_SEARCH_RETURN=0): wandering away from a seen, still-needed site
+  // (e.g. a visible Bastion) must pay both return-walk ticks and detour exposure risk so the planner works the found site first.
+  if (process.env.ND_GRAPH_SEARCH_RETURN !== '0') {
     // A search walks away from a seen, still-needed site: the way back is part of its price (half the search, radial wander).
     const pending = (s: WorldState, kind: 'bastion' | 'fortress') => kind === 'bastion'
       ? pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') : rodsNeeded(s) && knows(s, 'fortress')
-    surcharge(registry, 'FindFortress', s => pending(s, 'bastion') ? 45 * 20 : 0)
+    surcharge(registry, 'FindFortress', s => pending(s, 'bastion') ? 45 * 20 : 0, s => pending(s, 'bastion') ? 0.04 : 0)
     surcharge(registry, 'FindBastions', s => pending(s, 'fortress') ? 45 * 20 : 0)
+  }
+  // W13-1a / W16-2: searching deeper into the Nether with 0 pickaxes, <=60 swings (without a locally craftable pick),
+  // or starving (food===0 && hunger<=10) carries severe time & death risk so ReturnHomeForSupply / AcquireNetherTools
+  // triggers proactively BEFORE the bot is stranded 145 bl. from the portal.
+  const noNetherPick = (s: WorldState) => ctx.nether(s) && toolsUnavailable(s) && swings(s) <= 0 &&
+    amount(s, 'stone_tool') <= 0 && amount(s, 'iron_pick') <= 0 && amount(s, 'diamond_pick') <= 0
+  const lowNetherPick = (s: WorldState) => ctx.nether(s) && knows(s, 'nether_portal') && swings(s) <= 60 &&
+    !pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: swings(s) })
+  const starvingNether = (s: WorldState) => ctx.nether(s) && knows(s, 'nether_portal') && amount(s, 'food') <= 0 && s.hunger <= 10
+  for (const id of ['FindFortress', 'FindBastions']) {
+    surcharge(registry, id,
+      s => (noNetherPick(s) ? 900 * 20 : lowNetherPick(s) ? 450 * 20 : 0) + (starvingNether(s) ? 500 * 20 : 0),
+      s => (noNetherPick(s) ? 0.25 : lowNetherPick(s) ? 0.14 : 0) + (starvingNether(s) ? 0.16 : 0))
   }
 }
 /** ND_GRAPH2_BEDS (поток graph2 sr27, выкл.): кровати на дракона (без них бой не начинается; 5 кроватей = 15 шерсти) — по пути.

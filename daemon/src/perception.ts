@@ -28,7 +28,11 @@ function interestingIds (mcData) {
 }
 
 function eyePos (bot) {
-  return bot.entity.position.offset(0, bot.entity.height || 1.62, 0)
+  try {
+    return (require('./pick') as typeof import('./pick')).eyeOf(bot)
+  } catch {
+    return bot.entity.position.offset(0, bot.entity.eyeHeight || 1.62, 0)
+  }
 }
 
 // Is there a clear line between two arbitrary points? Taking `from` as an

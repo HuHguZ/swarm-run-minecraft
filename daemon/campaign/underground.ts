@@ -7,7 +7,7 @@ import { have, y, dim, COBBLE, PICK_STONE, fillerCount, todNow } from './queries
 import { sense, stopLava } from './observe'
 import { nightHold } from './stages/table'
 import { act } from './act'
-import { answerThreat, leaveWater, mobInTheWay, cavesFoes, awayFromWater, inlandWaterOrigin } from './danger'
+import { answerThreat, leaveWater, parseDryLedge, mobInTheWay, cavesFoes, awayFromWater, inlandWaterOrigin } from './danger'
 import { recoverGuard } from './guards'
 import { walkAway, awayFrom } from './travel'
 import { craft, sticks, spares, unclutter, reserve, ensurePick, mineSeenAll, torches } from './kit'
@@ -185,7 +185,13 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
         if (wetStops.length >= 5 || (sit.foes ?? 0) > 0 || toDawn < risk) throw new Error('ночь, вода под дёрном — вниз здесь не выйдет, до рассвета в укрытии')
         log(`ночь: вода под дёрном — отхожу на 24 бл. (≈ ${risk} с риска поверху против ${Math.round(toDawn)} с до рассвета)`)
       }
-      const away = await (shore ? awayFromWater(24) : awayFrom(wetOrigin(wet ? { x: +wet[1], z: +wet[3] } : null), 24))
+      let away: any = null
+      try {
+        away = await (shore ? awayFromWater(24) : awayFrom(wetOrigin(wet ? { x: +wet[1], z: +wet[3] } : null), 24))
+      } catch (e: any) {
+        if (e && e.stopCampaign) throw e
+        throw new Error(`не смог отойти от воды — спуск здесь прекращаю (${String((e && e.message) || e).slice(0, 100)})`)
+      }
       if (away?.status !== 'done') throw new Error('не смог отойти от воды — спуск здесь прекращаю')
       continue
     }
@@ -193,7 +199,7 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
       setFighting(true)
       try { await answerThreat() } finally { setFighting(false) }
       if (died) return
-      await awayFrom(null, 20)
+      try { await awayFrom(null, 20) } catch (e: any) { if (e && e.stopCampaign) throw e; return }
       continue
     }
     if (/пещер|пустот|лава/.test(why)) {
@@ -216,8 +222,73 @@ async function shaftHome () {
   await sense()
   return !!sit.surface
 }
+// Защита от зацикливания surface на месте без вертикального прогресса (W2-1: слот 4 — 1045× surface за 24 мин).
+const SURFACE_LATERAL_DIRS: Array<[number, number]> = [
+  [1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]
+]
+let surfaceZeroSpot: { x: number; y: number; z: number; fillers: number; hasPick: boolean; headingIdx: number } | null = null
+function resetSurfaceStallState () {
+  surfaceZeroSpot = null
+  handPillarCarry = false
+  owStairBlocked = null
+}
+function isSurfaceZeroProgress (r: any, from: any, nowPos: any): boolean {
+  const d = (r && r.detail) || {}
+  const why = String(d.stopped || '')
+  const note = String(d.note || '')
+  const dy = from && nowPos ? nowPos.y - from.y : (Number(d.climbed) || 0)
+  const climbed = Number(d.climbed) || 0
+  if (d.out) return false
+  if (climbed > 0 || dy >= 0.75) return false
+  return /не поднялся ни на блок|вверх ни на блок|Кирки нет вовсе|звать ещё раз.*бесполезно|строить нечем|нечем строить/.test(`${why} ${note}`)
+}
+async function escapeSurfaceZeroProgress (from: any, hasPick: boolean, left: (s: number) => number, gatherTried: boolean): Promise<boolean> {
+  if (died || strategyInterrupted || !left(1)) return false
+  const fillNow = typeof fillerCount === 'function' ? fillerCount() : 0
+  // 1) Без блоков — сначала накопать 4 мягких блока (земля/песок/гравий) рукой (или породы киркой).
+  if (!gatherTried && fillNow < 4) {
+    const block = hasPick
+      ? 'dirt,grass_block,sand,red_sand,gravel,stone,cobblestone,andesite,diorite,granite,tuff,sandstone'
+      : 'dirt,grass_block,sand,red_sand,gravel,coarse_dirt,podzol,rooted_dirt,clay'
+    log(`подъём без прогресса: блоков ${fillNow} — добываю 4 мягких блока${hasPick ? '' : ' рукой'}`)
+    await act('mine', { block, count: 4, radius: 12, dry: true, timeoutSeconds: left(25) })
+    if (died || strategyInterrupted) return false
+    await sense()
+    if (sit.surface) { surfaceZeroSpot = null; return true }
+  }
+  // 2) Уйти в сторону на 24–32 блока из-под навеса / выемки, меняя направление по кругу.
+  const idx = surfaceZeroSpot ? surfaceZeroSpot.headingIdx : 0
+  const origin = state.pos ? { ...state.pos } : from
+  if (origin && left(5)) {
+    const [dx, dz] = SURFACE_LATERAL_DIRS[idx % SURFACE_LATERAL_DIRS.length]
+    const norm = Math.hypot(dx, dz) || 1
+    const dist = 28
+    const tx = Math.round(origin.x + (dx / norm) * dist)
+    const tz = Math.round(origin.z + (dz / norm) * dist)
+    if (surfaceZeroSpot) surfaceZeroSpot.headingIdx = (idx + 1) % SURFACE_LATERAL_DIRS.length
+    log(`подъём без вертикального прогресса — ухожу вбок на ${dist} бл. к ${tx},${Math.round(origin.y)},${tz}`)
+    const g = await act('goto', { x: tx, y: Math.round(origin.y), z: tz, range: 3, timeoutSeconds: left(30), surface: false })
+    if (died || strategyInterrupted || g?.status === 'interrupted') return false
+    await sense()
+    if (sit.surface) { surfaceZeroSpot = null; return true }
+    const moved = state.pos ? Math.hypot(state.pos.x - origin.x, state.pos.z - origin.z) : 0
+    if (moved < 6 && left(10) && typeof walkAway === 'function') {
+      await walkAway(28, Math.PI / 2)
+      if (died || strategyInterrupted) return false
+      await sense()
+      if (sit.surface) { surfaceZeroSpot = null; return true }
+    }
+    if (state.pos && Math.hypot(state.pos.x - origin.x, state.pos.z - origin.z) >= 8) {
+      surfaceZeroSpot = null
+    }
+  }
+  return !!sit.surface
+}
 // A failed route is unavailable only while its observed origin and entrance are unchanged.
 let owStairNoProgress = ''
+let handPillarCarry = false
+let owStairBlocked = null
+let starveShift = 0
 async function toSurface (tries = 4, deadline = Infinity) {
   const left = seconds => Math.max(0, Math.min(seconds, (deadline - gameClock.now()) / 1000))
   if (!left(1)) return false
@@ -225,19 +296,42 @@ async function toSurface (tries = 4, deadline = Infinity) {
   // (b86-int10-s22: столб на 20, пиглин). Звали охота (food), новый обзор (idle) — в Аду им подъём не нужен.
   if (dim() === 'the_nether') { log('наверх: в Аду поверхности нет — не поднимаюсь'); return false }
   await sense()
+  if (sit.surface) {
+    if (typeof surfaceZeroSpot !== 'undefined') surfaceZeroSpot = null
+    if (typeof handPillarCarry !== 'undefined') handPillarCarry = false
+    if (typeof owStairBlocked !== 'undefined') owStairBlocked = null
+    return true
+  }
   if (sit.inWater) {
     await leaveWater()
     await sense()
     if (died || sit.inWater) return false
   }
-  // ND_OW_SHAFT_HOME=1: спускался колодцем (ND_OW_SHAFT_DESCENT) — наверх своим колодцем: колонна с четырьмя стенами, столб под ноги
-  // (shaftUp), а не поиск подъёма в незнакомой пещере (owF1-01: подъём столбом у сталагмитов — смерть на 28-й мин).
-  if (typeof process !== 'undefined' && process.env.ND_OW_SHAFT_HOME === '1' && await shaftHome()) return true
+  // Повторный вызов toSurface из той же тупиковой точки без новых блоков/кирки — не спамим surface,
+  // сразу копаем 4 блока или уходим вбок на 28 блоков.
+  if (typeof surfaceZeroSpot !== 'undefined' && surfaceZeroSpot && state.pos && typeof escapeSurfaceZeroProgress === 'function') {
+    const sameSpot = Math.hypot(state.pos.x - surfaceZeroSpot.x, state.pos.y - surfaceZeroSpot.y, state.pos.z - surfaceZeroSpot.z) < 6
+    const hasPickNow = typeof have === 'function' ? have(/_pickaxe$/) > 0 : false
+    const fillNow = typeof fillerCount === 'function' ? fillerCount() : 0
+    if (sameSpot && fillNow <= surfaceZeroSpot.fillers && hasPickNow === surfaceZeroSpot.hasPick) {
+      log('наверх: эта точка уже дала 0 прогресса — сразу ухожу вбок / добираю блоки вместо повтора surface')
+      return escapeSurfaceZeroProgress({ ...state.pos }, hasPickNow, left, false)
+    }
+    if (!sameSpot || fillNow > surfaceZeroSpot.fillers || hasPickNow !== surfaceZeroSpot.hasPick) {
+      surfaceZeroSpot = null
+    }
+  }
+  // Подъём своим колодцем (если спускались колодцем 1×1 и хватает блоков) — безусловно по умолчанию (ND_OW_SHAFT_HOME=0 — выкл.),
+  // иначе при ND_OW_SHAFT_DESCENT=1 stairEntrance=null и подъём уходил в слепой act('surface') посреди чужой пещеры.
+  if (typeof shaftHome === 'function' && (typeof process === 'undefined' || process.env.ND_OW_SHAFT_HOME !== '0') && await shaftHome()) return true
   const e = stairEntrance
+  const stairKey = e ? `${e.dim}:${e.x},${e.y},${e.z}` : ''
+  const blockedRec = typeof owStairBlocked !== 'undefined' ? owStairBlocked : null
+  const stairSkip = !!(blockedRec && blockedRec.key === stairKey && blockedRec.fails >= 2 && (gameClock.now() - blockedRec.at) < 180000)
   const retryCause = typeof process !== 'undefined' && process.env.ND_OW_STAIR_RETRY_CAUSE === '1' && dim() === 'overworld' && e && state.pos
     ? JSON.stringify([dim(), Math.floor(state.pos.x), Math.floor(state.pos.y), Math.floor(state.pos.z), e.dim, e.x, e.y, e.z]) : ''
   // ND_OW_STAIR_HOME=1: своя лестница дальше 64 бл. (два штрека по 32) — всё ещё дешевле нового колодца сквозь песок или дно.
-  if ((!retryCause || retryCause !== owStairNoProgress) && !sit.surface && e && e.dim === dim() && state.pos && e.y > y() + 2 && Math.hypot(e.x - state.pos.x, e.z - state.pos.z) <= (typeof process !== 'undefined' && process.env.ND_OW_STAIR_HOME === '1' ? 160 : 64)) {
+  if (!stairSkip && (!retryCause || retryCause !== owStairNoProgress) && !sit.surface && e && e.dim === dim() && state.pos && e.y > y() + 2 && Math.hypot(e.x - state.pos.x, e.z - state.pos.z) <= (typeof process !== 'undefined' && process.env.ND_OW_STAIR_HOME === '1' ? 160 : 64)) {
     log(`наверх своей лестницей к ${e.x},${e.y},${e.z}`)
     const stairFrom = { ...state.pos }
     const walkOwn = typeof process !== 'undefined' && process.env.ND_OW_BURIAL_STEP === '1'
@@ -245,36 +339,170 @@ async function toSurface (tries = 4, deadline = Infinity) {
     if (died || walkOwn && stairs.status === 'interrupted') return false
     if (walkOwn && stairs.detail?.code === 'ROUTE_BLOCKED') log(`own stairs blocked: ${stairs.detail.stopped}`)
     await sense()
+    const stairGainedY = state.pos && stairFrom ? state.pos.y - stairFrom.y : 0
+    if (typeof owStairBlocked !== 'undefined') {
+      if (stairs?.detail?.code === 'ROUTE_BLOCKED' && !sit.surface && stairGainedY < 4) {
+        const prev = owStairBlocked
+        const farDeepStair = !!(e && state.pos && Math.hypot(e.x - state.pos.x, e.z - state.pos.z) > 72 && (e.y - y()) > 70)
+        const fails = farDeepStair ? 2 : (prev && prev.key === stairKey ? prev.fails + 1 : 1)
+        owStairBlocked = { key: stairKey, fails, at: gameClock.now() }
+      } else if (sit.surface || stairGainedY >= 4) {
+        owStairBlocked = null
+      }
+    }
     if (retryCause) owStairNoProgress = state.pos && ['x', 'y', 'z'].every(axis => Math.floor(state.pos[axis]) === Math.floor(stairFrom[axis])) && !sit.surface
       ? retryCause : ''
-    if (sit.surface) return true
+    if (sit.surface) {
+      if (typeof handPillarCarry !== 'undefined') handPillarCarry = false
+      if (typeof owStairBlocked !== 'undefined') owStairBlocked = null
+      return true
+    }
   }
   let stalled = 0
   let shovelTried = false
   let blocksTried = false
+  let handPillarTried = false
+  let ironSmeltTried = false
   const wetTried = new Set()
   for (let i = 0; i < tries; i++) {
     await sense()
     if (sit.surface) return true
     if (!left(1)) return false
     await spares(120)
-    const pick = await ensurePick()
+    let pick = await ensurePick()
+    // W76 (w75-l3-fullrun slot-3@79..149m: 69 min hand-climb from y=-54 while carrying raw_iron×3, coal×3, furnace×1, stick×2):
+    // before falling back to bare-handed stone/deepslate climbing, smelt raw_iron->iron_pickaxe in place when furnace+fuel+sticks exist!
+    if (!pick && !ironSmeltTried && !died && typeof dim === 'function' && dim() === 'overworld' &&
+        typeof have === 'function' && typeof craft === 'function' &&
+        have('iron_ingot') + have('raw_iron') >= 3 &&
+        (have('crafting_table') > 0 || have(/_planks$/) + 4 * have(/_(log|stem)$/) >= 4) &&
+        (have('stick') >= 2 || have(/_planks$/) >= 2 || have(/_(log|stem)$/) >= 1) &&
+        (have('iron_ingot') >= 3 || (
+          (have('furnace') > 0 || (typeof COBBLE !== 'undefined' && have(COBBLE) >= 8)) &&
+          (have('coal') + have('charcoal') >= 1 || have(/_(log|stem|planks)$/) >= 2)
+        )) && left(35) >= 35) {
+      ironSmeltTried = true
+      const needSmelt = Math.max(0, 3 - have('iron_ingot'))
+      if (needSmelt > 0) {
+        if (!have('furnace') && typeof COBBLE !== 'undefined' && have(COBBLE) >= 8) await craft('furnace')
+        if (!died && have('furnace') > 0) {
+          log(`подъём: кирки нет, но есть raw_iron (${have('raw_iron')}) и печь — плавлю ${needSmelt} слитк. для iron_pickaxe вместо подъёма рукой`)
+          await act('smelt', { input: 'raw_iron', count: needSmelt, timeoutSeconds: left(120) })
+        }
+      }
+      if (!died && have('iron_ingot') >= 3) {
+        if (have('stick') < 2 && typeof sticks === 'function') await sticks(2)
+        if (!died && have('stick') >= 2 && await craft('iron_pickaxe')) pick = true
+      }
+      if (!pick && !died) pick = await ensurePick()
+    }
     if (!left(1)) return false
     if (!pick) log('кирки нет и не из чего — лезу наверх рукой (камень 7.5 с за блок)')
     const from = state.pos && { ...state.pos }
-    const r = await act('surface', { timeoutSeconds: left(pick ? 120 : 600), hand: !pick, preferPillar: pick })
-    if (died || r.status === 'interrupted') return false
+    if (pick && typeof handPillarCarry !== 'undefined') handPillarCarry = false
+    // W25 (w24-l3-fullrun slot-1) + W29 (w28-l3-fullrun slot-2): on follow-up hand-climb rounds (i > 0) or
+    // subsequent toSurface() calls after an incomplete/interrupted hand climb with ample filler blocks,
+    // use preferPillar:true (1 block/level instead of 3-block/level staircase = ~4.5x faster).
+    // W34 (w33-l3-fullrun slot-2@20.7m suffocated in a wall): at low HP (<= 10), climb via staircase (preferPillar:false)
+    // instead of a 1x1 vertical pillar directly underneath overhead gravel/sand pockets that drop onto our head!
+    const lowHpClimb = (state.health ?? 20) <= 10
+    const carryPillar = !pick && typeof handPillarCarry !== 'undefined' && !!handPillarCarry
+    const usePillar = !lowHpClimb && (pick || ((i > 0 || carryPillar) && typeof fillerCount === 'function' && fillerCount() >= 16))
+    let r = await act('surface', { timeoutSeconds: left(pick ? 120 : 600), hand: !pick, preferPillar: usePillar })
+    if (died) return false
+    if (r.detail?.out) {
+      if (typeof handPillarCarry !== 'undefined') handPillarCarry = false
+      if (typeof owStairBlocked !== 'undefined') owStairBlocked = null
+    } else if (!pick && !usePillar && typeof handPillarCarry !== 'undefined' && typeof fillerCount === 'function' && fillerCount() >= 16) {
+      handPillarCarry = true
+    }
+    // W15-2b (Slot 4 98m loop): if hand-climb without preferPillar stalls with 0 vertical progress while
+    // carrying blocks (e.g. cobblestone×122), try preferPillar:true once before lateral cave escape!
+    if (!pick && !handPillarTried && r.status !== 'interrupted' && !r.detail?.out && left(10) >= 10 &&
+        (typeof fillerCount === 'function' ? fillerCount() : 0) >= 8 &&
+        typeof isSurfaceZeroProgress === 'function' && isSurfaceZeroProgress(r, from, state.pos)) {
+      handPillarTried = true
+      log(`подъём без кирки встал, а блоков ${fillerCount()} — пробую столб/уступы (preferPillar: true)`)
+      r = await act('surface', { timeoutSeconds: left(120), hand: true, preferPillar: true })
+      if (died) return false
+      if (r.detail?.out) { if (typeof surfaceZeroSpot !== 'undefined') surfaceZeroSpot = null; return true }
+      if (r.status !== 'interrupted' && from && state.pos && state.pos.y - from.y >= 0.75) continue
+    }
+    // W11-3 (Slot 1 +15m): if surface reported an explicit dry-ledge coordinate in its note
+    // (even on a tactical interrupt while submerged), follow it with goto(surface:false) instead of aborting!
+    const dryLedge = typeof parseDryLedge === 'function' ? parseDryLedge(r) : null
+    if (dryLedge && !strategyInterrupted && left(5) >= 5) {
+      log(`подъём: surface указал сухое место ${dryLedge.x},${dryLedge.y},${dryLedge.z} — выхожу туда (goto surface:false)`)
+      await act('goto', { x: dryLedge.x, y: dryLedge.y, z: dryLedge.z, range: 1, surface: false, timeoutSeconds: left(25) })
+      if (died || strategyInterrupted) return false
+      await sense()
+      if (sit.surface) { if (typeof surfaceZeroSpot !== 'undefined') surfaceZeroSpot = null; return true }
+      continue
+    }
+    if (r.status === 'interrupted') return false
     if (r.detail && r.detail.out) return true
     if (!left(1)) return false
     // An open space under a sand overhang needs a lateral exit, not another identical vertical dig.
-    if (r.detail?.pit === false && from) {
+    // W25 (w24-l3-fullrun slot-1, 40m hand-climb loop): NEVER walk back down to from.y when surface()
+    // already climbed >= 2 blocks vertically!
+    const why0 = String((r.detail && r.detail.stopped) || '')
+    // W35 (w34-l3-fullrun slot-4@120.9m): at critical HP (<=4, "здоровья 1 — критически мало"),
+    // NEVER walk 12-28 blocks sideways through a dark cave into 3 zombies!
+    // W53 (w52-l3-fullrun slot-3@107..150m: hp=1, food=0 at y=-54 after Nether return):
+    // if starving (0 food, hunger<18) in OW daytime with pickaxe & >=12 filler blocks, climb upward in a sealed
+    // 1x1 shaft (tunnel up, allowLowHp:true) toward daytime surface food instead of freezing for 43m!
+    if ((state.health ?? 20) <= 4 && /критически мало/.test(why0) && !sit.surface) {
+      const hasAnyFood = typeof have === 'function' && have(/^(cooked_|bread|baked_potato|apple|golden_apple|carrot|melon_slice|pumpkin_pie|mushroom_stew|rabbit_stew|beetroot_soup|sweet_berries|glow_berries|dried_kelp|beef|porkchop|mutton|chicken|rabbit|cod|salmon)/) > 0
+      const canShaftStarve = dim() === 'overworld' && !sit.night && !sit.inWater && (state.food ?? 20) < 18 &&
+        !hasAnyFood && typeof have === 'function' && have(/_pickaxe$/) > 0 &&
+        (typeof fillerCount === 'function' ? fillerCount() >= 12 : false) && left(20) >= 20
+      if (canShaftStarve) {
+        log(`подъём: при хп ${Math.round(state.health ?? 0)} и 0 еды поднимаюсь закрытым колодцем 1×1 вверх (tunnel up) к еде`)
+        // W78 (w77-l3-fullrun slot-4@65..103m: 40 min lost climbing 1 block per stage turn because starvation ticks
+        // at hp 2->1 stopped tunnel up after dy=1 < 2): chain up to 4 tunnel-up legs while dy>=1 and continue outer loop!
+        let starveClimbed = 0
+        let lastUpRes = null
+        for (let upLeg = 0; upLeg < 4 && !died && !sit.surface && left(15) >= 15; upLeg++) {
+          const upBefore = state.pos && { ...state.pos }
+          lastUpRes = await act('tunnel', { direction: 'up', length: 24, timeoutSeconds: left(90), allowLowHp: true })
+          if (died) return false
+          await sense()
+          if (sit.surface) return true
+          const dyUp = upBefore && state.pos ? state.pos.y - upBefore.y : 0
+          if (dyUp >= 1) {
+            starveClimbed += dyUp
+            continue
+          }
+          break
+        }
+        if (starveClimbed >= 1) continue
+        // W69 (w68-l3-fullrun slot-3@64.1m WATCHDOG:food, 2 551 lines): when tunnel up (allowLowHp) stops immediately
+        // on overhead water/lava/falling blocks ("water за потолком — не вскрываю"), dig a sealed 8-bl. horizontal
+        // shift (allowLowHp: true) away from the ceiling fluid before retrying tunnel up!
+        const upWhy = String((lastUpRes && lastUpRes.detail && lastUpRes.detail.stopped) || (lastUpRes && lastUpRes.error) || '')
+        if (!died && !sit.inWater && !(sit.foes > 0) && /water|вода|lava|лава|сыплется/i.test(upWhy) && left(15) >= 15) {
+          const shiftDirs = ['east', 'south', 'west', 'north']
+          const sDir = shiftDirs[(typeof starveShift !== 'undefined' ? starveShift++ : i) % shiftDirs.length]
+          const shiftBefore = state.pos && { ...state.pos }
+          log(`подъём: колодец 1×1 упёрся в потолок (${upWhy.slice(0, 60)}) — смещаюсь закрытым штреком 8 бл. (${sDir}) из-под воды`)
+          await act('tunnel', { direction: sDir, length: 8, torchEvery: 0, timeoutSeconds: left(45), allowLowHp: true })
+          if (died) return false
+          await sense()
+          if (sit.surface) return true
+          if (shiftBefore && state.pos && Math.hypot(state.pos.x - shiftBefore.x, state.pos.z - shiftBefore.z) >= 2.5) continue
+        }
+      }
+      log(`подъём остановлен при критически малом хп (${Math.round(state.health ?? 0)}) — вглубь пещеры вбок не иду`)
+      return false
+    }
+    const climbedUp = !!(from && state.pos && state.pos.y - from.y >= 2)
+    if (r.detail?.pit === false && from && !climbedUp) {
       const [dx, dz] = [[1, 0], [0, 1], [-1, 0], [0, -1]][i % 4]
       await act('goto', { x: from.x + dx * 12, y: from.y, z: from.z + dz * 12, range: 2, timeoutSeconds: left(20), surface: 'strict' })
       await sense()
       if (sit.surface) return true
       continue
     }
-    const why0 = String((r.detail && r.detail.stopped) || '')
     if (/лопат[аы]? в рюкзаке нет|нужна лопата|_shovel/.test(why0) && !have(/_shovel$/) && !shovelTried) {
       shovelTried = true
       await sticks(2)
@@ -289,20 +517,46 @@ async function toSurface (tries = 4, deadline = Infinity) {
       wetTried.add(dir)
       const before = state.pos && { ...state.pos }
       const t = await act('tunnel', { direction: dir, length: 10, torchEvery: 0, timeoutSeconds: 90 })
+      const tWhy = String((t && t.detail && t.detail.stopped) || (t && t.error) || '')
+      const tMoved = before && state.pos ? Math.hypot(state.pos.x - before.x, state.pos.z - before.z) : 0
+      // W39-1 (w38-l3-fullrun slot-4@47.8m WATCHDOG:food, 10 489 lines): when surface(preferPillar:false) hits side water
+      // at hp=5 and tunnel immediately aborts with "здоровья 5 из 20 — штрек брошен", do NOT continue-spin 500x/min!
+      // Try preferPillar:true once (climbs straight up avoiding side water) and a 6-bl. goto away from water, else return false.
+      if (!died && tMoved < 1 && /здоровья \d+ из 20|штрек брошен|хп \d+ —/.test(tWhy)) {
+        if (!usePillar && !handPillarTried && typeof fillerCount === 'function' && fillerCount() >= 8) {
+          handPillarTried = true
+          log('подъём: вода сбоку и штрек отменён по хп — пробую вертикальный столб (preferPillar: true)')
+          const rp = await act('surface', { timeoutSeconds: left(120), hand: !pick, preferPillar: true })
+          if (died) return false
+          if (rp && rp.detail && rp.detail.out) return true
+          if (rp && rp.status !== 'interrupted' && from && state.pos && state.pos.y - from.y >= 0.75) continue
+        }
+        const dlen = Math.hypot(dx, dz)
+        const [sx, sz] = dlen >= 0.5 ? [dx / dlen, dz / dlen] : [[1, 0], [0, 1], [-1, 0], [0, -1]][i % 4]
+        await act('goto', { x: Math.round(state.pos.x + sx * 6), y: state.pos.y, z: Math.round(state.pos.z + sz * 6), range: 2, surface: false, timeoutSeconds: left(20) })
+        if (died) return false
+        const gMoved = before && state.pos ? Math.hypot(state.pos.x - before.x, state.pos.z - before.z) : 0
+        if (gMoved >= 2) continue
+        log(`подъём: вода сбоку, а штрек на малом хп отменён (${tWhy.slice(0, 80)}) — прерываю цикл`)
+        return false
+      }
       // Под озером штрек на этом уровне тоже упирается в воду над следующей клеткой (cl-b 14.10: десять кругов «подъём —
       // штрек» на месте, пауза этапа). Ниже на 3 и вбок на 16 — из-под воды, потом снова наверх.
-      if (!died && before && state.pos && Math.hypot(state.pos.x - before.x, state.pos.z - before.z) < 2 && /вод/.test(String(t.detail?.stopped || t.error || ''))) {
+      if (!died && before && state.pos && tMoved < 2 && /вод/.test(tWhy)) {
         await act('dig_down', { mode: 'stairs', depth: 3, direction: dir, torchEvery: 0, timeoutSeconds: 60 })
         if (!died) await act('tunnel', { direction: dir, length: 16, torchEvery: 0, timeoutSeconds: 120 })
       }
       continue
     }
-    // Столб и ступени не из чего (cl-c 14.10: 0 булыжника в пещере, «строить нечем» — 3 паузы этапов и простой): добыть
-    // породы вокруг себя киркой, потом снова наверх.
-    if (/строить нечем|нечем строить/.test(why0) && fillerCount() < 8 && pick && !blocksTried) {
+    // Столб и ступени не из чего (cl-c 14.10: 0 булыжника в пещере, «строить нечем» — 3 паузы этапов и простой;
+    // W2-1: слот 4 с пустым рюкзаком и без кирки крутил surface 1045×): добыть породу или мягкие блоки рукой.
+    if (/строить нечем|нечем строить/.test(why0) && fillerCount() < 8 && !blocksTried) {
       blocksTried = true
-      await act('mine', { block: 'stone,deepslate,andesite,diorite,granite,tuff,dirt,grass_block,cobblestone,sandstone,netherrack', count: 12, radius: 8, timeoutSeconds: 45 })
-      if (fillerCount() > 0) continue
+      const block = pick
+        ? 'stone,deepslate,andesite,diorite,granite,tuff,dirt,grass_block,cobblestone,sandstone,netherrack'
+        : 'dirt,grass_block,sand,red_sand,gravel,coarse_dirt,podzol,rooted_dirt,clay'
+      await act('mine', { block, count: pick ? 12 : 4, radius: pick ? 8 : 12, dry: true, timeoutSeconds: pick ? 45 : 25 })
+      if (fillerCount() >= 4) continue
     }
     // Над головой руда не по кирке (медь/железо деревянной; cl-f 14.10: «для copper_ore нужна кирка получше» — 18 мин на y 25):
     // шаг вбок штреком и снова наверх, по очереди во все стороны.
@@ -315,6 +569,18 @@ async function toSurface (tries = 4, deadline = Infinity) {
     if (/нужна кирка получше/.test(why0) && i < tries - 1) {
       await act('tunnel', { direction: ['east', 'south', 'west', 'north'][i % 4], length: 4, torchEvery: 0, timeoutSeconds: 40 })
       continue
+    }
+    if (typeof isSurfaceZeroProgress === 'function' && typeof escapeSurfaceZeroProgress === 'function' && isSurfaceZeroProgress(r, from, state.pos)) {
+      const origin = from || (state.pos && { ...state.pos })
+      if (origin && typeof surfaceZeroSpot !== 'undefined') {
+        surfaceZeroSpot = {
+          x: origin.x, y: origin.y, z: origin.z,
+          fillers: typeof fillerCount === 'function' ? fillerCount() : 0, hasPick: !!pick,
+          headingIdx: surfaceZeroSpot ? (surfaceZeroSpot.headingIdx + 1) % SURFACE_LATERAL_DIRS.length : 0
+        }
+      }
+      log(`подъём без вертикального прогресса — прерываю повторы: ${String(why0 || r.detail?.note || '').slice(0, 180)}`)
+      return escapeSurfaceZeroProgress(origin, !!pick, left, blocksTried)
     }
     if (r.detail && /сыпуч|гравий|отойти/.test(String(r.detail.stopped || ''))) await walkAway(4, Math.PI / 2)
     else if (r.detail && /столб не встал|не смог шагнуть/.test(String(r.detail.stopped || '')) && state.pos) {
@@ -331,7 +597,9 @@ async function toSurface (tries = 4, deadline = Infinity) {
     if (stalled >= 2) { log('подъём и обход дважды без движения — прекращаю тратить сытость'); return false }
   }
   await sense()
+  if (sit.surface && typeof surfaceZeroSpot !== 'undefined') surfaceZeroSpot = null
   return !!sit.surface
 }
 
 export { descend, toSurface }
+export { isSurfaceZeroProgress, resetSurfaceStallState }

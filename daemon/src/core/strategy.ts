@@ -16,6 +16,8 @@ export interface Strategy {
   extraRisk?(state: WorldState): number
   /** The cost comes from a mechanistic model (barter): telemetry medians must not override it. */
   modelCost?: boolean
+  /** The risk comes from a calibrated/mechanistic model (e.g. blazeRisk): stale zero-death telemetry must not dilute it. */
+  modelRisk?: boolean
   /** Prior P(SUCCESS) of one attempt for the simulator; default 1 − risk. */
   successChance?(state: WorldState): number
   /** Simulator only: one random draw of the effect of a completed attempt (e.g. pearls from n bartered ingots). */
@@ -43,7 +45,7 @@ export class StrategyRegistry {
   all(): Strategy[] { return [...this.entries.values()] }
 }
 export interface Plan { steps: Strategy[]; cost: number; expanded: number; reason: 'goal' | 'bounded' | 'unreachable' }
-export interface PlanOptions { maxStates?: number; maxDepth?: number; riskPenalty?: number; excluded?: ReadonlySet<string>; penalties?: ReadonlyMap<string, number>; retryStates?: ReadonlyMap<string, WorldState> }
+export interface PlanOptions { maxStates?: number; maxDepth?: number; riskPenalty?: number; excluded?: ReadonlySet<string>; rootExcluded?: ReadonlySet<string>; penalties?: ReadonlyMap<string, number>; retryStates?: ReadonlyMap<string, WorldState> }
 export function plan(registry: StrategyRegistry, start: WorldState, goal: (state: WorldState) => boolean, options: PlanOptions = {}): Plan {
   const maxStates = options.maxStates ?? 6000
   const maxDepth = options.maxDepth ?? 32
@@ -59,18 +61,19 @@ export function plan(registry: StrategyRegistry, start: WorldState, goal: (state
     expanded++
     if (current.steps.length >= maxDepth) continue
     for (const strategy of registry.all()) {
+      if (current.steps.length === 0 && options.rootExcluded?.has(strategy.id)) continue
       if (options.excluded?.has(strategy.id)) {
         const failed = options.retryStates?.get(strategy.id)
         if (!failed || !strategy.retryCondition?.(failed, current.state)) continue
       }
       if (!strategy.preconditions(current.state) || strategy.failureCondition?.(current.state)) continue
       const effect = typeof strategy.expectedEffects === 'function' ? strategy.expectedEffects(current.state) : strategy.expectedEffects
-      const next = applyEffect(current.state, effect)
-      const key = stateKey(next)
-      if (key === stateKey(current.state)) continue
       const estimate = strategy.estimateCost(current.state)
       const risk = strategy.estimateRisk(current.state)
       if (!Number.isFinite(estimate) || estimate < 0 || !Number.isFinite(risk) || risk < 0 || risk > 1) continue
+      const next = applyEffect(current.state, effect.advanceTicks !== undefined ? effect : { ...effect, advanceTicks: estimate })
+      const key = stateKey(next)
+      if (key === stateKey(current.state)) continue
       const cost = current.cost + estimate + risk * (options.riskPenalty ?? 72000) + (options.penalties?.get(strategy.id) ?? 0)
       if (cost >= (visited.get(key) ?? Infinity)) continue
       visited.set(key, cost)
@@ -120,6 +123,24 @@ export class StrategicDirector {
     this.lastProgressAt = environment.now()
   }
   interrupt(reason = 'tactical interruption'): void { this.active?.abort(reason) }
+  /** Clear failure/exhaustion/penalty memory (e.g. on dawn, death, dimension change, or relocation reset). */
+  reset(scope?: { ids?: readonly string[] }): void {
+    if (!scope?.ids) {
+      this.failures.clear()
+      this.penalties.clear()
+      this.failedAt.clear()
+      this.exhaustedAt.clear()
+      this.interrupts.clear()
+      return
+    }
+    for (const id of scope.ids) {
+      this.failures.delete(id)
+      this.penalties.delete(id)
+      this.failedAt.delete(id)
+      this.exhaustedAt.delete(id)
+      this.interrupts.delete(id)
+    }
+  }
   private exhausted(id: string): boolean { return (this.failures.get(id) ?? 0) >= (this.options.maxFailures ?? 2) }
   /** Generic re-admission: game-time backoff (5, 10, 20… min) or, in the first two rounds, progress by any strategy. */
   private cooledDown(id: string): boolean {
@@ -155,7 +176,7 @@ export class StrategicDirector {
   canRun(strategy: Strategy, state: WorldState): boolean {
     return !this.exhausted(strategy.id) && strategy.preconditions(state) && !strategy.failureCondition?.(state)
   }
-  decide(state: WorldState, allowed?: ReadonlySet<string>, overview: { maxDepth?: number; record?: boolean } = {}): Plan {
+  decide(state: WorldState, allowed?: ReadonlySet<string>, overview: { maxDepth?: number; record?: boolean; rootExcluded?: ReadonlySet<string> } = {}): Plan {
     for (const [id, failed] of this.failedAt) {
       const strategy = this.registry.get(id)
       if (!strategy) continue
@@ -169,11 +190,12 @@ export class StrategicDirector {
       }
     }
     const excluded = new Set([...(this.options.excluded ?? []), ...this.registry.all().filter(s => this.exhausted(s.id) || (allowed && !allowed.has(s.id))).map(s => s.id)])
+    const rootExcluded = overview.rootExcluded ?? this.options.rootExcluded
     const retryStates = new Map([...this.failedAt].filter(([id]) => !this.options.excluded?.has(id) && (!allowed || allowed.has(id))))
     const selected = plan(this.registry, state, this.options.goal, { ...this.options, maxDepth: overview.maxDepth ?? this.options.maxDepth,
-      excluded, retryStates, penalties: this.penalties })
+      excluded, rootExcluded, retryStates, penalties: this.penalties })
     if (overview.record !== false) this.options.record?.({ level: 'decision', reason: selected.reason, before: state, plan: selected.steps.map(s => s.id),
-      alternatives: this.registry.all().filter(s => s.preconditions(state) && !excluded.has(s.id)).map(s => ({ id: s.id, cost: s.estimateCost(state), risk: s.estimateRisk(state) })) })
+      alternatives: this.registry.all().filter(s => s.preconditions(state) && !excluded.has(s.id) && !rootExcluded?.has(s.id)).map(s => ({ id: s.id, cost: s.estimateCost(state), risk: s.estimateRisk(state) })) })
     return selected
   }
   async tick(): Promise<{ state: WorldState; strategy?: Strategy; result?: ExecutionResult; outcome?: SkillOutcome; stopped?: string }> {
@@ -234,13 +256,23 @@ export class StrategicDirector {
       if (key !== this.lastKey) { this.lastProgressAt = this.environment.now(); this.lastKey = key; this.progressCount++ }
     } else if (outcome === 'INTERRUPTED') {
       // Tactics may stop a skill, but one they stop every time without progress must not restart forever.
-      const count = progressed ? 0 : (this.interrupts.get(strategy.id) ?? 0) + 1
-      if (count >= (this.options.maxInterrupts ?? 3)) {
+      // When real progress or milestone completion was already achieved before the tactical release, preserve it.
+      if (progressed) {
+        this.failures.delete(strategy.id)
+        this.penalties.delete(strategy.id)
+        this.failedAt.delete(strategy.id)
+        this.exhaustedAt.delete(strategy.id)
         this.interrupts.delete(strategy.id)
-        this.lastReason = `interrupted ${count} times without progress`
-        outcome = 'FAILURE'
-        this.fail(strategy, before, after)
-      } else this.interrupts.set(strategy.id, count)
+        if (key !== this.lastKey) { this.lastProgressAt = this.environment.now(); this.lastKey = key; this.progressCount++ }
+      } else {
+        const count = (this.interrupts.get(strategy.id) ?? 0) + 1
+        if (count >= (this.options.maxInterrupts ?? 3)) {
+          this.interrupts.delete(strategy.id)
+          this.lastReason = `interrupted ${count} times without progress`
+          outcome = 'FAILURE'
+          this.fail(strategy, before, after)
+        } else this.interrupts.set(strategy.id, count)
+      }
     } else this.fail(strategy, before, after)
     return outcome
   }

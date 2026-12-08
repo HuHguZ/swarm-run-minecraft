@@ -3,6 +3,17 @@ import { flat, looseOver, wet, looseLine, worldTop, pitCheck, openSky, seenBy, M
 import { stepUpInto, dangerousNow, wallOff, whereToFight, WET_LIMIT, waterStop, outOfWater, ASIDE_LIMIT, eyeWet, waterNext, AGAIN_WONT_HELP } from './out-of-water'
 let handClimb = false
 
+const SOFT_HAND_BLOCKS = /^(dirt|grass_block|coarse_dirt|podzol|rooted_dirt|mud|sand|red_sand|gravel|clay|soul_sand|soul_soil|snow_block)$/
+
+function digToolForSurface (bot, b) {
+  try {
+    const dc: typeof import('../mining/dig-core') = require('../mining/dig-core')
+    return dc.equipBestDigTool(bot, b)
+  } catch {
+    return equipBestTool(bot, b)
+  }
+}
+
 function handBreaks (bot, b) {
   if (!handClimb || !b) return false
   try {
@@ -28,7 +39,7 @@ async function breakAt (bot, mcData, ctl, pos, deadline) {
     if (noTool && !handBreaks(bot, b)) return { dug, reason: noTool }
 
     try {
-      await equipBestTool(bot, b)
+      await digToolForSurface(bot, b)
       // A dig whose block update never arrives would eat the whole intent.
       await withTimeout(bot.dig(b), 20000, `${b.name} не ломается`)
       dug++
@@ -78,6 +89,8 @@ async function stairStep (bot, mcData, ctl, feet, dir, deadline, guard = null) {
   for (const pos of cells) {
     // Before the swing, not after: a swing takes seconds and the answer to a
     // mob arriving is a block, which takes a tenth of one.
+    const hpNow = aliveHp(bot.health ?? 20)
+    if (hpNow <= 4) return { dug, reason: `здоровья ${hpNow} — критически мало, бросаю ступеньку` }
     const seen = guard && guard()
     if (seen) return { dug, mob: seen, reason: `${seen.who.name} подошёл на ${Math.round(seen.dist)} — бросаю ступеньку` }
     const cut = await breakAt(bot, mcData, ctl, pos, deadline)
@@ -200,6 +213,11 @@ interface Climb {
   wetRun: number
   plugs: any[]
   swum: number
+  handGathered: boolean
+  lateralMoves: number
+  lateralVisited: Set<string>
+  startHp: number
+  lastHp: number
 }
 type Turn = 'next' | 'stop' | undefined
 
@@ -253,7 +271,9 @@ function openClimb (session, ctl, { targetY, timeoutSeconds, preferPillar, recov
     wetMoves: 0,
     // Moves since the last level gained. The limit is on these: a long climb that
     // cuts into three separate leaks and shuts each one has not been refused once.
-    wetRun: 0, plugs: [], swum: 0
+    wetRun: 0, plugs: [], swum: 0,
+    handGathered: false, lateralMoves: 0, lateralVisited: new Set<string>(),
+    startHp: aliveHp(bot.health ?? 20), lastHp: aliveHp(bot.health ?? 20)
   }
 }
 
@@ -347,9 +367,26 @@ async function climbLevel (c: Climb): Promise<Turn> {
   // Ahead of health, ahead of the pickaxe and ahead of the mob — and this
   if (inWater(bot)) return wetLevel(c)
 
-  const health = Math.round(bot.health ?? 20)
+  let health = aliveHp(bot.health ?? 20)
+  const tookDamage = health < c.lastHp || health < c.startHp
+  c.lastHp = health
+  const actionsMod: typeof import('.././actions') | null = health <= 6 ? (() => { try { return require('.././actions') } catch { return null } })() : null
+  const meal = health <= 6 && session.mcData?.foodsByName && typeof actionsMod?.bestFood === 'function'
+    ? (() => { try { return actionsMod.bestFood(bot, session.mcData) } catch { return null } })()
+    : null
+  // При хп <= 6 и неполной сытости безопасно перекусить переносимой едой до оценки остановки (W14-2c, Slot 2).
+  if (health <= 6 && meal && (bot.food ?? 20) < 20 && !watch(c) && typeof actionsMod?.eat === 'function') {
+    try { await actionsMod.eat(session, {}) } catch {}
+    if (ctl.aborted) { c.stopped = 'прервано'; return 'stop' }
+    health = aliveHp(bot.health ?? 20)
+    c.lastHp = health
+  }
+  // Критически мало хп (<= 4 в любой момент, или <= 6 после полученного урона в пещере):
+  // не лезть вслепую на крипера/мобов, а чисто остановить подъём с low-HP статусом (W14-2c, Slot 2).
+  if (health <= 4) { c.stopped = `здоровья ${health} — критически мало, дальше не лезу`; return 'stop' }
+  if (health <= 6 && tookDamage) { c.stopped = `здоровья ${health} после урона — дальше не лезу`; return 'stop' }
   // Стоять внизу на малом хп имеет смысл, только если оно вернётся: сытость
-  const canHeal = (bot.food ?? 20) >= 18 || !!(session.mcData && (require('.././actions') as typeof import('.././actions')).bestFood(bot, session.mcData))
+  const canHeal = (bot.food ?? 20) >= 18 || !!meal
   if (health < 6 && canHeal) { c.stopped = `здоровья ${health} — дальше не лезу`; return 'stop' }
 
   if (c.recover) {
@@ -440,6 +477,28 @@ async function wetLevel (c: Climb): Promise<Turn> {
   return 'stop'
 }
 
+// Честная проверка: есть ли реально видимый (по лучу видимости, без рентгена) верстак в пределах radius.
+function hasVisibleReachableTable (bot, radius = 6) {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false
+  const feet = bot.entity.position.floored()
+  let pickMod: typeof import('.././pick') | null = null
+  try { pickMod = require('.././pick') } catch {}
+  for (let dy = -2; dy <= 3; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      for (let dz = -radius; dz <= radius; dz++) {
+        if (dx * dx + dy * dy + dz * dz > radius * radius) continue
+        const pos = feet.offset(dx, dy, dz)
+        const b = bot.blockAt(pos)
+        if (!b || b.name !== 'crafting_table') continue
+        if (pickMod && typeof pickMod.blockAim === 'function') {
+          if (pickMod.blockAim(bot, pos, { range: radius })) return true
+        }
+      }
+    }
+  }
+  return false
+}
+
 // Кирка на этот отрезок: быстрый столб или лестница; не хватит — стоп (итог null), иначе — быстрый ли столб.
 function toolLeg (c: Climb): { fastPillar: any } | null {
   const { bot, mcData, deadline, wantY, preferPillar, noGo } = c
@@ -447,7 +506,8 @@ function toolLeg (c: Climb): { fastPillar: any } | null {
   const feetY = bot.entity.position.floored().y
   const legWant = legLevels(deadline, wantY, feetY)
   const column = bot.entity.position.floored()
-  const fastPillar = preferPillar && !noGo && pickFiller(bot, { steady: true }) &&
+  const overheadAir = [2, 3].every(h => bot.blockAt(column.offset(0, h, 0))?.boundingBox === 'empty')
+  const columnSafe = !noGo && pickFiller(bot, { steady: true }) &&
     !wet(bot, column.offset(0, 2, 0)) && !wet(bot, column.offset(0, 3, 0)) &&
     !looseOver(bot, column.offset(0, 2, 0)) && !looseOver(bot, column.offset(0, 3, 0)) &&
     // digUp also removes feet+3 for the jump. Even one falling block on that
@@ -457,16 +517,20 @@ function toolLeg (c: Climb): { fastPillar: any } | null {
       const b = bot.blockAt(column.offset(0, h, 0))
       return b && b.name !== 'bedrock' && !FALLS.has(b.name)
     })
+  const fastPillar = (preferPillar || (handClimb && overheadAir && toolBudget(bot, 'pickaxe') <= 0)) && columnSafe
+  // W15-2 (Slot 4): при явном hand:true не отказываемся из-за отсутствия кирки — лезем руками или столбом.
+  if (handClimb) return { fastPillar }
   // Открытая колонна не требует кирки: под ногами есть собственный блок,
   // а пустой просвет уже проверен. На следующий уровень геометрия читается снова.
-  if (c.recover && fastPillar && [2, 3].every(h => bot.blockAt(column.offset(0, h, 0))?.boundingBox === 'empty')) return { fastPillar }
+  if (c.recover && fastPillar && overheadAir) return { fastPillar }
   const swingsPerLevel = fastPillar ? 1 : SWINGS_PER_LEVEL
   const short = toolShortfall(bot, mcData, {
     need: legWant * swingsPerLevel + (fastPillar ? 1 : 0),
     reserve: 0,
     onlyIfFixable: true
   })
-  if (short) {
+  // W15-2: не обрываем подъём из-за x-ray «верстак рядом», если верстак на деле не виден и недосягаем.
+  if (short && !(/верстак рядом/.test(short) && !hasVisibleReachableTable(bot, 6))) {
     // «Останавливаюсь заранее» is right and it is not enough. Measured twice:
     const left = toolBudget(bot, 'pickaxe')
     const afford = Number.isFinite(left) ? Math.floor(Math.max(0, left) / swingsPerLevel) : 0
@@ -479,10 +543,22 @@ function toolLeg (c: Climb): { fastPillar: any } | null {
   return { fastPillar }
 }
 
+function handColumnOk (bot, mcData, feet) {
+  for (const h of [2, 3]) {
+    const b = bot.blockAt(feet.offset(0, h, 0))
+    if (!b || b.boundingBox === 'empty') continue
+    const noTool = typeof missingHarvestTool === 'function' ? missingHarvestTool(bot, b, mcData) : null
+    if (noTool && !handBreaks(bot, b)) return false
+  }
+  return true
+}
+
 async function fastPillarUp (c: Climb): Promise<Turn> {
   const { ctl, bot, mcData, deadline } = c
+  const feet = bot.entity.position.floored()
+  const digMcData = handClimb && handColumnOk(bot, mcData, feet) ? null : mcData
   const was = bot.entity.position.y
-  const up = await digUp(bot, ctl, { blocks: 1, mcData, tower: true, guard: () => watch(c) })
+  const up = await digUp(bot, ctl, { blocks: 1, mcData: digMcData, tower: true, guard: () => watch(c) })
   c.dug += up.dug
   if (bot.entity.position.y - was >= 0.9) { c.pillar++; c.wetRun = 0; return 'next' }
   if (ctl.aborted) { c.stopped = 'прервано'; return 'stop' }
@@ -513,6 +589,12 @@ async function stairsUp (c: Climb): Promise<{ turn: Turn, why: any[] }> {
     // The body is read again for every direction. A step that failed held
     const step = await stairStep(bot, mcData, ctl, bot.entity.position.floored(), d, deadline, () => watch(c))
     c.dug += step.dug
+    const hpAfter = aliveHp(bot.health ?? 20)
+    if (hpAfter <= 4 || (hpAfter <= 6 && (hpAfter < c.lastHp || hpAfter < c.startHp))) {
+      c.lastHp = hpAfter
+      c.stopped = hpAfter <= 4 ? `здоровья ${hpAfter} — критически мало, дальше не лезу` : `здоровья ${hpAfter} после урона — дальше не лезу`
+      return { turn: 'stop', why }
+    }
     if (step.ok) {
       trail.push(bot.entity.position.floored().offset(-d.x, -1, -d.z))
       if (trail.length > 4) trail.shift()
@@ -574,15 +656,117 @@ async function stepAside (c: Climb, blocked, feet): Promise<Turn> {
   return undefined
 }
 
+// Открытый горизонтальный выход (из-под навеса/кроны/выемки): BFS по видимым проходимым клеткам
+// в пределах 8 блоков — сначала к клетке под открытым небом или выше текущей, иначе к самой дальней
+// непосещённой проходимой клетке. Честно: опирается только на видимые блоки/поверхность.
+function findHorizontalExit (bot, top, visited: Set<string> = new Set()) {
+  const start = bot.entity.position.floored()
+  const startKey = `${start.x},${start.y},${start.z}`
+  const isEmptyDry = b => !!b && b.boundingBox === 'empty' && !/water|lava|bubble_column/.test(b.name)
+  const isSolidDry = b => !!b && b.boundingBox === 'block' && !/water|lava|cactus|magma/.test(b.name)
+  let canSeeFn: ((cell: any) => boolean) | null = null
+  try {
+    const pk: typeof import('../pick') = require('../pick')
+    if (typeof pk.blockSeen === 'function') canSeeFn = cell => pk.blockSeen(bot, cell.offset(0, -1, 0), { range: 8.5 })
+  } catch {}
+  const queue: Array<{ cell: any; first: any; dist: number }> = [{ cell: start, first: null, dist: 0 }]
+  const seen = new Set<string>([startKey])
+  let furthest: { first: any; dist: number } | null = null
+  for (let i = 0; i < queue.length && i < 64; i++) {
+    const { cell, first, dist } = queue[i]
+    for (const dir of SIDES) {
+      for (const dy of [1, 0, -1]) {
+        const to = cell.plus(dir).offset(0, dy, 0)
+        const key = `${to.x},${to.y},${to.z}`
+        if (seen.has(key) || flat(to, start) > 8) continue
+        if (!isSolidDry(bot.blockAt(to.offset(0, -1, 0)))) continue
+        if (!isEmptyDry(bot.blockAt(to)) || !isEmptyDry(bot.blockAt(to.offset(0, 1, 0)))) continue
+        if (dy === 1 && !isEmptyDry(bot.blockAt(cell.offset(0, 2, 0)))) continue
+        if (dy === -1 && !isEmptyDry(bot.blockAt(to.offset(0, 2, 0)))) continue
+        if (canSeeFn && !first && !canSeeFn(to)) continue
+        const next = first || to
+        const nextDist = dist + 1
+        seen.add(key)
+        if (!visited.has(key) && (openSky(bot, to, top) || to.y > start.y)) return next
+        if (!visited.has(key) && (!furthest || nextDist > furthest.dist)) furthest = { first: next, dist: nextDist }
+        queue.push({ cell: to, first: next, dist: nextDist })
+      }
+    }
+  }
+  return furthest ? furthest.first : null
+}
+
+// Собрать рукой до `want` мягких блоков рядом (земля/песок/гравий/глина), когда hand=true и рюкзак без блоков.
+async function gatherSoftBlocksByHand (bot, mcData, ctl, deadline, want = 4) {
+  const feet = bot.entity.position.floored()
+  const eye = bot.entity.position.offset(0, 1.62, 0)
+  let blockSeenFn: ((bPos: any) => boolean) | null = null
+  try {
+    const pk: typeof import('../pick') = require('../pick')
+    if (typeof pk.blockSeen === 'function') blockSeenFn = p => pk.blockSeen(bot, p, { range: 4.0 })
+  } catch {}
+  const candidates: Array<{ pos: any; dist: number }> = []
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dz = -3; dz <= 3; dz++) {
+      for (let dy = -1; dy <= 2; dy++) {
+        const pos = feet.offset(dx, dy, dz)
+        // Не ломать опору прямо под ногами.
+        if (dx === 0 && dz === 0 && dy <= 0) continue
+        const b = bot.blockAt(pos)
+        if (!b || !SOFT_HAND_BLOCKS.test(b.name)) continue
+        const dist = pos.offset(0.5, 0.5, 0.5).distanceTo(eye)
+        if (dist > 3.8) continue
+        if (wet(bot, pos)) continue
+        if (blockSeenFn && !blockSeenFn(pos)) continue
+        candidates.push({ pos, dist })
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist)
+  let dug = 0
+  for (const cand of candidates) {
+    if (ctl.aborted || gameClock.now() >= deadline || dug >= want) break
+    const cut = await breakAt(bot, mcData, ctl, cand.pos, deadline)
+    dug += cut.dug
+    if (cut.dug > 0) await sleep(150)
+    if (dug >= want && pickFiller(bot)) break
+  }
+  return { dug, gotFiller: !!pickFiller(bot) }
+}
+
 // Последний способ — столб на блок.
 async function pillarUp (c: Climb, blocked, feet): Promise<Turn> {
-  const { ctl, bot, mcData } = c
+  const { ctl, bot, mcData, deadline } = c
   const risk = wet(bot, feet.offset(0, 2, 0)) || wet(bot, feet.offset(0, 3, 0))
   if (risk) { c.stopped = risk; return 'stop' }
-  if (!pickFiller(bot)) { c.stopped = `столб строить нечем, а лестницу не вырубить: ${blocked}`; return 'stop' }
+  if (!pickFiller(bot)) {
+    if (handClimb) {
+      if (c.lateralMoves < 6) {
+        const exitStep = findHorizontalExit(bot, c.top, c.lateralVisited)
+        if (exitStep) {
+          c.lateralVisited.add(`${feet.x},${feet.y},${feet.z}`)
+          const moved = await stepUpInto(bot, ctl, exitStep)
+          if (moved) {
+            c.lateralMoves++
+            c.aside++
+            c.dir = null
+            return 'next'
+          }
+        }
+      }
+      if (!c.handGathered) {
+        c.handGathered = true
+        const g = await gatherSoftBlocksByHand(bot, mcData, ctl, deadline, 4)
+        c.dug += g.dug
+        if (g.gotFiller) return 'next'
+      }
+    }
+    if (!pickFiller(bot)) { c.stopped = `столб строить нечем, а лестницу не вырубить: ${blocked}`; return 'stop' }
+  }
 
   const was = bot.entity.position.y
-  const up = await digUp(bot, ctl, { blocks: 1, mcData, tower: true })
+  const digMcData = handClimb && handColumnOk(bot, mcData, feet) ? null : mcData
+  const up = await digUp(bot, ctl, { blocks: 1, mcData: digMcData, tower: true })
   c.dug += up.dug
   if (bot.entity.position.y - was >= 0.9) { c.pillar++; c.wetRun = 0 }
   else { c.stopped = `${up.stopped || 'столб не встал'}; лестница — ${blocked}`; return 'stop' }
@@ -647,6 +831,7 @@ function climbReport (c: Climb) {
     pit: !here.free,
     gained: diffItems(before, countItems(bot)),
     note,
+    lowHp: /^здоровья \d/.test(stopped || '') || undefined,
     stopped: stopped || undefined
   }
 }
@@ -720,7 +905,8 @@ function climbNotes (c: Climb, { here, nowY, out, climbed, pickaxe, toTop }) {
   const past = met.filter(m => m.what === 'мимо')
   if (past.length) {
     const m = past[past.length - 1]
-    note += `; мимо ${m.who} в ${m.dist} бл. полез не останавливаясь: он меня ни разу не тронул, вплотную не подошёл и с дистанции не бьёт — если это неверно, скажи, и я буду вставать и на таких`
+    const rangedNote = RANGED.has(m.who) ? 'не видит меня напрямую' : 'с дистанции не бьёт'
+    note += `; мимо ${m.who} в ${m.dist} бл. полез не останавливаясь: он меня ни разу не тронул, вплотную не подошёл и ${rangedNote} — если это неверно, скажи, и я буду вставать и на таких`
   }
   if (walled.length) {
     const w = walled[walled.length - 1]
@@ -769,27 +955,38 @@ const REFUGE_FLEE_MS = 2500
 
 const HOT_CELL = /^(lava|fire|soul_fire)$/
 
+// Живое дробное здоровье (0 < hp < 1) никогда не округляется до 0 (P0-S9).
+function aliveHp (hp: number | null | undefined): number {
+  const n = Number(hp ?? 0)
+  return n > 0 ? Math.max(1, Math.round(n)) : 0
+}
+
 function holePlan (bot, mcData, feet) {
-  let ms = 0
-  for (let k = 1; k <= HOLE_DEPTH; k++) {
-    const b = bot.blockAt(feet.offset(0, -k, 0))
-    if (!b || b.boundingBox !== 'block' || b.name === 'bedrock' || /water|lava/.test(b.name) || FALLS.has(b.name)) return null
-    for (const s of SIDES) {
-      const side = bot.blockAt(feet.offset(s.x, -k, s.z))
-      if (!side || /water|lava|bubble_column/.test(side.name)) return null
-      // Клетки тела на дне (ноги и голова) — со всех сторон сплошь: нора у склона/пещеры с открытым боком — вход
-      // мобам (trapJ 03.10, lowhp: «нора на 3, потолок закрыт» на склоне — зомби вошёл сбоку, 5 → 0).
-      if (k >= HOLE_DEPTH - 1 && side.boundingBox !== 'block') return null
+  const tryDepth = (depth: number) => {
+    // На глубине 2 крыша встаёт в клетку ног (y+0): без твёрдой стенки рядом в y+0 её не к чему прислонить.
+    if (depth === 2 && !SIDES.some(s => bot.blockAt(feet.plus(s))?.boundingBox === 'block')) return null
+    let ms = 0
+    for (let k = 1; k <= depth; k++) {
+      const b = bot.blockAt(feet.offset(0, -k, 0))
+      if (!b || b.boundingBox !== 'block' || b.name === 'bedrock' || /water|lava/.test(b.name) || FALLS.has(b.name)) return null
+      for (const s of SIDES) {
+        const side = bot.blockAt(feet.offset(s.x, -k, s.z))
+        if (!side || /water|lava|bubble_column/.test(side.name)) return null
+        // Клетки тела на дне (ноги и голова) — со всех сторон сплошь: нора у склона/пещеры с открытым боком — вход
+        // мобам (trapJ 03.10, lowhp: «нора на 3, потолок закрыт» на склоне — зомби вошёл сбоку, 5 → 0).
+        if (k >= depth - 1 && side.boundingBox !== 'block') return null
+      }
+      if (mcData && missingHarvestTool(bot, b, mcData)) return null
+      let t = Infinity
+      try { t = (require('.././tools') as typeof import('.././tools')).bestFor(bot, b).ms } catch {}
+      if (!Number.isFinite(t) || t > 2500) return null
+      ms += t + 450 // и падение в выкопанное (sinkOne ждёт 450 мс)
     }
-    if (mcData && missingHarvestTool(bot, b, mcData)) return null
-    let t = Infinity
-    try { t = (require('.././tools') as typeof import('.././tools')).bestFor(bot, b).ms } catch {}
-    if (!Number.isFinite(t) || t > 2500) return null
-    ms += t + 450 // и падение в выкопанное (sinkOne ждёт 450 мс)
+    const floor = bot.blockAt(feet.offset(0, -depth - 1, 0))
+    if (!floor || floor.boundingBox !== 'block' || /water|lava/.test(floor.name)) return null
+    return { depth, ms: Math.round(ms) }
   }
-  const floor = bot.blockAt(feet.offset(0, -HOLE_DEPTH - 1, 0))
-  if (!floor || floor.boundingBox !== 'block' || /water|lava/.test(floor.name)) return null
-  return { depth: HOLE_DEPTH, ms: Math.round(ms) }
+  return tryDepth(HOLE_DEPTH) || tryDepth(2)
 }
 
 function pocketOf (bot, foes) {
@@ -814,6 +1011,7 @@ const PILLAR = 4
 const CLIMBERS = /^(spider|cave_spider|drowned)$/
 
 export {
-  handClimb, handBreaks, breakAt, stairStep, sideStep, surface, surfaceBody, REFUGE_NEUTRAL, MOB_SPEED, chaseBps,
+  aliveHp, handClimb, handBreaks, breakAt, stairStep, sideStep, surface, surfaceBody, findHorizontalExit,
+  gatherSoftBlocksByHand, SOFT_HAND_BLOCKS, REFUGE_NEUTRAL, MOB_SPEED, chaseBps,
   MOB_REACH, HOLE_DEPTH, REFUGE_FLEE_MS, HOT_CELL, holePlan, pocketOf, PILLAR, CLIMBERS
 }

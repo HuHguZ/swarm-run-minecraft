@@ -111,24 +111,33 @@ export function sourceState1 (bot, plan) {
 // ни одного за 20 клеток): между кликами не меньше GAP (55 мс). Нет ответа за wait — клик пропал (не задержался:
 // при повторе через 1.1 с предмет был прежний) — ещё раз тем же прицелом, до tries.
 const GAP = () => Number(process.env.ND_CAST1_GAP || 55)
-export async function useAt (bot, aim, from, { tries = 2, wait = 260 }: any = {}) {
-  if (!aim || !(await C().hold(bot, from))) return false
+export async function useAt (bot, aim, from, { tries = 2, wait = 260, ctl = null }: any = {}) {
+  if (ctl?.aborted || !aim || !(await C().hold(bot, from))) return false
   const before = C().countOf(bot, from)
-  for (let k = 0; k < tries; k++) {
-    // С флагом =0 сохраняется прежний порядок для парной проверки.
-    if (process.env.ND_CAST1_AIM === '0') { try { await bot.lookAt(aim, true) } catch {} }
-    const gap = GAP()
-    if (gap > 0 && bot._ndCast1Last) { const w = bot._ndCast1Last + gap - gameClock.now(); if (w > 0) await sleep(w) }
-    // Между наведением и use_item нет таймера: пакет несёт текущие yaw/pitch.
-    if (process.env.ND_CAST1_AIM !== '0') { try { await bot.lookAt(aim, true) } catch { return false } }
-    bot._ndCast1Last = gameClock.now()
-    try { bot.activateItem() } catch {}
-    const t0 = gameClock.now()
-    while (gameClock.now() - t0 < wait) {
-      if (C().countOf(bot, from) < before) { if (k) bot._ndCast1Resent = (bot._ndCast1Resent || 0) + 1; return true }
-      await sleep(10)
+  const prevLavaWork = bot._ndLavaWork
+  bot._ndLavaWork = true
+  try {
+    for (let k = 0; k < tries && !ctl?.aborted; k++) {
+      // С флагом =0 сохраняется прежний порядок для парной проверки.
+      if (process.env.ND_CAST1_AIM === '0') { try { await bot.lookAt(aim, true) } catch {} }
+      const gap = GAP()
+      if (gap > 0 && bot._ndCast1Last) { const w = bot._ndCast1Last + gap - gameClock.now(); if (w > 0) await sleep(w) }
+      if (ctl?.aborted) return false
+      // Между наведением и use_item нет таймера: пакет несёт текущие yaw/pitch.
+      if (process.env.ND_CAST1_AIM !== '0') { try { await bot.lookAt(aim, true) } catch { return false } }
+      if (ctl?.aborted) return false
+      bot._ndCast1Last = gameClock.now()
+      try { bot.activateItem() } catch {}
+      const t0 = gameClock.now()
+      while (gameClock.now() - t0 < wait) {
+        if (C().countOf(bot, from) < before) { if (k) bot._ndCast1Resent = (bot._ndCast1Resent || 0) + 1; return true }
+        if (ctl?.aborted) return false
+        await sleep(10)
+      }
+      if (!bot.heldItem || bot.heldItem.name !== from) break
     }
-    if (!bot.heldItem || bot.heldItem.name !== from) break
+  } finally {
+    bot._ndLavaWork = prevLavaWork
   }
   const L = bot._ndHandLock
   bot._ndCast1Drop = `${from}: рука ${bot.heldItem ? bot.heldItem.name : 'пусто'}, замок ${L ? `${L.on() ? 'взведён' : 'снят'}, отменено use ${L.blocked.use}` : 'нет'}`

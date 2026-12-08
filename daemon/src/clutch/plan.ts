@@ -162,20 +162,30 @@ function create ({ Vec3, faceAim, simulate, makeBlock }: any) {
   }
 
   function landing (s, world, depth = 80) {
-    let best = { top: -Infinity }
+    let best: any = { top: -Infinity }
     for (const dx of [-0.299, 0.299]) for (const dz of [-0.299, 0.299]) {
       const x = Math.floor(s.pos.x + dx); const z = Math.floor(s.pos.z + dz)
       for (let y = Math.floor(s.pos.y); y >= Math.floor(s.pos.y) - depth; y--) {
         const p = new Vec3(x, y, z); const b = world.getBlock(p)
         if (!b) return { top: s.pos.y, unknown: true }
-        let c = null
+        let c: any = null
         if (b.name === 'lava') c = { top: y + 1, lava: true, cell: p.offset(0, 1, 0) }
         else if (b.name === 'water' || b.name === 'bubble_column') c = { top: y + 1, water: true, waterCell: p, deep: Math.floor(s.pos.y) - y > 12 }
         else if (b.boundingBox === 'block' && b.shapes && b.shapes.length) {
           const props = b.getProperties ? b.getProperties() : {}
           c = { top: y + Math.max(...b.shapes.map(sh => sh[4])), cell: p.offset(0, 1, 0), bad: 'waterlogged' in props || /^(cactus|magma_block|campfire|soul_campfire|pointed_dripstone|sweet_berry_bush|powder_snow)$/.test(b.name) }
         }
-        if (c) { if (c.top > best.top) best = c; break }
+        if (c) {
+          // W15-3b (Slot 3): при равной высоте край твёрдого блока останавливает ноги на y+1 ДО входа в соседнюю воду
+          // (поверхность воды ниже на ~0.11 бл.), поэтому !water (твёрдый/лава) строго приоритетнее water.
+          const better = c.top > best.top || (c.top === best.top && (
+            (best.water && !c.water) ||
+            (!best.lava && c.lava) ||
+            (!best.water && !best.lava && !best.bad && c.bad)
+          ))
+          if (better) best = c
+          break
+        }
       }
     }
     return best

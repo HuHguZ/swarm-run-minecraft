@@ -22,6 +22,17 @@ async function onePlan (ox: OneCast) {
     if (rec && rec.axis) plan = { axis: rec.axis, side: rec.side, origin: { x: rec.x, y: rec.y, z: rec.z }, dig: rec.dig || [], place: rec.place || [] }
   }
   if (plan && geomOf1(plan).G(0, 0).distanceTo(bot.entity.position) > 24) plan = null
+  // W14-3: if the saved frame already failed as source-short and we moved >6 blocks away (e.g. to a new aquifer lake),
+  // try planning a fresh frame at a DIFFERENT origin instead of returning retryBlocked on the dead frame for 24 blocks.
+  let deadPlan = null
+  if (plan && process.env.ND_OW_KIT_FRAME !== '0' && session.castOneSourceFailure?.plan === plan) {
+    const dist = geomOf1(plan).G(0, 0).distanceTo(bot.entity.position)
+    const cur = sourceState1(bot, plan)
+    if (cur.short && cur.key === session.castOneSourceFailure.key && dist > 6) {
+      deadPlan = plan
+      plan = null
+    }
+  }
   if (!plan) {
     const hint = p.hint ? new Vec3(Math.floor(p.hint.x), Math.floor(p.hint.y), Math.floor(p.hint.z)) : null
     let lava = C().lavaSources(bot, 24).map(b => b.position)
@@ -32,14 +43,21 @@ async function onePlan (ox: OneCast) {
       for (const q of lavaBodyOpen(bot, hint)) if (!seen.has(`${q.x},${q.y},${q.z}`)) { seen.add(`${q.x},${q.y},${q.z}`); lava.push(q) }
     }
     lava = lava.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
-    if (!lava.length) return { ret: { ...report, built: false, stopped: 'не вижу лавы-источника в 24 блоках — подойди к озеру' } }
+    if (!lava.length) {
+      if (deadPlan) return { plan: deadPlan, ret: undefined }
+      return { ret: { ...report, built: false, stopped: 'не вижу лавы-источника в 24 блоках — подойди к озеру' } }
+    }
     // Сперва источники у берега (ND_CAST1_EDGE=0 — прежний порядок) (сосед на том же уровне — твёрдый не-лава блок): берег рамы H→G только у них, а 60
     // ближних к телу у большого озера — середина и дальний «плохой» берег (s8-f2-9: «берег не твёрдый (52)» у озера 72,-42, где в
     // s8-r2-8 литьё вышло за 53 с с другой стороны). И кандидатов вдвое больше.
     const edgeFirst = process.env.ND_CAST1_EDGE !== '0'
     if (edgeFirst) lava = shoreFirst(bot, lava)
-    const found = plan1(bot, lava, { maxDig: Math.max(20, Math.min(90, p.maxDig || 40)), ...(edgeFirst ? { maxCand: 120 } : {}) })
-    if (!found.ok) return { ret: { ...report, built: false, stopped: `места на берегу нет: ${found.reasons.join(', ')}` } }
+    const found = plan1(bot, lava, { maxDig: Math.max(20, Math.min(90, p.maxDig || 40)), ...(edgeFirst ? { maxCand: 120 } : {}), ...(deadPlan ? { excludeOrigin: deadPlan.origin } : {}) })
+    if (!found.ok) {
+      if (deadPlan) return { plan: deadPlan, ret: undefined }
+      return { ret: { ...report, built: false, stopped: `места на берегу нет: ${found.reasons.join(', ')}` } }
+    }
+    if (deadPlan) session.castOneSourceFailure = null
     plan = found.plan
     try { session.journal.patch(s => { if (!s.places) s.places = {}; s.places[PLACE1] = { ...plan.origin, dimension: bot.game ? bot.game.dimension : null, axis: plan.axis, side: plan.side, dig: plan.dig, place: plan.place, note: 'литьё одним ведром' } }) } catch {}
   }
@@ -48,6 +66,8 @@ async function onePlan (ox: OneCast) {
 
 async function oneShore (ox: OneCast) {
   const { ctl, bot, report, plan, g } = ox
+  const preThreat = hazard(ox, bot.entity.position)
+  if (preThreat) return { ...report, code: 'CAST_UNSAFE', hazard: preThreat, built: false, stopped: `CAST_UNSAFE: ${preThreat.name}` }
   // 1. К берегу. Берег ниже ног (озеро в чаше, «low»: путь литья вниз не копает) — сперва выкопать досягаемое из плана
   // (клетки берега, столб, жёлоб), потом ещё раз (лаб ow-c1n: «не встал на берег» в 1-м вызове из 2).
   if (!(await goG(ox, 0))) {
@@ -60,6 +80,8 @@ async function oneShore (ox: OneCast) {
   // Пол берега, где его нет (план: place G(±1|2,−1); воздух или лава у кромки) — до расчистки: он держит воду жёлоба от
   // озера и лаву от клеток жёлоба.
   for (const q of [-1, 1, 2].map(i => g.G(i, -1)).filter(q => !solid(bot.blockAt(q)))) {
+    const threat = hazard(ox, bot.entity.position)
+    if (threat) return { ...report, code: 'CAST_UNSAFE', hazard: threat, built: false, stopped: `CAST_UNSAFE: ${threat.name}` }
     let r = await placeBlockAt(bot, q, { steady: true, honest: true })
     // Не к чему прислонить (вокруг воздух/лава): сперва блоки под ним, до 3 вниз, потом он сам (S8c 07.10, s8c-a-s1-4: тот же
     // отказ трижды подряд — рама брошена). ND_CAST1_SHORE_PROP=0 — выкл.
@@ -103,6 +125,8 @@ async function oneBarriers (ox: OneCast) {
   support.set(keyOf(g.F(-1, 3)), g.F(-2, 3)); support.set(keyOf(g.F(2, 3)), g.F(3, 3))
   for (const q of [g.F(-2, -1), g.F(3, -1), g.B(0, -1), g.B(1, -1), g.at(-1, -1), g.at(2, -1), g.F(-2, 0), g.F(3, 0), g.F(-2, 1), g.F(3, 1)]) {
     if (late(ox)) break
+    const threat = hazard(ox, ox.bot.entity.position)
+    if (threat) return { ...report, code: 'CAST_UNSAFE', hazard: threat, built: false, stopped: `CAST_UNSAFE: ${threat.name}` }
     if (!(await placeOne(ox, q)) && q.y <= g.origin.y - 1) return dropPlan(ox, { ...report, built: false, stopped: `перемычка ${q.x},${q.y},${q.z} не встала — вода уйдёт` })
   }
 }
@@ -123,6 +147,8 @@ function oneOwn (ox: OneCast) {
 
 async function oneResume (ox: OneCast) {
   const { session, ctl, bot, report, g } = ox
+  const threat = typeof hazard === 'function' ? hazard(ox, bot.entity.position) : null
+  if (threat) return { ...report, code: 'CAST_UNSAFE', hazard: threat, built: false, stopped: `CAST_UNSAFE: ${threat.name}` }
   // 3а. Лава в ведре (прошлый заход оборвался между лавой и водой): долить ею клетку, у которой вода ещё стоит в жёлобе,
   // иначе назад в озеро. Потом воду — в ведро.
   if (cnt(ox, 'lava_bucket') && !cnt(ox, 'water_bucket')) {
@@ -131,7 +157,7 @@ async function oneResume (ox: OneCast) {
       if ((bot.blockAt(t.c) || {}).name === 'obsidian') continue
       const wb = bot.blockAt(t.w)
       if (!wb || !/water/.test(wb.name)) continue
-      const lr = await pourInto(bot, 'lava_bucket', t.lava)
+      const lr = await pourInto(bot, 'lava_bucket', t.lava, ctl)
       if (lr.ok) {
         const tq = gameClock.now()
         while (gameClock.now() - tq < 800 && (bot.blockAt(t.c) || {}).name !== 'obsidian') await sleep(40)
@@ -164,6 +190,7 @@ async function oneCells (ox: OneCast) {
       if (ox.h === 0) { await goG(ox, ox.col); await C().centreOn(bot, ctl, g.G(ox.col, 0)) }
       const w = await climb(ox, t.h)
       if (w) { stopped = w; break }
+      ox.shifted.add(`${t.h}:${ox.col}`)
       // Со столба — расчистка верха (чаша озера ниже рельефа: жёлоб и рама выше земли — в породе; lab ow-c1c bowl).
       for (let pass = 0; pass < 2 && !late(ox); pass++) {
         let left = 0
@@ -180,7 +207,19 @@ async function oneCells (ox: OneCast) {
       if (stopped) break
     }
     let r = await castCell(ox, t)
-    for (let k = 0; k < 2 && !r.ok && !r.fatal && !late(ox); k++) { tr(ox, `${t.c.x},${t.c.y},${t.c.z}: ${r.why} — ещё раз${bot._ndCast1Drop ? ` [${bot._ndCast1Drop}]` : ''}`); bot._ndCast1Drop = null; r = await castCell(ox, t) }
+    for (let k = 0; k < 2 && !r.ok && !r.fatal && !late(ox); k++) {
+      tr(ox, `${t.c.x},${t.c.y},${t.c.z}: ${r.why} — ещё раз${bot._ndCast1Drop ? ` [${bot._ndCast1Drop}]` : ''}`)
+      bot._ndCast1Drop = null
+      // W14-3: if bot slipped off ox.pc (e.g. down 1 block into the trough at y=-55, blocking the top-face ray),
+      // step back onto G(ox.col, 0) and re-center before retrying!
+      const fNow = bot.entity.position.floored()
+      if (t.h === 0 && (fNow.x !== ox.pc.x || fNow.z !== ox.pc.z || fNow.y !== ox.pc.y)) {
+        await goG(ox, ox.col)
+        await C().centreOn(bot, ctl, ox.pc)
+        syncH(ox)
+      }
+      r = await castCell(ox, t)
+    }
     // Лавы со столба нет — столб на соседнюю клетку берега (S8b 07.10: рамы 8/10–9/10 «лавы со столба не достать» — треть
     // таймаутов литья; верх рамы достаётся и из G(±1), а лава под ним — новые клетки озера). ND_CAST1_SHIFT=0 — выкл.
     while (!r.ok && r.fatal && /со столба|в досягаемости нет/.test(r.why) && !late(ox) && await shiftPillar(ox, t.h)) r = await castCell(ox, t)
@@ -193,6 +232,12 @@ async function oneCells (ox: OneCast) {
 
 async function oneFinish (ox: OneCast, stopped) {
   const { session, ctl, bot, t0, report, plan, g } = ox
+  // W12-2c: if damaged/burning in lava during Overworld 1-bucket cast, quench with water_bucket before descending/returning!
+  // Lazy-require ../cast/walk so strict cast1 unit-test require allowlists stay untouched.
+  try {
+    const walkMod = require('../cast/walk') as typeof import('../cast/walk')
+    if (walkMod.botInLavaOrBurning(bot)) await walkMod.quenchLava(bot, report)
+  } catch {}
   // 5. Подпорки из проёма долой, вниз со столба.
   if (!stopped) {
     for (const q of [g.at(0, 2), g.at(1, 2)]) {
@@ -259,7 +304,7 @@ export async function castOne (session, ctl, p: any = {}) {
   ox.digKeys = new Set(plan.dig.map(q => `${q.x},${q.y},${q.z}`))
   // Высота по факту: прошлый заход мог оставить тело на своём столбе (rt-L3 слот 14: h считалось 0 — «луч к грани»).
   syncH(ox)
-  ox.shifted = new Set([0])
+  ox.shifted = new Set(['0:0'])
   const stopped = await oneCells(ox)
   return oneFinish(ox, stopped)
 }

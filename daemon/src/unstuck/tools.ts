@@ -3,7 +3,10 @@
 import * as gameClock from '../game-clock'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { bodyBox, shapeBoxes, standPositions } from '../navigation/geometry'
-import { at, IMPEDE, solid, SOFT, UNBREAKABLE, DIRS, liquid, AQUATIC, waterB, sleepReal, lavaB, axisTo } from './diagnose'
+import { at, IMPEDE, solid, SOFT, UNBREAKABLE, DIRS, liquid, AQUATIC, waterB, sleepReal, lavaB, axisTo, overlapsBody } from './diagnose'
+
+const STEP_HAZARD = /^(lava|flowing_lava|fire|soul_fire|magma_block|cactus|sweet_berry_bush|campfire|soul_campfire|wither_rose)$/
+const FALLING_OVERHEAD = /^(gravel|suspicious_gravel|sand|red_sand|suspicious_sand|anvil|chipped_anvil|damaged_anvil|pointed_dripstone)$|_concrete_powder$/
 
 // ------------------------------------------------------------------ ступени
 // ctx: { bot, session, ctl, toward, diag, mcData, sleep }
@@ -58,6 +61,10 @@ export function safeToBreak (bot, pos, { maxMs = 6000 }: any = {}) {
     box.minX < body.maxX - 1e-7 && box.maxX > body.minX + 1e-7 && box.minZ < body.maxZ - 1e-7 && box.maxZ > body.minZ + 1e-7)) {
     return { ok: false, why: 'опора тела' }
   }
+  const above = at(bot, pos.offset(0, 1, 0))
+  if (above && FALLING_OVERHEAD.test(above.name) && !overlapsBody(bot, b)) {
+    return { ok: false, why: `сыпучий ${above.name} сверху` }
+  }
   for (const d of [new Vec3(0, 1, 0), ...DIRS, new Vec3(0, -1, 0)]) {
     const n = at(bot, pos.plus(d))
     if (n && liquid(n) && !(AQUATIC.test(b.name) && waterB(n))) {
@@ -110,12 +117,16 @@ export async function hold (ctx, keys, ms) {
   }
 }
 
-// Пол в 3 вниз у клетки (не лава): шагнуть туда не значит упасть.
+// Пол в 3 вниз у клетки (без лавы/огня/магмы/кактуса на уровне ног, головы и опоры): шагнуть туда безопасно (P0-S5).
 export function groundNear (bot, cell) {
+  const feet = at(bot, cell)
+  const head = at(bot, cell.offset(0, 1, 0))
+  if (!feet || !head) return false
+  if (lavaB(feet) || STEP_HAZARD.test(feet.name) || lavaB(head) || STEP_HAZARD.test(head.name)) return false
   for (let dy = 0; dy <= 3; dy++) {
     const b = at(bot, cell.offset(0, -dy - 1, 0))
     if (!b) return false
-    if (lavaB(b)) return false
+    if (lavaB(b) || STEP_HAZARD.test(b.name)) return false
     if (solid(b) || waterB(b)) return true
   }
   return false
@@ -217,13 +228,22 @@ export async function breakToward (ctx, depth) {
     if (down && k === 1 && groundNear(bot, f.offset(0, -1, 0)) && solid(at(bot, f.offset(0, -2, 0)))) cells.push(f.offset(0, -1, 0))
   }
   const dug = []; const skip = []
+  const lavaEscape: typeof import('../tactics/lava-escape') = require('../tactics/lava-escape')
   for (const c of cells) {
     if (aborted(ctx)) break
+    if (lavaEscape.inLava(bot)) {
+      if (lavaEscape.canQuenchLava(bot)) await lavaEscape.quenchLavaWithWater(ctx.session || { bot }, ctx.ctl || { aborted: false, onAbort: [] }).catch(() => {})
+      break
+    }
     const b = at(bot, c)
     if (!b || (!solid(b) && !IMPEDE.test(b.name) && !(SOFT.test(b.name) && b.boundingBox !== 'empty'))) continue
     const r = await digVisible(ctx, c)
     if (r.ok) dug.push(r.name)
     else skip.push(`${b.name}: ${r.why}`)
+    if (lavaEscape.inLava(bot)) {
+      if (lavaEscape.canQuenchLava(bot)) await lavaEscape.quenchLavaWithWater(ctx.session || { bot }, ctx.ctl || { aborted: false, onAbort: [] }).catch(() => {})
+      break
+    }
   }
   if (dug.length) {
     // Removing a visible wall does not establish that its far side has a floor.

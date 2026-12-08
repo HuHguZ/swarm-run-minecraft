@@ -67,6 +67,108 @@ function floorAdmission(bot, p, n) {
   return plan
 }
 
+async function clearWeb(bot: any, ctl: any, p: any = {}, gameClock: typeof import('../game-clock') = require('../game-clock')) {
+  const { webCells } = require('../hazards') as typeof import('../hazards')
+  const pick = require('../pick') as typeof import('../pick')
+  const tools = require('../tools') as typeof import('../tools')
+  const { directThreat } = require('../swarm-work') as typeof import('../swarm-work')
+  const webs = () => webCells(bot)
+  if (p.allies && (!Array.isArray(p.allies) || p.allies.length > 128 || p.allies.some(n => typeof n !== 'string' || n.length > 32))) return { ok: false, cut: 0, left: webs().length, why: 'invalid_allies' }
+  const hp0 = bot.health ?? 20
+  const threatened = (ms: number) => {
+    if (p.skipThreatCheck) return ''
+    const ranged = p.force !== true
+    if (ranged && (bot.health ?? 20) < hp0 || directThreat(bot, p.allies || [], ms, undefined, { ranged })) return 'direct_threat'
+    const foes = (Object.values(bot.entities || {}) as any[]).filter(e => e?.username && !(p.allies || []).includes(e.username)).map(e => e.username)
+    const smash = (require('../threats') as typeof import('../threats')).smashes(bot, foes)[0]
+    return smash && smash.ticks * 50 <= ms + 250 ? 'incoming_smash' : ''
+  }
+  if (!webs().length) return { ok: true, cut: 0, left: 0, why: 'не в паутине' }
+  bot.pathfinder?.setGoal(null); bot.clearControlStates()
+  const items = bot.inventory.items()
+  const cutter = items.some(i => /_sword$|^shears$/.test(i.name))
+  const water = !cutter && !/nether/.test(String(bot.game?.dimension || '')) && items.find(i => i.name === 'water_bucket')
+  const walk = await (require('../navigation/web-exit') as typeof import('../navigation/web-exit')).webExitPlan(bot, ctl,
+    Math.min(...webs().map(at => tools.bestFor(bot, bot.blockAt(at)).ms), water ? 1500 : Infinity))
+  if (ctl.aborted) return { ok: false, cut: 0, left: webs().length, why: 'interrupted' }
+  if (walk) {
+    const why = threatened(walk.ticks * 50)
+    if (why) return { ok: false, cut: 0, left: webs().length, why }
+    const { executePlan } = require('../navigation/parkour/execute') as typeof import('../navigation/parkour/execute')
+    const { settledLanding } = require('../navigation/parkour/model') as typeof import('../navigation/parkour/model')
+    const out = await executePlan(bot, ctl, walk, state => !webs().length && settledLanding(bot, state, walk.target, .12))
+    const left = webs().length
+    if (process.env.ND_SWARM_TRACE === '1') console.log('[web-exit]', JSON.stringify({ ok: out.ok && !left, why: out.why, ticks: out.ticks, left, target: walk.target, at: bot.entity.position }))
+    return { ok: out.ok && !left, cut: 0, left, how: 'walk', why: out.why, ticks: out.ticks }
+  }
+  const hit = water && pick.blockOnRay(bot, pick.eyeOf(bot), { x: 0, y: -1, z: 0 }, 4.5, /^(water|lava|bubble_column)$/)
+  const source = hit?.pos?.offset(0, 1, 0)
+  if (water && hit?.block.name === 'cobweb' && source.y > webs()[0].y && /^(air|cave_air|void_air)$/.test(bot.blockAt(source)?.name || '')) {
+    const why = threatened(1500)
+    if (why) return { ok: false, cut: 0, left: webs().length, why }
+    await bot.equip(water, 'hand')
+    if (ctl.aborted) return { ok: false, cut: 0, left: webs().length, why: 'interrupted' }
+    await bot.look(bot.entity.yaw, -Math.PI / 2, true)
+    await gameClock.sleep(50)
+    if (!ctl.aborted) bot.activateItem()
+    for (let t = 0; t < 30 && !ctl.aborted && webs().length; t++) {
+      const why = threatened((30 - t) * 50)
+      if (why) return { ok: false, cut: 0, left: webs().length, why }
+      await gameClock.sleep(50)
+    }
+    if (!webs().length) return { ok: true, cut: 0, left: 0, how: 'water' }
+  }
+  let cut = 0, why = '', remaining = 0, started = 0
+  const stop = () => { try { bot.stopDigging() } catch {} }
+  ctl.onAbort.push(stop)
+  // Новая угроза не ждёт до 40 с ручной резки: отпустить дело, чтобы драйвер поднял щит или начал бой.
+  const check = () => {
+    if (why || ctl.aborted) return
+    const leftMs = Math.max(0, remaining - (gameClock.now() - started))
+    why = threatened(leftMs)
+    if (why) stop()
+  }
+  const watch = gameClock.setInterval(check, 50)
+  try {
+    while (!ctl.aborted && !why && webs().length) {
+      const eye = pick.eyeOf(bot)
+      // blockAim не имеет обращённой грани, когда глаза внутри контура паутины; прицел всё равно берёт её при t=0.
+      const at = webs().find(c => {
+        const to = c.offset(.5, .5, .5).minus(eye), length = to.norm()
+        return length < 1e-6 || pick.blockOnRay(bot, eye, to.scaled(1 / length), length + .01)?.pos.equals(c)
+      })
+      if (!at) { why = 'web_not_in_pick'; break }
+      const block = bot.blockAt(at), before = webs().length
+      const best = tools.bestFor(bot, block)
+      remaining = best.ms; started = gameClock.now()
+      check()
+      if (why) break
+      if (best.item && bot.heldItem !== best.item) {
+        try { await bot.equip(best.item, 'hand') } catch {}
+        if (ctl.aborted || why) break
+      }
+      remaining = typeof bot.digTime === 'function'
+        ? bot.digTime(block)
+        : (typeof block?.digTime === 'function'
+            ? block.digTime(bot.heldItem?.type ?? null, false, !!bot.entity?.isInWater, !bot.entity?.onGround)
+            : best.ms)
+      started = gameClock.now()
+      check()
+      if (why) break
+      await bot.lookAt(at.offset(.5, .5, .5), true)
+      if (ctl.aborted || why) break
+      try { await bot.dig(block, false, null, ctl) } catch (e) { why ||= String(e?.message || e) }
+      if (bot.blockAt(at)?.name !== 'cobweb') cut++
+      if (webs().length >= before) { why ||= 'web_not_removed'; break }
+    }
+  } finally {
+    gameClock.clearInterval(watch)
+    const k = ctl.onAbort.indexOf(stop); if (k >= 0) ctl.onAbort.splice(k, 1)
+  }
+  const left = webs().length
+  return { ok: left === 0, cut, left, how: 'cut', why: ctl.aborted ? 'interrupted' : why }
+}
+
 function hazardMethods ({ session, gameClock }: RpcContext) {
   return {
     // Залить лаву водой и забрать воду (12.10, арена: «лаву водой — заранее»): вода в клетку лавы (ведро целится в верх
@@ -126,107 +228,9 @@ function hazardMethods ({ session, gameClock }: RpcContext) {
       }, { timeoutMs: 8000, interruptOn: ['death', 'kicked', 'disconnected'], params: p, canStart: triggered ? current : undefined })
     },
     // Вне боя — снять паутину; боевой выбор щита/резки/воды/жемчуга делает webTurn.
-    clear_web: async (p: any = {}) => session.runIntent('clear_web', async (ctl) => {
-      const bot = session.require()
-      const { webCells } = require('../hazards') as typeof import('../hazards')
-      const pick = require('../pick') as typeof import('../pick')
-      const tools = require('../tools') as typeof import('../tools')
-      const { directThreat } = require('../swarm-work') as typeof import('../swarm-work')
-      const webs = () => webCells(bot)
-      if (p.allies && (!Array.isArray(p.allies) || p.allies.length > 128 || p.allies.some(n => typeof n !== 'string' || n.length > 32))) return { ok: false, cut: 0, left: webs().length, why: 'invalid_allies' }
-      const hp0 = bot.health ?? 20
-      const threatened = ms => {
-        const ranged = p.force !== true
-        if (ranged && (bot.health ?? 20) < hp0 || directThreat(bot, p.allies || [], ms, undefined, { ranged })) return 'direct_threat'
-        const foes = (Object.values(bot.entities || {}) as any[]).filter(e => e?.username && !(p.allies || []).includes(e.username)).map(e => e.username)
-        const smash = (require('../threats') as typeof import('../threats')).smashes(bot, foes)[0]
-        return smash && smash.ticks * 50 <= ms + 250 ? 'incoming_smash' : ''
-      }
-      if (!webs().length) return { ok: true, cut: 0, left: 0, why: 'не в паутине' }
-      bot.pathfinder?.setGoal(null); bot.clearControlStates()
-      const items = bot.inventory.items()
-      const cutter = items.some(i => /_sword$|^shears$/.test(i.name))
-      const water = !cutter && !/nether/.test(String(bot.game?.dimension || '')) && items.find(i => i.name === 'water_bucket')
-      const walk = await (require('../navigation/web-exit') as typeof import('../navigation/web-exit')).webExitPlan(bot, ctl,
-        Math.min(...webs().map(at => tools.bestFor(bot, bot.blockAt(at)).ms), water ? 1500 : Infinity))
-      if (ctl.aborted) return { ok: false, cut: 0, left: webs().length, why: 'interrupted' }
-      if (walk) {
-        const why = threatened(walk.ticks * 50)
-        if (why) return { ok: false, cut: 0, left: webs().length, why }
-        const { executePlan } = require('../navigation/parkour/execute') as typeof import('../navigation/parkour/execute')
-        const { settledLanding } = require('../navigation/parkour/model') as typeof import('../navigation/parkour/model')
-        const out = await executePlan(bot, ctl, walk, state => !webs().length && settledLanding(bot, state, walk.target, .12))
-        const left = webs().length
-        if (process.env.ND_SWARM_TRACE === '1') console.log('[web-exit]', JSON.stringify({ ok: out.ok && !left, why: out.why, ticks: out.ticks, left, target: walk.target, at: bot.entity.position }))
-        return { ok: out.ok && !left, cut: 0, left, how: 'walk', why: out.why, ticks: out.ticks }
-      }
-      const hit = water && pick.blockOnRay(bot, pick.eyeOf(bot), { x: 0, y: -1, z: 0 }, 4.5, /^(water|lava|bubble_column)$/)
-      const source = hit?.pos?.offset(0, 1, 0)
-      if (water && hit?.block.name === 'cobweb' && source.y > webs()[0].y && /^(air|cave_air|void_air)$/.test(bot.blockAt(source)?.name || '')) {
-        const why = threatened(1500)
-        if (why) return { ok: false, cut: 0, left: webs().length, why }
-        await bot.equip(water, 'hand')
-        if (ctl.aborted) return { ok: false, cut: 0, left: webs().length, why: 'interrupted' }
-        await bot.look(bot.entity.yaw, -Math.PI / 2, true)
-        await gameClock.sleep(50)
-        if (!ctl.aborted) bot.activateItem()
-        for (let t = 0; t < 30 && !ctl.aborted && webs().length; t++) {
-          const why = threatened((30 - t) * 50)
-          if (why) return { ok: false, cut: 0, left: webs().length, why }
-          await gameClock.sleep(50)
-        }
-        if (!webs().length) return { ok: true, cut: 0, left: 0, how: 'water' }
-      }
-      let cut = 0, why = '', remaining = 0, started = 0
-      const stop = () => { try { bot.stopDigging() } catch {} }
-      ctl.onAbort.push(stop)
-      // Новая угроза не ждёт до 40 с ручной резки: отпустить дело, чтобы драйвер поднял щит или начал бой.
-      const check = () => {
-        if (why || ctl.aborted) return
-        const leftMs = Math.max(0, remaining - (gameClock.now() - started))
-        why = threatened(leftMs)
-        if (why) stop()
-      }
-      const watch = gameClock.setInterval(check, 50)
-      try {
-        while (!ctl.aborted && !why && webs().length) {
-          const eye = pick.eyeOf(bot)
-          // blockAim не имеет обращённой грани, когда глаза внутри контура паутины; прицел всё равно берёт её при t=0.
-          const at = webs().find(c => {
-            const to = c.offset(.5, .5, .5).minus(eye), length = to.norm()
-            return length < 1e-6 || pick.blockOnRay(bot, eye, to.scaled(1 / length), length + .01)?.pos.equals(c)
-          })
-          if (!at) { why = 'web_not_in_pick'; break }
-          const block = bot.blockAt(at), before = webs().length
-          const best = tools.bestFor(bot, block)
-          remaining = best.ms; started = gameClock.now()
-          check()
-          if (why) break
-          if (best.item && bot.heldItem !== best.item) {
-            try { await bot.equip(best.item, 'hand') } catch {}
-            if (ctl.aborted || why) break
-          }
-          remaining = typeof bot.digTime === 'function'
-            ? bot.digTime(block)
-            : (typeof block?.digTime === 'function'
-                ? block.digTime(bot.heldItem?.type ?? null, false, !!bot.entity?.isInWater, !bot.entity?.onGround)
-                : best.ms)
-          started = gameClock.now()
-          check()
-          if (why) break
-          await bot.lookAt(at.offset(.5, .5, .5), true)
-          if (ctl.aborted || why) break
-          try { await bot.dig(block, false, null, ctl) } catch (e) { why ||= String(e?.message || e) }
-          if (bot.blockAt(at)?.name !== 'cobweb') cut++
-          if (webs().length >= before) { why ||= 'web_not_removed'; break }
-        }
-      } finally {
-        gameClock.clearInterval(watch)
-        const k = ctl.onAbort.indexOf(stop); if (k >= 0) ctl.onAbort.splice(k, 1)
-      }
-      const left = webs().length
-      return { ok: left === 0, cut, left, how: 'cut', why: ctl.aborted ? 'interrupted' : why }
-    }, { timeoutMs: 45000, interruptOn: ['death', 'kicked', 'disconnected'], params: p }),
+    clear_web: async (p: any = {}) => session.runIntent('clear_web', async (ctl) =>
+      clearWeb(session.require(), ctl, p, gameClock),
+      { timeoutMs: 45000, interruptOn: ['death', 'kicked', 'disconnected'], params: p }),
     // Срезать паутину на союзнике (пользователь 25.10: «пусть просят союзников с оружием вытащить из паутины, это же рой»):
     // мечом или ножницами, только видимые прицелом клетки в 4.5 бл. Подходит к нему драйвер.
     cut_ally_web: async (p: any = {}) => session.runIntent('cut_ally_web', async (ctl) => {
@@ -343,4 +347,4 @@ function hazardMethods ({ session, gameClock }: RpcContext) {
   }
 }
 
-export { hazardMethods }
+export { hazardMethods, clearWeb }

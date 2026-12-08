@@ -19,12 +19,30 @@ async function rest (minHp = 16) {
   try {
     await sense()
     if (sit.buried) await waitDugOut()
-    if (sit.inWater) {
+    if (sit.inLava) {
+      log('я в лаве — сначала выход из лавы, а не нора/уборка/ход')
       const was = fighting
       setFighting(true)
-      try { await act('surface', { targetY: y() + 2, timeoutSeconds: 30, preferPillar: false }) } finally { setFighting(was) }
+      try {
+        await act('escape_fire')
+        await sense()
+        if (sit.inLava && !died) await act('wait', { seconds: 1 })
+        await sense()
+      } finally { setFighting(was) }
+      return
+    }
+    if (sit.inWater) {
+      const was = fighting
+      const undergroundWater = dim() === 'overworld' && y() < 55
+      setFighting(true)
+      try { await act('surface', { targetY: y() + (undergroundWater ? 6 : 2), timeoutSeconds: 30, preferPillar: undergroundWater }) } finally { setFighting(was) }
       await sense()
-      for (let k = 0; k < 2 && sit.inWater && !died && state.pos; k++) {
+      if (undergroundWater && sit.inWater && !died) {
+        setFighting(true)
+        try { await act('tunnel', { direction: 'up', length: 3, timeoutSeconds: 20 }) } finally { setFighting(was) }
+        await sense()
+      }
+      for (let k = 0; k < 2 && sit.inWater && !died && state.pos && !undergroundWater; k++) {
         setFighting(true)
         try { await walkAway(12, k ? 1.2 : 0) } finally { setFighting(was) }
         await sense()
@@ -36,7 +54,8 @@ async function rest (minHp = 16) {
         return
       }
     }
-    log(`мало хп (${Math.round(state.health)}) — прячусь и отлёживаюсь`)
+    const hpDisp = (h => h > 0 && h < 1 ? 1 : Math.round(h))(state.health ?? 0)
+    log(`мало хп (${hpDisp}) — прячусь и отлёживаюсь`)
     // Навык blaze оставил тело в своей яме под ифритами — укрытие уже есть: refuge выводил из ямы под шары (S1d s1d-N-3: хп 8 → 3 → 0
     // за секунду, «CORNERED»). Лечиться в яме: еда и ожидание.
     const inBlazePit = dim() === 'the_nether' && gameClock.now() - blazeDugInAt < 180000 && !!blazeDugInPos && !!state.pos &&
@@ -50,8 +69,17 @@ async function rest (minHp = 16) {
     if (sit.foes > 0) await refugeRun(`мало хп (${Math.round(state.health ?? 0)}), врагов ${sit.foes}`)
     if (died || (state.health ?? 0) >= minHp) return
     await sense()
-    if (!have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 &&
-        (!sit.night || (dim() === 'overworld' && state.playPolicy?.mode === 'speedrun'))) {
+    if (dim() === 'overworld' && !have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 &&
+        (!sit.night || state.playPolicy?.mode === 'speedrun')) {
+      if (sit.night && (state.health ?? 20) <= 4) {
+        log(`ночь, критическое хп (${Math.max(1, Math.round(state.health ?? 0))}) без еды — на охоту в темноту не иду, в укрытие до рассвета`)
+        await holeTillMorning()
+        await sense()
+        if (!died && sit.night && sit.surface) {
+          await act('refuge', { minHp: 20, maxSeconds: 60, stayIn: true, why: 'ночь, критическое хп без еды — коробка' })
+        }
+        return
+      }
       if (!sit.night && process.env.ND_REFUGE_SIT !== '0' && sit.foes > 0 && (state.health ?? 20) < 10 && !died) {
         log(`еды нет, рассвет, хп ${Math.round(state.health ?? 0)}, врагов рядом ${sit.foes} — сижу, пока не сгорят или уйдут`)
         await refugeRun(`рассвет, хп мало, врагов ${sit.foes}`, { minHp: 20, maxSeconds: 120 })
@@ -62,7 +90,9 @@ async function rest (minHp = 16) {
       setRestIdleUntil(gameClock.now() + 60000)
       return
     }
-    if (have(RAW) && !sit.foes && !(routeHealing && process.env.ND_ROUTE_ENTERHEAL !== '0')) await cook()
+    if (have(RAW) && !sit.foes && !sit.onFire && !sit.inLava && (state.tactics?.threatLevel ?? 0) < 1 &&
+        !(dim() === 'the_nether' && (have(FOOD) >= 4 || (state.health ?? 20) < 12)) &&
+        !(routeHealing && process.env.ND_ROUTE_ENTERHEAL !== '0')) await cook()
     if ((have(FOOD) || have(RAW)) && (state.food ?? 20) < 20) await act('eat')
     if ((state.health ?? 0) >= minHp) return
     if (dim() === 'overworld' && state.playPolicy?.mode !== 'speedrun' && sit.night && sit.foes === 0 && !sit.buried) {
@@ -113,11 +143,12 @@ async function rest (minHp = 16) {
         return
       }
     }
-    if (dim() === 'the_nether' && known.netherPortal) {
+    if (dim() === 'the_nether' && (known.netherPortal || known.portal)) {
       log('в Аду мало хп — домой через портал, лечиться там')
       if (await returnFromNether()) {
         if ((have(FOOD) || have(RAW)) && (state.food ?? 20) < 20) await act('eat')
         for (let i = 0; i < 12 && (state.health ?? 20) < minHp && !died; i++) {
+          if ((process.env.ND_HEAL_WORLD_STATE === '1' || (state.health ?? 20) <= 4) && !have(FOOD) && !have(RAW) && (state.food ?? 20) < 18) break
           if (process.env.ND_HEAL_WORLD_STATE === '1' && (state.food ?? 20) < 18) break
           const w = await act('wait', { seconds: 10 })
           if (w.by && w.by.type === 'damage') break
@@ -125,6 +156,11 @@ async function rest (minHp = 16) {
         }
         return
       }
+    }
+    if (dim() === 'the_nether' && !have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 && !sit.foes) {
+      log('в Аду мало хп, еды нет и врагов рядом нет — refuge не вылечит (NO_FOOD), ухожу к порталу')
+      setRestIdleUntil(gameClock.now() + 60000)
+      return
     }
     if (!have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 && sit.night && dim() === 'overworld') {
       await holeTillMorning()
@@ -363,8 +399,13 @@ async function recoverGuard () {
     const r = await act('recover', { timeoutSeconds: far > 300 ? 300 : 240 })
     if (r.detail && r.detail.stopped) log('за вещами не пройти — собираю заново')
   }
-  if (dim() === 'overworld' && known.portal && portalFar() < 48 && !have(/_pickaxe$/)) await sense()
-  if (dim() === 'overworld' && known.portal && portalFar() < 48 && !have(/_pickaxe$/) && !sit.night) {
+  // W27 (w26-l3-fullrun slot-1@107..110m): only walk back to the portal base chest if we actually stocked one
+  // (`baseStocked`) AND it is within 16 vertical blocks (`|dy| <= 16`) — otherwise a bot climbing bare-handed
+  // from a y=-54 portal for wood walks straight back down into dark caves/witches on every turn!
+  const portalChestReachable = baseStocked && !!known.portal && portalFar() < 48 &&
+    Math.abs((known.portal.y ?? y()) - y()) <= 16
+  if (dim() === 'overworld' && portalChestReachable && !have(/_pickaxe$/)) await sense()
+  if (dim() === 'overworld' && portalChestReachable && !have(/_pickaxe$/) && !sit.night) {
     if (portalFar() > 10) await act('goto', { x: known.portal.x, y: known.portal.y, z: known.portal.z, range: 3, timeoutSeconds: 40 })
     const t = await act('chest_take', { item: 'all' })
     if (t.status === 'done') { log('взял запас из сундука базы'); baseStocked = false }

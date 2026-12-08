@@ -21,9 +21,35 @@ function seesBlock (bot, block) {
     if (iter.intersect(b.shapes, b.position)) return true
     return b.position.equals(block.position)
   }
-  try {
-    const hit = bot.world.raycast(eye, delta.normalize(), dist + 0.5, match)
+  const ray = (target) => {
+    const d = target.minus(eye)
+    const len = d.norm()
+    if (len < 0.01) return true
+    const hit = bot.world.raycast(eye, d.normalize(), len + 0.5, match)
     return !!hit && hit.position.equals(block.position)
+  }
+  try {
+    // Центр — первым лучом (быстрый путь для открытых блоков). При частичном перекрытии
+    // проверяем центр и углы видимых к глазам граней (честный луч без рентгена, P0-S8).
+    if (ray(centre)) return true
+    const p = block.position
+    const pts: Array<[number, number]> = [[0.5, 0.5], [0.15, 0.15], [0.85, 0.15], [0.15, 0.85], [0.85, 0.85]]
+    if (eye.x < p.x) {
+      for (const [y, z] of pts) if (ray(p.offset(0.01, y, z))) return true
+    } else if (eye.x > p.x + 1) {
+      for (const [y, z] of pts) if (ray(p.offset(0.99, y, z))) return true
+    }
+    if (eye.y < p.y) {
+      for (const [x, z] of pts) if (ray(p.offset(x, 0.01, z))) return true
+    } else if (eye.y > p.y + 1) {
+      for (const [x, z] of pts) if (ray(p.offset(x, 0.99, z))) return true
+    }
+    if (eye.z < p.z) {
+      for (const [x, y] of pts) if (ray(p.offset(x, y, 0.01))) return true
+    } else if (eye.z > p.z + 1) {
+      for (const [x, y] of pts) if (ray(p.offset(x, y, 0.99))) return true
+    }
+    return false
   } catch {
     return false
   }

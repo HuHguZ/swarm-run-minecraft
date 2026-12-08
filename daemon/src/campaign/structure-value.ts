@@ -61,7 +61,7 @@ export const TABLE: Record<string, Record<string, number>> = {
 export interface Prior { chests: Array<[string, number]>; outside?: Record<string, number>; water?: boolean; overhead: number }
 export const PRIOR: Record<string, Prior> = {
   ruined_portal: { chests: [['ruined_portal', 1]], overhead: 0 },
-  village: { chests: [['village/village_plains_house', 0.7], ['village/village_weaponsmith', 0.23], ['village/village_tannery', 0.23], ['village/village_fisher', 0.23], ['village/village_cartographer', 0.11]], outside: { food: 5, bed: 1 }, overhead: 40 },
+  village: { chests: [['village/village_plains_house', 0.7], ['village/village_weaponsmith', 0.23], ['village/village_tannery', 0.23], ['village/village_fisher', 0.23], ['village/village_cartographer', 0.11]], outside: { food: 5, bed: 1, iron: 3.5 }, overhead: 40 },
   desert_pyramid: { chests: [['desert_pyramid', 4]], overhead: 10 },
   jungle_pyramid: { chests: [['jungle_temple', 2]], overhead: 10 },
   igloo: { chests: [['igloo_chest', 0.5]], overhead: 5 },
@@ -78,7 +78,7 @@ export const CHEST_WORK: Record<string, number> = { shipwreck: 6, shipwreckWet: 
 // goldBoots — старый априор защиты; g4/g5 обе с lsgold, поэтому это не замер эффекта золота (R5).
 // bed: ND_END2_VILLAGE_BEDS — кровать на дракона дороже ночлега: без неё бой не начинается, позже — 3 овцы и поиск (75 с, как
 // BED_LATER_S графа ND_GRAPH2_BEDS; end sr27: набор перед Краем 0 кроватей из 92 попыток).
-export const SECONDS = { iron: 22, ironSpare: 6, lighter: 90, obsidian: 6, food: 11, gold: 2, goldBoots: 480, goldenApple: 20, diamond: 20, bed: process.env.ND_END2_VILLAGE_BEDS === '1' ? 75 : 15 }
+export const SECONDS = { iron: 22, ironSpare: 6, lighter: 90, obsidian: 12, food: 11, gold: 2, goldenArmor: 28, goldBoots: 480, goldenApple: 20, diamond: 20, bed: process.env.ND_END2_VILLAGE_BEDS === '1' ? 75 : 15 }
 export const WALK_BPS = 2.5 // ход с обходами и прыжками; крюк — туда и половина обратно
 export const DETOUR = 1.5
 export const CHEST_SECONDS = 4 // открыть и взять, стоя у сундука (замер: 4 сундука храма — ~8 с после колодца)
@@ -92,7 +92,8 @@ export function itemSeconds (item: string, n: number, needs: Needs): number {
     case 'lighter': return needs.lighter ? Math.min(1, n) * SECONDS.lighter : 0
     case 'obsidian': return needs.portal ? 0 : n * SECONDS.obsidian
     case 'food': return Math.min(n, Math.max(0, needs.food)) * SECONDS.food
-    case 'gold': case 'golden_armor': return n * SECONDS.gold
+    case 'gold': return n * SECONDS.gold
+    case 'golden_armor': return n * (needs.gold ? SECONDS.goldenArmor : SECONDS.gold)
     case 'golden_apple': return n * SECONDS.goldenApple
     case 'diamond': return needs.diamondPick ? n * SECONDS.diamond : 0
     case 'bed': return Math.min(n, Math.max(0, needs.beds)) * SECONDS.bed

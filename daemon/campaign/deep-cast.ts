@@ -1,24 +1,31 @@
 'use strict'
 // Литьё в глубине: лава по слуху, у штрека, вода через шахту, подход к лаве для литья.
 import { OW_HEAR, DEEP_Y } from './flags'
-import { strategyInterrupted, state, died, known, descendLava, deepLava, heardLava, surfaceShaft, shaftWaterSeen,
+import { strategyInterrupted, state, sit, died, known, descendLava, deepLava, heardLava, surfaceShaft, shaftWaterSeen,
   knownWater, setDeepLava, setHeardLava, setKnownWater, setSurfaceShaft, setWaterDeepFailAt } from './state'
 import { log } from './log'
-import { have, y, dim, COBBLE, lighter } from './queries'
-import { refresh, readMemory, stopLava } from './observe'
+import { have, y, dim, LOGS, COBBLE, lighter } from './queries'
+import { refresh, readMemory, stopLava, lavaBad } from './observe'
 import { near3 } from './stages/table'
 import { act } from './act'
 import { mobInTheWay, cavesFoes } from './danger'
 import { recoverGuard } from './guards'
-import { craft, spares, unclutter } from './kit'
-import { descend } from './underground'
+import { craft, sticks, spares, unclutter, ensurePreNetherKit, smeltAll } from './kit'
+import { descend, toSurface } from './underground'
 import { castForKit } from './portal-kit'
 import { toShaftColumn } from './scout'
 import * as gameClock from '../src/game-clock'
 const deepBad = [] // лава, у которой окно или место не вышли
+let lastLavaListen: { x: number; y: number; z: number; t: number } | null = null
 async function listenForLava (where) {
   if (heardLava && gameClock.now() - heardLava.t < 20 * 60000 && near3(heardLava.from, 32)) return
+  // W4-4a: не спамить portal cast listen:16 в пределах 12 бл. по горизонтали / 8 бл. по вертикали (даже при пустом слухе).
+  if (lastLavaListen && state.pos &&
+      Math.hypot(state.pos.x - lastLavaListen.x, state.pos.z - lastLavaListen.z) < 12 &&
+      Math.abs(state.pos.y - lastLavaListen.y) < 8 &&
+      gameClock.now() - lastLavaListen.t < 90000) return
   const h = await act('portal', { mode: 'cast', listen: 16, timeoutSeconds: 30 })
+  if (state.pos) lastLavaListen = { x: state.pos.x, y: state.pos.y, z: state.pos.z, t: gameClock.now() }
   const heard = h.detail && Array.isArray(h.detail.heard) && h.detail.heard[0]
   if (!heard || !state.pos) return
   setHeardLava({ ...heard, from: { x: Math.floor(state.pos.x), y: Math.floor(state.pos.y), z: Math.floor(state.pos.z) }, t: gameClock.now() })
@@ -49,43 +56,136 @@ async function toHeardLava () {
   return null
 }
 async function deepCast () {
-  if (deepLava && !near3(deepLava, 48)) setDeepLava(null)
+  // W23: unified blacklist check (deepBad + lavaBadSites) + tactical-interrupt helper so deepCast neither
+  // resurrects dried ruin puddles (w22-l2-ow slot-4) nor spins 6 min ignoring TACTICAL at y=-54 (slot-1).
+  const isBadDeepLava = (pt: any) => !pt ||
+    deepBad.some(b => Math.hypot(b.x - pt.x, b.y - pt.y, b.z - pt.z) < 8) ||
+    (typeof lavaBad === 'function' && lavaBad(pt))
+  const tacticalStop = (r: any) => !!(r && (r.status === 'interrupted' || r.code === 'TACTICAL'))
+  if (deepLava && (!near3(deepLava, 48) || isBadDeepLava(deepLava))) setDeepLava(null)
+  // W17C (w17b-l2-ow slot-3): before spares(300) and ND_OW_DEEP_SHAFT (`tunnel down length=64` to -54),
+  // guarantee stone/iron pickaxes so spares() doesn't burn planks on 4 wooden pickaxes and shaft doesn't abort on stone!
+  const pickIronRe = /^(iron|diamond|netherite)_pickaxe$/
+  const pickStoneRe = /^(stone|iron|diamond|netherite)_pickaxe$/
+  if (!died && !strategyInterrupted && typeof craft === 'function' && !have(pickIronRe) && have(pickStoneRe) < 2) {
+    if (have(COBBLE) < 6) {
+      const stBefore = have('stone'), cbBefore = have(COBBLE)
+      await act('mine', { block: 'stone', count: 6 - have(COBBLE), radius: 24, dry: true, timeoutSeconds: 45 })
+      if (typeof refresh === 'function') await refresh()
+      // W31 (w30-l3-fullrun slot-1): drop Silk Touch golden_pickaxe if mining stone yielded stone instead of cobblestone.
+      if (!died && !strategyInterrupted && have('stone') > stBefore && have(COBBLE) === cbBefore && have('golden_pickaxe') > 0) {
+        log('литьё глубоко: золотая кирка с Шёлковым касанием даёт stone вместо булыжника — выбрасываю её')
+        await act('drop', { item: 'golden_pickaxe', count: 1 })
+        if (typeof refresh === 'function') await refresh()
+      }
+      if (!died && !strategyInterrupted && have(COBBLE) < 6 && y() > 20) {
+        await act('dig_down', { mode: 'stairs', depth: 4, torchEvery: 0, timeoutSeconds: 45 })
+        if (typeof refresh === 'function') await refresh()
+      }
+    }
+    if (!died && !strategyInterrupted && have(COBBLE) >= 3) {
+      if (have('stick') < 4 && typeof sticks === 'function') { await sticks(4); if (typeof refresh === 'function') await refresh() }
+      for (let p = 0; p < 2 && have(pickStoneRe) < 2 && have(COBBLE) >= 3 && have('stick') >= 2 && !died && !strategyInterrupted; p++) {
+        if (!(await craft('stone_pickaxe'))) break
+        if (typeof refresh === 'function') await refresh()
+      }
+    }
+  }
+  // W5-3b: перед глубоким спуском к -54 переплавить >= 3 raw_iron и сделать железную кирку (быстрее и не стопорится на gold/diamond руде).
+  if (!died && !strategyInterrupted && typeof spares === 'function') await spares(300)
+  if (died || strategyInterrupted) return
+  // W24 (w23-l3-fullrun slot-3): never loop 3x descend + 3x tunnel bare-handed on deepslate with 0 pickaxes!
+  if (!have(/_pickaxe$/) && (sit.pickLeft ?? 0) <= 0) {
+    log('литьё глубоко: кирки нет и скрафтить не из чего — выхожу наверх за деревом')
+    if (!sit.surface && dim() === 'overworld' && typeof toSurface === 'function') await toSurface()
+    return
+  }
   if (!deepLava && heardLava) {
     const lv = await toHeardLava()
-    if (died) return
-    if (lv && !deepBad.some(b => Math.hypot(b.x - lv.x, b.y - lv.y, b.z - lv.z) < 6)) { setDeepLava(lv); log(`литьё: лава по слуху у ${lv.x},${lv.y},${lv.z} — лью здесь, без спуска к ${DEEP_Y}`) }
+    if (died || strategyInterrupted) return
+    if (lv && !isBadDeepLava(lv)) { setDeepLava(lv); log(`литьё: лава по слуху у ${lv.x},${lv.y},${lv.z} — лью здесь, без спуска к ${DEEP_Y}`) }
   }
-  for (let k = 0; k < 3 && !deepLava && y() > DEEP_Y + 3 && !died; k++) {
+  for (let k = 0; k < 3 && !deepLava && y() > DEEP_Y + 3 && !died && !strategyInterrupted; k++) {
+    const startY = y()
     log(`литьё глубоко: ${k ? 'спуск ещё раз' : 'лавы поверху не вижу'} — вниз к ${DEEP_Y} (водоносная лава ниже −54)`)
-    await descend(DEEP_Y, { stopAtLava: true })
-    if (descendLava) setDeepLava(descendLava)
-    if (y() <= DEEP_Y + 12) break
+    try {
+      await descend(DEEP_Y, { stopAtLava: true })
+    } catch (e: any) {
+      if (e && e.stopCampaign) throw e
+      log(`литьё глубоко: спуск к ${DEEP_Y} прервался (${String((e && e.message) || e).slice(0, 120)}) — обход вбок`)
+    }
+    if (descendLava && !isBadDeepLava(descendLava) && (descendLava.y ?? 64) < 50) setDeepLava(descendLava)
+    if (y() <= DEEP_Y + 12 || deepLava || died || strategyInterrupted) break
+    if (startY - y() < 2) {
+      const sh = await act('tunnel', { direction: ['east', 'south', 'west'][k % 3], length: 8, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
+      if (tacticalStop(sh)) return
+    }
   }
-  if (died) return
-  if (!deepLava && known.lava && near3(known.lava, 10) && !deepBad.some(q => Math.hypot(q.x - known.lava.x, q.y - known.lava.y, q.z - known.lava.z) < 6)) setDeepLava(known.lava)
+  if (died || strategyInterrupted) return
+  if (!deepLava && known.lava && near3(known.lava, 10) && !isBadDeepLava(known.lava)) setDeepLava(known.lava)
   if (!deepLava && y() > DEEP_Y && y() <= DEEP_Y + 12) {
-    const d = await act('dig_down', { mode: 'stairs', depth: Math.round(y() - DEEP_Y), torchEvery: 0, timeoutSeconds: 120 })
-    const lv = await stopLava(d)
-    if (lv) setDeepLava(lv)
+    for (const dDir of ['north', 'east', 'south', 'west']) {
+      const beforeY = y()
+      const d = await act('dig_down', { mode: 'stairs', depth: Math.round(y() - DEEP_Y), direction: dDir, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 })
+      if (tacticalStop(d)) return
+      const lv = await stopLava(d)
+      if (lv && !isBadDeepLava(lv)) { setDeepLava(lv); break }
+      if (died || strategyInterrupted || y() <= DEEP_Y + 1 || y() < beforeY - 1) break
+    }
   }
-  if (died) return
+  if (died || strategyInterrupted) return
   if (!deepLava && y() > DEEP_Y + 12) { log(`литьё глубоко: спуск встал на y ${Math.round(y())}`); return }
   if (deepLava && !near3(deepLava, 6)) {
     log(`литьё глубоко: к известной лаве ${deepLava.x},${deepLava.y},${deepLava.z}`)
-    await act('goto', { x: deepLava.x, y: deepLava.y + 1, z: deepLava.z, range: 3, timeoutSeconds: 90 })
+    const g = await act('goto', { x: deepLava.x, y: deepLava.y + 1, z: deepLava.z, range: 3, timeoutSeconds: 90 })
+    if (tacticalStop(g)) return
     if (!near3(deepLava, 8)) { deepBad.push(deepLava); setDeepLava(null) }
   }
   const dirs = ['north', 'east', 'south', 'west']
-  let dir = Math.floor(Math.random() * 4)
+  const triedDirs = new Set<number>()
+  let dir = ((deepCast as any)._dirOffset || 0) % 4
+  ;(deepCast as any)._dirOffset = (dir + 1) % 4
+  const nextDir = (cur: number) => {
+    triedDirs.add(cur)
+    for (let step = 1; step <= 4; step++) {
+      const cand = (cur + step) % 4
+      if (!triedDirs.has(cand)) return cand
+    }
+    triedDirs.clear()
+    return (cur + 1) % 4
+  }
   let cobbleTried = false
   let lastHeard = null
   let hearOff = 0
   let upTried = 0
+  let lastDeepListen: { x: number; y: number; z: number } | null = null
+  const steppedUpAt = new Set<string>()
+  const shoreShiftedAt = new Set<string>()
+  const twoBucketRetriedAt = new Set<string>()
+  const deepStartMs = typeof gameClock !== 'undefined' && typeof gameClock.now === 'function' ? gameClock.now() : 0
   for (let i = 0; i < 10 && !known.portal && !died; i++) {
+    if (i > 0 && !(deepLava && near3(deepLava, 8)) && deepStartMs > 0 && typeof gameClock !== 'undefined' &&
+        typeof gameClock.now === 'function' && gameClock.now() - deepStartMs >= 360000) {
+      log('литьё глубоко: бюджет 6 мин на штреки у −54 исчерпан — завершаю заход')
+      break
+    }
     await recoverGuard()
     if (died) return
     await unclutter()
     await spares(200)
+    // W31 (w30-l3-fullrun slot-1): upgrade wooden_pickaxe to stone_pickaxe as soon as cobble+sticks allow at y=-54,
+    // even if multiple wooden pickaxes keep pickLeft >= 200.
+    if (!died && !strategyInterrupted && typeof craft === 'function' && !have(pickStoneRe) && have(COBBLE) >= 3) {
+      if (have('stick') < 2 && typeof sticks === 'function') { await sticks(2); if (typeof refresh === 'function') await refresh() }
+      if (have('stick') >= 2) {
+        await craft('stone_pickaxe')
+        if (typeof refresh === 'function') await refresh()
+      }
+    }
+    if ((sit.pickLeft ?? 0) < 45 && have('stick') < 2 && have(/_planks$/) < 2 && !have(LOGS)) {
+      log(`литьё глубоко: кирка на исходе (${sit.pickLeft ?? 0}), дерева на палки нет — выхожу для пополнения`)
+      return
+    }
     if (deepLava && near3(deepLava, 8)) {
       if (!have('water_bucket') && have(/^bucket$/)) {
         const lavaKeep = deepLava
@@ -100,11 +200,13 @@ async function deepCast () {
         if (!near3(lavaKeep, 8)) await act('goto', { x: lavaKeep.x, y: lavaKeep.y + 1, z: lavaKeep.z, range: 3, timeoutSeconds: 90 })
         setDeepLava(lavaKeep)
       }
-      const r = await castForKit({ mode: 'cast', windows: true, hint: deepLava, maxDig: 64, keep: 8, radius: 12, timeoutSeconds: 540 })
+      let r = await castForKit({ mode: 'cast', windows: true, hint: deepLava, maxDig: 64, keep: 8, radius: 12, timeoutSeconds: 540 })
+      if (tacticalStop(r) || died || strategyInterrupted) return
       await readMemory()
-      if (known.portal || died) return
+      if (known.portal && !died) { await ensurePreNetherKit(); return }
+      if (died) return
       if (process.env.ND_OW_KIT_FRAME !== '0' && r.detail?.retryBlocked) { log('литьё глубоко: причина отказа не изменилась — возвращаю выбор плану'); return }
-      const why = String((r.detail && r.detail.stopped) || r.error || '')
+      let why = String((r.detail && r.detail.stopped) || r.error || '')
       const needWhat = String((r.detail && r.detail.need && r.detail.need.what) || '')
       if (/cobblestone|stone/.test(needWhat) && !cobbleTried) {
         cobbleTried = true
@@ -112,22 +214,106 @@ async function deepCast () {
         continue
       }
       if (r.detail && r.detail.need) { log(`литьё глубоко: не хватает ${JSON.stringify(r.detail.need)}`); return }
-      if (/не вижу лавы|места под раму|места на берегу нет|лава далеко|расчистить место/.test(why)) {
+      let castProgress = Array.isArray(r.detail?.cast) ? r.detail.cast.length : 0
+      // W63 (w62-l3-fullrun s3@93->98m, s4@21m/37m, s1@30m/39m): after 1-bucket castForKit fails on y=-54
+      // shore/pillar geometry, craft a 2nd bucket from carried iron (if >=3) and immediately run 2-bucket window cast!
+      const lk = `${Math.round(deepLava.x / 8)},${Math.round(deepLava.z / 8)}`
+      const realBuckets = (Number(state.inventory?.water_bucket) || 0) + (Number(state.inventory?.bucket) || 0) + (Number(state.inventory?.lava_bucket) || 0)
+      const shoreOrPillarFail = /места на берегу нет|лавы со столба не достать|лавы в досягаемости нет|не встал на берег|пол берега/i.test(why)
+      const realIron = (Number(state.inventory?.iron_ingot) || 0) + (Number(state.inventory?.raw_iron) || 0)
+      if (shoreOrPillarFail && !twoBucketRetriedAt.has(lk) && !(sit.foes > 0)) {
+        let bucketsNow = realBuckets
+        if (bucketsNow < 2 && realIron >= 3) {
+          if ((Number(state.inventory?.iron_ingot) || 0) < 3 && typeof smeltAll === 'function') {
+            await smeltAll('raw_iron', 'iron_ingot', { max: 3 - (Number(state.inventory?.iron_ingot) || 0) })
+            if (typeof refresh === 'function') await refresh()
+          }
+          if (!died && !strategyInterrupted && (Number(state.inventory?.iron_ingot) || 0) >= 3 && typeof craft === 'function') {
+            await craft('bucket')
+            if (typeof refresh === 'function') await refresh()
+          }
+          if (died || strategyInterrupted) return
+          bucketsNow = (Number(state.inventory?.water_bucket) || 0) + (Number(state.inventory?.bucket) || 0) + (Number(state.inventory?.lava_bucket) || 0)
+        }
+        if (bucketsNow >= 2) {
+          twoBucketRetriedAt.add(lk)
+          log('литьё глубоко: два ведра на руках — повторяю литьё с окнами (2 ведра) на этом же озере')
+          r = await act('portal', { mode: 'cast', windows: true, maxDig: 64, keep: 8, radius: 12, timeoutSeconds: 540 })
+          if (tacticalStop(r) || died || strategyInterrupted) return
+          await readMemory()
+          if (known.portal && !died) { await ensurePreNetherKit(); return }
+          if (died) return
+          why = String((r.detail && r.detail.stopped) || r.error || '')
+          castProgress = Array.isArray(r.detail?.cast) ? r.detail.cast.length : 0
+        }
+      }
+      // W63 (w62-l3-fullrun s4@21m "всего 8", s4@37m "всего 9", s1@30m "всего 8") + W77 (w76-l3-fullrun slot-1@25.3m):
+      // on a near-miss aquifer shore (5–9 sources reachable from a narrow tunnel mouth), shift once laterally via a safe
+      // 6-bl. tunnel perpendicular to lava (built-in lava-edge stop, NEVER explore(surface:false) into y=-57 lava!).
+      if (castProgress === 0 && /места на берегу нет:.*всего\s+[5-9]\b/.test(why)) {
+        if (!shoreShiftedAt.has(lk)) {
+          shoreShiftedAt.add(lk)
+          const posBefore = state.pos && { x: state.pos.x, z: state.pos.z }
+          const perpDir = dirs[(dir + 1) % 4]
+          log(`литьё глубоко: у озера почти хватает источников (5–9/10) — смещаюсь безопасным боковым штреком (${perpDir}) вдоль берега`)
+          const sh = await act('tunnel', { direction: perpDir, length: 6, torchEvery: 0, timeoutSeconds: 45 })
+          if (tacticalStop(sh) || died || strategyInterrupted) return
+          if (posBefore && state.pos && Math.hypot(state.pos.x - posBefore.x, state.pos.z - posBefore.z) >= 2) {
+            continue
+          }
+        }
+      }
+      const unmineableObsidian = /obsidian.*нужна кирка получше|для obsidian нужна кирка/i.test(why) &&
+        !have(/^(diamond|netherite)_pickaxe$/)
+      const unmineableFrame = castProgress === 0 && (unmineableObsidian ||
+        /лавы со столба не достать|лавы в досягаемости нет|не встал на берег|пол берега.*не встал/i.test(why) ||
+        (/нужна кирка получше|расчистка верха:.*кирк/i.test(why) && !have(/^(iron|diamond|netherite)_pickaxe$/)))
+      if (unmineableFrame || /не вижу лавы|лава кончилась|места под раму|места на берегу нет|лава далеко|расчистить место/.test(why)) {
         log(`литьё глубоко: у лавы ${deepLava.x},${deepLava.y},${deepLava.z} не вышло (${why.slice(0, 120)}) — штрек дальше`)
         deepBad.push(deepLava)
         setDeepLava(null)
-        dir = (dir + 1) % 4
+        dir = nextDir(dir)
+        // W27 (w26-l3-fullrun slot-4@44m): suppress listen:16 for 2 legs so sound from the just-blacklisted lava
+        // doesn't immediately steer the next tunnel straight back into it.
+        hearOff = Math.max(hearOff, 2)
+        lastHeard = null
       }
       continue
     }
     setDeepLava(null)
-    if (y() > DEEP_Y && y() <= DEEP_Y + 6) await act('dig_down', { mode: 'stairs', depth: Math.round(y() - DEEP_Y), torchEvery: 0, timeoutSeconds: 90 })
-    if (y() < DEEP_Y - 0.5) await act('tunnel', { direction: 'up', length: 8, toY: DEEP_Y, timeoutSeconds: 40 })
-    if (died) return
-    let len = 32
+    // W17 (Slot 4): if a high-Y deepLava (e.g. dried 1-source surface/ruin pool at y=65) failed,
+    // NEVER dig 32-block horizontal tunnels at y > DEEP_Y+12! Descend to DEEP_Y (-54) first.
+    if (y() > DEEP_Y + 12) {
+      log(`литьё глубоко: лава выше (y ${Math.round(y())}) не подошла — спускаюсь к ${DEEP_Y} вместо штреков наверху`)
+      try {
+        await descend(DEEP_Y, { stopAtLava: true })
+      } catch (e: any) {
+        if (e && e.stopCampaign) throw e
+        log(`литьё глубоко: спуск к ${DEEP_Y} прервался (${String((e && e.message) || e).slice(0, 120)}) — возвращаю управление`)
+        return
+      }
+      if (descendLava && !isBadDeepLava(descendLava) && (descendLava.y ?? 64) < 50) { setDeepLava(descendLava); continue }
+      if (died || strategyInterrupted) return
+      if (y() > DEEP_Y + 12) { log(`литьё глубоко: спуск к ${DEEP_Y} встал на y ${Math.round(y())}`); return }
+    }
+    if (y() > DEEP_Y && y() <= DEEP_Y + 12) {
+      const dd = await act('dig_down', { mode: 'stairs', depth: Math.round(y() - DEEP_Y), torchEvery: 0, timeoutSeconds: 90 })
+      if (tacticalStop(dd)) return
+    }
+    if (y() < DEEP_Y - 0.5) {
+      const up = await act('tunnel', { direction: 'up', length: 8, toY: DEEP_Y, timeoutSeconds: 40 })
+      if (tacticalStop(up)) return
+    }
+    if (died || strategyInterrupted) return
+    let len = 24
+    // W4-4a: слушать лаву в deepCast только у целевого горизонта (<= DEEP_Y + 20) и не чаще раза на 12 бл. горизонтали / 8 бл. глубины.
+    const movedForListen = !lastDeepListen || !state.pos ||
+      Math.hypot(state.pos.x - lastDeepListen.x, state.pos.z - lastDeepListen.z) >= 12 ||
+      Math.abs(state.pos.y - lastDeepListen.y) >= 8
     if (OW_HEAR && hearOff > 0) hearOff--
-    else if (OW_HEAR) {
+    else if (OW_HEAR && y() <= DEEP_Y + 20 && movedForListen) {
       const h = await act('portal', { mode: 'cast', listen: 16, timeoutSeconds: 30 })
+      if (state.pos) lastDeepListen = { x: state.pos.x, y: state.pos.y, z: state.pos.z }
       let heard = h.detail && Array.isArray(h.detail.heard) && h.detail.heard[0]
       const OPP = { east: 'west', west: 'east', north: 'south', south: 'north' }
       const flip = heard && lastHeard && OPP[lastHeard.dir] === heard.dir && near3(lastHeard.at, 16)
@@ -179,20 +365,42 @@ async function deepCast () {
       }
     }
     const t = await act('tunnel', { direction: dirs[dir], length: len, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
-    if (died) return
-    if (await mobInTheWay(t)) continue
+    if (died || strategyInterrupted || tacticalStop(t)) return
+    if (await mobInTheWay(t)) {
+      // W33 (w32-l3-fullrun slot-1@49.1m): if tunnel stopped immediately (walked=0) on a close zombie/spider
+      // and mobInTheWay did not clear it (e.g. corner occlusion -> wait(3)), fight or rotate direction instead of looping!
+      const mobWhy = String((t.detail && t.detail.stopped) || '')
+      if (!died && !(t.detail && t.detail.walked > 0) && /(zombie|spider|husk)/i.test(mobWhy)) {
+        if (sit.armed && (state.health ?? 20) >= 12) {
+          await act('fight', { timeoutSeconds: 20, retreatAtHealth: 8 })
+        }
+        dir = nextDir(dir)
+      }
+      continue
+    }
     const why = String((t.detail && t.detail.stopped) || t.error || '')
-    if (t.status === 'failed' && !((t.detail && t.detail.walked) > 0)) { log(`литьё глубоко: штрек на ${dirs[dir]} не идёт (${why.slice(0, 80)}) — поворачиваю`); dir = (dir + 1) % 4; hearOff = Math.max(hearOff, 1); lastHeard = null; continue }
+    if (t.status === 'failed' && !((t.detail && t.detail.walked) > 0)) { log(`литьё глубоко: штрек на ${dirs[dir]} не идёт (${why.slice(0, 80)}) — поворачиваю`); dir = nextDir(dir); hearOff = Math.max(hearOff, 1); lastHeard = null; continue }
     const p = /лава на (-?\d+),(-?\d+),(-?\d+)/.test(why) ? await stopLava(t) : null
     if (p) {
-      if (!deepBad.some(b => Math.hypot(b.x - p.x, b.y - p.y, b.z - p.z) < 6)) { setDeepLava(p); log(`литьё глубоко: штрек встал у лавы ${p.x},${p.y},${p.z}`); continue }
+      if (!isBadDeepLava(p)) { setDeepLava(p); log(`литьё глубоко: штрек встал у лавы ${p.x},${p.y},${p.z}`); continue }
+    } else if (/лава (?:у|на) .*снизу/.test(why) && y() <= DEEP_Y + 0.5 && state.pos) {
+      // W11-2: tunnel at y=-54 stopped 1 block short of y=-55 aquifer lava ("в 1 впереди снизу") behind a solid wall.
+      // Step up 1 block to y=-53 and probe 4 blocks forward to expose the lava cavern to honest LOS observe!
+      const stepKey = `${Math.floor(state.pos.x)},${Math.floor(state.pos.z)}:${dirs[dir]}`
+      if (!steppedUpAt.has(stepKey)) {
+        steppedUpAt.add(stepKey)
+        await act('tunnel', { direction: 'up', length: 1, timeoutSeconds: 20 })
+        if (died) return
+        await act('tunnel', { direction: dirs[dir], length: 4, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 45 })
+        if (died) return
+      }
     }
     const wetHere = /вода на (-?\d+),(-?\d+),(-?\d+)/.exec(why)
     if (wetHere && !have('water_bucket') && have(/^bucket$/)) {
       await act('portal', { mode: 'cast', waterHint: { x: +wetHere[1], y: +wetHere[2], z: +wetHere[3] }, timeoutSeconds: 120 })
       if (have('water_bucket')) log(`литьё глубоко: вода у штрека ${wetHere[1]},${wetHere[2]},${wetHere[3]} — ведро полное`)
     }
-    if (t.detail && t.detail.stopped && !(t.detail.walked > 0) && !(t.detail.dug > 0)) { dir = (dir + 1) % 4; hearOff = Math.max(hearOff, 1); lastHeard = null; continue }
+    if (t.detail && t.detail.stopped && !(t.detail.walked > 0) && !(t.detail.dug > 0)) { dir = nextDir(dir); hearOff = Math.max(hearOff, 2); lastHeard = null; continue }
     if (!lighter() && !have('flint')) await act('mine', { block: 'gravel', dry: true, count: 6, radius: 16, timeoutSeconds: 45 })
     if (!lighter() && have('flint') && have('iron_ingot')) await craft('flint_and_steel')
     const o = await act('observe', { radius: 48 })
@@ -205,7 +413,35 @@ async function deepCast () {
       if (!near3(deepLava, 10)) { log('литьё глубоко: к видимой лаве не дошёл — штрек дальше'); deepBad.push(deepLava); setDeepLava(null) }
       continue
     }
-    if (why) dir = (dir + 1) % 4
+    // W31 (w30-l3-fullrun slot-1): if tunnel hit an unmineable block (obsidian frame / deepslate_redstone_ore),
+    // rotate away AND silence lava hearing for 2 legs so listen:16 doesn't immediately steer back into the same block.
+    if (/нужна кирка получше|кирки.*нет/i.test(why)) {
+      log(`литьё глубоко: штрек на ${dirs[dir]} упёрся в непробиваемый блок (${why.slice(0, 70)}) — поворачиваю и глушу слух`)
+      dir = nextDir(dir)
+      hearOff = Math.max(hearOff, 2)
+      lastHeard = null
+      continue
+    }
+    if (why) dir = nextDir(dir)
+  }
+  if (known.portal) {
+    ;(deepCast as any)._dryRuns = 0
+  } else if (!died && !strategyInterrupted && dim() === 'overworld' && y() <= DEEP_Y + 12) {
+    // W33 (w32-l3-fullrun slot-3@139.1m WATCHDOG:cast) + W63 (w62-l3-fullrun s1/s3/s4 50–80m underground trap):
+    // surface to check/relocate for surface lava after 2 dry passes OR after >=5 real game minutes spent underground
+    // without casting a portal during daytime (!sit.night).
+    const dryRuns = ((deepCast as any)._dryRuns || 0) + 1
+    ;(deepCast as any)._dryRuns = dryRuns
+    const deepElapsedMs = deepStartMs > 0 && typeof gameClock !== 'undefined' && typeof gameClock.now === 'function'
+      ? gameClock.now() - deepStartMs : 0
+    const timedOutDay = deepElapsedMs >= 300000 && !sit.night
+    if ((dryRuns >= 2 || timedOutDay) && !sit.surface && typeof toSurface === 'function') {
+      ;(deepCast as any)._dryRuns = 0
+      log(timedOutDay
+        ? `литьё глубоко: ${Math.round(deepElapsedMs / 60000)} мин на глубине без портала днём — поднимаюсь наверх для поиска/смены сектора`
+        : 'литьё глубоко: 2 сухих прохода на глубине без лавы — поднимаюсь наверх для смены сектора')
+      await toSurface()
+    }
   }
 }
 const surfaceShaftNear = () => !!surfaceShaft && !!state.pos && dim() === 'overworld' && Math.hypot(surfaceShaft.x - state.pos.x, surfaceShaft.z - state.pos.z) <= 64 && y() < surfaceShaft.top - 8 && Math.abs(y() - surfaceShaft.bottom) <= 3
@@ -233,7 +469,18 @@ async function waterViaShaft () {
 }
 async function deepWater ({ legs = 5 } = {}) {
   const dirs = ['north', 'east', 'south', 'west']
-  let dir = Math.floor(Math.random() * 4)
+  const triedDirs = new Set<number>()
+  let dir = ((deepCast as any)._dirOffset || 0) % 4
+  ;(deepCast as any)._dirOffset = (dir + 1) % 4
+  const nextDir = (cur: number) => {
+    triedDirs.add(cur)
+    for (let step = 1; step <= 4; step++) {
+      const cand = (cur + step) % 4
+      if (!triedDirs.has(cand)) return cand
+    }
+    triedDirs.clear()
+    return (cur + 1) % 4
+  }
   if (knownWater && state.pos && Math.hypot(knownWater.x - state.pos.x, knownWater.y - state.pos.y, knownWater.z - state.pos.z) <= 64) {
     const kw = knownWater
     log(`вода глубоко: к известной ${kw.x},${kw.y},${kw.z}`)
@@ -259,7 +506,18 @@ async function deepWater ({ legs = 5 } = {}) {
     }
     const t = await act('tunnel', { direction: dirs[dir], length: len, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
     if (died) return false
-    if (await mobInTheWay(t)) continue
+    if (await mobInTheWay(t)) {
+      // W33 (w32-l3-fullrun slot-1@49.1m): if tunnel stopped immediately (walked=0) on a close zombie/spider
+      // and mobInTheWay did not clear it (e.g. corner occlusion -> wait(3)), fight or rotate direction instead of looping!
+      const mobWhy = String((t.detail && t.detail.stopped) || '')
+      if (!died && !(t.detail && t.detail.walked > 0) && /(zombie|spider|husk)/i.test(mobWhy)) {
+        if (sit.armed && (state.health ?? 20) >= 12) {
+          await act('fight', { timeoutSeconds: 20, retreatAtHealth: 8 })
+        }
+        dir = nextDir(dir)
+      }
+      continue
+    }
     if (OW_HEAR && !known.portal) await listenForLava('штрек за водой')
     const why = String((t.detail && t.detail.stopped) || t.error || '')
     const wet = /вода на (-?\d+),(-?\d+),(-?\d+)/.exec(why)
@@ -276,7 +534,7 @@ async function deepWater ({ legs = 5 } = {}) {
     }
     const lava = !deepLava && /лава на (-?\d+),(-?\d+),(-?\d+)/.test(why) ? await stopLava(t) : null
     if (lava) setDeepLava(lava)
-    if (why) dir = (dir + 1) % 4
+    if (why) dir = nextDir(dir)
   }
   return have('water_bucket') > 0
 }
@@ -287,18 +545,38 @@ async function approachCastLava () {
   // Each repetition requires a shorter three-dimensional route, including actual descent.
   while (!died && !strategyInterrupted && distance() > 4) {
     const before = distance()
+    // W9-3: if target lava is UP on the surface (>= 12 blocks above us, y >= 50) while underground, surface first
+    // instead of running underground goto { surface: false, descent: false } that can never climb up!
+    if (typeof sit !== 'undefined' && !sit.surface && (q.y ?? y()) >= y() + 12 && (q.y ?? 64) >= 50 && typeof toSurface === 'function') {
+      await toSurface()
+      if (died || strategyInterrupted) return false
+      if (distance() < before - 1) continue
+    }
     // ND_OW_CAST_SHAFT=1: лава глубоко под ногами (8+) и рядом по горизонтали — колодцем вниз (блок на уровень, чутьё лавы и воды под ногами
     // и сбоку), а не goto с копкой (int9-s22-1: 8 мин «вниз по 4 блока в минуту» к лаве на 55 ниже).
     const deep = y() - (q.y ?? y())
     if (process.env.ND_OW_CAST_SHAFT === '1' && deep > 8 && Math.hypot(q.x - state.pos.x, q.z - state.pos.z) <= 16) {
+      if (typeof have === 'function' && !have(/_pickaxe$/)) return false
       const sh = await act('tunnel', { direction: 'down', length: Math.min(64, Math.round(deep - 3)), timeoutSeconds: 180 })
       if (sh.status === 'interrupted' || died || strategyInterrupted) return false
       if (distance() < before - 1) continue
     }
-    const r = await act('goto', { x: q.x, y: (q.y ?? y()) + 1, z: q.z, range: 3, surface: false, descent: false, timeoutSeconds: 60 })
-    if (r.status === 'interrupted' || died || strategyInterrupted) return false
+    // W25 (w24-l3-fullrun slot-2@23.2m): ALWAYS pass maxFallHp: 0 on goto toward cave lava so pathfinder
+    // never jumps off a 14-block cave ledge straight into the lava pool; if no safe walk exists, fall through to dig_down(maxFallHp:0).
+    const yBeforeGoto = y()
+    const r = await act('goto', { x: q.x, y: (q.y ?? y()) + 1, z: q.z, range: 3, surface: false, descent: false, maxFallHp: 0, timeoutSeconds: 60 })
+    if (r.status === 'interrupted' || died || strategyInterrupted) {
+      // W35 (w34-l3-fullrun slot-1@62.1m): if goto toward cave lava pillared upward into gravel and got buried, step sideways immediately!
+      if (!died && typeof sit !== 'undefined' && sit.buried) {
+        await act('tunnel', { direction: 'east', length: 2, torchEvery: 0, timeoutSeconds: 10 })
+      }
+      return false
+    }
+    // W20 (w19-l2-ow slot-4): если goto к подземной лаве увёл нас на 6+ бл. ВВЕРХ и выше самой лавы (y=-27→-3 при лаве y=-24) — обход нерабочий!
+    if (y() > (q.y ?? yBeforeGoto) + 6 && y() > yBeforeGoto + 6) return false
     const dx = q.x - state.pos.x, dz = q.z - state.pos.z, lower = y() - q.y
     if (distance() >= before && lower > 4 && Math.hypot(dx, dz) <= 16) {
+      if (typeof have === 'function' && !have(/_pickaxe$/)) return false
       const down = await act('dig_down', { mode: 'stairs', depth: Math.min(12, lower - 3),
         direction: Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 'east' : 'west') : (dz > 0 ? 'south' : 'north'),
         maxFallHp: 0, torchEvery: 0, timeoutSeconds: 90 })

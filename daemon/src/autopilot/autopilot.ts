@@ -52,6 +52,7 @@ export class Autopilot {
   declare toolSaidAt: any
   declare toolFails: any
   declare toolNextTry: any
+  declare lastBusyAt: any
   declare lastBeat: any
   declare lastTicks: any
 
@@ -230,6 +231,7 @@ export class Autopilot {
     // не в этом тике: gestures.js.
     gestures.hook(this, bot)
     this.busy = true
+    if (this.bodyBusy()) this.lastBusyAt = gameClock.now()
     try {
       await this.escapeWaterIfIdle(bot)
       await this.freeIfBuried(bot)
@@ -254,13 +256,13 @@ export class Autopilot {
   }
 
   async extinguish (bot) {
-    if (this.session.tempo) return
+    if (this.session.tempo || this.session.tactics?.enabled?.() || this.session.reflex) return
     let burning = false
     try { burning = (bot.entity.metadata[0] & 0x01) !== 0 } catch {}
-    let fireRes = false
+    let fireRes = !!(bot._ndFrUntil && gameClock.now() < bot._ndFrUntil)
     try {
       const eff = bot.registry.effectsByName.fire_resistance || bot.registry.effectsByName.FireResistance
-      fireRes = !!(eff && bot.entity.effects && bot.entity.effects[eff.id])
+      fireRes = fireRes || !!(eff && bot.entity.effects && bot.entity.effects[eff.id])
     } catch {}
     if (!burning || fireRes || inWater(bot) || bot.entity.isInWater) return
     if (/nether/.test(String((bot.game && bot.game.dimension) || ''))) return
@@ -538,7 +540,7 @@ export class Autopilot {
     const now = gameClock.now()
     const SLOT = { 5: /_helmet$/, 6: /_chestplate$/, 7: /_leggings$/, 8: /_boots$/ }
     const emptyFillable = Object.entries(SLOT).some(([s, re]) => !bot.inventory.slots[s] && bot.inventory.items().some(i => re.test(i.name)))
-    if (emptyFillable && !this.session.armorBusy && !this.session.eating && (!this.lastQuickArmor || now - this.lastQuickArmor > 1000)) {
+    if (emptyFillable && !this.bodyBusy() && !this.session.reflex && !this.session.armorBusy && !this.session.eating && (!this.lastQuickArmor || now - this.lastQuickArmor > 1000)) {
       this.lastQuickArmor = now
       try {
         const r = await equipBestArmor(this.session, { aborted: false, onAbort: [] }, { confirmMs: 250 })
@@ -563,6 +565,9 @@ export class Autopilot {
   // Armour in the bag while being beaten to death in a shirt is embarrassing; a
   async keepTools (bot) {
     if (this.bodyBusy() || this.session.eating || this.session.crafting) return
+    // W13-2c: in speedrun mode the campaign owns tool crafting (AcquireNetherTools/spares/craft); background
+    // autopilot crafting in tiny RPC gaps holds session.crafting=true and aborts campaign craft calls.
+    if (this.session.playPolicy?.mode === 'speedrun' && process.env.ND_AUTOPILOT_SPEEDRUN_TOOLS !== '1') return
     // (session.js follow/cancel keep the flag) — and a table stood up under a
     if (this.session.followGoal) return
     const mcData = this.session.mcData
@@ -574,6 +579,7 @@ export class Autopilot {
     // Rate-limited like wearArmor and for the same reason: it walks the whole
     // inventory and the recipe table, and neither changes between ticks.
     const now = gameClock.now()
+    if (this.lastBusyAt && now - this.lastBusyAt < 3000) return
     if (now < (this.toolCheckAt || 0)) return
     this.toolCheckAt = now + 15000
 
@@ -631,7 +637,7 @@ export class Autopilot {
         if (process.env.ND_NETHER_TABLE_BACK === '1' && !hadTable && /nether/.test(String(bot.game?.dimension || ''))) {
           try { await (require('../actions') as typeof import('../actions')).mine(this.session, ctl, { block: 'crafting_table', count: 1, radius: 3, fair: true, timeoutSeconds: 10 }) } catch {}
         }
-      })
+      }, () => this.bodyBusy())
     } catch (err) {
       // Whatever lost the race is still running inside mineflayer; stop it
       // reaching for another block after we have given up on it.
@@ -674,13 +680,14 @@ export class Autopilot {
   }
 
   // The clock is the backstop for the case where nothing hurts and the window
-  async bounded (label, bot, ms, work) {
+  async bounded (label, bot, ms, work, yieldCheck?: () => boolean) {
     const startHp = bot.health ?? 20
     const started = gameClock.now()
     let watch = null
     const giveUp = new Promise((_, reject) => {
       watch = gameClock.setInterval(() => {
-        if ((bot.health ?? 20) < startHp - 1) reject(new Error(`${label}: здоровье падает, бросаю`))
+        if (yieldCheck && yieldCheck()) reject(new Error(`${label}: уступаю активной задаче`))
+        else if ((bot.health ?? 20) < startHp - 1) reject(new Error(`${label}: здоровье падает, бросаю`))
         else if (gameClock.now() - started > ms) reject(new Error(`${label}: не уложился в ${Math.round(ms / 1000)}с`))
       }, 250)
     })

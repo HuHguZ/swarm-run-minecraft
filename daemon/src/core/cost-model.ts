@@ -85,6 +85,9 @@ export function applyCosts(registry: StrategyRegistry, entries: CostModel[]): vo
     if (!strategy.modelCost) strategy.estimateCost = state => {
       const model = modelFor(strategy, state, models)
       if (!model) return estimate(state)
+      // W7-1a: stale/failure-only records with 0 completions (e.g. Oct-6 BastionBarter 0/173) carry timeout/interrupt
+      // durations rather than completion times and inflated estimateCost 14x; keep the mechanistic prior until >= 1 completion.
+      if (model.successes === 0) return estimate(state)
       // Travel to a known target is state-specific and stays outside the blend with the measured median.
       const travel = strategy.travelTicks?.(state) ?? 0
       const weight = model.samples / (model.samples + 5)
@@ -93,12 +96,15 @@ export function applyCosts(registry: StrategyRegistry, entries: CostModel[]): vo
     // ND_GRAPH_RISK_PER_DONE (graph sr27, выкл.): смерти телеметрии — на попытку, а план берёт шаг один раз до конца; шаг, которому
     // нужно 1/успех попыток, несёт и их смерти: 1 − (1 − смерти/n)^(1/успех). Цена времени это уже делает (медиана / успех).
     const perDone = process.env.ND_GRAPH_RISK_PER_DONE === '1'
-    strategy.estimateRisk = state => {
+    if (!strategy.modelRisk) strategy.estimateRisk = state => {
       const model = modelFor(strategy, state, models)
       if (!model) return risk(state)
-      const extra = strategy.extraRisk?.(state) ?? 0, prior = risk(state) - extra
+      const extra = strategy.extraRisk?.(state) ?? 0, prior = Math.max(0, risk(state) - extra)
       const n = mortalitySamples(model)
-      if (!perDone || !n) return Math.min(1, (model.deaths + 5 * prior) / (n + 5) + extra)
+      if (!n) return risk(state)
+      // Stale failure-only records with 0 completions and 0 deaths (e.g. old Oct-6 Nether runs) must not dilute real mortality priors.
+      if (model.deaths === 0 && model.successes === 0 && (model.partials ?? 0) < model.samples * 0.5) return risk(state)
+      if (!perDone) return Math.min(1, (model.deaths + 5 * prior) / (n + 5) + extra)
       const done = 1 - (1 - model.deaths / n) ** (1 / Math.max(0.05, successEstimate(model)))
       return Math.min(1, (n * done + 5 * prior) / (n + 5) + extra)
     }

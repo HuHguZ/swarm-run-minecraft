@@ -58,6 +58,17 @@ let naturalTried = 0
 // спавна, разведка ушла на север; ни один из 22 прогонов cl-a…cl-k не дошёл до литья). Годное озеро — в known.lava.
 let skyLookAt = null
 let lavaSourceKnown = false
+// Coordinates where a full-range (>=96 bl.) sky lava survey returned empty: avoid rebuilding towers in place.
+const emptySkySurveys: Array<{ x: number; z: number }> = []
+function addEmptySkySurvey (pos: { x: number; z: number } | null | undefined) {
+  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return
+  if (!emptySkySurveys.some(p => Math.hypot(p.x - pos.x, p.z - pos.z) < 24)) emptySkySurveys.push({ x: Math.round(pos.x), z: Math.round(pos.z) })
+}
+function nearEmptySkySurvey (pos: { x: number; z: number } | null | undefined, radius = 96) {
+  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) return false
+  return emptySkySurveys.some(p => Math.hypot(p.x - pos.x, p.z - pos.z) < radius)
+}
+function clearEmptySkySurveys () { emptySkySurveys.length = 0 }
 
 let heardLava = null
 let surfaceShaft = null // колодец глубокого пути от поверхности одной колонной: { x, z, top, bottom }
@@ -179,7 +190,7 @@ export { T0, stage, manualControl, strategyExecuting, strategyInterrupted, strat
   memorySnapshot, refugeSeenAt, lastRefuge, hunting, restIdleUntil, died, lostBag, lostAt, resting, fighting,
   dangerZone, detached, known, heading, descendLava, stairEntrance, fightGearWanted, netherExplored,
   netherViewRevision, foodHuntEmpty, foodSpentMs, quickHuntAt, nightHeld, waterSearchFailedView, waterSearchView,
-  castSurfaceFailed, deepLava, skyLavaSeen, naturalTried, skyLookAt, lavaSourceKnown, heardLava, surfaceShaft,
+  castSurfaceFailed, deepLava, skyLavaSeen, naturalTried, skyLookAt, lavaSourceKnown, emptySkySurveys, addEmptySkySurvey, nearEmptySkySurvey, clearEmptySkySurveys, heardLava, surfaceShaft,
   shaftWaterSeen, waterDeepFailAt, knownWater, routeStructureSeconds, routeSleeping, routeEntered, routeFrame,
   routeDeadline, routeStepNow, routeHealing, huntWool, wantBeds, exitFrameTarget, barterRetryPending, bastionDry,
   bastionGoldDug, bastionIngotsTraded, ironChestTried, barterZero, bastionSearchRuns, bastionSearchSeconds,

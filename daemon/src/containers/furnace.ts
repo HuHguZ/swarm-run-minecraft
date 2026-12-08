@@ -166,6 +166,18 @@ async function loadFurnace (sm: SmeltRun) {
   if (stuckOut && stuckOut.name === into) sm.salvaged = rescued
   await clearSlot(bot, mcData, furnace, furnace.fuelItem(), chosen.name, () => furnace.takeFuel())
   await clearSlot(bot, mcData, furnace, furnace.inputItem(), from, () => furnace.takeInput())
+  // W33 (w32-l3-fullrun slot-2): if a foreign item is still stuck in input slot 0 (e.g. full bag blocked canStow),
+  // toss it out of slot 0 so our meat/ore actually fits instead of throwing «во входной слот не влезает».
+  if (live(bot, furnace)) {
+    const stuckIn = furnace.inputItem()
+    if (stuckIn && stuckIn.name !== from && typeof bot.clickWindow === 'function') {
+      try {
+        await bot.clickWindow(0, 0, 0)
+        await bot.clickWindow(-999, 0, 0)
+        await sleep(150)
+      } catch {}
+    }
+  }
   if (!live(bot, furnace)) throw new Error('печка закрылась')
 
   // The zero line for counting, read before the load rather than after it:
@@ -177,7 +189,9 @@ async function loadFurnace (sm: SmeltRun) {
   // is still full of someone else's ore is a refusal, and refusing after the
   // fuel is already inside means walking away from the coal we just spent.
   const inputRoom = roomFor(furnace.inputItem(), from, inputData.stackSize)
-  const target = Math.min(batch, inputRoom, furnace.count(inputData.id, null))
+  const bagCount = furnace.count(inputData.id, null)
+  if (bagCount < 1) throw new Error(`нет ${from} в инвентаре (уже потрачено до загрузки в печку)`)
+  const target = Math.min(batch, inputRoom, bagCount)
   if (target < 1) throw new Error(`во входной слот печки ${from} не влезает`)
 
   // Fuel first while the furnace is cold: it lights the instant the input

@@ -41,6 +41,13 @@ async function place (session, ctl, { block: name, at = null }: any = {}) {
   // прежний перебор dy -1..1 не видел ни одной. Кампания 2026-09-26: кирка
   // стёрлась на подъёме с y=16, «некуда поставить crafting_table — вокруг нет
   // свободной опоры» при 212 булыжника и 7 палках, и тело встало насовсем.
+  const faceVisible = (refPos) => {
+    if (!bot.world || typeof bot.world.raycast !== 'function') return true
+    try {
+      const pick: typeof import('../pick') = require('../pick')
+      return !!pick.faceAim(bot, refPos, new Vec3(0, 1, 0), { range: 4.5 })
+    } catch { return true }
+  }
   const collect = () => {
     const out = []
     for (let dx = -3; dx <= 3; dx++) {
@@ -55,41 +62,74 @@ async function place (session, ctl, { block: name, at = null }: any = {}) {
           if (!ref || !above) continue
           if (ref.boundingBox !== 'block' || above.boundingBox !== 'empty') continue
           if (/water|lava/.test(above.name)) continue
-          // Над опорой — воздух или трава: в клетку с факелом блок не встаёт
-          // (у факела рамка пустая, но клетка занята). И опора — не печь,
-          // сундук, верстак: клик по ним открывает окно, а блок не ставится.
-          // 2026-09-26, штрек: два факела на полу и печь — восемь попыток
-          // верстака «blockUpdate did not fire», и ни ведра, ни щита из 17
-          // слитков.
-          // Цветы у леса — не заменимы, а белый список без них оставил тело
-          // без верстака на поляне: «некуда поставить crafting_table» и ночь
-          // на 1 хп в яме без кирки (2026-09-26, 13:29). Такие — сорвать.
           const free = PLACE_INTO.test(above.name)
           if (!free && !clearable(above)) continue
           if (CLICKABLE.test(ref.name)) continue
-          out.push({ ref, dist: p.distanceTo(feet) + (free ? 0 : 0.5), clear: free ? null : above })
+          const visible = faceVisible(p)
+          out.push({ ref, target, visible, dist: p.distanceTo(feet) + (free ? 0 : 0.5), clear: free ? null : above })
         }
       }
     }
-    return out.sort((a, b) => a.dist - b.dist)
+    return out.sort((a, b) => Number(b.visible) - Number(a.visible) || a.dist - b.dist)
+  }
+  const tryAdjacentWallPlace = async () => {
+    for (const dy of [0, 1]) {
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        if (ctl.aborted) return null
+        const target = feet.offset(dx, dy, dz)
+        const b = bot.blockAt(target)
+        if (!b || b.boundingBox !== 'empty' || /water|lava/.test(b.name)) continue
+        if (!PLACE_INTO.test(b.name) && !clearable(b)) continue
+        if (clearable(b) && !PLACE_INTO.test(b.name)) {
+          try { await withTimeout(bot.dig(b, true), 3000, 'не сорвать') } catch {}
+        }
+        const r = await placeBlockAt(bot, target, { item: name, honest: true, ctl })
+        if (r.ok) {
+          rememberOwnBlock(session, name, target)
+          return { placed: name, at: xyz(target), wall: true }
+        }
+      }
+    }
+    return null
+  }
+  let nicheTried = false
+  const tryNichePlace = async () => {
+    if (nicheTried || ctl.aborted) return null
+    nicheTried = true
+    const nichePos = await digNiche(bot, ctl, feet, session.mcData)
+    if (!nichePos) return null
+    const r = await placeBlockAt(bot, nichePos, { item: name, honest: true, ctl })
+    if (r.ok) {
+      rememberOwnBlock(session, name, nichePos)
+      return { placed: name, at: xyz(nichePos), niche: true }
+    }
+    return null
   }
   let candidates = collect()
-  // Совсем тесно (колодец, штрек без хвоста) — как игрок: вырубить нишу в
-  // стене на уровне головы и поставить туда.
-  if (!candidates.length && await digNiche(bot, ctl, feet)) candidates = collect()
+  let visibleCandidates = candidates.filter(c => c.visible)
+  // В 1×2 норе (shelter / ne_burrow) воздух снаружи за стеной давал непустой candidates, из-за чего
+  // digNiche не запускалась, а все 8 попыток падали с «грань постановки не видна». Сначала проверяем
+  // видимые клетки (включая постановку к боковой грани стены), иначе рубим безопасную нишу.
+  if (!visibleCandidates.length) {
+    const adj = await tryAdjacentWallPlace()
+    if (adj) return adj
+    const niched = await tryNichePlace()
+    if (niched) return niched
+    candidates = collect()
+    visibleCandidates = candidates.filter(c => c.visible)
+  }
   if (!candidates.length) {
     // Стою на столбе или узком уступе: сверху ни одной свободной опоры, но у
     // блока под ногами есть бока — поставить сбоку, к его грани (как игрок,
     // присев на краю). Кампания 2026-09-26: на столбе в небе стёрлась кирка, а
     // верстак ставить было «некуда» — и спуститься стало нечем.
-    const { placeBlockAt }: typeof import('../build') = require('../build')
     const under = feet.offset(0, -1, 0)
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       if (ctl.aborted) break
       const p = under.offset(dx, 0, dz)
       const b = bot.blockAt(p)
       if (!b || b.boundingBox !== 'empty' || /water|lava/.test(b.name)) continue
-      const r = await placeBlockAt(bot, p, { item: name })
+      const r = await placeBlockAt(bot, p, { item: name, honest: true, ctl })
       if (r.ok) {
         rememberOwnBlock(session, name, p)
         return { placed: name, at: xyz(p), side: true }
@@ -100,7 +140,8 @@ async function place (session, ctl, { block: name, at = null }: any = {}) {
 
   await bot.equip(item, 'hand')
   let last = null
-  for (const c of candidates.slice(0, 8)) {
+  const toTry = visibleCandidates.length ? visibleCandidates : candidates
+  for (const c of toTry.slice(0, 8)) {
     if (ctl.aborted) break
     try {
       if (c.clear) {
@@ -117,30 +158,51 @@ async function place (session, ctl, { block: name, at = null }: any = {}) {
       last = e
     }
   }
+  // Все видимые верхние грани отказали — попробовать боковую грань или нишу в стене норы.
+  const adjFallback = await tryAdjacentWallPlace()
+  if (adjFallback) return adjFallback
+  const nicheFallback = await tryNichePlace()
+  if (nicheFallback) return nicheFallback
   throw new Error(`не смог поставить ${name}${last ? ': ' + last.message : ''}`)
 }
 
-// Ниша под блок: одна клетка сбоку на уровне головы, под ней остаётся опора
-// (клетка сбоку на уровне ног). Не вскрываем жидкость и пустоту за стеной:
-// вода или лава за нишей — это потоп в штрек; бедрок и обсидиан не рубим.
-async function digNiche (bot, ctl, feet) {
+// Ниша под блок: одна клетка сбоку на уровне головы (или ног), под ней остаётся опора.
+// Сначала мягкие/быстрые блоки (земля, песок, незерак, доски, булыжник, камень). Не вскрываем
+// жидкость за стеной: вода или лава за нишей — это потоп в нору; бедрок и обсидиан не рубим.
+const SOFT_NICHE = /^(dirt|grass_block|coarse_dirt|rooted_dirt|podzol|mud|clay|sand|red_sand|gravel|netherrack|soul_sand|soul_soil|snow_block|sandstone|red_sandstone|cobblestone|stone|andesite|diorite|granite|tuff|blackstone|basalt|deepslate|cobbled_deepslate|.*_planks|.*_log)$/
+async function digNiche (bot, ctl, feet, mcData = null) {
+  const { missingHarvestTool }: typeof import('../items') = require('../items')
   const sides = [[1, 0], [-1, 0], [0, 1], [0, -1]]
-  for (const [dx, dz] of sides) {
-    if (ctl.aborted) return false
-    const cell = feet.offset(dx, 1, dz)
-    const support = bot.blockAt(feet.offset(dx, 0, dz))
-    const b = bot.blockAt(cell)
-    if (!b || !support || support.boundingBox !== 'block' || b.boundingBox !== 'block') continue
-    if (/bedrock|obsidian|chest|furnace|crafting_table|barrel|spawner/.test(b.name)) continue
-    const around = [cell.offset(0, 1, 0), cell.offset(dx, 0, dz), cell.offset(dz, 0, dx), cell.offset(-dz, 0, -dx)]
-    if (around.some(p => { const n = bot.blockAt(p); return !n || /water|lava/.test(n.name) })) continue
+  const options: Array<{ cell: any; b: any; prio: number }> = []
+  for (const dy of [1, 0]) {
+    for (const [dx, dz] of sides) {
+      const cell = feet.offset(dx, dy, dz)
+      const support = bot.blockAt(feet.offset(dx, dy - 1, dz))
+      const b = bot.blockAt(cell)
+      if (!b || !support || support.boundingBox !== 'block' || b.boundingBox !== 'block') continue
+      if (/bedrock|obsidian|chest|furnace|crafting_table|barrel|spawner|ancient_debris/.test(b.name)) continue
+      const around = [cell.offset(0, 1, 0), cell.offset(dx, 0, dz), cell.offset(dz, 0, dx), cell.offset(-dz, 0, -dx)]
+      if (around.some(p => { const n = bot.blockAt(p); return !n || /water|lava/.test(n.name) })) continue
+      // Сверху сыпучий блок (песок/гравий) завалит нишу обратно
+      const above = bot.blockAt(cell.offset(0, 1, 0))
+      if (above && /^(sand|red_sand|gravel)$/.test(above.name)) continue
+      const soft = SOFT_NICHE.test(b.name) ? 0 : 1
+      const noTool = mcData && missingHarvestTool(bot, b, mcData) ? 2 : 0
+      const hardness = Number.isFinite(b.hardness) ? b.hardness : 2
+      options.push({ cell, b, prio: noTool * 100 + soft * 20 + (dy === 1 ? 0 : 5) + hardness })
+    }
+  }
+  options.sort((a, b) => a.prio - b.prio)
+  for (const opt of options) {
+    if (ctl.aborted) return null
     try {
-      await equipBestTool(bot, b)
-      await withTimeout(bot.dig(b, true), 8000, 'не копается')
-      return true
+      await equipBestTool(bot, opt.b)
+      await withTimeout(bot.dig(opt.b, true), 8000, 'не копается')
+      const after = bot.blockAt(opt.cell)
+      if (!after || after.boundingBox === 'empty') return opt.cell
     } catch {}
   }
-  return false
+  return null
 }
 
 // ---------------------------------------------------------------- own blocks

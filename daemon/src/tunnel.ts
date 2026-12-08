@@ -21,9 +21,15 @@ const WOOD_MAT = /_(log|stem|wood|hyphae)$/
 // Что без железной кирки не добыть (в Аду — золотые блоки; обломки — алмазной).
 const NEEDS_HIGH = /^(gold_block|raw_gold_block|gold_ore|deepslate_gold_ore|diamond_ore|deepslate_diamond_ore|emerald_ore|deepslate_emerald_ore|redstone_ore|deepslate_redstone_ore|obsidian|crying_obsidian|ancient_debris|respawn_anchor)$/
 
-function lowPicks (bot) { return bot.inventory.items().filter(i => LOW_PICK.test(i.name)).length }
+function carriedLowPicks (bot) {
+  const list = bot.inventory.items().filter(i => LOW_PICK.test(i.name))
+  const off = bot.inventory?.slots?.[45]
+  if (off && LOW_PICK.test(off.name) && !list.some(i => i.slot === off.slot)) list.push(off)
+  return list
+}
+function lowPicks (bot) { return carriedLowPicks(bot).length }
 function lowUses (bot) {
-  return bot.inventory.items().filter(i => LOW_PICK.test(i.name))
+  return carriedLowPicks(bot)
     .reduce((n, i) => n + Math.max(0, (i.maxDurability || 131) - (i.durabilityUsed || 0)), 0)
 }
 function countOf (bot, re) { return bot.inventory.items().filter(i => re.test(i.name)).reduce((n, i) => n + i.count, 0) }
@@ -33,7 +39,40 @@ function countOf (bot, re) { return bot.inventory.items().filter(i => re.test(i.
 // бастиона нужно ~20–30 (блок — 1 взмах), а запрет целиком ставил поиск и штрек («BASTION_SEARCH_SUPPLY» ×6, sr27-bast-A слот 14:
 // 250 взмахов железной в рюкзаке) и гнал тело по открытому за стеблями — смерть.
 const ironSpare = (bot, it) => { const n = Number(process.env.ND_BAST_IRON_SPARE); return n > 0 && lowPicks(bot) === 0 && (it.maxDurability || 250) - (it.durabilityUsed || 0) > n }
-const makeToolFilter = (bot, strict = true) => (it, block) => !HIGH_PICK.test(it.name) || NEEDS_HIGH.test(block && block.name) || (!strict && lowPicks(bot) === 0) || ironSpare(bot, it)
+function highPickUses (bot) {
+  return bot.inventory.items()
+    .filter(i => HIGH_PICK.test(i.name))
+    .reduce((n, i) => n + Math.max(0, (i.maxDurability || 250) - (i.durabilityUsed || 0)), 0)
+}
+// W22 (w21-l2-bastion s3/s4): в нестрогом режиме (бастион) при 0 каменных кирок НЕ стачивать последнюю железную/алмазную
+// кирку об обычный чернокамень/незерак ниже резерва (reserve, по умолчанию 24 взмаха — хватает на 24 блока золота = 216 слитков!).
+function highPickSpare (bot, it, reserve = 24) {
+  const highs = bot.inventory.items().filter(i => HIGH_PICK.test(i.name))
+  if (highs.length > 1) return true
+  const rem = (it.maxDurability || 250) - (it.durabilityUsed || 0)
+  return rem > reserve
+}
+const makeToolFilter = (bot, strict = true, opts?: { reserve?: number | (() => number) }) => (it, block) => {
+  if (!HIGH_PICK.test(it.name)) return true
+  if (NEEDS_HIGH.test(block && block.name)) return true
+  if (ironSpare(bot, it)) return true
+  if (strict || lowPicks(bot) > 0) return false
+  const reserve = typeof opts?.reserve === 'function' ? opts.reserve() : (opts?.reserve ?? 24)
+  return highPickSpare(bot, it, reserve)
+}
+
+// W17-1a: блоки, которым кирка не нужна (hoe/axe/shovel/default без harvestTools — nether_wart_block, shroomlight,
+// crimson/warped stem/hyphae, glowstone и т.д.): копка рукой/не-киркой не тратит прочность золотой кирки и не должна
+// вызывать ложный BASTION_SEARCH_SUPPLY при наличии каменных/железных кирок (wave15-goal слот 2).
+const NON_PICKAXE_MAT = /^(mineable\/(hoe|axe|shovel)|default)$/
+const NON_PICKAXE_NAME = /^(nether_wart_block|warped_wart_block|shroomlight|crimson_stem|warped_stem|crimson_hyphae|warped_hyphae|stripped_(crimson|warped)_(stem|hyphae)|glowstone|weeping_vines|twisting_vines|weeping_vines_plant|twisting_vines_plant|crimson_fungus|warped_fungus|crimson_roots|warped_roots|nether_sprouts|sponge|hay_block|target|soul_sand|soul_soil|gravel|sand|dirt)$/
+function isNonPickaxeBlock (block: any, mcData?: any): boolean {
+  if (!block || !block.name) return false
+  const meta = block.material != null ? block : mcData?.blocksByName?.[block.name]
+  const mat = String(meta?.material || '')
+  if (NON_PICKAXE_MAT.test(mat) && !meta?.harvestTools) return true
+  return NON_PICKAXE_NAME.test(block.name)
+}
 
 // Каменные кирки на запас: верстак из рюкзака ставит actions.craft. Итог — сколько сделано.
 async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: number } = {}) {
@@ -303,7 +342,8 @@ async function turnStart (tc: TunnelCtx, fr: TunnelTurn) {
   adoptPrev()
   if ((bot.health ?? 20) < 8) {
     try { await (require('./actions') as typeof import('./actions')).eat(session, {}) } catch {}
-    if ((bot.health ?? 20) < 6) return out(false, `хп ${Math.round(bot.health ?? 0)}`)
+    const rawHp = bot.health ?? 20
+    if (rawHp < 6) return out(false, `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0}`)
   }
   if (lowPicks(bot) === 0) {
     const made = await restockPicks(session, ctl, 3)
@@ -536,6 +576,6 @@ async function walkSegment (tc: TunnelCtx, fr: TunnelTurn) {
 }
 
 export {
-  tunnelTo, restockPicks, lowPicks, lowUses, makeToolFilter, NEEDS_HIGH, normVia, viaDigs, pickBudget,
-  rememberOwn, ownSet
+  tunnelTo, restockPicks, lowPicks, lowUses, highPickUses, highPickSpare, makeToolFilter, isNonPickaxeBlock, NEEDS_HIGH,
+  normVia, viaDigs, pickBudget, rememberOwn, ownSet
 }

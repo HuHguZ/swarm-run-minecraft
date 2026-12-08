@@ -59,7 +59,7 @@ export function isBaby (e) { return !!(e.metadata && e.metadata[16] === true) }
 // Белый медведь нейтрален; детёныша не бьём. При литье 20 блоков — защитный запас,
 // а не радиус агрессии: AttackPlayersGoal 1.21.11 выбирает игрока в 10, если есть детёныш в BB+8/4/8.
 export function castHazard (bot, at = bot.entity.position) {
-  const foes = /^(pillager|vindicator|evoker|ravager|skeleton|stray|bogged|parched|zombie|husk|drowned|spider|cave_spider|creeper|witch)$/
+  const foes = /^(pillager|vindicator|evoker|ravager|skeleton|stray|bogged|parched|zombie|husk|drowned|spider|cave_spider|creeper|witch|slime|phantom|iron_golem|enderman|vex|silverfish|magma_cube|hoglin|piglin_brute)$/
   for (const e of ((Object.values(bot.entities || {}) as any[]) as any)) {
     if (!e || !e.position || !/^(polar_bear)$/.test(e.name || '') && !foes.test(e.name || '')) continue
     const d = e.position.distanceTo(at)

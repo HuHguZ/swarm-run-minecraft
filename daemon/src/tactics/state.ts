@@ -1,5 +1,5 @@
 export type ThreatLevel = 0 | 1 | 2 | 3 | 4
-export type ActionId = 'Fight' | 'LastStand' | 'Flee' | 'Heal' | 'Eat' | 'Shield' | 'Dodge' | 'CreateDistance' | 'BlockOff' | 'PillarUp' | 'DigDown' | 'EnterPortal' | 'UseWater' | 'Hide' | 'FreeEmbedded' | 'FlightEscape' | 'PearlEscape' | 'UseFireResistance' | 'ClimbOut' | 'WebBoatEscape' | 'BoatLavaHop' | 'Surface'
+export type ActionId = 'Fight' | 'LastStand' | 'Flee' | 'Heal' | 'Eat' | 'Shield' | 'Dodge' | 'CreateDistance' | 'BlockOff' | 'PillarUp' | 'DigDown' | 'EnterPortal' | 'UseWater' | 'Hide' | 'FreeEmbedded' | 'FlightEscape' | 'PearlEscape' | 'UseFireResistance' | 'ClimbOut' | 'WebBoatEscape' | 'BoatLavaHop' | 'Surface' | 'ClearWeb' | 'EndermanCanopy'
 export type ControlOwner = 'Skill' | 'Tactical' | 'Emergency'
 
 export interface TacticalEnemy {
@@ -36,6 +36,9 @@ export interface TacticalState {
   owRangedApproachHp?: number
   burning: boolean
   hotFloor?: boolean
+  wither?: boolean
+  poison?: boolean
+  hungry?: boolean
   lava: boolean
   lavaAhead?: boolean
   fireResistance: boolean
@@ -45,12 +48,24 @@ export interface TacticalState {
   dangerousFall: boolean
   emergencyController: boolean
   inWater: boolean
-  /** submerged with air at or below 8 of 20 bubbles (stress stand: drowning was invisible to the tactics) */
+  /** Current air bubbles (0..20, vanilla scale; 20 when not submerged). */
+  oxygenLevel?: number
+  /** Head is submerged with a solid ceiling 1..3 blocks directly overhead (cave roof, shipwreck deck). */
+  waterCeilingBlocked?: boolean
+  /** submerged with air at or below 8 of 20 bubbles (or <=10 when blocked under a solid ceiling) */
   drowning?: boolean
+  /** Critical drowning (oxygen <= 4, or <= 6 under a solid ceiling): Level 4 emergency, preempts skills and cooldowns. */
+  criticalAir?: boolean
   /** Flagged OW physical air rescue; unlike a failed walk, breathing cannot be deferred. */
   waterEmergency?: boolean
   /** Submerged work was hit; retain defence until safe footing/pocket or recovered air without contact. */
   waterEscape?: boolean
+  /** Body intersects at least one cobweb cell (hazards.webCells). */
+  inWeb?: boolean
+  /** Standing inside a visible damaging area_effect_cloud (Dragon's Breath, witch lingering potion). */
+  inCloud?: boolean
+  /** Aggroed/hostile enderman within 12 blocks in Overworld/Nether while not under a 2-high ceiling, with an overhang or blocks available. */
+  endermanExposed?: boolean
   /** adult piglins in sight: hitting a brute broadcasts its anger to them (PiglinBruteAi.wasHurtBy -> PiglinAi.maybeRetaliate) */
   piglinWitnesses?: boolean
   cover: boolean
@@ -144,6 +159,14 @@ export function runGain(state: TacticalState): number {
   return Math.max(...near.map(enemy => enemy.player ? .4 : OUTPACING.test(enemy.kind) || enemy.kind === 'enderman' ? .3 : /^(skeleton|stray|bogged|parched|pillager)$/.test(enemy.kind) ? .5 : awaited(enemy) ? .2 : 1), ...far.map(enemy => OUTPACING.test(enemy.kind) || enemy.kind === 'enderman' ? .3 : .5))
 }
 export const deadEnd = (state: TacticalState): boolean => hasObservedTarget(state) && (!!state.escapeExhausted || outpaced(state))
+/** Armed body cornered without an escape route (`!escapeRoute`) while a non-creeper/non-brute melee foe is already inside
+ *  2.2 blocks: a 1.5s BlockOff box cannot seal while the mob stands in our doorway hitting every second — fight back (W9-1b). */
+export const meleeCornerStand = (state: TacticalState): boolean =>
+  state.contact && hasObservedTarget(state) && state.weapon && !state.canFight && !state.escapeRoute && !piglinNiche(state) &&
+  !(!!state.piglinWitnesses && state.enemies.some(enemy => enemy.threatening && enemy.kind === 'piglin_brute')) &&
+  !state.explosion && !state.blast && !state.lava && !state.lavaEscapePending && !state.dangerousFall &&
+  !state.embedded && !state.aerialCombat && !state.drowning && !state.inWater &&
+  state.enemies.some(enemy => enemy.threatening && meleeReachable(enemy) && enemy.distance <= 2.2 && !/^(creeper|piglin_brute)$/.test(enemy.kind))
 export const hasMeleeTarget = (state: TacticalState): boolean => state.enemies.some(enemy => enemy.threatening && meleeReachable(enemy))
 export const canRepelLavaAttacker = (state: TacticalState): boolean => state.health > 0 && state.fireResistance &&
   (state.lava || !!state.lavaEscapePending) && state.weapon && state.canFight && state.contact &&
@@ -164,31 +187,39 @@ export const creeperWalksUp = (state: TacticalState): boolean =>
 // ND_BLZ_FR_KEEP (поток blz 21.10, вкл. по умолчанию; =0 — выкл.): горячий пол (магма) без лавы при 11+ хп и с сухим выходом — шаг
 // с него (Flee), а не зелье: зелья уходили на магму по дороге, к бою у спавнера огнестойкости не оставалось (bz06-s17-1, bz12-s18-3).
 // Сухого выхода нет — сойти некуда, зелье.
-export const frWorth = (state: TacticalState): boolean => state.lava ||
+export const frWorth = (state: TacticalState): boolean => state.lava || !!state.lavaAhead ||
   !!state.hotFloor && !state.explosion && (process.env.ND_BLZ_FR_KEEP === '0' || state.health <= 10 || !state.escapeRoute) ||
   state.burning && state.health <= 10
+export const canClimbLava = (state: TacticalState): boolean =>
+  (state.lava || !!state.lavaEscapePending) && !!state.lavaClimb && (state.fireResistance || state.lava && !state.escapeRoute)
 // H2: after the lava exit at food 17, running cannot extinguish the residual burn.
 // A 32-tick bite restores food 20 and saturation for fast regeneration. Use the
 // existing healing price: a dry run cannot extinguish this fire or restore health.
 export const burnRecovery = (state: TacticalState): boolean => state.burning && !state.fireResistance &&
   state.food < 20 && !state.lava && !state.lavaAhead && !state.lavaEscapePending && !state.water && !state.dangerousFall &&
   !state.emergencyController && !state.explosion && !state.contact && !state.incomingProjectiles && !hasObservedTarget(state)
+export const statusRecovery = (state: TacticalState): boolean => !!(state.wither || state.poison) &&
+  state.food < 20 && !state.lava && !state.lavaAhead && !state.lavaEscapePending && !state.dangerousFall &&
+  !state.emergencyController && !state.explosion && !state.contact
 
 export function threatLevel(state: TacticalState): ThreatLevel {
   if (state.health <= 0) return 0
-  if (state.waterEmergency) return 4
+  if (state.waterEmergency || state.criticalAir) return 4
   if (state.embedded || state.emergencyController || state.dangerousFall || state.lavaAhead || state.lava && !state.fireResistance || state.explosion) return 4
-  if (state.hotFloor) return 3
+  if (state.hotFloor || state.inCloud) return 3
   const foes = state.enemies.filter(enemy => enemy.threatening && enemy.distance <= 12)
   if (state.contact && (state.health <= 6 || foes.length >= 3 && state.health < 12)) return 3
-  if (state.burning && !state.fireResistance && state.health <= 8) return 3
+  if ((state.burning && !state.fireResistance || state.wither || state.poison) && state.health <= 8) return 3
+  if ((state.poison && state.health <= 12 || state.health <= 10) && state.enemies.some(enemy => enemy.threatening && enemy.kind === 'witch' && enemy.distance <= 12)) return 3
   if (state.drowning) return 3
+  if (state.endermanExposed) return 3
+  if (state.inWeb && !state.lava && state.contact && state.health <= 10) return 3
   if (state.lava || state.lavaEscapePending) return 2
   // A brute, a hoglin or three walkers coming (netherHide, 8 blocks): the hole goes down before they arrive, not under them.
   // So does a ghast in sight over a lethal drop behind the body (ghastEdge), when a box can go up: before its first fireball. With
   // no box the level stays - a run from nobody "escaped" at once and looped (c16-6-3 14.10).
-  if (state.waterEscape || state.owGuard || state.polarBear || state.contact || state.netherHide || state.ghastEdge && state.shelter === 'BlockOff' || state.incomingProjectiles > 0 || state.burning && !state.fireResistance) return 2
-  if (foes.length) return 1
+  if (state.waterEscape || state.owGuard || state.polarBear || state.contact || state.netherHide || state.ghastEdge && state.shelter === 'BlockOff' || state.incomingProjectiles > 0 || state.burning && !state.fireResistance || !!(state.wither || state.poison) && state.edible && state.food < 20 || state.inWeb && !state.lava) return 2
+  if (foes.length || state.hungry && state.edible) return 1
   return 0
 }
 
@@ -206,7 +237,7 @@ export function digDownCost(foes: Array<{ kind: string; distance: number; hit?: 
 
 // shortcut: OW walkers and bows only; extend the estimate after calibrating other attack phases.
 export function boxBuildCost(foes: Parameters<typeof digDownCost>[0], buildMs: number): number | undefined {
-  return foes.every(foe => /^(zombie|husk|zombie_villager|spider|cave_spider|skeleton|stray|bogged|parched)$/.test(foe.kind))
+  return foes.every(foe => /^(zombie|husk|zombie_villager|spider|cave_spider|skeleton|stray|bogged|parched|witch)$/.test(foe.kind))
     ? digDownCost(foes, buildMs) : undefined
 }
 
@@ -228,7 +259,8 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // discounted run must compete with the risky hole, not disappear below the "keep working" price.
   const floor = level >= 3 || state.contact && (failedRetreat || state.enemies.some(enemy => enemy.threatening && enemy.kind === 'enderman')) ? -Infinity : KEEP_WORKING
   const add = (id: ActionId, score: number, reason: string, available: boolean) => {
-    if (available && (id === 'Surface' && state.waterEmergency || !state.failedEscapes?.includes(id)) && Number.isFinite(score) && score >= floor) result.push({ id, score, reason })
+    const bypassCooldown = id === 'Surface' && !!(state.waterEmergency || state.criticalAir || state.drowning) || id === 'Dodge' && state.explosion
+    if (available && (bypassCooldown || !state.failedEscapes?.includes(id)) && Number.isFinite(score) && score >= floor) result.push({ id, score, reason })
   }
   const critical = level >= 3
   const contact = state.contact
@@ -252,9 +284,10 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // leave less than the 8 HP fight floor make building in place a trade (stress stand brute-in-nether: box at 20 HP,
   // abandoned 3 ticks before the seal at 4.8 HP, cf. Full40). Break contact first, as refuge does when the walker outruns
   // the build.
-  // Fast Nether walkers close 6.5 blocks before a box stands (piglin 3.5 b/s, box ~2.4 s): c14-7-2 14.10 - BlockOff with three
-  // piglins at 5 blocks, 13 -> 0 hp. Their blow defaults to 6 when the verdict did not price this one.
-  const pressure = state.enemies.reduce((sum, enemy) => sum + (enemy.threatening && (enemy.distance <= 4.5 || FAST_WALKERS.test(enemy.kind) && enemy.distance <= 6.5)
+  // Fast Nether walkers close 7.5–9 blocks before a box stands (piglin 3.5–5.2 b/s, box ~2.4 s): c14-7-2 14.10 & W17 sim-fuzz
+  // speedrun-piglin-pack-no-gold (2 piglins at 6.506 bl. at 5 HP killed bot during BlockOff).
+  const fastRange = state.health <= 8 ? 9 : 7.5
+  const pressure = state.enemies.reduce((sum, enemy) => sum + (enemy.threatening && (enemy.distance <= 4.5 || FAST_WALKERS.test(enemy.kind) && enemy.distance <= fastRange)
     ? enemy.hit ?? (FAST_WALKERS.test(enemy.kind) ? 6 : 0) : 0), 0)
   // A creeper closes 4 blocks (2.7 b/s) while a wall goes up (~1.5 s), and at 4 blocks refuge refuses the box: a build
   // started inside 8 blocks was dropped a sample later (stress stand fuzz-2564: Flee>BlockOff>Flee at hp 3). A score, not a
@@ -293,10 +326,12 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // Горение без лавы при 11+ хп — секунды по 1 хп, а зелье — на бой у спавнера (sr-i-3 10.10: все 3 выпиты до боя, смерть в огне).
   add('UseFireResistance', 156, 'available fire resistance before climbing', frWorth(state) && !state.fireResistance && !!state.fireResistancePotion)
   add('BoatLavaHop', 154, 'existing expendable boats and a visible collision-free lava route', state.lava && !!state.boatLavaHop)
-  add('ClimbOut', 140, 'fire resistant swimming or visible wall steps', (state.lava || !!state.lavaEscapePending) && state.fireResistance && !!state.lavaClimb)
-  add('Surface', state.waterEmergency ? 190 : state.drowning || critical || !state.canFight ? 148 : 85,
-    state.waterEscape ? 'hurt during underwater work; reach dry ground' : 'air running out under water', !!(state.waterEmergency || state.drowning || state.waterEscape) && !state.dangerousFall)
-  add('Flee', 142, 'leave damaging magma', !!state.hotFloor && !state.dangerousFall && !state.emergencyController)
+  add('ClimbOut', 140, state.fireResistance ? 'fire resistant swimming or visible wall steps' : 'emergency wall climb out of lava pit', canClimbLava(state))
+  add('Surface', state.waterEmergency || state.criticalAir ? 190 : state.drowning || critical || !state.canFight ? 148 : 85,
+    state.waterCeilingBlocked && (state.criticalAir || state.drowning) ? 'trapped under ceiling in water; surface or dig air pocket' : state.waterEscape ? 'hurt during underwater work; reach dry ground' : 'air running out under water', !!(state.waterEmergency || state.criticalAir || state.drowning || state.waterEscape) && !state.dangerousFall)
+  add('Flee', 142, state.inCloud && !state.hotFloor ? 'leave damaging effect cloud' : 'leave damaging magma', !!(state.hotFloor || state.inCloud) && !state.dangerousFall && !state.emergencyController)
+  add('ClearWeb', state.contact ? 140 : 135, 'stuck in cobweb', !!state.inWeb && !state.lava && !state.dangerousFall && !state.emergencyController)
+  add('EndermanCanopy', 162, 'hostile enderman; duck under or place 2-high roof', !!state.endermanExposed && !state.lava && !state.dangerousFall && !state.emergencyController && !state.explosion && !state.inWater)
   add('UseWater', 145, 'fire', state.water && state.burning && !state.fireResistance && !state.lava)
   add('Dodge', 150, 'explosion', state.explosion)
   add('EnterPortal', 115, 'nearby escape', critical && state.portal && !state.dangerousFall)
@@ -309,7 +344,7 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // LastStand and Surface took turns, hp 9 to 0 in 0.6 s (cl-s 14.10). In water the drowned swim and strike, our hits do not crit.
   // Failed ground retreats do not prove an untried refuge impossible; three close hits price the stand against it.
   const standScore = niche ? 90 : failedRetreat ? 90 / (1 + 3 * pressure / state.health) : 155
-  add('LastStand', standScore, 'observed escape attempts exhausted; defend until a new exit opens', level >= 2 && observedTarget && atBody && contact && escapeExhausted && !provokes && !state.explosion && !state.blast && !state.lava && !state.lavaEscapePending && !state.dangerousFall && !state.embedded && !state.aerialCombat && !state.drowning && !state.inWater)
+  add('LastStand', standScore, 'observed escape attempts exhausted; defend until a new exit opens', level >= 2 && observedTarget && atBody && contact && (escapeExhausted || meleeCornerStand(state)) && !provokes && !state.explosion && !state.blast && !state.lava && !state.lavaEscapePending && !state.dangerousFall && !state.embedded && !state.aerialCombat && !state.drowning && !state.inWater)
   const repel = canRepelLavaAttacker(state)
   // Closing on the selected creeper starts its fuse; a distant creeper behind a nearer walker is not that fight's price.
   const fightScore = (process.env.ND_OW_NIGHT_CREEPER === '1' && target?.kind === 'creeper' && !target.player ? 90 / (1 + (target.hit ?? 0) / state.health) : 90) /
@@ -336,8 +371,18 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // Half the existing eight-HP exchange floor is the reserve after construction.
   // A roof/niche competes with the HP paid while approaching the bow. A close fight or an expensive build can still win.
   const cheaperRangedCover = state.owRangedApproachHp !== undefined && (state.buildCostHp ?? 0) < state.owRangedApproachHp
-  const shelterScore = (ghastBox ? 130 : niche ? 110 : exposedBuild ? 60 : critical ? 120 : armed && !cheaperRangedCover ? 45 : 95) *
+  // W24 (w23-l3-fullrun slot-2/4, w23-l2-ow slot-4): against a distant unshielded archer (>4.5 bl.) at <=14 HP or under
+  // incoming fire, prefer local BlockOff/DigDown cover (95) over charging across an open cave into arrows (Fight 90).
+  const unshieldedRangedCover = !state.shield && !playerFoe && (state.health <= 14 || state.incomingProjectiles > 0) &&
+    !exposedBuild && (state.buildCostHp ?? 0) < state.health * 0.5 &&
+    state.enemies.some(enemy => enemy.threatening && !enemy.player && /^(skeleton|stray|bogged|parched)$/.test(enemy.kind) && enemy.distance > 4.5)
+  // Symmetric with DigDown: even after escapeExhausted (when buildReserve is skipped), a lethal BlockOff build
+  // (buildCostHp >= health, e.g. zombie at d=1 during 1.5s box build at hp=4) must pay its HP cost so LastStand wins (W10-3).
+  const exhaustedBuildFactor = state.shelter === 'BlockOff' && state.buildCostHp !== undefined && buildReserve === undefined &&
+    state.escapeExhausted && !niche && !ghastBox && state.buildCostHp >= state.health ? 0 : 1
+  const shelterScore = (ghastBox ? 130 : niche ? 110 : exposedBuild ? 60 : critical ? 120 : armed && !cheaperRangedCover && !unshieldedRangedCover ? 45 : 95) *
     (buildReserve === undefined ? 1 : Math.max(0, Math.min(1, buildReserve / 4))) *
+    exhaustedBuildFactor *
     (state.shelter === 'DigDown' && state.digDownCostHp !== undefined ? Math.max(0, 1 - state.digDownCostHp / state.health) : 1)
   // A validated shaft supplies its own closing block as it is dug; an existing pocket needs no construction.
   if (state.shelter) add(state.shelter, shelterScore, 'available refuge', level >= 2 && shelterHolds && (state.blocks > 0 || state.shelter === 'DigDown' || state.shelter === 'Hide') && !state.dangerousFall && !state.aerialCombat && !state.lava && !state.lavaEscapePending && (sheltered || niche))
@@ -351,11 +396,21 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // щит сбоку, а щит его не убивает (скамья try-ow2-duel: скелет у тела после убитого зомби, щит/коробка 8 → 0 хп за 12 с).
   const archerAtSword = process.env.ND_OW2_ARCHER_MELEE === '1' && !!state.owGuard && state.canFight && state.weapon &&
     state.enemies.some(enemy => enemy.id === state.owGuard!.id && !enemy.player && enemy.distance <= 3.5)
-  add('Shield', archerAtSword ? 70 : state.owGuard ? 110 : 80, state.owGuard ? 'visible draw or incoming shot' : 'incoming threat', state.shield && !state.dangerousFall && !state.aerialCombat &&
-    (state.owGuard !== undefined ? !!state.owGuard : playerFoe ? state.incomingProjectiles > 0 && flankers <= 1 : level === 1 || state.incomingProjectiles > 0))
+  const hasThreateningFoe = state.enemies.some(enemy => enemy.threatening && enemy.distance <= 16)
+  // W17 (sim-fuzz speedrun-piglin-pack-no-gold): when another melee mob is actively pressuring us alongside an owGuard
+  // shooter, standing still with a shield (110) must NOT outbid Flee (100) / refuge and get surrounded!
+  const meleePackPressing = !!state.owGuard && (pressure > 0 || critical) &&
+    state.enemies.some(enemy => enemy.threatening && !enemy.player && enemy.id !== state.owGuard!.id &&
+      (enemy.distance <= 4.5 || FAST_WALKERS.test(enemy.kind) && enemy.distance <= fastRange))
+  const onlyWitch = hasThreateningFoe && state.enemies.every(enemy => !enemy.threatening || enemy.kind === 'witch')
+  const shieldScore = archerAtSword ? 70 : meleePackPressing ? 55 : state.owGuard ? 110 : 80
+  add('Shield', shieldScore, state.owGuard ? 'visible draw or incoming shot' : 'incoming threat', state.shield && !state.dangerousFall && !state.aerialCombat &&
+    !(onlyWitch && !state.owGuard) &&
+    (state.owGuard !== undefined ? !!state.owGuard : playerFoe ? state.incomingProjectiles > 0 && flankers <= 1 : (level === 1 && hasThreateningFoe) || state.incomingProjectiles > 0))
   add('Heal', 105, 'recover behind cover', state.cover && !creeperNear && state.health < 16 && state.edible && !state.dangerousFall && !state.aerialCombat && !state.lava && !state.lavaEscapePending && !playerFoe)
   const recoverBurn = burnRecovery(state)
-  add('Eat', recoverBurn ? 105 : 45, recoverBurn ? 'restore regeneration after burning' : 'restore food',
-    (recoverBurn || level <= 1 && state.food < 16) && state.edible && !state.dangerousFall)
+  const recoverStatus = statusRecovery(state)
+  add('Eat', recoverBurn || recoverStatus ? 105 : 45, recoverBurn ? 'restore regeneration after burning' : recoverStatus ? 'counter wither or poison' : 'restore food',
+    (recoverBurn || recoverStatus || level <= 1 && (state.food < 16 || !!state.hungry && state.food < 18)) && state.edible && !state.dangerousFall)
   return result.sort((a, b) => b.score - a.score)
 }

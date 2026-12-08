@@ -1,9 +1,16 @@
-const { reachOf, nearestHostile, HOSTILES, corridorShape, openSides, liveAttacker, RANGED, spot, gameClock, placeBlockAt, digUp, pickFiller, withTimeout, occupiedByEntity, sleep, xyz, travelXZ, inWater, findNearestLand, findSwimRoute, escapeWater, SIDES }: typeof import('./enter-shelter') = require('./enter-shelter')
+const { reachOf, nearestHostile, HOSTILES, corridorShape, openSides, liveAttacker, RANGED, spot, gameClock, placeBlockAt, digUp, pickFiller, withTimeout, occupiedByEntity, sleep, xyz, travelXZ, inWater, findNearestLand, findSwimRoute, escapeWater, SIDES, canSeePoint }: typeof import('./enter-shelter') = require('./enter-shelter')
 const { CONTACT, threatEye, WALL_BUDGET_MS, sealDrift, screenOff, flat }: typeof import('./recover-loot') = require('./recover-loot')
 function dangerousNow (session, mob) {
   const r = reachOf(session.bot, mob.who)
+  const eye = threatEye(mob.who)
+  const seen = r.sees || (!!eye && canSeePoint(session.bot, eye))
   if (mob.dist <= CONTACT && r.reaches && (r.steps === null || r.steps <= 1)) return 'вплотную'
-  if (RANGED.has(mob.who.name) && r.sees) return 'бьёт с дистанции'
+  // Ведьма кидает взрывные зелья (яд/замедление/вред обходят броню и щит, радиус брызг ~4 бл.):
+  // на 2–4.5 бл. у края ямы подъём сразу открывает её в упор — никогда не лезть «мимо» ведьмы (W11, Slot 4).
+  if (mob.who.name === 'witch' && mob.dist <= 12 && (r.sees || (seen && (r.reaches || mob.dist <= 4.5)))) {
+    return 'кидает зелья с дистанции'
+  }
+  if (RANGED.has(mob.who.name) && (r.sees || (mob.dist <= CONTACT && seen))) return 'бьёт с дистанции'
   const hitter = liveAttacker(session)
   if (hitter) return `меня только что били (${hitter.name || 'кто-то'})`
   return null

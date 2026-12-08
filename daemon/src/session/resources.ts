@@ -212,16 +212,19 @@ function portal (this: any, p: any = {}) {
     if (mode === 'cast') {
       return this.runIntent('portal', async ctl => {
         this.require()
+        this.updateMovements()
+        // _ndLavaWork включается узко внутри pour/scoop/useAt (cast/bucket.ts, cast1/geometry.ts),
+        // а не на весь 9-минутный интент: при подходе, расчистке и доборе лавы ND_OW_LAVA_EDGE остаётся активным.
+        const r = await (require('../cast') as typeof import('../cast')).castPortal(this, ctl, p)
+        if (!r.built || ctl.aborted) return r
         return lavaWork(async () => {
-          const r = await (require('../cast') as typeof import('../cast')).castPortal(this, ctl, p)
-          if (!r.built || ctl.aborted) return r
           const lit = await nether.portal(this, ctl, { mode: 'build', timeoutSeconds: 60 })
           return { ...r, lit: !!(lit && lit.lit), light: lit }
         })
       }, {
         timeoutMs: (Math.min(600, p.timeoutSeconds ?? 540) + 90) * 1000,
         params: p,
-        interruptOn: ['chat', 'low_health', 'death', 'kicked', 'disconnected']
+        interruptOn: ['chat', 'damage', 'low_health', 'death', 'kicked', 'disconnected']
       })
     }
     return this.runIntent('portal', ctl => {

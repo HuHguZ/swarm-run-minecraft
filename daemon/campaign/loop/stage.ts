@@ -22,6 +22,9 @@ async function loopStage (loop: CampaignTurn, s: any, turn: number): Promise<Tur
   const pauseName = process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld' ? s.pauseKey || s.name : s.name
   const attemptedKey = failureKey(pauseName)
   const before = stageProgress(s.name)
+  const posBefore = state?.pos && Number.isFinite(state.pos.x) && Number.isFinite(state.pos.y) && Number.isFinite(state.pos.z)
+    ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+  const wasSurface = !!(typeof sit !== 'undefined' && sit?.surface)
   const telStage = telemetry.on() ? { t0: gameClock.now(), wallT0: gameClock.wall.now(), before: telemetry.snapshot(state, sit), dead: died } : null
   let telStageErr = null
   let attemptInterrupted = false
@@ -45,11 +48,47 @@ async function loopStage (loop: CampaignTurn, s: any, turn: number): Promise<Tur
   const ok = off && s.done()
   const after = stageProgress(s.name)
   const progressed = s.progressed ? s.progressed() : Object.entries(after).some(([key, value]) => value > (before[key] || 0))
+  const posAfter = state?.pos && Number.isFinite(state.pos.x) && Number.isFinite(state.pos.y) && Number.isFinite(state.pos.z)
+    ? state.pos : null
+  const movedDist = posBefore && posAfter
+    ? Math.hypot(posAfter.x - posBefore.x, posAfter.y - posBefore.y, posAfter.z - posBefore.z) : 0
+  const movedUp = posBefore && posAfter ? posAfter.y - posBefore.y : 0
+  const movedDown = posBefore && posAfter ? posBefore.y - posAfter.y : 0
+  const surfacedNow = !wasSurface && !!(typeof sit !== 'undefined' && sit?.surface)
+  const climbProgress = dim() === 'overworld' && !died && (surfacedNow || movedUp >= 12)
+  const streaks = (loop as any).tacticalStreaks || ((loop as any).tacticalStreaks = new Map())
+  const streakKey = `${pauseName}:${attemptedKey}`
   if (attemptInterrupted || s.interrupted?.()) {
+    const movedProgress = movedDist >= 6 || movedUp >= 2 || ((s.name === 'cast' || pauseName === 'DeepLavaPortal') && movedDown >= 1)
+    if (off || progressed || movedProgress) {
+      fails.delete(attemptedKey)
+      streaks.delete(streakKey)
+      if (off || progressed || climbProgress) {
+        loop.lastProgressAt = gameClock.now()
+        loop.netherRecoveryEmpty = 0
+      }
+    }
     log('навык прерван — новое наблюдение и план')
-    if (process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld' && !off && !progressed && !died) failStage(pauseName, attemptedKey)
+    if (process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld' && !off && !progressed && !movedProgress && !died && !attemptInterrupted) {
+      const tacticalActive = !!(state?.tactics && ((state.tactics.threatLevel ?? 0) >= 1 || state.tactics.action)) ||
+        (typeof sit !== 'undefined' && !!sit && ((sit.foes ?? 0) > 0 || !!sit.inWater || !!sit.inLava || !!sit.onFire))
+      if (tacticalActive) {
+        const nextStreak = (streaks.get(streakKey) || 0) + 1
+        if (nextStreak >= 3) {
+          streaks.delete(streakKey)
+          failStage(pauseName, attemptedKey)
+        } else {
+          streaks.set(streakKey, nextStreak)
+          log(`этап ${pauseName}: тактическое прерывание (${nextStreak}/3) — без паузы до повтора`)
+        }
+      } else {
+        streaks.delete(streakKey)
+        failStage(pauseName, attemptedKey)
+      }
+    }
     return 'continue'
   }
+  streaks.delete(streakKey)
   if (telStage) {
     const snap = telemetry.snapshot(state, sit)
     telemetry.record({ level: 'stage', stage: s.name, turn, sec: Math.round((gameClock.now() - telStage.t0) / 100) / 10, wallSec: (gameClock.wall.now() - telStage.wallT0) / 1000, ok, off, progressed,
@@ -77,6 +116,10 @@ async function loopStage (loop: CampaignTurn, s: any, turn: number): Promise<Tur
     log('бартер: золото есть — 15 с в закрытом укрытии и другой поиск, FR-гейт сохраняю')
     await act('ne_burrow', { why: 'бартер: смена торговцев' })
     await sleep(15000)
+  } else if ((s.name === 'food' || s.name === 'wood') && dim() === 'overworld' && (surfacedNow || (!(typeof sit !== 'undefined' && sit?.surface) && movedUp >= 2)) && !died) {
+    fails.delete(attemptedKey)
+    if (climbProgress) loop.lastProgressAt = gameClock.now()
+    log(`подъём к поверхности (${s.name}) продвинулся (+${Math.round(movedUp)} бл.) — продолжаю без паузы`)
   } else failStage(pauseName, attemptedKey)
   if (died) { log('умер — проверяю, какие ресурсы действительно потеряны'); resetPauses('смерть') }
 }

@@ -3,7 +3,7 @@
 import * as gameClock from '../game-clock'
 import { sleep, xyz } from '../movement'
 import {
-  OneCast, aimClear, clearLavaRay, climb, cnt, digOne, dumpLava, goG, late, regainWater, strayWater, syncH, topLeft, tr
+  OneCast, aimClear, clearLavaRay, climb, cnt, digOne, dumpLava, goG, isOwn, late, regainWater, strayWater, syncH, topLeft, tr
 } from './kit'
 import { C, fluid, isAirB, keyOf, lakeReach, solid, useAt } from './geometry'
 import { lavaInReach } from './plan'
@@ -26,27 +26,47 @@ export async function castCell (ox: OneCast, t) {
   if (process.env.ND_CAST1_DEBUG === '2') tr(ox, `прицел воды готов: вода ${dbgWater()}`)
   const ca = await aimClear(ox, t.lava, t.c)
   if (!ca.aim) return { ok: false, why: `лава: ${ca.why}` }
-  let Ls = lavaInReach(bot, g, used, { high: ox.h > 0, keep: ox.h > 0 || ox.col !== 0 ? 0 : topLeft(ox), dig: digKeys })
-  if (!Ls.length && ox.h > 0 && await clearLavaRay(ox)) Ls = lavaInReach(bot, g, used, { high: true })
+  const lavaOpts = () => ({ high: ox.h > 0, keep: ox.h > 0 || ox.col !== 0 ? 0 : topLeft(ox), dig: digKeys })
+  let Ls = lavaInReach(bot, g, used, lavaOpts())
+  // W14-3: underground at Y=-54, overhanging deepslate can block lava rays at ox.h===0 too — clear before giving up.
+  if (!Ls.length && await clearLavaRay(ox)) Ls = lavaInReach(bot, g, used, lavaOpts())
   if (!Ls.length) { const R = lakeReach(p => bot.blockAt(p), g); return { ok: false, fatal: true, why: `${ox.h > 0 ? 'лавы со столба не достать' : 'лавы в досягаемости нет'} (ox.h ${ox.h}; источников по геометрии: с земли ${R.ground.size}, со столба ${R.top.size})` } }
   const L = Ls[0]
-  const sAim = C().scoopAim(bot, t.w) || t.w.offset(0.5, 0.5, 0.5)
+  // Не использовать слепой fallback t.w.offset(0.5,0.5,0.5), когда луч к t.w перекрыт: если scoopAim вернул null,
+  // забор воды пойдёт через regainWater(ox), который проверяет scoopAim честно.
+  const sAim = C().scoopAim(bot, t.w)
+  if (late(ox)) return { ok: false, fatal: true, why: 'прервано' }
   // Четыре клика подряд: вода → черпак лавы → лава в клетку → вода назад.
   const t1 = gameClock.now()
-  if (!(await useAt(bot, wa.aim, 'water_bucket'))) return { ok: false, why: 'ведро воды не опустело — луч упёрся не туда' }
+  if (!(await useAt(bot, wa.aim, 'water_bucket', { ctl: ox.ctl }))) return { ok: false, why: 'ведро воды не опустело — луч упёрся не туда' }
   const st = [gameClock.now() - t1]
-  if (!(await useAt(bot, L.aim, 'bucket')) || !cnt(ox, 'lava_bucket')) {
+  if (late(ox)) {
+    const pickBack = sAim || C().scoopAim(bot, t.w)
+    if (pickBack) await useAt(bot, pickBack, 'bucket')
+    if (!cnt(ox, 'water_bucket')) await regainWater(ox)
+    return { ok: false, fatal: true, why: 'прервано' }
+  }
+  if (!(await useAt(bot, L.aim, 'bucket', { ctl: ox.ctl })) || !cnt(ox, 'lava_bucket')) {
     used.add(keyOf(L.p))
-    if (!cnt(ox, 'water_bucket')) await useAt(bot, sAim, 'bucket')
+    const pickBack = sAim || C().scoopAim(bot, t.w)
+    if (!cnt(ox, 'water_bucket') && pickBack) await useAt(bot, pickBack, 'bucket')
     if (!cnt(ox, 'water_bucket')) await regainWater(ox)
     return { ok: false, why: `лава ${L.p.x},${L.p.y},${L.p.z} не зачерпнулась` }
   }
   used.add(keyOf(L.p))
   report.refills++
   st.push(gameClock.now() - t1)
-  if (!(await useAt(bot, ca.aim, 'lava_bucket'))) {
+  if (late(ox)) {
     await dumpLava(ox)
-    await useAt(bot, sAim, 'bucket')
+    const pickBack = sAim || C().scoopAim(bot, t.w)
+    if (pickBack) await useAt(bot, pickBack, 'bucket')
+    if (!cnt(ox, 'water_bucket')) await regainWater(ox)
+    return { ok: false, fatal: true, why: 'прервано' }
+  }
+  if (!(await useAt(bot, ca.aim, 'lava_bucket', { ctl: ox.ctl }))) {
+    await dumpLava(ox)
+    const pickBack = sAim || C().scoopAim(bot, t.w)
+    if (pickBack) await useAt(bot, pickBack, 'bucket')
     if (!cnt(ox, 'water_bucket')) await regainWater(ox)
     return { ok: false, why: 'лава не вылилась в клетку' }
   }
@@ -54,11 +74,13 @@ export async function castCell (ox: OneCast, t) {
   let nowC = bot.blockAt(t.c)
   if (!nowC || nowC.name !== 'obsidian') {
     const tq = gameClock.now()
-    while (gameClock.now() - tq < 120 && (bot.blockAt(t.c) || {}).name !== 'obsidian') await sleep(10)
+    // Ванильная реакция лавы с водой занимает до 5 тиков (~250 мс) + сетевая задержка: 450 мс с проверкой abort.
+    while (gameClock.now() - tq < 450 && !late(ox) && (bot.blockAt(t.c) || {}).name !== 'obsidian') await sleep(20)
     nowC = bot.blockAt(t.c)
   }
   if (nowC && nowC.name === 'obsidian') {
-    let back = await useAt(bot, sAim, 'bucket')
+    const pickBack = sAim || C().scoopAim(bot, t.w)
+    let back = pickBack ? await useAt(bot, pickBack, 'bucket', { ctl: ox.ctl }) : false
     const win = gameClock.now() - t1
     const wb = bot.blockAt(t.w)
     const dbg = [`шаги ${st.join('/')}/${win} мс, w ${wb ? wb.name : '?'}${wb && /water/.test(wb.name) ? C().levelOf(wb) : ''}, вёдра в${cnt(ox, 'water_bucket')} л${cnt(ox, 'lava_bucket')} п${cnt(ox, 'bucket')}`]
@@ -84,22 +106,46 @@ export async function castCell (ox: OneCast, t) {
 export async function shiftPillar (ox: OneCast, want = 2) {
   const { ctl, bot, report, g, used, shifted } = ox
   if (process.env.ND_CAST1_SHIFT === '0') return false
-  for (const k of [1, -1]) {
-    if (shifted.has(k) || late(ox)) continue
-    shifted.add(k)
+  // W14-3: ground-level shift (want===0) only needs 2 blocks headroom [0,1], not [0,1,2,3];
+  // dig safe underground deepslate ceiling in G(k,j) instead of failing immediately with «место занято»!
+  const needH = want > 0 ? [0, 1, 2, 3] : [0, 1]
+  const isFree = b => !!b && !fluid(b) && (isAirB(b) || b.boundingBox === 'empty')
+  const canClear = (q, b) => !!b && !fluid(b) && b.name !== 'obsidian' && !isOwn(ox, q) &&
+    (() => { const r = C().digRisk(x => bot.blockAt(x), q); return !r || /жидкость сбоку/.test(r) })()
+  for (const k of [1, -1, 0]) {
+    const sk = `${want}:${k}`
+    if (k === ox.col || shifted.has(sk) || shifted.has(k) && want === 0 || late(ox)) continue
+    shifted.add(sk)
     const S = g.G(k, 0)
-    const free = [0, 1, 2, 3].every(j => { const b = bot.blockAt(g.G(k, j)); return !!b && !fluid(b) && (isAirB(b) || b.boundingBox === 'empty') })
-    if (!solid(bot.blockAt(g.G(k, -1))) || !free) { tr(ox, `столб в ${S.x},${S.z}: место занято`); continue }
+    if (!solid(bot.blockAt(g.G(k, -1)))) { tr(ox, `столб в ${S.x},${S.z}: место занято`); continue }
+    const blocked = needH.map(j => ({ j, q: g.G(k, j), b: bot.blockAt(g.G(k, j)) })).filter(x => !isFree(x.b))
+    if (blocked.some(x => !canClear(x.q, x.b))) { tr(ox, `столб в ${S.x},${S.z}: место занято`); continue }
+    // Dig upper blocks we can already reach from the current pillar before descending.
+    if (ox.h > 0 && blocked.length) {
+      for (const x of blocked.filter(c => c.j >= 2)) { if (!late(ox)) await digOne(ox, x.q) }
+    }
     if (ox.h > 0) await C().descend(bot, ctl, ox.pc.y, report)
     syncH(ox)
     if (ox.h > 0) return false
+    // Clear remaining diggable blocks in the target column (feet/head first so goG can step in).
+    if (blocked.length) {
+      for (const j of needH) {
+        if (late(ox)) break
+        const q = g.G(k, j)
+        if (!isFree(bot.blockAt(q))) await digOne(ox, q)
+      }
+    }
+    const standFree = [0, 1].every(j => isFree(bot.blockAt(g.G(k, j))))
+    if (!standFree) { tr(ox, `столб в ${S.x},${S.z}: место занято`); continue }
     const back = { col: ox.col, pc: ox.pc }
     ox.col = k; ox.pc = S
     if (!(await goG(ox, k))) { ({ col: ox.col, pc: ox.pc } = back); tr(ox, `столб в ${S.x},${S.z}: не дошёл`); continue }
     await C().centreOn(bot, ctl, S)
     const w = want > 0 ? await climb(ox, want) : null
     if (w) { tr(ox, `столб в ${S.x},${S.z}: ${w}`); syncH(ox); if (ox.h > 0) await C().descend(bot, ctl, ox.pc.y, report); syncH(ox); continue }
-    const n = lavaInReach(bot, g, used, { high: true }).length
+    const lOpts = { high: want > 0 || k !== 0, keep: want > 0 || k !== 0 ? 0 : topLeft(ox), dig: ox.digKeys }
+    let n = lavaInReach(bot, g, used, lOpts).length
+    if (!n && !late(ox) && await clearLavaRay(ox)) n = lavaInReach(bot, g, used, lOpts).length
     tr(ox, `${want > 0 ? 'столб сдвинут' : 'место сдвинуто'} в ${S.x},${S.z}: лавы ${want > 0 ? 'со столба' : 'с земли'} ${n}`)
     if (n) { report.shifted = (report.shifted || 0) + 1; return true }
   }

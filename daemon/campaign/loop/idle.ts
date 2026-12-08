@@ -8,14 +8,15 @@ import { refresh, sense, readMemory } from '../observe'
 import { STAGES, OTHER_WORLD } from '../stages/table'
 import { rodsWanted, netherRetryState } from '../nether-plan'
 import { act } from '../act'
-import { leaveWater, answerThreat } from '../danger'
+import { leaveWater, answerThreat, waitDugOut } from '../danger'
 import { nightGuard } from '../guards'
 import { walkAway, returnFromNether } from '../travel'
 import { toSurface } from '../underground'
-import { continueFortressChoice, changeNetherCause } from '../nether-trip'
+import { continueFortressChoice, changeNetherCause, shouldBurrowInNether } from '../nether-trip'
+import { craft } from '../kit'
 import type { CampaignTurn, TurnFlow } from './turn'
 import * as gameClock from '../../src/game-clock'
-import { have } from '../queries'
+import { have, FOOD, RAW } from '../queries'
 
 // ND_BLZ_CONT_CAUSE=1: обзор «advance», вернувший «точки исчерпаны» без попытки, не повторяется с того же места при том же запасе:
 // причина повтора netherRetryState меняется от действия тактики и состава мобов вокруг, и проба шла тысячами вызовов по 0 с
@@ -28,19 +29,90 @@ const sameEmptyProbe = () => process.env.ND_BLZ_CONT_CAUSE !== '0' && !!emptyPro
 async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Promise<TurnFlow> {
   const { fails, failureKey, cooling, resetPauses } = loop
   setStage('-')
+  if ((sit.inLava || sit.onFire) && !died) {
+    const nowMs = gameClock.now()
+    const recentFireEsc = (loopIdle as any)._fireEscAt || 0
+    const netherBurnCover = dim() === 'the_nether' && !sit.inLava && sit.onFire &&
+      ((sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1 || (nowMs - recentFireEsc < 12000))
+    if (netherBurnCover) {
+      log('в Аду в огне (idle) — закрываюсь коробкой и лечусь вместо повторного escape_fire')
+      await act('shelter', { mode: 'box' })
+      if (!died) await act('refuge', { minHp: 16, maxSeconds: 30, stayIn: true, why: 'в Аду в огне (idle) — коробка и отхил' })
+      return 'continue'
+    }
+    if (!sit.inLava && sit.onFire) (loopIdle as any)._fireEscAt = nowMs
+    log(`${sit.inLava ? 'в лаве' : 'в огне'} (idle) — уступаю выходу из огня/тактике`)
+    await act('escape_fire')
+    if (!died && !sit.inWater) await act('wait', { seconds: 1 })
+    return 'continue'
+  }
+  // W16-3a (Slot 1): никогда не ждать под водой в idle — немедленно выходить из воды/под потолком.
+  if (sit.inWater && !died && dim() === 'overworld') {
+    log('в воде (idle) — не жду, выхожу из воды / под потолком')
+    await leaveWater()
+    return 'continue'
+  }
+  // W21 (w20-l2-ow slot-2) + W35 (w34-l3-fullrun slot-1@62.1m suffocated in gravel column):
+  // никогда не ждать в idle при завале (sit.buried); если после waitDugOut всё ещё завален
+  // (гравий/песок сыплется сверху на ту же клетку), сразу шагнуть/прокопаться 2 бл. вбок из-под колонны!
+  if (sit.buried && !died && dim() === 'overworld' && typeof waitDugOut === 'function') {
+    log('завалило (idle) — не жду, освобождаюсь (waitDugOut)')
+    await waitDugOut()
+    if (!died && typeof sense === 'function') await sense()
+    const posKey = state.pos ? `${Math.round(state.pos.x)},${Math.round(state.pos.y)},${Math.round(state.pos.z)}` : '0'
+    const streak = (loopIdle as any)._buriedKey === posKey ? ((loopIdle as any)._buriedStreak || 0) + 1 : 1
+    ;(loopIdle as any)._buriedKey = sit.buried ? posKey : ''
+    ;(loopIdle as any)._buriedStreak = sit.buried ? streak : 0
+    if (!died && sit.buried && streak >= 2) {
+      log('после повторного waitDugOut всё ещё завален (сыпучая колонна) — ухожу вбок из-под завала')
+      for (const dir of ['east', 'south', 'west', 'north']) {
+        if (died || !sit.buried) break
+        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, timeoutSeconds: 12 })
+        if (!died && typeof sense === 'function') await sense()
+        if ((t && t.detail && ((t.detail.walked ?? 0) >= 1 || (t.detail.dug ?? 0) >= 2)) || !sit.buried) break
+      }
+      if (!died && sit.buried) await act('flee', { timeoutSeconds: 5 })
+      if (!sit.buried) { ;(loopIdle as any)._buriedKey = ''; ;(loopIdle as any)._buriedStreak = 0 }
+    }
+    return 'continue'
+  }
+  ;(loopIdle as any)._buriedKey = ''
+  ;(loopIdle as any)._buriedStreak = 0
+  // W19 (w18-l2-ow slot-2): под землёй потерян верстак и <4 досок, а кирке осталось <80 ударов —
+  // забрать видимый верстак или подняться за деревом днём, пока кирка не сломалась!
+  if (dim() === 'overworld' && !sit.surface && !died && !sit.night && !sit.dusk && typeof have === 'function') {
+    const missingTableWood = !have('crafting_table') && have(/_planks$/) + 4 * have(/_log$|_stem$/) < 4
+    if (missingTableWood && have(/_pickaxe$/) > 0 && Number.isFinite(sit.pickLeft) && sit.pickLeft < 80) {
+      log(`под землёй без верстака и досок (кирке ~${sit.pickLeft} уд.) — забираю верстак или поднимаюсь за деревом, пока кирка цела`)
+      await act('mine', { block: 'crafting_table', count: 1, radius: 12, dry: true, timeoutSeconds: 20 })
+      await refresh()
+      if (!have('crafting_table') && !died) {
+        if (await toSurface()) {
+          await act('mine', { block: 'any_log', count: 4, radius: 48, dry: true, timeoutSeconds: 90 })
+          await refresh()
+        }
+      }
+      return 'continue'
+    }
+  }
   const upNeed = dim() === 'the_nether' ? STAGES.filter(x => !(only && !only.includes(x.name)) && !OTHER_WORLD.has(x.name) && x.needed()) : []
   const blockedSearch = fails.get(failureKey('nether'))
   // Закрытый повтор поиска нуждается в собственном ходе к следующему наблюдаемому месту.
   if (dim() === 'the_nether' && known.fortress && rodsWanted() && blockedSearch?.observed !== undefined && process.env.ND_FORTRESS_FRONTIER !== '0') {
     const cause = netherRetryState(blockedSearch.origin)
     if (blockedSearch.frontier !== cause && !sameEmptyProbe()) {
+      const advPos0 = state.pos && { x: state.pos.x, y: state.pos.y, z: state.pos.z }
       const probe = await act('fortress', { mode: 'advance', timeoutSeconds: 90 })
       const stoppedCause = netherRetryState(blockedSearch.origin)
       await refresh()
       await readMemory()
-      emptyProbe = probe.status === 'done' && probe.detail?.frontierExhausted && !(probe.detail?.frontierTried > 0) && state.pos
+      const advMoved = advPos0 && state.pos ? Math.hypot(state.pos.x - advPos0.x, state.pos.y - advPos0.y, state.pos.z - advPos0.z) : 0
+      // W72 (w71-l3-fullrun slot-3, 13 562 lines): a 0-move, 0-frontierTried `fortress mode=advance` when !cooling('nether')
+      // must ALWAYS set emptyProbe + blockedSearch.frontier and fall through instead of spinning 6,700x/min!
+      const zeroAdvance = advMoved < 1 && !(probe.detail?.frontierTried > 0)
+      emptyProbe = state.pos && (zeroAdvance || (probe.status === 'done' && probe.detail?.frontierExhausted && !(probe.detail?.frontierTried > 0)))
         ? { x: state.pos.x, y: state.pos.y, z: state.pos.z, supply: supplyKey() } : null
-      if (!cooling({ name: 'nether' }) || (probe.status === 'done' && probe.detail?.frontierTried > 0)) return 'continue'
+      if (!zeroAdvance && (!cooling({ name: 'nether' }) || (probe.status === 'done' && probe.detail?.frontierTried > 0))) return 'continue'
       blockedSearch.frontier = stoppedCause
       log(probe.detail?.frontierExhausted ? 'крепость: доступные видимые точки обзора исчерпаны; та же недоступная цель не повторяется'
         : `крепость: новый обзор не выполнен (${probe.code || probe.status}); повтор после смены причины`)
@@ -48,24 +120,223 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   }
   if (await continueFortressChoice(null, blockedSearch)) return 'continue'
   if ((process.env.ND_NE_RECOVER === '1' || process.env.ND_NE_NO_GIVEUP === '1') && dim() === 'the_nether') {
-    if (await changeNetherCause(resetPauses)) return 'continue'
-    return 'break'
+    if (loop.watchdogRecoveredThisTurn) return 'continue'
+    let progressed = false
+    const ok = await changeNetherCause(why => { progressed = true; resetPauses(why); loop.lastProgressAt = gameClock.now(); loop.netherRecoveryEmpty = 0 })
+    if (!ok) return 'break'
+    if (!progressed && !died && dim() === 'the_nether') {
+      loop.netherRecoveryEmpty = (loop.netherRecoveryEmpty ?? 0) + 1
+      const emptyN = loop.netherRecoveryEmpty
+      const solidBlocksNow = () => have(/^(cobblestone|cobbled_deepslate|netherrack|blackstone|dirt|stone|andesite|diorite|granite|tuff|basalt|nether_bricks)$|_planks$/)
+      // W67 (w66-l3-fullrun slot-1@11..16.3m, Nether@11m record killed on floating portal platform (1,73,6)
+      // with 0 solid blocks while carrying oak_log+stripped_oak_log!): convert carried logs/stems into planks
+      // for portal floor / bridging, then retry portal enter or physical bridge/tunnel/unstuck breakout!
+      const blocksBefore = solidBlocksNow()
+      if (blocksBefore < 8 && typeof craft === 'function') {
+        for (const [item, cnt] of Object.entries(state.inventory || {})) {
+          if (/_(log|stem|wood|hyphae)$/.test(item) && Number(cnt) > 0 && !died) {
+            const target = item.replace(/^stripped_/, '').replace(/_(log|stem|wood|hyphae)$/, '_planks')
+            await craft(target, Number(cnt) * 4)
+            await refresh()
+          }
+        }
+      }
+      const blocksAfter = solidBlocksNow()
+      if (!died && blocksAfter >= blocksBefore + 4) {
+        log(`восстановление Ада (idle): переработал брёвна в доски (${blocksBefore} → ${blocksAfter} блоков) для пола портала / моста`)
+        if (known.netherPortal && state.pos &&
+            Math.hypot(known.netherPortal.x - state.pos.x, known.netherPortal.z - state.pos.z) <= 6) {
+          await act('portal', { mode: 'enter', noGiveupReturn: true, timeoutSeconds: 90 })
+          await refresh()
+        }
+        loop.netherRecoveryEmpty = 0
+        resetPauses('получил строительные блоки (доски) в Аду')
+        loop.lastProgressAt = gameClock.now()
+        return 'continue'
+      }
+      // W74 (w73-l3-fullrun slot-1@73m, hp=6..7 food=0 foes=0 oscillating 3 bl. until 12-cycle blocker):
+      // allow physical breakout down to hp>=5 when calm (foes===0) and aim toward known.netherPortal when hungry/low-hp!
+      const breakoutHpOk = (state.health ?? 20) >= 12 || ((state.health ?? 20) >= 5 && (sit.foes ?? 0) === 0)
+      if (!died && dim() === 'the_nether' && emptyN >= 2 && emptyN % 2 === 0 && state.pos && breakoutHpOk) {
+        const pos0 = { x: state.pos.x, y: state.pos.y, z: state.pos.z }
+        const cardinals: Array<[string, number, number]> = [['north', 0, -1], ['east', 1, 0], ['south', 0, 1], ['west', -1, 0]]
+        let [dir, vx, vz] = cardinals[Math.floor(emptyN / 2) % cardinals.length]
+        const portalHome = known.netherPortal && Number.isFinite(known.netherPortal.x) && Number.isFinite(known.netherPortal.z) ? known.netherPortal : null
+        if (portalHome && ((state.food ?? 20) <= 6 || (state.health ?? 20) < 12) && emptyN === 2) {
+          const pdx = portalHome.x - pos0.x, pdz = portalHome.z - pos0.z
+          if (Math.hypot(pdx, pdz) >= 4) {
+            if (Math.abs(pdx) >= Math.abs(pdz)) { dir = pdx > 0 ? 'east' : 'west'; vx = pdx > 0 ? 1 : -1; vz = 0 }
+            else { dir = pdz > 0 ? 'south' : 'north'; vx = 0; vz = pdz > 0 ? 1 : -1 }
+          }
+        }
+        try {
+          if (portalHome && ((state.food ?? 20) <= 6 || (state.health ?? 20) < 12) && emptyN === 4 && have(/_pickaxe$/) > 0) {
+            log(`восстановление Ада (idle #${emptyN}): закрытый штрек к порталу ${portalHome.x},${portalHome.y},${portalHome.z} при голоде/малом хп`)
+            await act('nether_tunnel', { x: portalHome.x, y: portalHome.y, z: portalHome.z, radius: 4, timeoutSeconds: 90 })
+          } else if (blocksAfter >= 4) {
+            log(`восстановление Ада (idle #${emptyN}): пробую выход мостом (${dir}, ${blocksAfter} блоков)`)
+            await act('goto', { x: Math.round(pos0.x + vx * 16), y: Math.round(pos0.y), z: Math.round(pos0.z + vz * 16), range: 3, bridge: true, timeoutSeconds: 45 })
+          } else if (have(/_pickaxe$/) > 0) {
+            log(`восстановление Ада (idle #${emptyN}): пробую физический выход (${emptyN >= 6 ? 'dig_down' : 'tunnel'} ${dir})`)
+            if (emptyN >= 6) {
+              await act('dig_down', { mode: 'stairs', depth: 4, direction: dir, maxFallHp: 0, timeoutSeconds: 45 })
+            } else {
+              await act('tunnel', { direction: dir, length: 6, torchEvery: 0, timeoutSeconds: 45 })
+            }
+          }
+          await refresh()
+          const movedNow = state.pos ? Math.hypot(state.pos.x - pos0.x, state.pos.y - pos0.y, state.pos.z - pos0.z) : 0
+          if (!died && dim() === 'the_nether' && movedNow < 2) {
+            await act('unstuck', {})
+            await refresh()
+          }
+        } catch (e: any) {
+          if (e && e.stopCampaign) throw e
+          log(`восстановление Ада (idle #${emptyN}): физический выход прерван (${String((e && e.message) || e).slice(0, 90)})`)
+        }
+        const movedFinal = state.pos ? Math.hypot(state.pos.x - pos0.x, state.pos.y - pos0.y, state.pos.z - pos0.z) : 0
+        if (!died && (dim() !== 'the_nether' || movedFinal >= 2.5 || solidBlocksNow() > blocksAfter)) {
+          log(`восстановление Ада (idle): физический выход сработал (сдвиг ${movedFinal.toFixed(1)} бл., измерение ${dim()})`)
+          loop.netherRecoveryEmpty = 0
+          resetPauses('выход из тупика в Аду')
+          loop.lastProgressAt = gameClock.now()
+          return 'continue'
+        }
+      }
+      if ((loop.netherRecoveryEmpty ?? 0) >= 12) {
+        log('БЛОКЕР: Ад — 12 циклов восстановления подряд без прогресса; завершаю')
+        return 'break'
+      }
+    }
+    return 'continue'
+  }
+  const safeBurrow = (why: string) => {
+    const activeThreat = (sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 2 || ((sit.fight?.order?.length ?? 0) > 0)
+    if (!activeThreat) return { allow: false, sealBlock: null as string | null }
+    if (typeof shouldBurrowInNether === 'function') return shouldBurrowInNether({ why, requireThreat: true })
+    return { allow: true, sealBlock: null as string | null }
+  }
+  const trySurfaceOrWalk = async (walkDist: number) => {
+    const enclosedNoPick = () => dim() === 'overworld' && !sit.surface && !died &&
+      typeof have === 'function' && have(/_pickaxe$/) === 0 &&
+      (sit.work?.sealed === true || (sit.work?.walls ?? 0) >= 3)
+    // W31 (w30-l3-fullrun slot-2@148.3m): trapped in a dirt hole under a cobbled_deepslate/stone cap with 0 pickaxes.
+    // Dig 2 blocks sideways out of the soft wall to escape the cap, then exit upward instead of looping walkAway -> NO_PATH!
+    const trySideBreakout = async () => {
+      if (!enclosedNoPick()) return false
+      const p0 = state.pos && { ...state.pos }
+      log('взаперти под землёй без кирки — пробиваюсь 2 бл. вбок из-под каменной пробки')
+      let sidestepped = false
+      for (const dir of ['north', 'east', 'south', 'west']) {
+        if (died) break
+        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, timeoutSeconds: 20 })
+        if (died) break
+        if (t && t.detail && ((t.detail.walked ?? 0) >= 1 || (t.detail.dug ?? 0) >= 2)) { sidestepped = true; break }
+      }
+      if (!died) {
+        if (sidestepped) await act('shelter', { mode: 'exit' })
+        else await act('unstuck', {})
+        await refresh()
+        await sense()
+      }
+      const p1 = state.pos
+      const escaped = !!(sit.surface || (p0 && p1 && (p1.y - p0.y >= 2 || Math.hypot(p1.x - p0.x, p1.z - p0.z) >= 1.5)))
+      if (escaped) {
+        ;(loop as any).surfaceStallAt = null
+        if (!died) loop.lastProgressAt = gameClock.now()
+      }
+      return escaped
+    }
+    const stall = (loop as any).surfaceStallAt
+    const pos = state.pos
+    const recentlyStalled = !!(stall && pos && (gameClock.now() - stall.t) < 60000 &&
+      Math.hypot(pos.x - stall.x, pos.y - stall.y, pos.z - stall.z) < 4)
+    if (recentlyStalled) {
+      if (await trySideBreakout()) return
+      if (!sit.surface && (state.health ?? 20) <= 5) {
+        log(`подъём здесь не дал прогресса при критически малом хп (${Math.round(state.health ?? 0)}) под землёй — вглубь пещеры вбок не иду`)
+        // W70 (w69-l3-fullrun slot-2@49m WATCHDOG:stone at hp=4, food=20): when hunger>=18 allows natural regen,
+        // wait 15s (not 5s) so HP recovers >5 and surface ascent resumes cleanly!
+        if (!died && (state.food ?? 0) >= 18 && (sit.foes ?? 0) === 0) {
+          await act('wait', { seconds: 15 })
+        } else if (!died && gameClock.now() - turnStart < 3000) {
+          await act('wait', { seconds: 5 })
+        }
+        return
+      }
+      log('подъём здесь уже не дал прогресса — ухожу в сторону для нового обзора')
+      await walkAway(walkDist, Math.PI / 3)
+      return
+    }
+    const before = pos && { ...pos }
+    const wasSurface = !!(typeof sit !== 'undefined' && sit?.surface)
+    const ok = await toSurface()
+    await refresh()
+    await sense()
+    const after = state.pos
+    const hasPos = !!(before && after && Number.isFinite(before.x) && Number.isFinite(after.x))
+    const dy = hasPos ? after.y - before.y : 0
+    const moved = hasPos ? Math.hypot(after.x - before.x, after.z - before.z) : 0
+    // W29 (w28-l3-fullrun slot-2): climbing >=12 blocks upward or emerging into open sky from a deep portal
+    // is real progress — refresh watchdog so a healthy bot reaching y=65 is never killed on the very next turn.
+    if (dim() === 'overworld' && !died && ((!wasSurface && sit.surface) || (hasPos && dy >= 12))) {
+      loop.lastProgressAt = gameClock.now()
+    }
+    // W17: surface can report out:true ("и так наверху") with 0 movement while sit.surface stays false
+    // (pit/canopy mismatch). Force a lateral walkAway so idle actually changes viewpoint instead of spinning!
+    const noProgress = hasPos && (((!ok || !sit.surface) && dy <= 0 && moved < 2) || (dy < 2 && moved < 4))
+    if (noProgress) {
+      // W19 (w18-l2-ow slot-4): под землёй днём при хп <= 5, сытости < 18 и 0 еды surface отказывает
+      // «здоровья 3 — критически мало, поешь», создавая тупик. Безопасный столб 1×1 вверх (tunnel up) выводит к еде.
+      const lowHpNoFood = dim() === 'overworld' && !sit.surface && !sit.night && !sit.inWater && !died &&
+        (state.health ?? 20) <= 5 && (state.food ?? 20) < 18 &&
+        typeof have === 'function' && typeof FOOD !== 'undefined' && typeof RAW !== 'undefined' &&
+        !have(FOOD) && !have(RAW) && have(/_pickaxe$/) > 0
+      if (lowHpNoFood) {
+        log(`под землёй при хп ${Math.round(state.health ?? 0)} и 0 еды surface отказал — поднимаюсь закрытым столбом (tunnel up) к еде`)
+        await act('tunnel', { direction: 'up', length: 24, timeoutSeconds: 90, allowLowHp: true })
+        await refresh()
+        await sense()
+        if (state.pos && before && state.pos.y - before.y >= 2) {
+          ;(loop as any).surfaceStallAt = null
+          if (!died) loop.lastProgressAt = gameClock.now()
+          return
+        }
+      }
+      if (await trySideBreakout()) return
+      ;(loop as any).surfaceStallAt = { x: after.x, y: after.y, z: after.z, t: gameClock.now() }
+      if (!sit.surface && (state.health ?? 20) <= 5) {
+        log(`подъём не дал прогресса при критически малом хп (${Math.round(state.health ?? 0)}) под землёй — вглубь пещеры вбок не иду`)
+        if (!died && gameClock.now() - turnStart < 3000) await act('wait', { seconds: 5 })
+        return
+      }
+      log('подъём не дал прогресса (или точка обзора не сменилась) — ухожу в сторону для нового обзора')
+      await walkAway(Math.min(64, Math.max(32, walkDist)), Math.PI / 3)
+    } else if (sit.surface || (hasPos && dy >= 2)) {
+      ;(loop as any).surfaceStallAt = null
+    }
   }
   if (process.env.ND_NE_STAY === '1' && dim() === 'the_nether' && need.length && need.every(x => cooling(x))) {
     const blocked = fails.get(failureKey('nether'))
     if (blocked?.observed !== undefined) {
       if (!blocked.covered) {
         blocked.covered = true
-        await act('ne_burrow', { why: 'поиск крепости: укрытие перед новым наблюдением' })
-        await refresh()
+        const b = safeBurrow('поиск крепости: укрытие перед новым наблюдением')
+        if (b.allow) {
+          await act('ne_burrow', { why: 'поиск крепости: укрытие перед новым наблюдением', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) })
+          await refresh()
+        }
       }
       await act('observe', { radius: 40 })
       await act('wait', { seconds: 3 }) // observation polling; elapsed time does not reopen the search
       return 'continue'
     }
     log(`в Аду этапы на паузе (${need.map(x => x.name).join(', ')}) — жду в толще (ND_NE_STAY)`)
-    await act('ne_burrow', { why: 'жду конца паузы' })
-    await refresh()
+    const b = safeBurrow('жду конца паузы')
+    if (b.allow) {
+      await act('ne_burrow', { why: 'жду конца паузы', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) })
+      await refresh()
+    }
     await act('wait', { seconds: 45 })
     return 'continue'
   }
@@ -87,7 +358,7 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
     }
     probe.views = (probe.views || 0) + 1
     log('этапы закрыты прежней причиной — иду к новому обзору, затем пересчитываю граф')
-    if (!sit.surface) await toSurface()
+    if (!sit.surface) await trySurfaceOrWalk(64)
     else await walkAway(64, Math.PI / 3)
     await refresh()
     await sense()
@@ -96,9 +367,15 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
     return 'continue'
   }
   const paused = need.filter(x => cooling(x) && !fails.get(failureKey(x.name))?.owPause).map(x => Math.ceil((fails.get(failureKey(x.name)).until - gameClock.now()) / 60000))
-  const blocked = need.every(x => !x.defer() && (cooling(x) || !x.ready()))
+  // Under ND_OW_PAUSE_CAUSE=1, fails stores strategy IDs (e.g. MineIron, ScoutLava) rather than stage names (iron, cast);
+  // treat active causePaused entries as blocked so dusk/night fallback doesn't misclassify them as unblocked and wait 60 s.
+  const isCoolingOrCausePaused = (x: any) => cooling(x) || (causePaused.length > 0 && dim() === 'overworld')
+  const blocked = need.every(x => !x.defer() && (isCoolingOrCausePaused(x) || !x.ready()))
   log(`${blocked ? 'нет доступного шага' : 'нужные этапы отложены'} (${need.map(x => `${x.name}${cooling(x) ? '·пауза' : ''}${x.ready() ? '' : '·нечем'}${x.defer() ? '·отложен' : ''}`).join(', ')}) — жду${paused.length ? `: ближайшая пауза кончится через ${Math.min(...paused)} мин` : ' изменения обстановки'}`)
-  if (dim() === 'the_nether' && process.env.ND_NE_STAY === '1') { await act('ne_burrow', { why: 'жду конца паузы' }); await refresh() } else
+  if (dim() === 'the_nether' && process.env.ND_NE_STAY === '1') {
+    const b = safeBurrow('жду конца паузы')
+    if (b.allow) { await act('ne_burrow', { why: 'жду конца паузы', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) }); await refresh() }
+  } else
   if (dim() === 'the_nether') await returnFromNether()
   else if ((sit.night || (NIGHT_DOWN2() && sit.dusk)) && sit.surface && dim() === 'overworld') await nightGuard({ dusk: true })
   // Верхний мир: граф молчит из-за угрозы (select: threatLevel ≥ 2), тело у тактики — короткое ожидание, а не 60 с: угроза
@@ -109,7 +386,7 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   if (!causePaused.length && dim() === 'overworld' && blocked && !threatWait && !died && ((state.health ?? 20) >= 14 || !sit.night) && process.env.ND_IDLE_RELOCATE !== '0') {
     const from = state.pos && { ...state.pos }
     log('все нужные этапы на паузе — не стою: меняю место для нового обзора')
-    if (!sit.surface) await toSurface()
+    if (!sit.surface) await trySurfaceOrWalk(64)
     else await walkAway(64, Math.PI / 3)
     await refresh()
     const moved = from && state.pos ? Math.hypot(state.pos.x - from.x, state.pos.y - from.y, state.pos.z - from.z) : 0
@@ -119,7 +396,20 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   // ND_OW_IDLE_ANSWER=1: этапы на паузе, а враг рядом — ответить (бой по цене, отход, коробка), а не стоять «wait 3»: owF1-02 21.10 —
   // зомби бил по 3 каждую секунду, пять «жду изменения обстановки» подряд, хп 16 → 0.
   if (process.env.ND_OW_IDLE_ANSWER === '1' && threatWait && (sit.foes ?? 0) > 0 && !died) { await answerThreat('mob_attack'); return 'continue' }
-  if (gameClock.now() - turnStart < 20000) { if (dim() === 'overworld') await leaveWater(); await act('wait', { seconds: threatWait ? 3 : 60 }) }
+  if (gameClock.now() - turnStart < 20000) {
+    if (dim() === 'overworld') await leaveWater()
+    if (!sit.inWater && !died) {
+      const w = await act('wait', { seconds: threatWait ? 3 : causePaused.length ? 10 : 60 })
+      // W21 (w20-l2-ow slot-2): если wait прерван TACTICAL при 0 видимых врагах — проверить завал (suffocation) и откопаться!
+      if (dim() === 'overworld' && !died && (w?.status === 'interrupted' || w?.code === 'TACTICAL') && (sit.foes ?? 0) === 0) {
+        await sense()
+        if ((sit.buried || (sit.work?.walls === 4 && sit.work?.roof === true)) && !died && typeof waitDugOut === 'function') {
+          log('wait прерван тактикой без врагов (удушье/завал) — освобождаюсь (waitDugOut)')
+          await waitDugOut()
+        }
+      }
+    }
+  }
   return 'continue'
 }
 

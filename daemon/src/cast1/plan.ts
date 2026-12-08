@@ -110,7 +110,7 @@ export function judge1 (read, g, { me = null, maxDig = 40 }: any = {}): Judge1 {
 }
 
 // Места у берега: для каждого открытого источника лавы L и направления p — рамы, у которых L в H/I-ряду.
-export function plan1 (bot, lavaCells, { maxCand = 60, maxDig = 40 }: any = {}) {
+export function plan1 (bot, lavaCells, { maxCand = 60, maxDig = 40, excludeOrigin = null }: any = {}) {
   const read = p => bot.blockAt(p)
   const me = bot.entity.position
   let best = null
@@ -124,6 +124,7 @@ export function plan1 (bot, lavaCells, { maxCand = 60, maxDig = 40 }: any = {}) 
           const perp = axis === 'x' ? AX.z : AX.x
           const u = AX[axis]
           const O = L.offset(-perp.x * side * 3 - u.x * k, 1, -perp.z * side * 3 - u.z * k)
+          if (excludeOrigin && O.x === excludeOrigin.x && O.y === excludeOrigin.y && O.z === excludeOrigin.z) continue
           const key = `${O.x},${O.y},${O.z},${axis},${side}`
           if (seen.has(key)) continue
           seen.add(key)
@@ -241,10 +242,11 @@ export function lavaInReach (bot, g, avoid = new Set(), { high = false, keep = 0
 }
 
 // Налить из полного ведра в клетку target — через первую подходящую грань из списка refs.
-export async function pourInto (bot, full, refs) {
+export async function pourInto (bot, full, refs, ctl?: { readonly aborted: boolean }) {
   let last = null
   for (const [ref, face] of refs) {
-    const r = await C().pour(bot, full, ref, face)
+    if (ctl?.aborted) return { ok: false, why: 'прервано' }
+    const r = await C().pour(bot, full, ref, face, ctl)
     if (r.ok) return r
     last = r
   }

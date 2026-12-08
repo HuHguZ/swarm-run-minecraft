@@ -78,21 +78,60 @@ function dayLavaQuotes (view: any) {
 
 const dayLavaViews = []
 const dayLavaFailures = new Set()
+// Счётчик пустых наземных/небесных обзоров лавы (W2-4b): после 2 пустых обзоров поверху с готовым
+// набором не тратить 20–60 мин на блуждание по поверхности, а быстро переходить к deepCast.
+const emptySurfaceSurveySpots: Array<{ x: number; z: number }> = []
+function getEmptySurfaceLavaSurveys (): number { return emptySurfaceSurveySpots.length }
+function resetEmptySurfaceLavaSurveys () { emptySurfaceSurveySpots.length = 0 }
+function recordEmptySurfaceLavaSurvey (pos: any) {
+  if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.z)) {
+    emptySurfaceSurveySpots.push({ x: emptySurfaceSurveySpots.length * 100, z: 0 })
+    return emptySurfaceSurveySpots.length
+  }
+  if (!emptySurfaceSurveySpots.some(p => Math.hypot(p.x - pos.x, p.z - pos.z) < 24)) {
+    emptySurfaceSurveySpots.push({ x: pos.x, z: pos.z })
+  }
+  return emptySurfaceSurveySpots.length
+}
 async function dayLavaStep () {
   if (!dayLavaActive()) return false
   await sense()
   if (!dayLavaActive() || strategyInterrupted) return false
   await readMemory()
   if (known.lava || known.portal) return false
+  if (typeof getEmptySurfaceLavaSurveys === 'function' && getEmptySurfaceLavaSurveys() >= 2 && have('water_bucket') > 0 && lighter()) {
+    // W9-3: if already underground (y < 45) after a DeepLavaPortal tactical interrupt, keep descending toward -54
+    // instead of returning false and letting ScoutLava climb 36 blocks back up to the surface (Slot 3 lost 16 min!).
+    if (!sit.surface && y() < 45 && have(/pickaxe$/) > 0) {
+      log(`день: уже ${getEmptySurfaceLavaSurveys()} пустых обзоров поверху, а я под землёй (y ${Math.round(y())}) — продолжаю спуск к глубокой лаве без подъёма`)
+      if (y() > -53) {
+        await act('dig_down', { mode: 'stairs', depth: Math.min(8, Math.ceil(y() + 54)), direction: 'north', maxFallHp: 0, nightWork: true, torchEvery: 8, timeoutSeconds: 90 })
+      } else {
+        await act('tunnel', { direction: 'north', length: 16, nightWork: true, torchEvery: 8, timeoutSeconds: 90 })
+      }
+      if (!died && !strategyInterrupted) await act('observe', { radius: 32 })
+      return true
+    }
+    log(`день: уже ${getEmptySurfaceLavaSurveys()} пустых обзоров лавы поверху — передаю ход глубокому литью (deepCast)`)
+    return false
+  }
   const scan = await act('portal_natural', { mode: 'survey', radius: 128, need: 1, terrain: true })
   if (died || strategyInterrupted || scan.status === 'interrupted') return true
   const site = [scan.detail?.best, ...(scan.detail?.sites || []), ...(scan.detail?.terrain?.sources || [])].find(s => s?.at && !lavaBad(s.at))
   if (site) {
+    if (typeof resetEmptySurfaceLavaSurveys === 'function') resetEmptySurfaceLavaSurveys()
     known.lava = { ...site.at }; setLavaSourceKnown(true)
     const at = `${site.at.x},${site.at.y},${site.at.z}`
     log(`день: вижу источник лавы ${at} — к литью`)
     try { await call('remember', { kind: 'лава', text: `лава на ${at}`, place: 'лава' }) } catch {}
     return true
+  }
+  if (sit.surface && typeof recordEmptySurfaceLavaSurvey === 'function') {
+    const emptyCount = recordEmptySurfaceLavaSurvey(state.pos)
+    if (emptyCount >= 2 && have('water_bucket') > 0 && lighter()) {
+      log(`день: ${emptyCount} пустых обзора лавы поверху — прекращаю наземный поиск, перехожу к deepCast`)
+      return false
+    }
   }
   const terrain = scan.detail?.terrain
   if (!terrain) return false
@@ -215,7 +254,12 @@ async function skyLavaLook () {
   setSkyLookAt({ x: state.pos.x, y: state.pos.y, z: state.pos.z })
   const sv = await act('portal_natural', { mode: 'survey', radius: 128 })
   const best = sv.detail && [sv.detail.best, ...(sv.detail.sites || [])].find(site => site && site.usable !== false && site.at && !lavaBad(site.at))
-  if (!best || !best.at || !state.pos) { log('обзор вдаль: лавы под небом в 128 бл. не видно'); return null }
+  if (!best || !best.at || !state.pos) {
+    if (typeof recordEmptySurfaceLavaSurvey === 'function') recordEmptySurfaceLavaSurvey(state.pos)
+    log('обзор вдаль: лавы под небом в 128 бл. не видно')
+    return null
+  }
+  if (typeof resetEmptySurfaceLavaSurveys === 'function') resetEmptySurfaceLavaSurveys()
   // ND_OW_SKY_LAVA_FIRST=1: увиденное озеро под небом держится отдельно (skyLavaSeen) — пещерная лава штреков перезаписывает known.lava.
   if (process.env.ND_OW_SKY_LAVA_FIRST === '1' && /surface|rp/.test(best.kind || '') && !lavaBad(best.at) &&
       (!skyLavaSeen || skyLavaSeen.hint || Math.hypot(best.at.x - state.pos.x, best.at.z - state.pos.z) < Math.hypot(skyLavaSeen.x - state.pos.x, skyLavaSeen.z - state.pos.z))) {
@@ -241,7 +285,7 @@ const castSiteFailAt = new Map()
 let ruinsLavaTried = false
 async function lavaAtSeenRuins () {
   if (lavaSourceKnown || ruinsLavaTried || dim() !== 'overworld' || !state.pos) return false
-  const list = ((await act('structure', { mode: 'list' })).detail?.known || []).filter(e => e && e.kind === 'ruined_portal' && e.at && Number.isFinite(e.at.x))
+  const list = ((await act('structure', { mode: 'list' })).detail?.known || []).filter(e => e && e.kind === 'ruined_portal' && e.at && Number.isFinite(e.at.x) && !(typeof lavaBad === 'function' && lavaBad(e.at)))
   const far = e => Math.hypot(e.at.x - state.pos.x, e.at.z - state.pos.z)
   const rp = list.sort((a, b) => far(a) - far(b))[0]
   if (!rp || far(rp) > 400) return false
@@ -277,14 +321,26 @@ function structureNeeds () {
   // Золотые ботинки на вход в Ад (набор координатора 14.10): золотая вещь уже есть — нужды нет, иначе слитков до 4.
   const gold = goldOn() || have(/^golden_(helmet|chestplate|leggings|boots)$/) ? 0 : Math.max(0, 4 - have(/^(gold_ingot|raw_gold)$/) - Math.floor(have('gold_nugget') / 9))
   return { iron: known.portal ? 0 : Math.max(0, kitIron - iron), lighter: !known.portal && !lighter(), food: Math.max(0, 8 - foodUnits()),
-    portal: !!known.portal, diamondPick: !known.portal && !have('diamond_pickaxe'), beds: Math.max(0, BEDS_END - have(/_bed$/)), gold }
+    portal: !!known.portal, diamondPick: !known.portal && !have('diamond_pickaxe'),
+    beds: Math.max(0, (known.portal ? BEDS_END : 1) - have(/_bed$/)), gold }
 }
 async function lootSeenStructures (radius = 160) {
   if (dim() !== 'overworld' || died || !state.pos || process.env.ND_STRUCT_LOOT === '0') return false
   await act('structure', { mode: 'scan', radius: 96 })
   const far = x => Math.hypot(x.at.x - state.pos.x, x.at.z - state.pos.z)
   const keyOf = x => `${x.kind}:${x.at.x},${x.at.z}`
-  const list = ((await act('structure', { mode: 'list' })).detail?.known || [])
+  const knownList = (await act('structure', { mode: 'list' })).detail?.known || []
+  for (const [factName, kind] of [['village', 'village'], ['shipwreck', 'shipwreck'], ['treasure', 'buried_treasure'], ['ruined_portal', 'ruined_portal']] as const) {
+    const matching = knownList.filter(x => x && x.kind === kind && x.at && Number.isFinite(x.at.x))
+    const active = matching.filter(x => !x.done).sort((a, b) => far(a) - far(b))[0]
+    if (active) {
+      graphFact(factName, true)
+      graphFact(`${factName}_position`, { x: active.at.x, y: active.at.y ?? 64, z: active.at.z })
+    } else if (matching.some(x => x.done)) {
+      graphFact(`${factName}_exhausted`, true)
+    }
+  }
+  const list = knownList
     .filter(x => x && x.at && Number.isFinite(x.at.x) && !x.done && structureValue.PRIOR[x.kind] && !structLootTried.has(keyOf(x)) && far(x) <= (x.kind === 'buried_treasure' && radius >= 160 ? 480 : radius))
   if (!list.length || died) return false
   // Видно отсюда — узнать шаблон (structure-fit): цена по всем сундукам шаблона, а не по среднему вариантов.
@@ -298,8 +354,8 @@ async function lootSeenStructures (radius = 160) {
   const reachable = c => !c.wet || !Number.isFinite(c.y) || c.y >= (process.env.ND_AIR_POCKET === '1' ? 36 : 46)
   // Увидена ниже уровня моря (58) — под водой: нырок в цене (руины портала в океане).
   const sunk = x => Number.isFinite(x.at.y) && x.at.y < 58 && x.kind !== 'buried_treasure'
-  // Деревня узнана (3+ дома) — кровати и сено по шаблонам домов (сено ≈ 2.5 ед. еды), а не среднее деревни.
-  const outside = x => x.kind === 'village' && x.fit && x.fit.houses >= 3 ? { food: (x.fit.hay || 0) * 2.5, bed: x.fit.beds || 0 } : null
+  // Деревня узнана (3+ дома) — кровати, сено и ожидаемое железо голема, а не среднее деревни.
+  const outside = x => x.kind === 'village' && x.fit && x.fit.houses >= 3 ? { food: (x.fit.hay || 0) * 2.5, bed: x.fit.beds || 0, iron: 3.5 } : null
   // Хвост захода за сумерками — цена ночи поверху (structure-value.withNight).
   const day = dayLeft()
   const scored = list.map(x => ({ x, w: structureValue.withNight(structureValue.structureWorth(x.kind, far(x), needs, x.fit ? x.fit.chests.filter(reachable) : null, sunk(x), outside(x)), day) })).sort((a, b) => b.w.net - a.w.net)
@@ -360,9 +416,13 @@ async function surfaceLavaSurvey () {
   const sv = await act('portal_natural', { mode: 'survey', radius: 128 })
   const best = sv.detail && sv.detail.best
   if (best && best.at && /surface|rp/.test(best.kind || '')) {
+    if (typeof resetEmptySurfaceLavaSurveys === 'function') resetEmptySurfaceLavaSurveys()
     setSkyLavaSeen({ ...best.at, kind: best.kind, open: best.open })
     log(`обзор со столба: лава под небом ${best.kind} ${best.at.x},${best.at.y},${best.at.z} (${best.dist} бл., открытых ${best.open}) — литьё будет у неё`)
-  } else log(`обзор со столба (+${climbed}): лавы под небом в 128 бл. не видно${(up.detail && up.detail.stopped) ? ' (' + String(up.detail.stopped).slice(0, 60) + ')' : ''}`)
+  } else {
+    if (typeof recordEmptySurfaceLavaSurvey === 'function') recordEmptySurfaceLavaSurvey(state.pos)
+    log(`обзор со столба (+${climbed}): лавы под небом в 128 бл. не видно${(up.detail && up.detail.stopped) ? ' (' + String(up.detail.stopped).slice(0, 60) + ')' : ''}`)
+  }
   if (climbed > 0) await act('tunnel', { direction: 'down', length: climbed, timeoutSeconds: 30 })
 }
 async function toShaftColumn (S) {
@@ -421,4 +481,4 @@ async function naturalCast () {
 
 export { NATURAL, dayLavaActive, dayLavaStep, earlyLavaLookout, lavaLookout, skyLavaLook, castSiteFails, castSiteFailAt,
   lavaAtSeenRuins, structureValue, dayLeft, lootSeenStructures, surfaceLavaSurvey, toShaftColumn, climbOwnShaft,
-  naturalCast }
+  naturalCast, getEmptySurfaceLavaSurveys, recordEmptySurfaceLavaSurvey, resetEmptySurfaceLavaSurveys }

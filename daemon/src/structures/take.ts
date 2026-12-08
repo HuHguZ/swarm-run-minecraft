@@ -3,6 +3,9 @@ import * as gameClock from '../game-clock'
 import { goals } from 'mineflayer-pathfinder'
 import { xyz } from '../movement'
 import * as pack from '../pack'
+import * as armorMod from '../armor'
+import * as itemsMod from '../items'
+import { seenChestPartner } from '../chest-lid'
 import { raceOpen } from '../containers/window'
 import { sleep, dimOf, flat, v3, keyOf, withTimeout } from './common'
 import { CONTAINER_NAMES, KINDS, STRUCTURE_PLACES } from './kinds'
@@ -18,6 +21,66 @@ async function takeWorth (session, ctl, pos, opts: any = {}) {
   const r = await withAir(session, ctl, sub => takeOnce(session, sub, pos, opts))
   if (!r) throw new Error('прервано')
   return r
+}
+
+const CHEST_PRESERVE_RE = /^(water_bucket|lava_bucket|bucket|flint_and_steel|fire_charge|ender_pearl|ender_eye|blaze_rod|blaze_powder|obsidian|diamond|diamond_block|golden_apple|enchanted_golden_apple|totem_of_undying|crafting_table|shield|bow|crossbow)$|_(pickaxe|sword|axe|helmet|chestplate|leggings|boots)$/
+
+function buildChestPreserveSet (bot): Set<string> {
+  const preserve = new Set<string>()
+  const invItems = bot.inventory?.items?.() || []
+  const bestWep = itemsMod.bestWeapon(bot)
+  if (bestWep?.name) preserve.add(bestWep.name)
+  // Сохранить ключевое снаряжение, воду, кирку, огниво, жемчуг, стержни, ценный лут.
+  let bestFood: { name: string; count: number } | null = null
+  let totalFood = 0
+  let bestBuild: { name: string; count: number } | null = null
+  let totalBuild = 0
+  for (const it of invItems) {
+    if (!it?.name) continue
+    if (CHEST_PRESERVE_RE.test(it.name)) preserve.add(it.name)
+    if (pack.reserveKind(bot, it.name) === 'food') {
+      totalFood += it.count
+      if (!bestFood || pack.worth(it.name) > pack.worth(bestFood.name) ||
+          (pack.worth(it.name) === pack.worth(bestFood.name) && it.count > bestFood.count)) {
+        bestFood = { name: it.name, count: it.count }
+      }
+    }
+    if (pack.isBuild(it.name, dimOf(bot)) && pack.worth(it.name) >= 1) {
+      totalBuild += it.count
+      if (!bestBuild || it.count > bestBuild.count) bestBuild = { name: it.name, count: it.count }
+    }
+  }
+  // Сохранить основную еду (и всю еду, если её немного) и основной стак строительных блоков.
+  if (bestFood) preserve.add(bestFood.name)
+  if (totalFood <= 8) {
+    for (const it of invItems) if (it?.name && pack.reserveKind(bot, it.name) === 'food') preserve.add(it.name)
+  }
+  if (bestBuild && totalBuild <= 64) preserve.add(bestBuild.name)
+  return preserve
+}
+
+function isLidCube (b) {
+  return !!b && b.boundingBox === 'block' && Array.isArray(b.shapes) && b.shapes.length === 1 && b.shapes[0].join(',') === '0,0,0,1,1,1' &&
+    !/chest|barrel|glass|leaves|^ice$|_ice$|barrier|slime|honey|soul_sand|tnt|glowstone|sea_lantern|beacon|observer|piston|redstone_block/.test(b.name)
+}
+
+async function uncoverChestLid (session, ctl, chestPos, { visibleOnly = false, stay = false }: any = {}) {
+  const bot = session.bot
+  const eyes: typeof import('../perception/eyes') = require('../perception/eyes')
+  const lidPos = chestPos.offset(0, 1, 0)
+  if (visibleOnly && !stay && !eyes.seesNow(bot, lidPos)) await digToSee(session, ctl, lidPos, { ms: 15000 })
+  const lid = eyes.seesNow(bot, lidPos) ? bot.blockAt(lidPos) : null
+  const baseBlock = eyes.seesNow(bot, chestPos) ? bot.blockAt(chestPos) : null
+  if (isLidCube(lid) && !(baseBlock && baseBlock.name === 'barrel')) {
+    const pick: typeof import('../pick') = require('../pick')
+    if (visibleOnly && !pick.blockSeen(bot, lid.position, { range: 4.6 })) {
+      if (stay) return { lid, stopped: 'крышку отсюда не вижу' }
+      await digToSee(session, ctl, lid.position, { ms: 15000 })
+    }
+    if (visibleOnly && !pick.blockSeen(bot, lid.position, { range: 4.6 })) return { lid, stopped: 'крышка сундука закрыта невидимым блоком' }
+    await digAt(session, ctl, lid.position, { maxMs: 20000, walkMs: stay ? 0 : 20000 })
+  }
+  return { lid, stopped: null }
 }
 
 async function takeOnce (session, ctl, pos, { kind = null, visibleOnly = false, stay = false, deadline: callerDeadline = Infinity }: any = {}) {
@@ -42,27 +105,23 @@ async function takeOnce (session, ctl, pos, { kind = null, visibleOnly = false, 
   // Сундук не открывается под блоком-проводником (ChestBlock.isChestBlockedAt → isRedstoneConductor: полный куб, не
   // стекло и не листва; плита, ступень, люк, забор и вода над сундуком не мешают): в трюме корабля над ним палуба —
   // сломать её, как сделал бы человек; не видна — сперва до вида.
-  // Крышка — какой её видно (ревью Codex q2: тип скрытого блока над сундуком читался до вида): не видна — сперва до вида.
-  const lidPos = v3(at).offset(0, 1, 0)
+  // Для двойного сундука (chest-lid.seenChestPartner) проверяем и вскрываем крышку над ОБЕИМИ половинками.
+  const firstLid = await uncoverChestLid(session, ctl, v3(at), { visibleOnly, stay })
+  if (firstLid.stopped) return { at, took: {}, stopped: firstLid.stopped }
   const eyes: typeof import('../perception/eyes') = require('../perception/eyes')
-  if (visibleOnly && !stay && !eyes.seesNow(bot, lidPos)) await digToSee(session, ctl, lidPos, { ms: 15000 })
-  const lid = eyes.seesNow(bot, lidPos) ? bot.blockAt(lidPos) : null
-  const cube = b => !!b && b.boundingBox === 'block' && Array.isArray(b.shapes) && b.shapes.length === 1 && b.shapes[0].join(',') === '0,0,0,1,1,1' &&
-    !/chest|barrel|glass|leaves|^ice$|_ice$|barrier|slime|honey|soul_sand|tnt|glowstone|sea_lantern|beacon|observer|piston|redstone_block/.test(b.name)
-  if (cube(lid) && !(eyes.seesNow(bot, v3(at)) && (bot.blockAt(v3(at)) || {}).name === 'barrel')) {
-    const pick: typeof import('../pick') = require('../pick')
-    if (visibleOnly && !pick.blockSeen(bot, lid.position, { range: 4.6 })) {
-      if (stay) return { at, took: {}, stopped: 'крышку отсюда не вижу' }
-      await digToSee(session, ctl, lid.position, { ms: 15000 })
-    }
-    if (visibleOnly && !pick.blockSeen(bot, lid.position, { range: 4.6 })) return { at, took: {}, stopped: 'крышка сундука закрыта невидимым блоком' }
-    await digAt(session, ctl, lid.position, { maxMs: 20000, walkMs: stay ? 0 : 20000 })
+  const seenBase = eyes.seesNow(bot, v3(at)) ? bot.blockAt(v3(at)) : null
+  let partner = seenChestPartner(bot, seenBase)
+  if (partner && !ctl.aborted && gameClock.now() < deadline) {
+    const partnerLid = await uncoverChestLid(session, ctl, partner, { visibleOnly, stay })
+    if (partnerLid.stopped) return { at, took: {}, stopped: partnerLid.stopped }
   }
+  const lid = firstLid.lid
   if (process.env.ND_DEBUG_STRUCT) console.log('[take]', JSON.stringify(at), 'me', bot.entity.position.toString(), 'eye→', (require('../pick') as typeof import('../pick')).eyeOf(bot).distanceTo(v3(at).offset(0.5, 0.5, 0.5)).toFixed(2), 'lid', lid && lid.name, 'aim', aimable())
   // Открывать — без приседа: присед с предметом в руке — «второе действие», сундук не открывается
   // (ServerPlayerGameMode.useItemOn: isSecondaryUseActive && предмет в руке → мимо блока; ферма 14.10, трюм −220,−952).
   bot.setControlState('sneak', false)
   const { block, win } = await containers.findAndOpen(session, ctl, { ...at, visibleOnly, stay }, deadline)
+  partner = partner || seenChestPartner(bot, block)
   const shut = containers.guardWindow(ctl, win)
   let pass = null
   const plan = []
@@ -72,7 +131,10 @@ async function takeOnce (session, ctl, pos, { kind = null, visibleOnly = false, 
     for (const it of win.containerItems()) {
       const d = decide(bot, it, ctx)
       const cur = byName.get(it.name)
-      if (cur) { cur.count += it.count; if (d.take && !cur.take) Object.assign(cur, d) } else byName.set(it.name, { name: it.name, count: it.count, ...d })
+      if (cur) {
+        cur.count += it.count
+        if (d.take && (!cur.take || d.prio > cur.prio)) Object.assign(cur, d)
+      } else byName.set(it.name, { name: it.name, count: it.count, ...d })
     }
     plan.push(...byName.values())
     const names = plan.filter(p => p.take).sort((a, b) => b.prio - a.prio).map(p => p.name)
@@ -81,8 +143,58 @@ async function takeOnce (session, ctl, pos, { kind = null, visibleOnly = false, 
     shut()
     await sleep(150)
   }
+  // P0-4: рюкзак полон и остались ценные предметы (prio >= 7: жемчуг, алмазы, обсидиан, зелья огнестойкости,
+  // золотые яблоки, зачарованное снаряжение) — надеть лучшую броню, освободить слоты (сберегая воду, кирку, еду,
+  // оружие, блоки, жемчуг, стержни, огниво) и ОДИН раз переоткрыть сундук.
+  const remainingHigh = (!ctl.aborted && pass && pass.full && !pass.stopped && gameClock.now() + 2000 < deadline)
+    ? plan.filter(p => p.take && p.prio >= 7 && pass.left && pass.left[p.name]).sort((a, b) => b.prio - a.prio)
+    : []
+  if (remainingHigh.length) {
+    const emptyBefore = bot.inventory.emptySlotCount()
+    try { await armorMod.equipBestArmor(session, ctl, { confirmMs: 400 }) } catch {}
+    const preserve = buildChestPreserveSet(bot)
+    let freed = 0
+    if (!ctl.aborted && gameClock.now() + 1500 < deadline) {
+      try {
+        const room = await pack.makeRoom(bot, {
+          slots: Math.min(6, remainingHigh.length),
+          forItem: remainingHigh[0].name,
+          away: v3(at),
+          preserve,
+          ctl,
+          deadline
+        })
+        freed = room?.freed || 0
+      } catch {}
+    }
+    if (!ctl.aborted && (bot.inventory.emptySlotCount() > emptyBefore || freed > 0) && gameClock.now() + 1500 < deadline) {
+      bot.setControlState('sneak', false)
+      const reopen = await containers.findAndOpen(session, ctl, { ...at, visibleOnly, stay }, deadline)
+      const shut2 = containers.guardWindow(ctl, reopen.win)
+      try {
+        const retryNames = plan
+          .filter(p => p.take && pass.left && pass.left[p.name])
+          .sort((a, b) => b.prio - a.prio)
+          .map(p => p.name)
+        const pass2 = await containers.withdrawPass(bot, session.mcData, reopen.win, retryNames, { deadline, ctl })
+        for (const [k, v] of (Object.entries(pass2.took || {}) as [string, number][])) {
+          pass.took[k] = (pass.took[k] || 0) + v
+        }
+        pass.left = pass2.left || {}
+        pass.full = !!pass2.full
+        if (pass2.stopped) pass.stopped = pass2.stopped
+      } finally {
+        shut2()
+        await sleep(150)
+      }
+    }
+  }
   // Взято не всё (прервали, не влезло) — сундук не «взят»: вернуться можно (ревью Codex q2).
-  if (!ctl.aborted && !(pass && pass.stopped) && !Object.keys((pass && pass.left) || {}).length) markLooted(session, keyOf(block.position))
+  // У двойного сундука помечаем взятыми обе половинки (partner), чтобы не переоткрывать и не злить пиглинов.
+  if (!ctl.aborted && !(pass && pass.stopped) && !Object.keys((pass && pass.left) || {}).length) {
+    markLooted(session, keyOf(block.position))
+    if (partner) markLooted(session, keyOf(partner))
+  }
   const took = (pass && pass.took) || {}
   const why = {}
   for (const p of plan) if (took[p.name]) why[p.name] = p.why
@@ -253,4 +365,4 @@ async function lootAll (session, ctl, rec, out, p) {
   }
 }
 
-export { takeWorth, takeOnce, takeCart, lootAll }
+export { takeWorth, takeOnce, takeCart, lootAll, buildChestPreserveSet }

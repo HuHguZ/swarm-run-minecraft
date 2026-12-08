@@ -50,7 +50,8 @@ function glideLanding(bot, plan, arena) {
   if (air < 0) return null
   const st = plan.states[air]
   // Касание rollout заходит в пол подшагом до 0.45: граница на блок ниже, сама посадка — не ниже пола.
-  const bounds = { ...arena, killY: Math.max(arena.killY ?? -64, (arena.y ?? plan.target.y) - 1) }
+  const floorKill = arena ? Math.max(arena.killY ?? -64, (arena.y ?? plan.target.y) - 1) : Math.max(bot.game?.minY ?? -64, plan.target.y - 1)
+  const bounds = arena ? { ...arena, killY: floorKill } : { killY: floorKill }
   const glide = sky.choose(W, { p: st.pos, v: st.vel, boost: 0, fd: bot.entity.position.y - st.pos.y },
     { kind: 'land', at: plan.target, arena: bounds, maxFallDamage: plan.damage })
   // Локальный прогноз на 18 тиков ещё не доказывает посадку; нужен полный манёвр landingPlan.
@@ -58,7 +59,7 @@ function glideLanding(bot, plan, arena) {
   const floor = W.floorBelow(glide.r.p.x, glide.r.p.y + .5, glide.r.p.z, 3)
   if (!floor || floor.lava || floor.water) return null
   const end = new Vec3(glide.r.p.x, floor.top, glide.r.p.z)
-  if (bot.entity.position.y - end.y <= 3 || end.y < Math.max(arena.y ?? plan.target.y, (arena.killY ?? -64) + 1) ||
+  if (bot.entity.position.y - end.y <= 3 || end.y < Math.max(arena?.y ?? plan.target.y, (arena?.killY ?? (bot.game?.minY ?? -64)) + 1) ||
       !withinArena(bot, end, arena) || !bodyClear(bot, end) || !W.landingSafe(end)) return null
   const support = supportAt(bot, end, .04)
   if (!support) return null
@@ -69,10 +70,10 @@ function glideLanding(bot, plan, arena) {
 }
 
 export function dropOptions(bot, arena, price) {
-  if (!arena || !bot.entity.onGround || !bot.physics?.simulatePlayer) return []
+  if (!bot.entity.onGround || !bot.physics?.simulatePlayer) return []
   const me = bot.entity.position
-  // Ниже поля — воронка/подвал, не выход с яруса; неизвестное не становится полом.
-  const floor = Math.max(arena.y ?? me.y, (arena.killY ?? -64) + 1)
+  // Ниже поля — воронка/подвал, не выход с яруса; без арены (спидран) — ограничиваем спуск 24 бл. и minY мира.
+  const floor = arena ? Math.max(arena.y ?? me.y, (arena.killY ?? -64) + 1) : Math.max((bot.game?.minY ?? -64) + 1, Math.floor(me.y) - 24)
   const sight = observedCollision(bot), cache = new Map()
   const observed = Object.assign(Object.create(bot), { blockAt(p) {
     const key = p.floored().toString()
@@ -298,7 +299,7 @@ export async function runDrop(bot, ctl, choice, guard, arena, onDrop = null) {
           void sky.land(bot, ctl, { at: choice.end, maxFallDamage: glide.damageRaw, arena: glide.bounds })
             .then(async result => {
               if (bot.entity.onGround) await sky.chestDown(bot, ctl, { arena })
-              finish(result.ok && bot.entity.position.y >= (arena.y ?? plan.target.y))
+              finish(result.ok && bot.entity.position.y >= (arena?.y ?? plan.target.y))
             }).catch(error => finish(false, error))
           return
         }
@@ -342,7 +343,7 @@ export async function runDrop(bot, ctl, choice, guard, arena, onDrop = null) {
       }
       // Сервер подтвердил дыру уже после начала падения: старый первый кадр больше не является текущим.
       const sight = observedCollision(bot), revealed = Object.assign(Object.create(bot), { blockAt: p => sight.blockAt(p) })
-      const column = water && waterBelow(revealed, { radius: 4, maxDrop: from.y - (arena.y ?? plan.target.y), soft: false })
+      const column = water && waterBelow(revealed, { radius: 4, maxDrop: from.y - (arena?.y ?? plan.target.y), soft: false })
         .find(w => w.x === Math.floor(plan.target.x) && w.z === Math.floor(plan.target.z))
       const remaining = exit ? wallExit(revealed, plan.target) : water ? column && planWaterDrop(revealed, column, plan.variant)
         : planLedgeDrop(revealed, plan.target, plan.variant, plan.damage)

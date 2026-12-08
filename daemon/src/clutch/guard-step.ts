@@ -28,8 +28,37 @@ function lavaFallFr (g: ClutchGuard, e) {
   }
   const P: typeof import('../blaze/potions') = require('../blaze/potions')
   if (P.hasEffect(bot, 'fire_resistance') || !P.drinkable(bot)) return
+  const sess = bot._ndReflexSession
+  if (sess) {
+    const locks: typeof import('../reflex-lock') = require('../reflex-lock')
+    if (sess.tactics?.enabled?.()) {
+      st.lavaFr = true
+      sess.tactics.update(true)
+      const active = locks.owner(sess)
+      if (!active || active.source !== 'UseFireResistance') {
+        const clock: typeof import('../game-clock') = require('../game-clock')
+        clock.setTimeout(() => { if (!P.hasEffect(bot, 'fire_resistance')) st.lavaFr = false }, 400)
+      }
+      return
+    }
+    if (locks.owner(sess)?.owner === 'Emergency') return
+    st.lavaFr = true
+    locks.start(sess, async () => {
+      const r = await P.drinkFireResistance(bot)
+      console.log('[clutch] лава внизу — огнестойкость', JSON.stringify({ r, y: Math.round(bot.entity.position.y) }))
+      return r
+    }, { source: 'lava-fall-fr', owner: 'Emergency', priority: 3, preempt: true })
+      .then(() => { if (!P.hasEffect(bot, 'fire_resistance')) st.lavaFr = false })
+      .catch(() => { st.lavaFr = false })
+    return
+  }
   st.lavaFr = true
-  P.drinkFireResistance(bot).then(r => console.log('[clutch] лава внизу — огнестойкость', JSON.stringify({ r, y: Math.round(bot.entity.position.y) }))).catch(() => {})
+  P.drinkFireResistance(bot)
+    .then(r => {
+      console.log('[clutch] лава внизу — огнестойкость', JSON.stringify({ r, y: Math.round(bot.entity.position.y) }))
+      if (!P.hasEffect(bot, 'fire_resistance')) st.lavaFr = false
+    })
+    .catch(() => { st.lavaFr = false })
 }
 
 // На земле: итог прошлого полёта (спасён / ранен) и высота отсчёта падения; в воздухе — пик.

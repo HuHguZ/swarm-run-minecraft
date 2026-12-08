@@ -11,7 +11,7 @@ import {
   FALLING, PLACE, PROTECTED, REACH, SIDES4, UP, centre, countOf, digRisk, digVisible, eyes, feetCell, geomOf, hasFluid,
   isAir, isSolid, levelOf
 } from './base'
-import { scoop, scoopAim, scoopableSources, standNear, standSpots } from './bucket'
+import { aimFor, hold, scoop, scoopAim, scoopableSources, standNear, standSpots } from './bucket'
 
 
 let lastWalkError = null
@@ -23,9 +23,9 @@ export async function walk (bot, ctl, goal, ms = 20000, { clearance = false }: a
     mv.allow1by1towers = false
     mv.scafoldingBlocks = []
     mv.exclusionAreasBreak = [...(saved.breaks || []), b =>
-      b.position.y < feetCell(bot).y || digRisk(p => bot.blockAt(p), b.position) ? 100 : 0]
+      !b || !b.position ? 100 : (b.position.y < feetCell(bot).y || digRisk(p => bot.blockAt(p), b.position) ? 100 : 0)]
     mv.exclusionAreasStep = [...(saved.steps || []), b =>
-      bot._ndCastHoles && bot._ndCastHoles.has(`${b.position.x},${b.position.y},${b.position.z}`) ? 100 : 0]
+      b && b.position && bot._ndCastHoles && bot._ndCastHoles.has(`${b.position.x},${b.position.y},${b.position.z}`) ? 100 : 0]
   }
   try {
     await withTimeout(bot.pathfinder.goto(goal), ms, 'не дошёл')
@@ -189,8 +189,13 @@ export async function refillLava (session, ctl, report) {
   let want = countOf(bot, 'bucket') - (countOf(bot, 'water_bucket') ? 0 : 1)
   if (want <= 0) return countOf(bot, 'lava_bucket') > 0
   const tr = m => { report.trace = report.trace || []; report.trace.push(m); if (report.trace.length > 40) report.trace.shift() }
+  const holeSeeds = () => [...(bot._ndCastHoles || [])]
+    .map(k => { const [x, y, z] = String(k).split(',').map(Number); return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) ? new Vec3(x, y, z) : null })
+    .filter(Boolean)
   let refreshed = false
   for (let tries = 0; want > 0 && tries < 7 && !ctl.aborted; tries++) {
+    const threat = process.env.ND_CAST_SAFE === '0' ? null : (require('../fauna') as typeof import('../fauna')).castHazard(bot, bot.entity.position)
+    if (threat) { tr(`CAST_UNSAFE: ${threat.name}`); break }
     let src = scoopableSources(bot, ((session.castPlan && session.castPlan.lavaAt) || []).slice(0, 6))
     tr(`видно ${src.length}`)
     // Со стойки у рамы лаву заслоняет край ямы (2026-09-26, первый живой
@@ -198,7 +203,10 @@ export async function refillLava (session, ctl, report) {
     // лавы не видно — «лава кончилась» за 0 с, двенадцать раз подряд). Идти к
     // лаве, которую видели при выборе места, и смотреть оттуда.
     if (!src.length) {
-      const known = ((session.castPlan && session.castPlan.lavaAt) || []).map(p => new Vec3(p.x, p.y, p.z))
+      const planLava = ((session.castPlan && session.castPlan.lavaAt) || []).map(p => new Vec3(p.x, p.y, p.z))
+      // W26 (w25-l3-fullrun slot-4@42m, 9/10 obsidian): when resuming a cast1 frame into 2-bucket cast,
+      // session.castPlan.lavaAt can be empty even though bot._ndCastHoles holds previously scooped lava cells.
+      const known = (planLava.length ? planLava : holeSeeds())
         .sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
       for (const k of known.slice(0, 3)) {
         if (ctl.aborted) break
@@ -207,7 +215,11 @@ export async function refillLava (session, ctl, report) {
         // смотрит на лаву под острым углом сквозь пол штрека: «дошёл, видно 0» и окна множатся (ow-M2, все «under»).
         let wk = false
         const sp0 = standSpots(bot, k).map(x => x.S)
-        for (const sp of (sp0.length ? sp0 : standNear(bot, k)).slice(0, 3)) { if (await walk(bot, ctl, new goals.GoalBlock(sp.x, sp.y, sp.z), 15000)) { wk = true; break } }
+        const candsSp = (sp0.length ? sp0 : standNear(bot, k)).slice(0, 3)
+        for (const sp of candsSp) { if (await walk(bot, ctl, new goals.GoalBlock(sp.x, sp.y, sp.z), 15000)) { wk = true; break } }
+        if (!wk && candsSp.length && !ctl.aborted) {
+          wk = await walk(bot, ctl, new goals.GoalBlock(candsSp[0].x, candsSp[0].y, candsSp[0].z), 15000, { clearance: true })
+        }
         src = scoopableSources(bot, [k, ...known.slice(0, 6)])
         tr(`к ${k.x},${k.y},${k.z}: ${wk ? 'дошёл' : `НЕ дошёл (${lastWalkError || '?'})`}, видно ${src.length}`)
         // Глубоко: озеро под потолком — видимые через окно источники вычерпаны, рядом под тем же потолком есть
@@ -239,7 +251,8 @@ export async function refillLava (session, ctl, report) {
     // связности и взять ближние к раме открытые источники, у которых есть где встать.
     if (!src.length && !refreshed && session.castPlan) {
       refreshed = true
-      const seeds = ((session.castPlan.lavaAt) || []).map(p => new Vec3(p.x, p.y, p.z))
+      const planSeeds = ((session.castPlan.lavaAt) || []).map(p => new Vec3(p.x, p.y, p.z))
+      const seeds = planSeeds.length ? planSeeds : holeSeeds()
       const live = liveLava(bot, seeds, geomOf(session.castPlan).at(0, 0))
       tr(`живая лава тела: ${live.length}`)
       if (live.length) {
@@ -259,9 +272,12 @@ export async function refillLava (session, ctl, report) {
         for (const sp of spots.slice(0, 3)) {
           if (await walk(bot, ctl, new goals.GoalBlock(sp.S.x, sp.S.y, sp.S.z), 15000)) { reached = true; break }
         }
+        if (!reached && !ctl.aborted) {
+          reached = await walk(bot, ctl, new goals.GoalBlock(spots[0].S.x, spots[0].S.y, spots[0].S.z), 15000, { clearance: true })
+        }
         if (!reached) { tr(`${p.x},${p.y},${p.z}: не дошёл (${lastWalkError || '?'})`); continue }
       }
-      const sc = await scoop(bot, p, 'lava')
+      const sc = await scoop(bot, p, 'lava', ctl)
       tr(`${p.x},${p.y},${p.z}: черпак ${sc ? 'да' : 'нет'}${sc ? '' : ` (прицел ${scoopAim(bot, p) ? 'есть' : 'нет'}, ${(bot.blockAt(p) || {}).name})`}`)
       if (sc) {
         got = true; report.refills++; want--
@@ -319,19 +335,105 @@ export async function ensureWater (session, ctl) {
   return !!(r && (r.filled || r.already))
 }
 
+export function botInLavaOrBurning (bot): boolean {
+  if (!bot || !bot.entity || !bot.entity.position) return false
+  const feet = feetCell(bot)
+  const hot = p => { const b = bot.blockAt && bot.blockAt(p); return !!b && /lava/.test(b.name) }
+  const onFire = (() => { try { return ((bot.entity.metadata && bot.entity.metadata[0]) & 0x01) !== 0 } catch { return false } })()
+  return !!(bot.entity.isInLava || onFire || hot(feet) || hot(feet.offset(0, 1, 0)))
+}
+
+export function lavaNearPillarDrop (bot, feet): boolean {
+  if (!bot || !bot.blockAt || !feet) return false
+  const isLava = p => { const b = bot.blockAt(p); return !!b && /lava/.test(b.name) }
+  const below = feet.offset(0, -1, 0)
+  const underBelow = feet.offset(0, -2, 0)
+  if (isLava(feet) || isLava(below) || isLava(underBelow)) return true
+  for (const v of SIDES4) {
+    if (isLava(feet.plus(v)) || isLava(below.plus(v))) return true
+  }
+  return false
+}
+
+// W12-2c (Slot 2 8/10 obsidian lava death at 87,-50,-71): on Overworld lava damage/fire or poured lava
+// touching the pillar, immediately place carried water_bucket on feet/pillar face to solidify lava & extinguish fire.
+export async function quenchLava (bot, report: any = null): Promise<boolean> {
+  if (!bot || !bot.entity || !bot.entity.position) return false
+  const dim = (bot.game && bot.game.dimension) || 'overworld'
+  if (dim !== 'overworld') return false
+  if (!countOf(bot, 'water_bucket')) return false
+  const before = countOf(bot, 'water_bucket')
+  if (!(await hold(bot, 'water_bucket'))) return false
+  const feet = feetCell(bot)
+  const below = feet.offset(0, -1, 0)
+  const cands: Array<[Vec3, Vec3, Vec3]> = []
+  if (isSolid(bot.blockAt(below))) cands.push([below, UP, feet])
+  for (const v of SIDES4) {
+    const opp = new Vec3(-v.x, 0, -v.z)
+    if (isSolid(bot.blockAt(feet.plus(v)))) cands.push([feet.plus(v), opp, feet])
+    const headSide = feet.offset(v.x, 1, v.z)
+    if (isSolid(bot.blockAt(headSide))) cands.push([headSide, opp, feet.plus(UP)])
+    const adjFloor = below.plus(v)
+    if (isSolid(bot.blockAt(adjFloor))) cands.push([adjFloor, UP, feet.plus(v)])
+  }
+  let aim = null
+  for (const [ref, face, expect] of cands) {
+    try { aim = aimFor(bot, ref, face, expect) } catch {}
+    if (aim) break
+  }
+  if (!aim && isSolid(bot.blockAt(below))) aim = feet.offset(0.5, 0, 0.5)
+  if (!aim) return false
+  try { await bot.lookAt(aim, true) } catch {}
+  await sleep(40)
+  try { bot.activateItem() } catch {}
+  const t0 = gameClock.now()
+  while (gameClock.now() - t0 < 400) {
+    if (countOf(bot, 'water_bucket') < before) {
+      if (report) report.quenched = (report.quenched || 0) + 1
+      return true
+    }
+    await sleep(40)
+  }
+  return countOf(bot, 'water_bucket') < before
+}
+
 // Слезть со своего столба: копать блок под ногами, пока ноги не на земле.
 export async function descend (bot, ctl, groundY, report) {
   for (let k = 0; k < 8 && !ctl.aborted; k++) {
     const feet = feetCell(bot)
+    if (botInLavaOrBurning(bot)) {
+      await quenchLava(bot, report)
+      return false
+    }
     if (feet.y <= groundY) return true
+    if (lavaNearPillarDrop(bot, feet)) {
+      await quenchLava(bot, report)
+      await sleep(150)
+      if (lavaNearPillarDrop(bot, feetCell(bot))) return false
+    }
     const under = bot.blockAt(feet.offset(0, -1, 0))
     if (!under || under.boundingBox !== 'block') { await sleep(300); continue }
+    const pos = bot.entity && bot.entity.position
+    if (pos && Math.hypot(pos.x - (feet.x + 0.5), pos.z - (feet.z + 0.5)) > 0.22) {
+      await centreOn(bot, ctl, feet)
+      if (ctl.aborted || botInLavaOrBurning(bot)) {
+        if (botInLavaOrBurning(bot)) await quenchLava(bot, report)
+        return false
+      }
+    }
     try {
       await equipBestTool(bot, under)
       await digVisible(bot, under, 6000)
       report.dug++
-    } catch { return false }
+    } catch {
+      if (botInLavaOrBurning(bot)) await quenchLava(bot, report)
+      return false
+    }
     await sleep(450)
+  }
+  if (botInLavaOrBurning(bot)) {
+    await quenchLava(bot, report)
+    return false
   }
   return feetCell(bot).y <= groundY
 }
@@ -380,6 +482,8 @@ export async function stand (session, ctl, g, col, h, report) {
     // достать — копается здесь, со столба, перед каждым прыжком.
     const whyAll = []
     for (let k = 0; k < need && !ctl.aborted; k++) {
+      const threat = process.env.ND_CAST_SAFE === '0' ? null : (require('../fauna') as typeof import('../fauna')).castHazard(bot, bot.entity.position)
+      if (threat) return { ok: false, why: `CAST_UNSAFE: ${threat.name}` }
       // В текущей воде прыжок — всплытие на 0.1–0.4 блока, столб не растёт (ow-L2 02.10, слот 8: 7/10 отлито,
       // «не подпрыгнул (+0.18)»): вычерпанная вода стекает остатками ещё до 35 тиков (Codex, WaterFluid). Ждать сухости.
       await dryFeet(bot, ctl)

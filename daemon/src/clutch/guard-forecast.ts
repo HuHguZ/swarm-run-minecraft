@@ -96,6 +96,21 @@ function waterStep (g: ClutchGuard, s, ctx, decision) {
     stats[own.soft !== undefined ? 'soft_failed' : 'water_failed']++; emit(g, own.soft !== undefined ? 'soft_failed' : 'water_failed', { target: own.plan.target, at: s.pos, ticks: own.index, why: excluded ? 'owner_changed' : bot.health < own.hp - allowed ? 'hurt' : 'physics_diverged' })
     st.waterPlan = null; releaseSteering(g); return null
   }
+  // W15-3b (Slot 3): если план existing_water всё же сносит на твёрдый край/лаву и до удара считанные тики,
+  // уступаем ведру воды (MLG) или блочному клатчу вместо того чтобы глушить их до самой смерти.
+  if (own.soft === undefined && !ctx.landing?.water && Number.isFinite(ctx.landing?.top) && (ctx.peak ?? s.pos.y) - ctx.landing.top > 3) {
+    const landBlock = ctx.landing.cell ? bot.blockAt?.(ctx.landing.cell.offset(0, -1, 0)) : null
+    const landingWaterlogged = !!(landBlock?.getProperties?.()?.waterlogged)
+    if (!landingWaterlogged) {
+      const heightAbove = s.pos.y - ctx.landing.top
+      const abortForBucket = decision.action === 'water' && heightAbove <= Math.max(5.5, Math.abs(s.vel.y) * 3.5)
+      const abortForClutch = decision.action === 'clutch' && own.index > 0 && heightAbove <= Math.max(3.5, Math.abs(s.vel.y) * 2.2)
+      if (abortForBucket || abortForClutch) {
+        stats.water_failed++; emit(g, 'water_failed', { target: own.plan.target, at: s.pos, ticks: own.index, why: 'solid_impact_fallback' })
+        st.waterPlan = null; releaseSteering(g); return null
+      }
+    }
+  }
   if (own.index >= own.plan.steps.length) {
     const soft = own.soft !== undefined
     const ok = soft ? s.onGround && Math.hypot(s.pos.x - own.plan.target.x, s.pos.z - own.plan.target.z) < .35 && Math.abs(s.pos.y - own.plan.target.y) < .03 && bot.health >= own.hp - allowed

@@ -80,11 +80,15 @@ async function kitWaterHere () {
     const q = knownWater, flat = Math.hypot(q.x - state.pos.x, q.z - state.pos.z)
     if (flat / 2.5 + Math.abs(q.y - y()) * 2 + 12 < outside) {
       if (Math.hypot(flat, q.y - y()) > 4 && interrupted(await act('goto', { ...q, range: 3, surface: false, descent: false, timeoutSeconds: 45 }))) return null
-      if (interrupted(await act('portal', { mode: 'cast', waterHint: q, timeoutSeconds: 120 }))) return null
+      // W6-4b: only attempt 8-block waterHint scoop if we actually reached within 10 blocks of knownWater.
+      const distAfter = state.pos ? Math.hypot(q.x - state.pos.x, (q.y ?? y()) - state.pos.y, q.z - state.pos.z) : Infinity
+      if (distAfter <= 10) {
+        if (interrupted(await act('portal', { mode: 'cast', waterHint: q, timeoutSeconds: 120 }))) return null
+      }
       if (have('water_bucket')) return true
       // Забыть воду — только если дошёл до неё: подход по тайм-ауту (owG3-10: goto 45 с встал на полпути) не делает увиденное озеро
       // ложным, а без него ночной подъём к озеру и литьё (NIGHT_SKY_CAST) не начинались — 8 мин поиска воды под землёй.
-      if (!state.pos || Math.hypot(q.x - state.pos.x, (q.y ?? y()) - state.pos.y, q.z - state.pos.z) <= 8) setKnownWater(null)
+      if (!state.pos || distAfter <= 8) setKnownWater(null)
     }
   }
   if (!OW_HEAR || sit.surface || died || strategyInterrupted) return false
@@ -159,13 +163,27 @@ async function earlyFlint () {
 // Гравий под землёй: видимый в 24 — копать; нет — штрек 16 по новой породе (север, восток, север, восток: ни одно колено не идёт
 // по своему ходу) и снова взгляд. Четыре колена ≈ 2 мин — дешевле подъёма и поиска поверху в сумерках.
 async function flintBelow (until: number) {
+  // W22 (w21-l2-ow slot-3): cap underground gravel tunneling across repeated CraftPortalKit turns (4 legs total per
+  // underground area) so we don't burn 9 min digging 4x4 dry drifts without surfacing for abundant surface gravel.
+  const mem: { legs: number; at: { x: number; z: number } | null } =
+    (flintBelow as any)._mem || ((flintBelow as any)._mem = { legs: 0, at: null })
+  const posNow = state.pos && Number.isFinite(state.pos.x) && Number.isFinite(state.pos.z) ? state.pos : null
+  if (posNow && mem.at && Math.hypot(posNow.x - mem.at.x, posNow.z - mem.at.z) >= 80) {
+    mem.legs = 0
+    mem.at = null
+  }
   const legs = ['north', 'east', 'north', 'east']
+  if (mem.legs >= legs.length) return
   for (let k = 0; k <= legs.length && !have('flint') && !have('gravel') && !died && !strategyInterrupted && gameClock.now() < until; k++) {
     const g = await act('mine', { block: 'gravel', dry: true, count: 4, radius: 24, timeoutSeconds: 45 })
     await refresh()
-    if (g.status === 'interrupted' || have('gravel') || have('flint') || k === legs.length) break
+    if (have('gravel') || have('flint')) { mem.legs = 0; mem.at = null; break }
+    if (g.status === 'interrupted' || k === legs.length || mem.legs >= legs.length) break
     if (k === 0) log('кремень: я под землёй — гравий ищу здесь штреками, а не поверху')
-    const t = await act('tunnel', { direction: legs[k], length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
+    if (posNow && !mem.at) mem.at = { x: posNow.x, z: posNow.z }
+    const dir = legs[mem.legs % legs.length]
+    mem.legs++
+    const t = await act('tunnel', { direction: dir, length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
     await refresh()
     if (t.status === 'interrupted' || (t.detail?.need)) break
   }

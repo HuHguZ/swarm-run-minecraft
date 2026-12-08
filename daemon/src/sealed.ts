@@ -136,16 +136,17 @@ class Heap {
 }
 
 async function plan (o) {
-  const { cls, dig, own = new Set(), starts, goal, h, box, maxNodes = 60000, targets = new Set(), breachOk = () => false, digW = 4, openOk = new Set(), breachCost = 0 } = o
+  const { cls, dig, own = new Set(), starts, goal, h, box, maxNodes = 60000, maxMs = 250, targets = new Set(), breachOk = () => false, digW = 4, openOk = new Set(), breachCost = 0 } = o
   const inBox = (x, y, z) => x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1 && z >= box.z0 && z <= box.z1
-  // ND_BAST2_PLAN_W=w (поток bast2 27.10, выкл.): взвешенный A* (f = g + w·h) — путь не дороже оптимального в w раз, узлов на порядки меньше:
-  // цена шага с копкой (1 + digW·сек на 2–3 клетки ≈ 3–5) много выше манхэттена h, и A* раскрывал объём: штрек к золоту бастиона —
-  // 76 тыс. узлов, 21 с на план, 74 плана = 27 мин стояния за прогон (sr27-bast2-A слот 11, r0-s2; без пошагового мира — 21 с замершего тела).
-  const W = Math.max(1, Number(process.env.ND_BAST2_PLAN_W) || 1)
+  // Взвешенный A* (f = g + w·h, default w=3): цена шага с копкой ~3–5 на клетку против манхэттена h=1;
+  // при w=1 поиск раскрывал 19k–76k узлов за 2–21 с на каждый переплан (wave7-ab слот 1: 142× по 2.17 с → 13.9 TPS).
+  const W = Math.max(1, Number(process.env.ND_BAST2_PLAN_W) || 3)
+  const tStart = Date.now()
   const open = new Heap()
   const best = new Map()
   let nodes = 0
-  const why = { fluid: 0, foreign: 0, hard: 0, floor: 0, box: 0, gravel: 0 }
+  let timedOut = false
+  const why: Record<string, number> = { fluid: 0, foreign: 0, hard: 0, floor: 0, box: 0, gravel: 0 }
   for (const s of starts) {
     const k = key(s.x, s.y, s.z)
     const n = { x: s.x, y: s.y, z: s.z, g: s.g || 0, f: (s.g || 0) + W * h(s.x, s.y, s.z), parent: null, move: null, clear: [], k, start: true }
@@ -157,7 +158,10 @@ async function plan (o) {
     const cur = open.pop()
     if (best.get(cur.k) < cur.g) continue
     nodes++
-    if (nodes % 3000 === 0) await new Promise<any>(r => setImmediate(r))
+    if (nodes % 500 === 0) {
+      if (maxMs > 0 && Date.now() - tStart >= maxMs) { timedOut = true; why.timeout = (why.timeout || 0) + 1; break }
+      await new Promise<any>(r => setImmediate(r))
+    }
     if (goal(cur.x, cur.y, cur.z, cur)) {
       const path = []
       for (let n = cur; n && n.move; n = n.parent) path.push({ kind: n.move.kind, to: { x: n.x, y: n.y, z: n.z }, clear: n.move.clear.map(c => ({ x: c[0], y: c[1], z: c[2] })), floor: n.move.floor ? { x: n.move.floor[0], y: n.move.floor[1], z: n.move.floor[2] } : null })
@@ -216,7 +220,7 @@ async function plan (o) {
       open.push({ x: t.x, y: t.y, z: t.z, g, f: g + W * h(t.x, t.y, t.z), parent: cur, move: mv, clear: clearK, k: tk })
     }
   }
-  return { ok: false, nodes, why }
+  return { ok: false, ...(timedOut ? { timedOut: true } : {}), nodes, why }
 }
 
 // Стоя в f, цель t взята: t касается гранью клетки ног или головы, или над головой,
@@ -334,12 +338,27 @@ function exposure (bot, own) {
   return breaches
 }
 
+const LOW_PICK_RE = /^(stone|wooden|golden)_pickaxe$/
 async function equipFor (bot, b) {
   const items: typeof import('./items') = require('./items')
-  const needsIron = /^(gold_block|raw_gold_block|gold_ore|deepslate_gold_ore|diamond_ore|deepslate_diamond_ore|emerald_ore|redstone_ore)$/.test(b.name)
-  if (!needsIron && /pickaxe/.test(b.material || '')) {
-    const stone = bot.inventory.items().find(i => i.name === 'stone_pickaxe')
-    if (stone) { if (!bot.heldItem || bot.heldItem.type !== stone.type) await bot.equip(stone, 'hand'); return stone }
+  const needsIron = /^(gold_block|raw_gold_block|gold_ore|deepslate_gold_ore|diamond_ore|deepslate_diamond_ore|emerald_ore|redstone_ore|obsidian|crying_obsidian|ancient_debris|respawn_anchor)$/.test(b.name)
+  const isPickBlock = /pickaxe/.test(b.material || '') || /blackstone|basalt|netherrack|brick|stone|magma/.test(b.name || '')
+  if (!needsIron && isPickBlock) {
+    const low = bot.inventory.items().find(i => i.name === 'stone_pickaxe') ||
+      bot.inventory.items().find(i => LOW_PICK_RE.test(i.name))
+    if (low) { if (!bot.heldItem || bot.heldItem.type !== low.type) await bot.equip(low, 'hand'); return low }
+    // W22: если активен фильтр инструментов (резерв единственной железной кирки под золото) и он запрещает её на этот блок —
+    // НЕ вызывать items.equipBestTool в обход фильтра!
+    if (bot._ndToolFilter) {
+      const allowed = bot.inventory.items().find(i => /_pickaxe$/.test(i.name) && bot._ndToolFilter(i, b))
+      if (allowed) { if (!bot.heldItem || bot.heldItem.type !== allowed.type) await bot.equip(allowed, 'hand'); return allowed }
+      if (bot.heldItem?.maxDurability) {
+        const safe = bot.inventory.items().find(i => !i.maxDurability)
+        if (safe) await bot.equip(safe, 'hand')
+        else try { await bot.unequip('hand') } catch {}
+      }
+      return null
+    }
   }
   return items.equipBestTool(bot, b)
 }
@@ -368,6 +387,12 @@ async function digCell (bot, v, { allowGuard = false, interrupted = () => false,
   }
   try {
   try { await equipFor(bot, b) } catch {}
+  // W22: если твёрдый камень (blackstone/basalt/stone, hardness >= 1.0) остался без разрешённой кирки (последняя железная в резерве
+  // под золото) — не бить его рукой 7.5–15с до server timeout, а сразу вернуть 'no-pick'.
+  const isHardPickBlock = (b.hardness ?? 0) >= 1.0 && (/pickaxe/.test(b.material || '') || /blackstone|basalt|brick|stone/.test(b.name || ''))
+  if (isHardPickBlock && bot._ndToolFilter && (!bot.heldItem || !/_pickaxe$/.test(bot.heldItem.name))) {
+    return 'no-pick:' + b.name
+  }
   diagnostic.hand = bot.heldItem?.name ?? null
   diagnostic.grounded = bot.entity.onGround
   try { diagnostic.expectedTicks = bot.digTime(b) / 50 } catch {}
@@ -391,6 +416,36 @@ async function digCell (bot, v, { allowGuard = false, interrupted = () => false,
     diagnostic.error = e.message
     diagnostic.finishedClock = gameClock.snapshot()
     try { bot.stopDigging() } catch {}
+    // W31 (w30-l25-ne-run s4): не маскировать BASTION_SEARCH_SUPPLY через receipt.settle() как 'failed:server timeout' —
+    // вернуть 'no-pick:<block>' сразу, чтобы sgGuard пометил supplyNeeded и корректно пополнил каменные кирки.
+    if (/BASTION_SEARCH_SUPPLY/.test(String(e?.message || ''))) return 'no-pick:' + b.name
+    // W31 (w30-l25-ne-run s4 копка 44,70,26: failed:server timeout): если первый dig без явной грани сорвался,
+    // а блок всё ещё твёрдый и видна конкретная грань через pick.faceAim — 1 быстрый повтор по видимой грани.
+    const still0 = bot.blockAt(v)
+    if (!face && !interrupted() && still0 && classOf(still0) !== AIR && bot.entity) {
+      try {
+        const pickMod: typeof import('./pick') = require('./pick')
+        const eye = pickMod.eyeOf(bot)
+        const faces = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+          .map(([fx, fy, fz]) => new Vec3(fx, fy, fz))
+          .sort((a, b2) => (b2.x * (eye.x - (v.x + 0.5)) + b2.y * (eye.y - (v.y + 0.5)) + b2.z * (eye.z - (v.z + 0.5))) -
+            (a.x * (eye.x - (v.x + 0.5)) + a.y * (eye.y - (v.y + 0.5)) + a.z * (eye.z - (v.z + 0.5))))
+        let hitFace = null, hitAim = null
+        for (const fVec of faces) {
+          const pt = pickMod.faceAim(bot, v, fVec, { range: 5 })
+          if (pt) { hitFace = fVec; hitAim = pt; break }
+        }
+        if (hitFace && hitAim) {
+          const raw2 = bot.lookAt
+          bot.lookAt = (_p, force) => { bot.lookAt = raw2; return raw2.call(bot, hitAim, force) }
+          try {
+            await Promise.race([bot.dig(still0, true, hitFace), sleep(Math.min(ms, 6000)).then(() => { throw new Error('долго') })])
+            const afterRetry = bot.blockAt(v)
+            if (!afterRetry || classOf(afterRetry) === AIR) return 'ok'
+          } catch {} finally { bot.lookAt = raw2; try { bot.stopDigging() } catch {} }
+        }
+      } catch {}
+    }
     if (receipt) {
       const confirmed = await confirm()
       return confirmed === 'confirmed' ? 'ok' : 'failed:server ' + confirmed
@@ -538,7 +593,7 @@ function freshOpening (bot, clear, S) {
       if (!eyes.seesNow(bot, p)) continue
       const nk = keyV(p), cls = classOf(bot.blockAt(p, false))
       const fluid = cls === FLUID
-      if (!fluid && (!(cls === AIR || cls === PARTIAL) || S.own.has(nk) || body.has(nk) || moving.has(nk) || S.breachOk?.(keyV(c), nk))) continue
+      if (!fluid && (!(cls === AIR || cls === PARTIAL) || S.own.has(nk) || body.has(nk) || moving.has(nk) || S.openOk?.has(nk) || S.breachOk?.(keyV(c), nk))) continue
       // Сохранить именно увиденное: после закладки луча уже не будет, но память
       // открывшегося воздуха/лавы должна остановить повтор того же плана.
       if (process.env.ND_SEALED_OPENING_MEMORY === '1') {
@@ -629,10 +684,30 @@ async function execute (session, ctl, path, S) {
       }
     }
     // Пол хода — по живому миру и до копки (для vdown после копки тело уже падает).
+    // W19-1: если в S.honest клетка пола до копки пуста (воздух), пробуем заложить её на месте,
+    // а при отказе — запоминаем в S.badFloors / S.openingFacts, чтобы следующий план A* обошёл эту клетку (w18-l2-bastion s1).
     if (mv.floor) {
+      const fv = vec(mv.floor)
       const fk = keyV(mv.floor)
-      const fc = live(vec(mv.floor))
-      if (!(fc === SOLID || fc === HARD || fc === GUARD) || S.own.has(fk)) return { ok: false, why: `пол хода ${fk} ненадёжен`, done: i }
+      let fc = live(fv)
+      if (S.honest && fc === AIR && !S.own.has(fk) && fillerCount(bot) >= 2 && !ctl.aborted) {
+        const placedPre = await fillCell(bot, fv)
+        if (placedPre) {
+          S.fills = (S.fills || 0) + 1
+          ;(S.filled || (S.filled = new Set())).add(fk)
+          S.view?.forget?.()
+          fc = classOf(bot.blockAt(fv, false))
+        }
+      }
+      if (!(fc === SOLID || fc === HARD || fc === GUARD) || S.own.has(fk)) {
+        if (S.honest && !(fc === SOLID || fc === HARD || fc === GUARD)) {
+          ;(S.badFloors || (S.badFloors = new Set())).add(fk)
+          if (process.env.ND_SEALED_OPENING_MEMORY === '1') {
+            ;(S.openingFacts || (S.openingFacts = new Map())).set(fk, fc === FLUID ? FLUID : AIR)
+          }
+        }
+        return { ok: false, why: `пол хода ${fk} ненадёжен`, done: i }
+      }
     }
     if (mv.kind === 'vup' && !fillerName(bot)) return { ok: false, why: 'нечем строить столб', done: i }
     for (const c of mv.clear) {
@@ -650,8 +725,29 @@ async function execute (session, ctl, path, S) {
       if (canMove && !canMove()) return await closeOpening()
     }
     if (S.honest && mv.floor) {
-      const fc = live(vec(mv.floor))
-      if (!(fc === SOLID || fc === HARD || fc === GUARD)) return { ok: false, why: `после копки пол хода ${keyV(mv.floor)} ненадёжен`, done: i }
+      const fv = vec(mv.floor)
+      const fk = keyV(mv.floor)
+      let fc = live(fv)
+      // W17-1b: если после копки в S.honest под шагом открылся воздух (карман/разрушенный кирпич бастиона) —
+      // укладываем опорный блок пола на месте, а не бросаем весь штрек (wave15-goal с2: 4× «пол хода ненадёжен», 0 золота).
+      if (fc === AIR && fillerCount(bot) >= 2 && !ctl.aborted) {
+        const placedFloor = await fillCell(bot, fv)
+        if (placedFloor) {
+          S.fills = (S.fills || 0) + 1
+          S.own.delete(fk)
+          ;(S.filled || (S.filled = new Set())).add(fk)
+          S.view?.forget?.()
+          fc = classOf(bot.blockAt(fv, false))
+        }
+      }
+      if (!(fc === SOLID || fc === HARD || fc === GUARD)) {
+        // Запомнить ненадёжную опору, чтобы следующий план A* обошёл эту клетку, а не повторял её.
+        ;(S.badFloors || (S.badFloors = new Set())).add(fk)
+        if (process.env.ND_SEALED_OPENING_MEMORY === '1') {
+          ;(S.openingFacts || (S.openingFacts = new Map())).set(fk, fc === FLUID ? FLUID : AIR)
+        }
+        return { ok: false, why: `после копки пол хода ${fk} ненадёжен`, done: i }
+      }
     }
     const before = bodyCells(bot)
     const ok = await stepMove(bot, ctl, mv, canMove)

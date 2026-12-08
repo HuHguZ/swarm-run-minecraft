@@ -5,7 +5,7 @@ import { placeBlockAt } from '../build'
 import { sleep, xyz } from '../movement'
 import * as gameClock from '../game-clock'
 import { UP, countOf, digVisible, isEmptyish, isSolid, levelOf } from './base'
-import { ensureWater, refillLava, stand } from './walk'
+import { botInLavaOrBurning, ensureWater, quenchLava, refillLava, stand } from './walk'
 import { pour, scoop, scoopAim } from './bucket'
 
 
@@ -31,7 +31,10 @@ export async function castCell (session, ctl, g, t, report) {
   }
   if (!(await ensureWater(session, ctl))) return { ok: false, why: 'нет воды в ведре' }
   const s = await stand(session, ctl, g, t.col, t.h, report)
-  if (!s.ok) return { ok: false, why: s.why }
+  if (!s.ok) {
+    if (botInLavaOrBurning(bot)) await quenchLava(bot, report)
+    return { ok: false, why: s.why }
+  }
   // Опора под лаву пропала (pathfinder копает по пути; угол и подпорка —
   // булыжник) — поставить заново, а не мазать лучом мимо.
   if (!lavaHere && !isSolid(bot.blockAt(t.lavaRef))) {
@@ -39,35 +42,46 @@ export async function castCell (session, ctl, g, t, report) {
     if (r.ok) report.placed++
     else return { ok: false, why: `опоры под лаву нет на ${t.lavaRef.x},${t.lavaRef.y},${t.lavaRef.z}: ${r.reason}` }
   }
+  if (ctl.aborted) {
+    if (botInLavaOrBurning(bot)) await quenchLava(bot, report)
+    return { ok: false, fatal: true, why: 'прервано' }
+  }
+  const threat = process.env.ND_CAST_SAFE === '0' ? null : (require('../fauna') as typeof import('../fauna')).castHazard(bot, bot.entity.position)
+  if (threat) return { ok: false, fatal: true, why: `CAST_UNSAFE: ${threat.name}` }
   if (!lavaHere) {
-    const l = await pour(bot, 'lava_bucket', t.lavaRef)
-    if (!l.ok) return { ok: false, why: `лава: ${l.why}` }
+    const l = await pour(bot, 'lava_bucket', t.lavaRef, UP, ctl)
+    if (!l.ok) {
+      if (botInLavaOrBurning(bot)) await quenchLava(bot, report)
+      return { ok: false, why: `лава: ${l.why}` }
+    }
   }
   // Вода рядом уже была (текущая с прошлого шага) — застыло сразу.
   await sleep(150)
   if ((bot.blockAt(cell) || {}).name !== 'obsidian') {
-    const w = await pour(bot, 'water_bucket', t.waterRef)
+    const w = await pour(bot, 'water_bucket', t.waterRef, UP, ctl)
     if (!w.ok) {
       // Вода не легла — лава рядом с телом растечётся через полторы секунды:
-      // черпнуть её обратно тем же (теперь пустым) ведром.
-      await scoop(bot, cell, 'lava')
+      // черпнуть её обратно тем же (теперь пустым) ведром; если не вышло или тело в лаве — сразу потушить водой.
+      await scoop(bot, cell, 'lava', ctl)
+      if (botInLavaOrBurning(bot) || /lava/.test(String((bot.blockAt(cell) || {}).name || ''))) await quenchLava(bot, report)
       return { ok: false, why: `вода: ${w.why}` }
     }
     const t0 = gameClock.now()
-    while (gameClock.now() - t0 < 1500 && (bot.blockAt(cell) || {}).name !== 'obsidian') await sleep(50)
+    while (gameClock.now() - t0 < 1500 && !ctl.aborted && (bot.blockAt(cell) || {}).name !== 'obsidian') await sleep(50)
     const b2 = bot.blockAt(cell)
     if (b2 && b2.name === 'lava') {
       // Легла не туда (луч задел другую грань) — воду назад, лаву назад.
-      await scoop(bot, t.waterRef.plus(UP), 'water')
-      await scoop(bot, cell, 'lava')
+      await scoop(bot, t.waterRef.plus(UP), 'water', ctl)
+      await scoop(bot, cell, 'lava', ctl)
+      if (botInLavaOrBurning(bot) || /lava/.test(String((bot.blockAt(cell) || {}).name || ''))) await quenchLava(bot, report)
       return { ok: false, why: 'вода легла не рядом с лавой — забрал обе' }
     }
   }
   // Вычерпать свою воду (она в клетке над waterRef) — иначе растечётся.
   const wc = t.waterRef.plus(UP)
-  if (!(await scoop(bot, wc, 'water'))) {
+  if (!(await scoop(bot, wc, 'water', ctl))) {
     await sleep(200)
-    if (!(await scoop(bot, wc, 'water'))) {
+    if (!(await scoop(bot, wc, 'water', ctl))) {
       const wb = bot.blockAt(wc)
       const me = bot.entity.position
       return { ok: false, fatal: true, why: `свою воду не забрал (${wc.x},${wc.y},${wc.z}: ${wb ? wb.name : '?'} ур. ${levelOf(wb)}; тело ${me.x.toFixed(1)},${me.y.toFixed(1)},${me.z.toFixed(1)}; прицел ${scoopAim(bot, wc) ? 'есть' : 'нет'}) — литьё остановлено` }

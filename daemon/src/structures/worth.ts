@@ -1,5 +1,7 @@
 'use strict'
 import * as pack from '../pack'
+import * as armorMod from '../armor'
+import * as itemsMod from '../items'
 import { count } from './common'
 
 // ------------------------------------------------------------------ ценность
@@ -44,10 +46,34 @@ const LEAVE = /^(rotten_flesh|bone|bone_block|spider_eye|poisonous_potato|[a-z_]
 const TIER = { wooden: 1, golden: 1, stone: 2, copper: 2, iron: 3, diamond: 4, netherite: 5 }
 const ARMOR_TIER = { leather: 1, golden: 2, copper: 2, chainmail: 3, iron: 4, diamond: 5, netherite: 6 }
 
+const GOOD_POTIONS = new Set([
+  'fire_resistance', 'long_fire_resistance',
+  'healing', 'strong_healing',
+  'regeneration', 'long_regeneration', 'strong_regeneration',
+  'swiftness', 'long_swiftness', 'strong_swiftness',
+  'strength', 'long_strength', 'strong_strength',
+  'slow_falling', 'long_slow_falling',
+  'turtle_master', 'long_turtle_master', 'strong_turtle_master'
+])
+
+function allOwnedGear (bot) {
+  const seen = new Set()
+  const out = []
+  const add = it => {
+    if (!it) return
+    const k = it.slot != null ? `s:${it.slot}` : it
+    if (seen.has(k)) return
+    seen.add(k)
+    out.push(it)
+  }
+  for (const it of (bot.inventory?.items?.() || [])) add(it)
+  for (const s of [5, 6, 7, 8, 45]) add(bot.inventory?.slots?.[s])
+  return out
+}
+
 function bestTier (bot, kind) {
   let t = 0
-  const all = [...bot.inventory.items(), ...[5, 6, 7, 8, 45].map(s => bot.inventory.slots[s]).filter(Boolean)]
-  for (const it of all) {
+  for (const it of allOwnedGear(bot)) {
     const m = it.name.match(/^([a-z]+)_([a-z]+)$/)
     if (!m || m[2] !== kind) continue
     t = Math.max(t, (kind === 'helmet' || kind === 'chestplate' || kind === 'leggings' || kind === 'boots' ? ARMOR_TIER : TIER)[m[1]] || 0)
@@ -55,29 +81,149 @@ function bestTier (bot, kind) {
   return t
 }
 
-function enchantsOf (it) {
-  try { return (it.enchants || []).map(e => `${e.name}${e.lvl > 1 ? ' ' + e.lvl : ''}`) } catch { return [] }
+function readItemEnchants (bot, it): Record<string, number> {
+  const out: Record<string, number> = {}
+  if (!it) return out
+  try {
+    const comp = it.componentMap?.get?.('enchantments') ||
+      it.componentMap?.get?.('stored_enchantments') ||
+      (Array.isArray(it.components) ? it.components.find(c => c?.type === 'enchantments' || c?.type === 'stored_enchantments') : null)
+    const d = comp && comp.data
+    const list = (d && (d.enchantments || (Array.isArray(d) ? d : null))) || null
+    if (Array.isArray(list)) {
+      const reg = bot?.registry?.enchantments
+      for (const x of list) {
+        if (!x) continue
+        const id = x.id ?? x.enchantment
+        const n = typeof id === 'number'
+          ? (reg?.[id]?.name || `id:${id}`)
+          : String(id || '').replace(/^minecraft:/, '')
+        const lvl = Number(x.level ?? x.lvl ?? 1)
+        if (n && lvl > 0) out[n] = Math.max(out[n] || 0, lvl)
+      }
+    }
+  } catch {}
+  try {
+    if (it.ench && typeof it.ench === 'object') {
+      for (const [k, v] of Object.entries(it.ench)) {
+        const n = String(k).replace(/^minecraft:/, '')
+        const lvl = Number(v)
+        if (n && lvl > 0) out[n] = Math.max(out[n] || 0, lvl)
+      }
+    }
+  } catch {}
+  try {
+    if (!Object.keys(out).length && Array.isArray(it.enchants)) {
+      for (const e of it.enchants) {
+        const n = String(e?.name || '').replace(/^minecraft:/, '')
+        const lvl = Number(e?.lvl ?? e?.level ?? 0)
+        if (n && lvl > 0) out[n] = Math.max(out[n] || 0, lvl)
+      }
+    }
+  } catch {}
+  return out
+}
+
+function enchantsOf (bot, it) {
+  const map = readItemEnchants(bot, it)
+  return Object.entries(map).map(([n, lvl]) => `${n}${lvl > 1 ? ' ' + lvl : ''}`)
+}
+
+function readPotionEffect (it): string {
+  if (!it) return ''
+  try {
+    const comp = it.componentMap?.get?.('potion_contents') ||
+      (Array.isArray(it.components) ? it.components.find(c => c?.type === 'potion_contents') : null)
+    const d = comp && comp.data
+    const raw = d?.potion ?? d?.potionId ?? it.potion ?? it.nbt?.value?.Potion?.value ?? ''
+    return String(raw || '').replace(/^minecraft:/, '')
+  } catch { return '' }
 }
 
 // Решение по одному предмету: { take, prio, why }.
 function decide (bot, it, ctx: any = {}) {
   const name = it.name
-  const ench = enchantsOf(it)
-  // Инструменты, оружие, броня — только если лучше своего (или золото от пиглинов).
+  const enchMap = readItemEnchants(bot, it)
+  const ench = Object.entries(enchMap).map(([n, lvl]) => `${n}${lvl > 1 ? ' ' + lvl : ''}`)
+  // Полезные зелья (огнестойкость из бастиона/руин, лечение, скорость и т.д.) — до фильтра LEAVE.
+  if (name === 'potion' || name === 'splash_potion' || name === 'lingering_potion') {
+    const pot = readPotionEffect(it)
+    if (/fire_resistance/.test(pot)) {
+      return { take: true, prio: 9, why: `зелье огнестойкости (${pot}): Ад, лава и ифриты` }
+    }
+    if (GOOD_POTIONS.has(pot)) {
+      return { take: true, prio: 7, why: `полезное зелье (${pot})` }
+    }
+    return { take: false, prio: 0, why: 'бесполезное зелье' }
+  }
+  // Инструменты, оружие, броня — с учётом чар 1.21.11 (armor.score / items.weaponScore) и золота от пиглинов.
   const gear = name.match(/^([a-z]+)_(pickaxe|axe|shovel|sword|spear|helmet|chestplate|leggings|boots|hoe)$/)
   if (gear) {
     const [, mat, kind] = gear
     if (kind === 'hoe') return { take: false, prio: 0, why: 'мотыга не нужна' }
-    const armor = ['helmet', 'chestplate', 'leggings', 'boots'].includes(kind)
-    const tier = (armor ? ARMOR_TIER : TIER)[mat] || 0
-    const have = bestTier(bot, kind === 'spear' ? 'sword' : kind)
-    if (armor && mat === 'golden' && !ctx.gold && count(bot, /^golden_(helmet|chestplate|leggings|boots)$/) === 0) {
-      ctx.gold = true
-      return { take: true, prio: 7, why: `золотая броня${ench.length ? ' с чарами' : ''}: хоть одна часть — и пиглины не нападают (бартер за жемчуг)` }
+    const isArmor = ['helmet', 'chestplate', 'leggings', 'boots'].includes(kind)
+    const owned = allOwnedGear(bot)
+    if (isArmor) {
+      const cand = armorMod.score(it, bot)
+      const candEff = cand ? cand.eff : (ARMOR_TIER[mat] || 0)
+      const bestOwnedEff = owned
+        .filter(o => o.name.endsWith(`_${kind}`))
+        .reduce((m, o) => Math.max(m, armorMod.score(o, bot)?.eff || 0), 0)
+      const bestGoldSlotEff = owned
+        .filter(o => o.name === `golden_${kind}`)
+        .reduce((m, o) => Math.max(m, armorMod.score(o, bot)?.eff || 0), 0)
+      const ownsAnyGold = owned.some(o => /^golden_(helmet|chestplate|leggings|boots)$/.test(o.name))
+      if (mat === 'golden' && !ctx.gold && !ownsAnyGold) {
+        ctx.gold = true
+        return { take: true, prio: ench.length ? 8 : 7, why: `золотая броня${ench.length ? ' с чарами (' + ench.join(', ') + ')' : ''}: хоть одна часть — и пиглины не нападают (бартер за жемчуг)` }
+      }
+      if (candEff > bestOwnedEff + 1e-6) {
+        return { take: true, prio: 8, why: `броня лучше своей (${mat}, eff ${candEff.toFixed(1)} против ${bestOwnedEff.toFixed(1)})${ench.length ? ', чары: ' + ench.join(', ') : ''}` }
+      }
+      // Зачарованное золото для Ада (Fire Prot / Prot / FF / Soul Speed) лучше имеющегося золота в этом слоте.
+      if (mat === 'golden' && ench.length && candEff > bestGoldSlotEff + 1e-6) {
+        return { take: true, prio: 8, why: `золотая броня с чарами лучше прежней золотой (${ench.join(', ')}, eff ${candEff.toFixed(1)})` }
+      }
+      const tier = ARMOR_TIER[mat] || 0
+      if (ench.length && tier >= 3) return { take: true, prio: 5, why: `с чарами: ${ench.join(', ')}` }
+      return { take: false, prio: 0, why: `не лучше своего (${mat})` }
     }
-    if (tier > have) return { take: true, prio: armor ? 8 : 7, why: `${armor ? 'броня' : 'инструмент'} лучше моего (${mat} против ${have ? 'уровня ' + have : 'ничего'})${ench.length ? ', чары: ' + ench.join(', ') : ''}` }
+    const tier = TIER[mat] || 0
+    if (kind === 'sword' || kind === 'spear' || kind === 'axe') {
+      const candSc = itemsMod.weaponScore(bot, it)
+      const ownedBest = itemsMod.bestWeapon(bot)
+      const bestSc = ownedBest ? itemsMod.weaponScore(bot, ownedBest) : 0
+      if (candSc > bestSc + 1e-6) {
+        return { take: true, prio: ench.length ? 8 : 7, why: `оружие лучше своего (${name}, score ${candSc.toFixed(1)} против ${bestSc.toFixed(1)})${ench.length ? ', чары: ' + ench.join(', ') : ''}` }
+      }
+      if (kind === 'axe') {
+        const haveAxe = bestTier(bot, 'axe')
+        if (tier > haveAxe) return { take: true, prio: 7, why: `топор лучше моего (${mat} против ${haveAxe ? 'уровня ' + haveAxe : 'ничего'})${ench.length ? ', чары: ' + ench.join(', ') : ''}` }
+      }
+      if (ench.length && tier >= 3) return { take: true, prio: 5, why: `с чарами: ${ench.join(', ')}` }
+      return { take: false, prio: 0, why: `не лучше своего (${mat})` }
+    }
+    // pickaxe, shovel
+    const have = bestTier(bot, kind)
+    if (tier > have) return { take: true, prio: 7, why: `инструмент лучше моего (${mat} против ${have ? 'уровня ' + have : 'ничего'})${ench.length ? ', чары: ' + ench.join(', ') : ''}` }
+    if (tier === have && ench.length) {
+      const candSum = Object.values(enchMap).reduce((s, n) => s + n, 0)
+      const bestOwnedSum = owned
+        .filter(o => o.name === name)
+        .reduce((m, o) => Math.max(m, Object.values(readItemEnchants(bot, o)).reduce((s, n) => s + n, 0)), 0)
+      if (candSum > bestOwnedSum) return { take: true, prio: 7, why: `инструмент с лучшими чарами: ${ench.join(', ')}` }
+    }
     if (ench.length && tier >= 3) return { take: true, prio: 5, why: `с чарами: ${ench.join(', ')}` }
     return { take: false, prio: 0, why: `не лучше своего (${mat})` }
+  }
+  if (name === 'mace') {
+    const candSc = itemsMod.weaponScore(bot, it)
+    const ownedBest = itemsMod.bestWeapon(bot)
+    const bestSc = ownedBest ? itemsMod.weaponScore(bot, ownedBest) : 0
+    if (!count(bot, 'mace') || candSc > bestSc + 1e-6 || ench.length) {
+      return { take: true, prio: 8, why: `булава${ench.length ? ' (' + ench.join(', ') + ')' : ''}` }
+    }
+    return { take: false, prio: 0, why: 'такая уже есть' }
   }
   if (/^(bow|crossbow|trident|fishing_rod|shield)$/.test(name)) {
     const have = count(bot, name)
@@ -124,4 +270,4 @@ function withGain (bot, before, r) {
   return Object.keys(gain).length > Object.keys((r && r.took) || {}).length ? { ...r, took: gain } : r
 }
 
-export { decide, merge, bagCounts, bagGain, withGain }
+export { decide, merge, bagCounts, bagGain, withGain, readItemEnchants, readPotionEffect }

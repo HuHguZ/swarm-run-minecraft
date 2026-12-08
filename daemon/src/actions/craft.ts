@@ -68,18 +68,27 @@ async function reclaimTable (session, ctl, table) {
   // Vanilla only vacuums up a drop within about a block, and the table is one
   // to three squares away. Wait for the free pickup first, walk only if it does
   // not come — walking is what cost eleven levels of altitude last time.
+  // W4-4b: collect ONLY crafting_table drops near `at` so reclaimTable never walks onto a
+  // pack-tidy trash pile and scoops up discarded worn pickaxes/clutter during crafting!
+  const collectTableDrop = async (radius: number, timeoutMs: number, appearMs: number, waitMs: number) => {
+    const drops: typeof import('../drops') = require('../drops')
+    const match = (_e: any, stack: any) => !stack || stack.name === 'crafting_table'
+    const canContinue = () => countOf(bot, 'crafting_table') <= before
+    try {
+      await withTimeout(drops.collect(bot, ctl, { radius, timeoutMs, appearMs, from: at, match, canContinue }), waitMs)
+    } catch {}
+    try { bot.pathfinder.setGoal(null) } catch {}
+  }
   const deadline = gameClock.now() + 1500
   while (gameClock.now() < deadline && countOf(bot, 'crafting_table') <= before) await sleep(150)
   if (countOf(bot, 'crafting_table') <= before) {
-    try { await withTimeout(collectNearbyDrops(bot, ctl, { radius: 3, timeoutMs: 3000, appearMs: 3000 }), 5000) } catch {}
-    try { bot.pathfinder.setGoal(null) } catch {}
+    await collectTableDrop(3, 3000, 3000, 5000)
   }
   // Второй заход — шире и дольше. Верстак, брошенный в штреке, — это конец
   // на глубине: без него ни кирки, ни печи (2026-09-26, 12:52: «подобрать не
   // успел», а через три минуты — y=29 без кирки и верстака).
   if (countOf(bot, 'crafting_table') <= before && !ctl.aborted) {
-    try { await withTimeout(collectNearbyDrops(bot, ctl, { radius: 6, timeoutMs: 6000, appearMs: 6000 }), 8000) } catch {}
-    try { bot.pathfinder.setGoal(null) } catch {}
+    await collectTableDrop(6, 6000, 6000, 8000)
   }
 
   const kept = countOf(bot, 'crafting_table') > before
@@ -104,8 +113,42 @@ async function reclaimTable (session, ctl, table) {
 
 // ---------------------------------------------------------------- craft
 
-function findTable (bot, mcData, maxDistance = 3) {
-  return bot.findBlock({ matching: [mcData.blocksByName.crafting_table.id], maxDistance })
+// W18 (w17c-l2-ow slot-1: 8 min lost on `windowOpen: crafting table did not open`):
+// verify honest LOS + 1.21.11 blockInteractionRange (<= 4.5) before activating a nearby table, so a wall-occluded
+// village crafting table within 3 blocks is never selected over placing our own reachable table.
+function tableAimPoint (bot, block, range = 4.5) {
+  if (!block || !block.position) return null
+  const center = block.position.offset(0.5, 0.5, 0.5)
+  if (!bot.entity?.position || typeof bot.blockAt !== 'function') return center
+  try {
+    const pick: typeof import('../pick') = require('../pick')
+    const pt = pick.blockAim(bot, block.position, { range, seeThrough: null })
+    if (pt) return pt
+    return null
+  } catch {
+    return center
+  }
+}
+
+function findTable (bot, mcData, maxDistance = 3, exclude: Set<string> | null = null, requireLos = maxDistance <= 4.5) {
+  const id = mcData.blocksByName.crafting_table.id
+  const losRange = Math.max(4.5, maxDistance)
+  if (typeof bot.findBlocks === 'function' && typeof bot.blockAt === 'function') {
+    const positions = bot.findBlocks({ matching: [id], maxDistance, count: 8 }) || []
+    for (const pos of positions) {
+      if (exclude && exclude.has(posKey(pos))) continue
+      const b = bot.blockAt(pos)
+      if (!b || b.name !== 'crafting_table') continue
+      if (requireLos && !tableAimPoint(bot, b, losRange)) continue
+      return b
+    }
+    return null
+  }
+  const single = bot.findBlock({ matching: [id], maxDistance })
+  if (!single) return null
+  if (exclude && exclude.has(posKey(single.position))) return null
+  if (requireLos && !tableAimPoint(bot, single, losRange)) return null
+  return single
 }
 
 // Свои поставленные верстаки — отдельно от ownBlocks (там 24 последних, заплатки штрека вытесняют верстак за минуту).
@@ -135,7 +178,7 @@ function ownTableFar (session, maxDistance = 64) {
 // call hangs 20s waiting for a window that never opens. So guarantee a table
 // right next to us: walk to a known one, or build a fresh one on the spot.
 // Put a brand new table directly next to us, crafting one first if needed.
-async function placeFreshTable (session, ctl) {
+async function placeFreshTable (session, ctl, exclude: Set<string> | null = null) {
   const bot = session.bot
   const mcData = session.mcData
   let item = bot.inventory.items().find(i => i.name === 'crafting_table')
@@ -146,8 +189,15 @@ async function placeFreshTable (session, ctl) {
     item = bot.inventory.items().find(i => i.name === 'crafting_table')
   }
   if (!item) return null
-  await place(session, ctl, { block: 'crafting_table' })
-  return ownTable(session, findTable(bot, mcData, 3))
+  const res: any = await place(session, ctl, { block: 'crafting_table' })
+  if (res && res.at && typeof bot.blockAt === 'function') {
+    const { Vec3: CraftVec3 }: typeof import('vec3') = require('vec3')
+    const exact = bot.blockAt(new CraftVec3(res.at.x, res.at.y, res.at.z))
+    if (exact && exact.name === 'crafting_table' && (!exclude || !exclude.has(posKey(exact.position)))) {
+      return ownTable(session, exact)
+    }
+  }
+  return ownTable(session, findTable(bot, mcData, 3, exclude))
 }
 
 async function ensureTable (session, ctl) {
@@ -169,7 +219,7 @@ async function ensureTable (session, ctl) {
   const canPlace = !!bot.inventory.items().find(i => i.name === 'crafting_table') ||
     bot.recipesFor(mcData.itemsByName.crafting_table.id, null, 1, null).length > 0
   const own = canPlace ? null : ownTableFar(session)
-  const far = findTable(bot, mcData, canPlace ? 6 : 20) || own
+  const far = findTable(bot, mcData, canPlace ? 6 : 20, null, canPlace) || own
   if (far) {
     const p = far.position
     // Bounded, and cleared afterwards either way: pathfinder outlives the
@@ -184,17 +234,7 @@ async function ensureTable (session, ctl) {
     if (table) return table
   }
 
-  let item = bot.inventory.items().find(i => i.name === 'crafting_table')
-  if (!item) {
-    const own = bot.recipesFor(mcData.itemsByName.crafting_table.id, null, 1, null)
-    if (!own.length) return null
-    await bot.craft(own[0], 1, null)
-    item = bot.inventory.items().find(i => i.name === 'crafting_table')
-  }
-  if (!item) return null
-
-  await place(session, ctl, { block: 'crafting_table' })
-  return ownTable(session, findTable(bot, mcData, 3))
+  return placeFreshTable(session, ctl)
 }
 
 // mineflayer waits a flat twenty seconds for the table window and there is no
@@ -235,6 +275,7 @@ function affordableCrafts (bot, recipe) {
 }
 
 function craftWithNudge (bot, recipe, times, table, ctl = null) {
+  if (table) { try { bot.setControlState?.('sneak', false) } catch {} }
   if (bot.version === '1.21.11') return (require('../craft-confirmed') as typeof import('../craft-confirmed')).craftConfirmed(bot, recipe, times, table, () => !!ctl?.aborted)
   // Mineflayer predicts output locally; verify every inventory craft against
   // the server before the next iteration can spend those predicted items.
@@ -267,7 +308,7 @@ function craftWithNudge (bot, recipe, times, table, ctl = null) {
   return work
 }
 
-async function craft (session, ctl, { item: name, count = 1, spendReserve = false, conversionStep = false, conversionInputs = null, conversionTimes = 1, planOnly = false, repair = false, ownTableBack = false }: any = {}) {
+async function craft (session, ctl, { item: name, count = 1, spendReserve = false, conversionStep = false, conversionInputs = null, conversionTimes = 1, planOnly = false, repair = false, ownTableBack = false, timeoutSeconds = null }: any = {}) {
   const bot = session.bot
   // ownTableBack (ND_BAST_TABLE_BACK, кампания: верстака нет, досок < 4) — только вернуть свой брошенный верстак в рюкзак.
   if (ownTableBack) {
@@ -283,7 +324,42 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
   const itemData = mcData.itemsByName[name]
   if (!itemData) throw new Error(`нет такого предмета: ${name}`)
   if (!conversionStep && bot.version === '1.21.11') {
-    const converted = await (require('../conversions/runtime') as typeof import('../conversions/runtime')).craftConverted(session, ctl, { item: name, count, spendReserve, planOnly })
+    // W4-4b: defer table reclamation until AFTER craftConverted verifies exact ingredient/output deltas,
+    // so breaking/walking to pick up the crafting table can never vacuum nearby ground items into
+    // craftStepMismatch (Slot 1 & 3: "ожидал 3, сервер подтвердил 5" on discarded worn stone_pickaxes!).
+    const prevDefer = session._ndDeferReclaim
+    const prevTables = session._ndDeferredTables
+    const prevCraftTimeout = session._ndCraftTimeoutSec
+    const deferred: any[] = []
+    session._ndDeferReclaim = true
+    session._ndDeferredTables = deferred
+    if (timeoutSeconds !== null && timeoutSeconds !== undefined) session._ndCraftTimeoutSec = Number(timeoutSeconds)
+    let converted: any = null
+    try {
+      converted = await (require('../conversions/runtime') as typeof import('../conversions/runtime')).craftConverted(session, ctl, { item: name, count, spendReserve, planOnly })
+    } finally {
+      session._ndDeferReclaim = prevDefer
+      session._ndDeferredTables = prevTables
+      session._ndCraftTimeoutSec = prevCraftTimeout
+      if (deferred.length) {
+        const seen = new Set<string>()
+        const takenDeferred: any[] = []
+        for (const tbl of deferred) {
+          const k = tbl?.position ? posKey(tbl.position) : ''
+          if (!k || seen.has(k)) continue
+          seen.add(k)
+          try {
+            const r = await reclaimTable(session, ctl, tbl)
+            if (r) takenDeferred.push(r)
+          } catch {}
+        }
+        if (converted && takenDeferred.length) {
+          converted.tableBack = takenDeferred.every(t => t.kept)
+          const extraNotes = takenDeferred.map(t => t.note).filter(Boolean)
+          if (extraNotes.length) converted.note = [converted.note, ...extraNotes].filter(Boolean).join('; ')
+        }
+      }
+    }
     if (converted) return converted
   }
 
@@ -301,7 +377,12 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
   // four planks are worth exactly as much either way.
   const placed = []
   const taken = []
-  const reclaimAll = async () => {
+  const deferReclaim = !!(conversionStep && session._ndDeferReclaim && Array.isArray(session._ndDeferredTables))
+  const reclaimAll = async (force = false) => {
+    if (deferReclaim && !force) {
+      while (placed.length) session._ndDeferredTables.push(placed.shift())
+      return
+    }
     while (placed.length) {
       const r = await reclaimTable(session, ctl, placed.shift())
       if (r) taken.push(r)
@@ -343,10 +424,18 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
     // В сетке 2×2 есть только свёртка «блок → 9 слитков», а план — самородки на верстаке: искать и с верстаком
     // (s1-full48 06.10: iron_block из сундука бастиона + самородки → «рецепт не совпал» ×4, кирки не сделаны).
     if (!recipes.length || conversionInputs && !recipes.some(planned)) {
+      // W26 (w25-l3-fullrun slot-4@130m): never place a fresh crafting table on a tiny (<10s) timeout budget,
+      // because breaking it back bare-handed takes ~3.75s + pickup and timing out strands our only crafting_table!
+      const rawTimeout = timeoutSeconds ?? session._ndCraftTimeoutSec
+      const effTimeout = rawTimeout !== null && rawTimeout !== undefined ? Number(rawTimeout) : NaN
+      if (Number.isFinite(effTimeout) && effTimeout < 10 && !findTable(bot, mcData, 3)) {
+        throw new Error(`времени мало (${effTimeout}с) для постановки и возврата верстака — не рискую потерять верстак`)
+      }
       table = await ensureTable(session, ctl)
       if (table) {
         placed.push(table)
-        await bot.lookAt(table.position.offset(0.5, 0.5, 0.5), true)
+        const aimPt = tableAimPoint(bot, table) || table.position.offset(0.5, 0.5, 0.5)
+        await bot.lookAt(aimPt, true)
         recipes = bot.recipesFor(itemData.id, null, 1, table)
       }
     }
@@ -383,7 +472,12 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
     // spend them.
     const perCraftPlanks = planksPerCraft(recipe, mcData)
     let heldBack = 0
-    if (perCraftPlanks > 0 && name !== 'crafting_table' && !spendReserve) {
+    // W25 (w24-l3-fullrun slot-1): if a crafting_table is already placed within reach (<=6 bl.),
+    // do not withhold the last 4 planks for a second table when crafting sticks/tools.
+    const tableBlockId = mcData.blocksByName?.crafting_table?.id
+    const nearbyTable = !!(tableBlockId && typeof bot.findBlock === 'function' &&
+      bot.findBlock({ matching: tableBlockId, maxDistance: 6 }))
+    if (perCraftPlanks > 0 && name !== 'crafting_table' && !spendReserve && !nearbyTable) {
       const fit = Math.floor(spendablePlanks(bot, mcData) / perCraftPlanks)
       if (fit <= 0) {
         throw new Error(
@@ -424,11 +518,13 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       // that is the retry.
       if (!table || !/windowOpen|updateSlot/.test(err.message)) throw err
       if (spent()) throw consumedError()
-      await reclaimAll()
-      const fresh = await placeFreshTable(session, ctl)
+      const badTables = new Set<string>([posKey(table.position)])
+      await reclaimAll(true)
+      const fresh = await placeFreshTable(session, ctl, badTables)
       if (!fresh) throw new Error(`верстак не открылся и новый поставить не вышло: ${err.message}`)
       placed.push(fresh)
-      await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true)
+      const freshAim = tableAimPoint(bot, fresh) || fresh.position.offset(0.5, 0.5, 0.5)
+      await bot.lookAt(freshAim, true)
       const retry = bot.recipesFor(itemData.id, null, 1, fresh)
       if (!retry.length) throw new Error(`после переустановки верстака рецепт ${name} не собрался`)
       await outputRoom()

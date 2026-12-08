@@ -1,12 +1,12 @@
 'use strict'
 // Дела хода между этапами: щит в Аду, печь прерванной плавки, осмотр лавы вдаль, лут построек на виду, еда по пути.
-import { died, state, sit, known, lavaSourceKnown, quickHuntAt, setQuickHuntAt, setStage } from '../state'
+import { died, state, sit, known, lavaSourceKnown, nearEmptySkySurvey, quickHuntAt, setQuickHuntAt, setStage } from '../state'
 import { log } from '../log'
 import { have, dim, LOGS, foodUnits, planksFor, shieldOn } from '../queries'
 import { sense, refresh } from '../observe'
 import { STAGES, castNear, stageProgress, stageRun, owFastTrack } from '../stages/table'
 import { act } from '../act'
-import { craft } from '../kit'
+import { craft, sticks } from '../kit'
 import { quickHunt } from '../food'
 import { dayLavaActive, earlyLavaLookout, lavaLookout, skyLavaLook, lootSeenStructures } from '../scout'
 import type { CampaignTurn } from './turn'
@@ -15,9 +15,66 @@ let foodSearchAt = 0
 let skyLookNext = 0
 let structLootNext = 0
 let netherShieldAt = -Infinity
+let ironPickSmeltAt = 0
 
 async function loopChores (loop: CampaignTurn): Promise<void> {
   const { cooling } = loop
+  // W39-2 (w38-l3-fullrun slot-1@95m): after returning from Nether to Overworld with 0 pickaxes while carrying
+  // stone + wood + crafting_table, craft a stone_pickaxe immediately in calm conditions instead of walking into dusk/night
+  // without a pickaxe and trying to craft one at hp=4 under skeleton/zombie fire!
+  // W76 (w75-l3-fullrun slot-3@79..149m: 69 min lost climbing y=-54 bare-handed while carrying raw_iron×3 + coal×3 + furnace×1 + stick×2):
+  // also support crafting from logs->planks and smelting raw_iron->iron_pickaxe in place before any hand climb!
+  if (dim() === 'overworld' && known.portal && !died && !have(/_pickaxe$/) &&
+      (state.tactics?.threatLevel ?? 0) < 1 && (sit.foes ?? 0) === 0) {
+    const canStonePick = have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 &&
+      (have('crafting_table') > 0 || have(/_planks$/) + 4 * have(LOGS) >= 6) &&
+      (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1)
+    if (canStonePick) {
+      setStage('-')
+      if (have('crafting_table') < 1 && have(/_planks$/) < 4 && have(LOGS) >= 1) {
+        const p = planksFor(); if (p) await craft(p, 4)
+      }
+      if (have('crafting_table') < 1 && have(/_planks$/) >= 4) await craft('crafting_table')
+      if (have('stick') < 2 && typeof sticks === 'function') await sticks(4)
+      if (!died && have('stick') >= 2 && await craft('stone_pickaxe')) {
+        await refresh()
+        log('возврат из Ада без кирки — сразу скрафтил stone_pickaxe из переносимых ресурсов')
+      }
+    } else if (have('iron_ingot') + have('raw_iron') >= 3 &&
+        (have('crafting_table') > 0 || have(/_planks$/) + 4 * have(LOGS) >= 4) &&
+        (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1) &&
+        (have('iron_ingot') >= 3 || (
+          gameClock.now() >= ironPickSmeltAt &&
+          (have('furnace') > 0 || have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 8) &&
+          (have('coal') + have('charcoal') >= 1 || have(/_(log|stem|planks)$/) >= 2)
+        ))) {
+      setStage('-')
+      const needSmelt = Math.max(0, 3 - have('iron_ingot'))
+      if (needSmelt > 0) {
+        ironPickSmeltAt = gameClock.now() + 60000
+        if (have('crafting_table') < 1 && have(/_planks$/) < 4 && have(LOGS) >= 1) {
+          const p = planksFor(); if (p) await craft(p, 4)
+        }
+        if (have('crafting_table') < 1 && have(/_planks$/) >= 4) await craft('crafting_table')
+        if (!have('furnace') && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 8) await craft('furnace')
+        if (!died && have('furnace') > 0) {
+          log(`возврат из Ада без кирки, но есть руда железа (${have('raw_iron')}) и печь — плавлю ${needSmelt} слитк. для iron_pickaxe на месте`)
+          await act('smelt', { input: 'raw_iron', count: needSmelt, timeoutSeconds: 120 })
+        }
+      }
+      if (!died && have('iron_ingot') >= 3) {
+        if (have('crafting_table') < 1 && have(/_planks$/) < 4 && have(LOGS) >= 1) {
+          const p = planksFor(); if (p) await craft(p, 4)
+        }
+        if (have('crafting_table') < 1 && have(/_planks$/) >= 4) await craft('crafting_table')
+        if (have('stick') < 2 && typeof sticks === 'function') await sticks(4)
+        if (!died && have('stick') >= 2 && await craft('iron_pickaxe')) {
+          await refresh()
+          log('возврат из Ада без кирки — сплавил железо и скрафтил iron_pickaxe на месте (без подъёма рукой)')
+        }
+      }
+    }
+  }
   // Щит в Аду (слиток + 6 досок), если вошёл без него (после смерти, сломан): удар пиглина, залп гаста и ифрита он снимает.
   // Доски в Аду — это палки на кирки и верстак: щит — только из запаса сверх них (≥ 10 досок или стебли/брёвна), иначе кирки
   // кончались, а потерянный верстак не из чего сделать (b3-6-1 14.10: 2 доски после щита, верстак потерян — ни палок, ни кирок).
@@ -38,19 +95,25 @@ async function loopChores (loop: CampaignTurn): Promise<void> {
   }
   // Лава светится: осмотр вдаль с поверхности по ходу дела (не чаще раза в минуту, с нового места) — где озеро, знать
   // заранее, к литью идти туда (cl-o 14.10: озеро у руин в 26 бл. от спавна не заметил, литьё искал за 300 бл.).
-  if (dim() === 'overworld' && !known.portal && !lavaSourceKnown && !died && sit.surface && !sit.night && gameClock.now() >= skyLookNext) {
+  const skyEmptyHere = () => typeof nearEmptySkySurvey === 'function' && nearEmptySkySurvey(state.pos, 96)
+  if (dim() === 'overworld' && !known.portal && !lavaSourceKnown && !died && sit.surface && !sit.night && gameClock.now() >= skyLookNext && !skyEmptyHere()) {
     skyLookNext = gameClock.now() + 60000
     try {
       await skyLavaLook()
       // С земли озеро часто закрыто рельефом и деревьями (замер слота 1 14.10: 5 открытых клеток озера в 54 бл., ни одна не видна
       // с земли): раз-два за прогон — столб на 10 вверх своими блоками, осмотр, спуск (как игрок с вышки). Блоки — после камня.
       // E: полный набор не отменяет дешёвый обзор с высоты; OFF сохраняет прежний порядок.
-      const early = await earlyLavaLookout()
-      if (!early && !lavaSourceKnown && (!dayLavaActive() || process.env.ND_OW_LAVA_LOOK === '1')) await lavaLookout()
+      if (!lavaSourceKnown && !skyEmptyHere()) {
+        const early = await earlyLavaLookout()
+        if (!early && !lavaSourceKnown && !skyEmptyHere() && (!dayLavaActive() || process.env.ND_OW_LAVA_LOOK === '1')) await lavaLookout()
+      }
     } catch (e) { if (e.stopCampaign) throw e }
   }
   // Постройки на виду — раз в минуту днём поверху: лут, если выгода больше пути (lootSeenStructures, числа в журнале).
-  if (dim() === 'overworld' && !died && sit.surface && !sit.night && gameClock.now() >= structLootNext && process.env.ND_STRUCT_LOOT !== '0') {
+  // W20 (w19-l2-ow slot-1): не уводить бота в лут постройки при активной угрозе/враге рядом (напр. злой голем под столбом).
+  // W70 (w69-l3-fullrun slot-1@24.5m drown): никогда не запускать лут (shipwreck!) находясь в воде (sit.inWater)!
+  if (dim() === 'overworld' && !died && sit.surface && !sit.night && !sit.inWater && (state.tactics?.threatLevel ?? 0) < 1 && (sit.foes ?? 0) === 0 &&
+      gameClock.now() >= structLootNext && process.env.ND_STRUCT_LOOT !== '0') {
     structLootNext = gameClock.now() + 60000
     try { await lootSeenStructures() } catch (e) { if (e.stopCampaign) throw e }
   }

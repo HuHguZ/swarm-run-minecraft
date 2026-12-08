@@ -7,7 +7,8 @@
 // набором — этап iron целиком, как днём: скамья набора со снимков iron — 9/12 против 4/12, смертей 0 против 2. ND_OW_SHAFT_DESCENT (07:47):
 // колодец 1×1 с чутьём вместо лестницы при спуске за железом — набор 10/12, медиана 8.7 мин против 9/12 и 12.4 (y16 к 3–4-й мин).
 const DEFAULTS: Record<string, string> = {
-  ND_OW_SCOUT_MS: '0', ND_OW_IRON_WANDER: '0', ND_NIGHT_STEP_MARGINAL: '1', ND_NIGHT_FAIL_KEY: '1',
+  // Bounded structure-first scout budget (AGENTS.md: resources from structures first, then mining).
+  ND_OW_SCOUT_MS: '60000', ND_OW_IRON_WANDER: '0', ND_NIGHT_STEP_MARGINAL: '1', ND_NIGHT_FAIL_KEY: '1',
   ND_CAST_SOURCE_RECOVER: '1', ND_CAST_SRC_SKIP: '1', ND_OW_SURFACE_WALK: '1', ND_OW_SURFACE_RECOVER: '1',
   ND_OW_LAVA_LOOK_EARLY: '1', ND_OW_LAVA_LOOK: '1', ND_OW_WATER_ROUTE: '1', ND_OW_PAUSE_CAUSE: '1',
   ND_NIGHT_CAVE_PRIOR: '0.01', ND_NIGHT_RELOCATE: '1', ND_OW_STAIR_HOME: '1', ND_OW_PREP_NEAR: '1',
@@ -34,6 +35,16 @@ const DEFAULTS: Record<string, string> = {
   // не повторился. ND_SMELT_SPLIT + ND_OW_PLANK_FUEL — 8 слитков набора за 53 с против ~95 с. ND_OW_IRON_SNAKE — штреки железа змейкой,
   // а не квадратом по своим ходам (3292: 25 мин без руды → железо к 10-й мин, n=3).
   ND_DIG_RESTART: '1', ND_SMELT_SPLIT: '1', ND_OW_PLANK_FUEL: '1', ND_OW_IRON_SNAKE: '1',
+  // Wave 1 promoted cost/flexibility & Overworld tempo/safety defaults (audits #11/#12/#13/#16 + baseline-p1 #18).
+  ND_GRAPH_TOOLS_PRICE: '1', ND_GRAPH_HP_PRICE: '1', ND_GRAPH_BARTER_FR: '1', ND_GRAPH_END_ORDER: '1', ND_GRAPH_RISK_PER_DONE: '1',
+  ND_NE_HOME_PRICE: '1', ND_NE_TOOLS_SOFT: '1', ND_BAST_GOLD_ON: '1',
+  ND_OW_SHAFT_HOME: '1', ND_OW_NIGHT_TRIP: '1', ND_OW_DAWN_STAY_DOWN: '1',
+  ND_OW_FAST: '1', ND_OW_FAST_KIT: '1', ND_OW_FOOD_VISIBLE: '1',
+  ND_OW_GRAVEL_EARLY: '1', ND_OW_FLINT_BELOW: '1', ND_OW_IRON_LOOK: '1',
+  ND_IRON_VISIBLE_LEGS: '1', ND_IRON_STALE_LEDGER: '1', ND_OW_TABLE_WOOD: '1',
+  ND_OW_DEEP_LAVA: '1', ND_OW_DEEP_SHAFT: '1', ND_NIGHT_CLOSE_LOW_FIRST: '1', ND_NIGHT_OWN_TUNNEL: '1',
+  ND_STRUCT_WATER_RISK: '1',
+  ND_OW_FIGHT_TRADE: '1', ND_OW2_ARCHER_MELEE: '1',
 }
 
 // Наборы Ада, с которыми мерялись сцены потоков (06:56, просьба ne4: полные проходы шли без них, «бастион не узнан» и брут на 111-й мин
@@ -59,17 +70,37 @@ const NETHER: Record<string, string> = {
   // blz4 (09:01): глоток FR не рвут pathfinder/клатч — выпит 17/17 (было 41/69); домой по своему следу — 9.6 мин против 37.6;
   // поиск крепости лучами вдоль осей от портала — на 5730 крепость к 6–7-й мин в 6/6.
   ND_BLZ_DRINK_HOLD: '1', ND_BLZ_RETRACE: '1', ND_BLZ_AXES: '1',
-  // blz5 (09:56) пакет S (s21/blz/flags-S.txt): на НАСТОЯЩЕМ наборе (1 FR, каменный меч, без щита) −2642 «вход → ≥ 6 стержней →
-  // наверху» 4/7 против 0/14 у пакета O; по одному не мерены.
+  // blz5 (09:56) пакет S (s21/blz/flags-S.txt): rigid ND_BLZ_FR_RESERVE removed (violates AGENTS.md flexible no-FR blaze combat).
   ND_BLZ_RESERVE: '1', ND_BLZ_CLEAR_EXIT: '1', ND_BLZ_LAVA_FAR: '1', ND_BLZ_EXIT_FR: '1', ND_BLZ_EXIT_UNDER: '1',
-  ND_BLZ_WOOD_WAY: '1', ND_BLZ_OPEN_LEGS: '1', ND_BLZ_NO_THRONE: '1', ND_BLZ_FR_BUDGET: '1', ND_BLZ_FR_RESERVE: '1',
+  ND_BLZ_WOOD_WAY: '1', ND_BLZ_OPEN_LEGS: '1', ND_BLZ_NO_THRONE: '1', ND_BLZ_FR_BUDGET: '1',
   ND_BLZ_EXIT_TACTICS: '1', ND_BLZ_CROWD_RUN: '1', ND_SLIME_SIZE: '1', ND_BLZ_ROD_SWEEP: '1', ND_WITHER_HIDE: '1',
   ND_NETHER_TABLE_BACK: '1', ND_BLZ_DROP_PLINTH: '1',
+  // Wave 1 promoted survival & Nether combat/approach defaults (audits #11/#12/#13/#16).
+  ND_BAST2_CROSSBOW_CHASE: '1', ND_NE_REFUGE_HOLE: '1', ND_SWAT_UP: '1', ND_NE_GOLD_FIRST: '1',
+  ND_GRAPH2_COVER_STALL: '1', ND_GRAPH2_STONE_WAY: '1', ND_NE_SEALED_APPROACH: '1',
+  ND_BLZ_SEEN_FIGHT: '1', ND_BLZ_DODGE: '1', ND_BLZ_REFLEX: '1', ND_BLZ_COVER: '1',
+  ND_BLZ2_WALL: '1', ND_BLZ_PIT: '1', ND_BLZ_MELEE_CLEAR: '1', ND_SEEK_OWN_EXIT: '1',
+}
+
+// Проверенные флаги Endgame (поток end2/sr27 + дракон): раздельные треки «пирога» с отсевом данжей/высоты,
+// вертикальная разведка комнаты, каменные кирки перед штреком, подземный штрек к лестнице, обход озёр до 112 бл.,
+// и дальнее ожидание дракона (d² >= 512) для снижения частоты фаерболов.
+const ENDGAME: Record<string, string> = {
+  ND_END2_PIE: '1',
+  ND_SH_PIE_SKIP: '1',
+  ND_PIE_YCAP: '1',
+  ND_SH_VPROBE: '1',
+  ND_SH_PIE_STAY: '1',
+  ND_SH_PICKS: '1',
+  ND_SH_BORE: '1',
+  ND_END2_FAR: '1',
+  ND_WAIT_BUCKET: '1',
+  ND_END_NIGHT: '1',
 }
 
 // ND_SPEEDRUN_DEFAULTS=0 — без пакета (замер «как до 21.10»).
 if (process.env.ND_SPEEDRUN_DEFAULTS !== '0') {
-  for (const [name, value] of Object.entries({ ...DEFAULTS, ...NETHER })) if (process.env[name] === undefined) process.env[name] = value
+  for (const [name, value] of Object.entries({ ...DEFAULTS, ...NETHER, ...ENDGAME })) if (process.env[name] === undefined) process.env[name] = value
 }
 
-export { DEFAULTS, NETHER }
+export { DEFAULTS, NETHER, ENDGAME }

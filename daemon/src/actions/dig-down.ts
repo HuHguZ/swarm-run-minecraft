@@ -20,8 +20,23 @@ import { equipBestTool, missingHarvestTool, countItems, diffItems, toolShortfall
 import { withTimeout, placeBlockAt, pickFiller, FALLING } from '../build'
 // ND_OW_STAIR_QUICKBREAK=1: ступень ломает быстрые блоки без инструмента добычи, как штрек (dig-core quickBreak): снег на склоне
 // стопорил спуск «snow_block голыми руками не ломается» (C12/C5b: 16 дневных остановок). Ленивый require — песочницы actions.
+const digCore = () => {
+  try { return require('../mining/dig-core') as typeof import('../mining/dig-core') } catch { return null }
+}
 const stairQuickBreak = (bot, b) => typeof process !== 'undefined' && process.env.ND_OW_STAIR_QUICKBREAK === '1' &&
-  (require('../mining/dig-core') as typeof import('../mining/dig-core')).quickBreak(bot, b)
+  !!digCore()?.quickBreak(bot, b)
+const checkPickShortfall = (bot, mcData, opts) => {
+  const dc = digCore()
+  return dc ? dc.pickaxeShortfall(bot, mcData, opts) : toolShortfall(bot, mcData, opts)
+}
+const equipDigPick = (bot, b) => {
+  const dc = digCore()
+  return dc ? dc.equipBestDigTool(bot, b) : equipBestTool(bot, b)
+}
+const carriedPickBudget = (bot) => {
+  const dc = digCore()
+  return dc ? dc.pickaxeBudget(bot) : null
+}
 // Stone does not lie around on the surface; getting to it means going down.
 // Straight down is how players die to lava, so check two blocks ahead before
 // every swing and refuse rather than gamble.
@@ -96,7 +111,7 @@ async function digDown (session, ctl, p: any = {}) {
     const problem = missingHarvestTool(bot, below, mcData)
     if (problem) return finish(problem)
 
-    await equipBestTool(bot, below)
+    await equipDigPick(bot, below)
     await bot.dig(below)
     dug++
     if (!jump) {
@@ -140,7 +155,7 @@ interface StairsCtx {
   session: any; ctl: any; bot: any; mcData: any; dir: any; dx: any; dz: any; want: any; deadline: any; again: any;
   before: any; from: any; drops: any; guard: any; torchEvery: any; maxFallHp: any; nightWork: any;
   cut: any; stalls: any; torches: any; stopped: any; noFooting: any; bridged: any; propped: any; underside: any;
-  spent: any; ledge: any; nightRefusal?: any; plugs: ReturnType<typeof plugBudget>
+  spent: any; ledge: any; nightRefusal?: any; oreBlocked?: boolean; stepBlocked?: boolean; plugs: ReturnType<typeof plugBudget>
 }
 
 interface StairsLevel { feet: any; head: any; mid: any; low: any; land: any; drop: any; jump: any; work: any }
@@ -154,11 +169,39 @@ async function digStairs (session, ctl, {
   // Loop on levels delivered, not swings taken: the caller asked for a depth,
   // and a lip-stop that costs an iteration should not cost a metre of descent.
   // The iteration cap is only a runaway guard.
-  for (let i = 0; sc.cut < want && i < want * 3 && !ctl.aborted; i++) {
+  let oreTurns = 0
+  let stepTurns = 0
+  for (let i = 0; sc.cut < want && i < want * 3 + 6 && !ctl.aborted; i++) {
     const lv = {} as StairsLevel
+    sc.oreBlocked = false
+    sc.stepBlocked = false
     if (await stairsFooting(sc, lv) === 'stop') break
-    if (await stairsCut(sc, lv) === 'stop') break
-    if (await stairsDescend(sc, lv) === 'stop') break
+    if (await stairsCut(sc, lv) === 'stop') {
+      // W5-3b: hitting an unmineable ore (e.g. deepslate_gold_ore with a stone pick) rotates 90 deg
+      // clockwise honestly (no x-ray) instead of hard-aborting the entire deep staircase descent.
+      if (sc.oreBlocked && oreTurns < 3) {
+        const ndx = -sc.dz, ndz = sc.dx
+        sc.dx = ndx; sc.dz = ndz; sc.dir = [ndx, ndz]
+        sc.stopped = null; sc.oreBlocked = false
+        oreTurns++
+        continue
+      }
+      break
+    }
+    if (await stairsDescend(sc, lv) === 'stop') {
+      // W17C (w17b-l2-ow slot-1): if the very first step in `dir` fails to advance in daytime, rotate 90 deg
+      // clockwise honestly instead of aborting on a single wedged/obstructed face.
+      if (sc.stepBlocked && sc.cut === 0 && !sc.nightWork && stepTurns < 3) {
+        const ndx = -sc.dz, ndz = sc.dx
+        sc.dx = ndx; sc.dz = ndz; sc.dir = [ndx, ndz]
+        sc.stopped = null; sc.stepBlocked = false
+        stepTurns++
+        continue
+      }
+      break
+    }
+    oreTurns = 0
+    stepTurns = 0
   }
 
   return stairsReport(sc)
@@ -206,9 +249,10 @@ async function stairsFooting (sc: StairsCtx, lv: StairsLevel, opened = false): P
   const { session, bot, mcData, dir, dx, dz, deadline, again, guard, maxFallHp } = sc
   if (gameClock.now() >= deadline) { sc.stopped = `время вышло на ${sc.cut}-й ступеньке`; return 'stop' }
   const hp = bot.health ?? 20
-  if (hp < 6) { sc.stopped = `здоровья ${Math.round(hp)} — дальше не копаю`; return 'stop' }
+  const hpDisplay = hp > 0 ? Math.ceil(hp) : 0
+  if (hp < 6) { sc.stopped = `здоровья ${hpDisplay} — дальше не копаю`; return 'stop' }
 
-  const worn = toolShortfall(bot, mcData, { need: SWINGS_PER_LEVEL })
+  const worn = checkPickShortfall(bot, mcData, { need: SWINGS_PER_LEVEL })
   if (worn) { sc.stopped = worn; return 'stop' }
 
   // Once at the top of every level and again before every swing below: a
@@ -231,6 +275,30 @@ async function stairsFooting (sc: StairsCtx, lv: StairsLevel, opened = false): P
   if (wet) { sc.stopped = wet; return 'stop' }
   const hz = hazardAt(bot, [head, mid, low])
   if (hz) { sc.stopped = `${hz} — дальше не копаю`; return 'stop' }
+  // W17B (P0 suffocation): sand/gravel column over `head` collapses into the staircase on cut
+  // (drags water in if wet, or exceeds stairsCut's 1-retry budget on multi-block columns at night).
+  if (!opened) {
+    const overHead = bot.blockAt(head.offset(0, 1, 0))
+    if (overHead && FALLING.has(overHead.name)) {
+      let fallDepth = 0
+      let wetFall = false
+      for (let dy = 1; dy <= 4; dy++) {
+        const cell = head.offset(0, dy, 0)
+        const fb = bot.blockAt(cell)
+        if (!fb || !FALLING.has(fb.name)) {
+          if (fb && (fb.name === 'water' || /lava/.test(fb.name))) wetFall = true
+          break
+        }
+        fallDepth++
+        for (const [ox, oz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const nb = bot.blockAt(cell.offset(ox, 0, oz))
+          if (nb && (nb.name === 'water' || /lava/.test(nb.name))) wetFall = true
+        }
+      }
+      if (wetFall) { sc.stopped = `над ступенькой сыпучий ${overHead.name} у жидкости — дальше не копаю`; return 'stop' }
+      if (sc.nightWork && fallDepth >= 2) { sc.stopped = `над ступенькой колонна сыпучего ${overHead.name} — ночью не подкапываю`; return 'stop' }
+    }
+  }
   const lowBlock = bot.blockAt(low)
   if (lowBlock && lowBlock.name === 'bedrock') { sc.stopped = 'бедрок — ниже не пройти'; return 'stop' }
 
@@ -306,12 +374,16 @@ async function stairsCut (sc: StairsCtx, lv: StairsLevel): Promise<'stop' | unde
     const seen = await guard.check()
     if (seen) { refused = seen; break }
     const problem = stairQuickBreak(bot, b) ? null : missingHarvestTool(bot, b, mcData)
-    if (problem) { refused = problem; break }
+    if (problem) {
+      if (/_ore$/.test(b.name)) sc.oreBlocked = true
+      refused = problem
+      break
+    }
     // ND_OW_GRAVEL_SETTLE=1: песок/гравий над клеткой падает через ~10 тиков после вскрытия (2 тика задержки + падение блока);
     // перечитать клетку сразу — увидеть воздух и шагнуть под колонну (удушья C2–C9).
     const settle = typeof process !== 'undefined' && process.env.ND_OW_GRAVEL_SETTLE === '1' && FALLING.has(bot.blockAt(cell.offset(0, 1, 0))?.name)
     try {
-      await equipBestTool(bot, b)
+      await equipDigPick(bot, b)
       await withTimeout(digVisibleBlock(bot, b, ctl), 20000, 'блок не ломается')
     } catch (e) {
       refused = e.message
@@ -327,7 +399,7 @@ async function stairsCut (sc: StairsCtx, lv: StairsLevel): Promise<'stop' | unde
     const left = bot.blockAt(cell)
     if (left && left.boundingBox !== 'empty') {
       try {
-        await equipBestTool(bot, left)
+        await equipDigPick(bot, left)
         await withTimeout(digVisibleBlock(bot, left, ctl), 20000, 'блок не ломается')
       } catch (e) {
         refused = e.message
@@ -349,9 +421,12 @@ async function stairsCut (sc: StairsCtx, lv: StairsLevel): Promise<'stop' | unde
   if (opened) { sc.stopped = opened; return 'stop' }
   if (plugWaterEnabled() && await stairsFooting(sc, lv, true) === 'stop') return 'stop'
   const nightSafety = nightWork ? require('../night-work') as typeof import('../night-work') : null
+  // W3-3b: при безопасном спуске в пещеру (lv.drop > 1, пол проверен floorBelow/judgeDrop)
+  // оценивать риск на реальной клетке приземления, а не в воздухе на low (где !floor давало 3600 с).
+  const nightTarget = lv.drop > 1 ? feet.offset(sc.dx, -lv.drop, sc.dz) : low
   const work = nightSafety ? (process.env.ND_NIGHT_FAIL_KEY === '1'
-    ? await nightSafety.prepareStep(bot, ctl, low, feet, 3.25, 3)
-    : { ...nightSafety.step(bot, low, feet, 3.25, undefined, 3), torchPlaced: false, nightRefusal: undefined }) : null
+    ? await nightSafety.prepareStep(bot, ctl, nightTarget, feet, 3.25, 3)
+    : { ...nightSafety.step(bot, nightTarget, feet, 3.25, undefined, 3), torchPlaced: false, nightRefusal: undefined }) : null
   if (work?.torchPlaced) sc.torches++
   if (work?.stopped) {
     sc.nightRefusal = work.nightRefusal
@@ -371,7 +446,32 @@ async function stairsDescend (sc: StairsCtx, lv: StairsLevel): Promise<'stop' | 
   // floor next door is a paid one nobody agreed to.
   if (drop > 1) {
     if (!await walkOff(bot, ctl, low, dir, feet.y)) { sc.stopped = 'не смог сойти с уступа в пещеру'; return 'stop' }
-  } else if (!await stepForward(bot, ctl, low)) { sc.stopped = 'не смог шагнуть на ступеньку'; return 'stop' }
+  } else {
+    // W17C (w17b-l2-ow slot-1): clear any stale sneak/back control state before stepping down, and if feet/head
+    // are caught in a trapping partial block (e.g. shipwreck oak_trapdoor/door/cobweb), break it and retry once.
+    try { bot.clearControlStates() } catch {}
+    let stepped = await stepForward(bot, ctl, low)
+    if (!stepped && !ctl.aborted) {
+      const trapRe = /trapdoor|door|cobweb|fence_gate|slab|stairs|vine|berry_bush|powder_snow|carpet|snow$/
+      for (const cell of [feet, feet.offset(0, 1, 0)]) {
+        const tb = bot.blockAt(cell)
+        if (!tb || tb.name === 'air' || tb.name === 'cave_air' || /water|lava/.test(tb.name)) continue
+        if (tb.boundingBox === 'block' || trapRe.test(tb.name)) {
+          try {
+            await equipDigPick(bot, tb)
+            await withTimeout(digVisibleBlock(bot, tb, ctl), 6000, 'блок в ногах не ломается')
+          } catch {}
+        }
+      }
+      try { bot.clearControlStates() } catch {}
+      const ceilClear = bot.blockAt(feet.offset(0, 2, 0))?.boundingBox !== 'block'
+      if (ceilClear) {
+        try { bot.setControlState('jump', true); await sleep(120); bot.setControlState('jump', false) } catch {}
+      }
+      stepped = await stepForward(bot, ctl, low.offset(dx * 0.35, 0, dz * 0.35), 1800)
+    }
+    if (!stepped) { sc.stepBlocked = true; sc.stopped = 'не смог шагнуть на ступеньку'; return 'stop' }
+  }
 
   // Confirm the body is standing IN the step, not on its lip. Planning the
   // next cut from the old level flattens the staircase into a corridor —
@@ -446,6 +546,7 @@ async function stairsReport (sc: StairsCtx) {
   // Swings left matters more the deeper we are: the climb home is three digs a
   // level, so the brain has to be able to turn back while it still can.
   const picks = toolStatus(bot, 'pickaxe')
+  const carriedTotal = carriedPickBudget(bot)
   return {
     ...(plugWaterEnabled() ? { liquidPlugs: sc.plugs.placed } : {}),
     mode: 'лестница',
@@ -459,7 +560,7 @@ async function stairsReport (sc: StairsCtx) {
     underside,
     drops: drops.length ? drops : undefined,
     gained: diffItems(before, countItems(bot)),
-    pickaxeLeft: picks.total,
+    pickaxeLeft: carriedTotal !== null ? Math.max(picks.total, carriedTotal) : picks.total,
     // The sum alone misled try-tools into reading 135 as "the give did not
     // land": it was five swings of worn iron plus a fresh stone pick the
     // autopilot had just made. A brain reading the sum has the same blind

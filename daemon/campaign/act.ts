@@ -3,7 +3,7 @@
 import { OW_DEEP } from './flags'
 import { call } from './rpc'
 import { stage, strategyExecuting, strategyInterrupted, state, sit, hunting, restIdleUntil, died, resting, fighting,
-  dangerZone, stairEntrance, known, netherExplored, netherViewRevision, lavaSourceKnown, knownWater, routeSleeping, routeDeadline,
+  dangerZone, stairEntrance, known, netherExplored, netherViewRevision, lavaSourceKnown, addEmptySkySurvey, knownWater, routeSleeping, routeDeadline,
   routeStepNow, setFighting, setKnownWater, setLavaSourceKnown, setManualControl, setNetherExplored,
   setNetherViewRevision, setRouteEntered, setRouteSleeping, setStairEntrance } from './state'
 import { telemetry, telParams, seamSnapshot, log } from './log'
@@ -198,7 +198,9 @@ async function act (method, params: any = {}, again = 0) {
   if (r.by) bits.push(`прервано: ${r.by.type}`)
   if (r.code && r.code !== 'OK') bits.push(`код ${r.code}`)
   const p = state.pos ? `(${state.pos.x},${state.pos.y},${state.pos.z})` : ''
-  log(`${method} ${JSON.stringify(params)} → ${r.status} hp${Math.round(state.health ?? 0)} еда${state.food ?? '?'} ${p} ${bits.join(' | ')}`)
+  const hpVal = state.health ?? 0
+  const hpDisp = hpVal > 0 && hpVal < 1 ? 1 : Math.round(hpVal)
+  log(`${method} ${JSON.stringify(params)} → ${r.status} hp${hpDisp} еда${state.food ?? '?'} ${p} ${bits.join(' | ')}`)
   if (died && stage !== '-' && method !== 'stop') throw new Error('умер — этап прерван, следующий шаг выбираю после возрождения')
   // The tactical body keeps protecting us; return its interruption before legacy recovery takes over.
   if (strategyExecuting && strategyInterrupted) throw Object.assign(new Error('STRATEGY_INTERRUPTED: обстановка изменилась, нужно наблюдение и новый план'), { strategyInterrupted: true })
@@ -226,6 +228,13 @@ async function act (method, params: any = {}, again = 0) {
     return r
   }
   if (dim() === 'overworld' && r.detail) {
+    // Record empty full-range sky lava surveys so chores/night/scoutLava never rebuild towers in place (baseline-p1 Slot 3).
+    if (method === 'portal_natural' && params.mode === 'survey' && Number(params.radius || 0) >= 96 && r.status === 'done' && state.pos) {
+      const usable = [r.detail.best, ...(Array.isArray(r.detail.sites) ? r.detail.sites : []),
+        ...(Array.isArray(r.detail.terrain?.sources) ? r.detail.terrain.sources : [])]
+        .some(site => site && site.usable !== false && site.at && !lavaBad(site.at))
+      if (!usable && typeof addEmptySkySurvey === 'function') addEmptySkySurvey(state.pos)
+    }
     // Лава из строки стопа копки — только видимая/слышимая (stopLava, S8d: чутьё штрека может лишь отказать копать).
     const dugInto = !(Array.isArray(r.detail.blocks) && r.detail.blocks.some(b => b && b.name === 'lava')) && !(r.detail.found === 'lava') ? await stopLava(r) : null
     const seenLava = (Array.isArray(r.detail.blocks) ? r.detail.blocks : []).find(b => b && b.name === 'lava') ||

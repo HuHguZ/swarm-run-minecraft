@@ -55,7 +55,9 @@ async function flintGrind (session, ctl, { max = 40, timeoutSeconds = 90 }: any 
       const c = feet.offset(dx, 0, dz)
       const cells = [c, c.offset(0, 1, 0)].map(p => bot.blockAt(p))
       const under = bot.blockAt(c.offset(0, -1, 0))
+      const ceiling = bot.blockAt(c.offset(0, 2, 0))
       if (!under || under.boundingBox !== 'block' || FLUID.test(under.name) || cells.some(b => !b || FLUID.test(b.name) || /bedrock|obsidian/.test(b.name))) continue
+      if (!ceiling || FLUID.test(ceiling.name) || FALLING.test(ceiling.name)) continue
       if (SIDES.some(([ex, ez]) => [0, 1].some(dy => FLUID.test((bot.blockAt(c.offset(ex, dy, ez)) || {}).name || '')))) continue
       try {
         for (const b of cells) if (b && !isAir(b)) { await equipBestTool(bot, b); await digVisible(bot, b, 4000) }
@@ -67,7 +69,22 @@ async function flintGrind (session, ctl, { max = 40, timeoutSeconds = 90 }: any 
   if (!spot) return { ok: false, tries: 0, flint: flint0, stopped: 'некуда поставить гравий рядом (нужен твёрдый пол и воздух у ног)' }
   let tries = 0
   let why = null
+  let lastHp = bot.health ?? 20
+  const checkHazard = () => {
+    const hpNow = bot.health ?? 20
+    if (hpNow < lastHp - 0.5) return `получил урон (хп ${hpNow > 0 ? Math.ceil(hpNow) : 0}) — помол кремня прерван`
+    lastHp = hpNow
+    if (process.env.ND_CAST_SAFE !== '0' && bot.entities) {
+      try {
+        const threat = (require('./fauna') as typeof import('./fauna')).castHazard(bot, bot.entity.position)
+        if (threat) return `угроза рядом (${threat.name}) — помол кремня прерван`
+      } catch {}
+    }
+    return null
+  }
   while (tries < max && count('flint') === flint0 && count('gravel') > 0 && gameClock.now() < deadline && !ctl.aborted) {
+    const hz = checkHazard()
+    if (hz) { why = hz; break }
     tries++
     // После подбора ходом тело ушло от клетки — новая клетка у ног.
     const s2 = grindSpot(bot)

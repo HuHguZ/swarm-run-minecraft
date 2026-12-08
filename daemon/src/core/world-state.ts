@@ -23,6 +23,8 @@ export interface WorldState {
   revision: number
   /** Physical retry metadata, deliberately excluded from stateKey/usefulProgress. */
   retryContext?: string
+  /** Optional Overworld timeOfDay (0..23999) for dusk/night lookahead; excluded from stateKey. */
+  tod?: number | null
   alive: boolean
 }
 export function fact<T extends FactValue>(value: T | null, source: FactSource, at: number, confidence = 1): Fact<T> {
@@ -45,10 +47,14 @@ export interface Effect {
   atLeast?: Record<string, number>
   facts?: Record<string, FactValue>
   dimension?: Dimension
+  position?: Position | null
+  advanceTicks?: number
   structureSearchMs?: number
   health?: number
   hunger?: number
 }
+const NON_KEY_FACTS = new Set(['tod'])
+const PASSIVE_FACTS = new Set(['tod', 'night', 'nether_search_state'])
 export function applyEffect(state: WorldState, effect: Effect, source: FactSource = 'inferred'): WorldState {
   const next = cloneWorld(state)
   for (const [key, delta] of Object.entries(effect.inventory ?? {})) next.inventory[key] = Math.max(0, (next.inventory[key] ?? 0) + delta)
@@ -56,19 +62,34 @@ export function applyEffect(state: WorldState, effect: Effect, source: FactSourc
   for (const [key, minimum] of Object.entries(effect.atLeast ?? {})) next.resources[key] = Math.max(amount(next, key), minimum)
   for (const [key, value] of Object.entries(effect.facts ?? {})) next.facts[key] = fact(value, source, next.elapsedMs)
   if (effect.dimension) next.dimension = effect.dimension
+  if (effect.position !== undefined) next.position = effect.position && { ...effect.position }
   if (effect.health !== undefined) next.health = effect.health
   if (effect.hunger !== undefined) next.hunger = effect.hunger
   if (effect.structureSearchMs) next.structureSearchMs += effect.structureSearchMs
+  if (effect.advanceTicks && effect.advanceTicks > 0) {
+    const dt = Math.round(effect.advanceTicks)
+    next.elapsedMs += dt * 50
+    const curTod = typeof next.tod === 'number' && Number.isFinite(next.tod)
+      ? next.tod
+      : next.facts.tod?.status === 'known' && Number.isFinite(Number(next.facts.tod.value))
+        ? Number(next.facts.tod.value) : null
+    if (curTod !== null) {
+      const nextTod = ((curTod + dt) % 24000 + 24000) % 24000
+      next.tod = nextTod
+      if (next.facts.tod) next.facts.tod = fact(nextTod, source, next.elapsedMs)
+      if (next.dimension === 'overworld') next.facts.night = fact(nextTod >= 12542 && nextTod <= 23459, source, next.elapsedMs)
+    }
+  }
   return next
 }
 export function stateKey(state: WorldState): string {
   const resources = Object.entries(state.resources).filter(([, value]) => value > 0).sort(([a], [b]) => a.localeCompare(b))
-  const facts = Object.entries(state.facts).filter(([, value]) => value.status === 'known').sort(([a], [b]) => a.localeCompare(b))
+  const facts = Object.entries(state.facts).filter(([key, value]) => value.status === 'known' && !NON_KEY_FACTS.has(key)).sort(([a], [b]) => a.localeCompare(b))
     .map(([key, value]) => [key, value.value])
   return JSON.stringify([state.dimension, resources, facts, Math.min(180000, state.structureSearchMs), state.alive, Math.min(20, state.health), Math.min(18, state.hunger)])
 }
 export function usefulProgress(before: WorldState, after: WorldState): boolean {
   return stateKey(before) !== stateKey(after) && (Object.entries(after.resources).some(([key, value]) => value > amount(before, key)) ||
-    Object.entries(after.facts).some(([key, value]) => value.status === 'known' && JSON.stringify(value.value) !== JSON.stringify(before.facts[key]?.value)) ||
+    Object.entries(after.facts).some(([key, value]) => value.status === 'known' && !PASSIVE_FACTS.has(key) && JSON.stringify(value.value) !== JSON.stringify(before.facts[key]?.value)) ||
     before.dimension !== after.dimension || after.health > before.health || after.hunger > before.hunger)
 }

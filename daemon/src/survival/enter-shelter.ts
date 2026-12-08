@@ -51,16 +51,35 @@ async function lightNiche (bot, ctl) {
     await withTimeout(bot.equip(item, 'hand'), 5000)
     const feet = bot.entity.position.floored()
     for (const at of [feet.offset(0, 1, 0), feet]) {
+      const existing = bot.blockAt(at)
+      if (existing && /torch/.test(existing.name)) return true
       for (const dir of SIDES) {
         if (ctl.aborted) return false
         const wall = bot.blockAt(at.plus(dir))
         if (!wall || wall.boundingBox !== 'block') continue
         if (/water|lava/.test(wall.name)) continue
         try {
-          await bot.lookAt(at.offset(0.5, 0.5, 0.5), true)
-          await withTimeout(bot.placeBlock(wall, dir.scaled(-1)), 4000)
+          const faceX = wall.position.x + 0.5 - dir.x * 0.5
+          const faceY = wall.position.y + 0.5
+          const faceZ = wall.position.z + 0.5 - dir.z * 0.5
+          await bot.lookAt(new Vec3(faceX, faceY, faceZ), true)
+          await withTimeout(bot.placeBlock(wall, dir.scaled(-1)), 1500)
         } catch {}
+        if (ctl.aborted) return false
         const now = bot.blockAt(at)
+        if (now && /torch/.test(now.name)) return true
+      }
+    }
+    // W29 (w28-l3-fullrun slot-1): fallback to a floor torch under feet when wall faces fail or walls === 0.
+    if (!ctl.aborted) {
+      const floor = bot.blockAt(feet.offset(0, -1, 0))
+      const atFeet = bot.blockAt(feet)
+      if (isSolidFloor(floor) && atFeet && atFeet.boundingBox === 'empty') {
+        try {
+          await bot.lookAt(new Vec3(floor.position.x + 0.5, floor.position.y + 1, floor.position.z + 0.5), true)
+          await withTimeout(bot.placeBlock(floor, new Vec3(0, 1, 0)), 1500)
+        } catch {}
+        const now = bot.blockAt(feet)
         if (now && /torch/.test(now.name)) return true
       }
     }
@@ -70,27 +89,55 @@ async function lightNiche (bot, ctl) {
   return false
 }
 
+function isSolidFloor (b) {
+  if (!b || b.boundingBox !== 'block') return false
+  if (/lava|water|bubble_column|fire|soul_fire|magma_block|cactus|campfire|soul_campfire|pointed_dripstone|sweet_berry_bush|powder_snow/.test(b.name)) return false
+  if (Array.isArray(b.shapes) && b.shapes.length > 0) {
+    const holdsCenter = b.shapes.some(sh => sh[0] <= 0.35 && sh[3] >= 0.65 && sh[2] <= 0.35 && sh[5] >= 0.65 && sh[4] >= 0.5)
+    if (!holdsCenter) return false
+  }
+  return true
+}
+
 async function sinkOne (bot, mcData, handSandstone = false) {
   const feet = bot.entity.position.floored()
   const below = bot.blockAt(feet.offset(0, -1, 0))
   const under = bot.blockAt(feet.offset(0, -2, 0))
   if (!below) return { stopped: 'мир под ногами не прогружен' }
+  if (below.boundingBox === 'empty') return { stopped: 'под ногами пустота — копать нечего' }
   if (below.name === 'bedrock') return { stopped: 'под ногами бедрок' }
 
-  if (under && /lava/.test(under.name)) return { stopped: 'под ногами лава — дальше не копаю' }
-  if (under && under.name === 'water') return { stopped: 'под ногами вода — дальше не копаю' }
+  if (!under) return { stopped: 'мир под ногами не прогружен' }
+  if (/lava/.test(under.name)) return { stopped: 'под ногами лава — дальше не копаю' }
+  if (under.name === 'water') return { stopped: 'под ногами вода — дальше не копаю' }
+  if (/fire|soul_fire|magma_block/.test(under.name)) return { stopped: `под ногами ${under.name} — дальше не копаю` }
   // Лава сбоку от клетки, в которую упадём: вскроем стенку — затечёт в нору.
+  let wallsBelow = 0
+  let wallsUnder = 0
   for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
     for (const dy of [-1, -2]) {
       const side = bot.blockAt(feet.offset(dx, dy, dz))
       if (side && /lava/.test(side.name)) return { stopped: 'лава в стенке ямы — тут не копаю' }
       // Вода в стенке затечёт в нору, а закрытый потолок сделает её ловушкой (tw-a-s1-3 15.10: нора у пруда, утонул).
       if (side && /^(water|bubble_column|seagrass|tall_seagrass|kelp|kelp_plant)$/.test(side.name)) return { stopped: 'вода в стенке ямы — тут не копаю' }
+      if (side && side.boundingBox === 'block' && !/lava|water/.test(side.name)) {
+        if (dy === -1) wallsBelow++
+        else wallsUnder++
+      }
     }
   }
-  if (under && under.boundingBox === 'empty') {
+  const inNether = String(worlds.worldOf(bot) || '').replace(/^minecraft:/, '') === 'the_nether'
+  if (inNether) {
+    // W15-1b (Slot 2): в Аду никогда не пробивать тонкую корку/уступ прямо под ногами в пустоту пещеры.
+    if (!isSolidFloor(under)) {
+      return { stopped: 'под ногами пустота или обрыв (Ад) — дальше не копаю' }
+    }
+    if (wallsBelow < 2 || wallsUnder === 0) {
+      return { stopped: 'стою на тонком уступе над пустотой (Ад) — вниз не копаю' }
+    }
+  } else if (under.boundingBox === 'empty') {
     const deeper = bot.blockAt(feet.offset(0, -3, 0))
-    if (deeper && deeper.boundingBox === 'empty') {
+    if (!isSolidFloor(deeper)) {
       return { stopped: 'под ногами пустота (пещера) — дальше не копаю' }
     }
   }
@@ -126,7 +173,10 @@ async function shelter (session, ctl, { mode = 'enter', depth = 2, torch = true 
   if (how === 'enter') return enterShelter(session, ctl, { depth, torch: torch !== false })
   if (how === 'exit') return exitShelter(session, ctl, { depth })
   if (how === 'box') return await boxShelter(session, ctl, true) || { stopped: 'не удалось закрыться на месте', sealed: false }
-  if (how === 'light') return { torch: await lightNiche(session.bot, ctl) }
+  if (how === 'light') {
+    const lit = await lightNiche(session.bot, ctl)
+    return lit ? { torch: true } : { torch: false, stopped: 'факел не встал' }
+  }
   // Digging a hole because the mode was misspelled is the worst possible
   // reading of an unclear order.
   throw new Error(`не знаю режим ${mode}, бывает enter, exit, box или light`)
@@ -145,7 +195,15 @@ async function enterShelter (session, ctl, { depth, torch, box = true, maxSwings
   const handDesert = process.env.ND_OW_DESERT_HAND_SHELTER === '1' && worlds.worldOf(bot) === 'overworld' &&
     !bot.inventory.items().some(i => /_pickaxe$/.test(i.name)) && /^(sand|sandstone|red_sandstone)$/.test(ground.name)
   const noTool = missingHarvestTool(bot, ground, mcData)
-  if (noTool && !(handDesert && /^(sandstone|red_sandstone)$/.test(ground.name))) throw new Error(noTool)
+  if (noTool && !(handDesert && /^(sandstone|red_sandstone)$/.test(ground.name))) {
+    // W32 (w31-l3-fullrun slot-3@35.3m): under active hostile threat (e.g. Skeleton on tuff with broken pickaxe),
+    // immediately fall back to boxShelter instead of throwing and leaving the bot exposed!
+    if (!ctl.aborted && box && nearestHostile(bot, 18)) {
+      const boxed = await boxShelter(session, ctl)
+      if (boxed && boxed.sealed) return boxed
+    }
+    throw new Error(noTool)
+  }
   if (handDesert) {
     let ready = false
     try { ready = await (require('../actions/desert') as typeof import('../actions/desert')).desertRoof(session, ctl) } catch {}
@@ -164,13 +222,33 @@ async function enterShelter (session, ctl, { depth, torch, box = true, maxSwings
   // maxSwings — refuge: яма, которая не углубляется, под зомби — 9 взмахов (~9 с)
   // стоят жизни (H); два лишних — и хватит.
   const swingCap = maxSwings || want * 3
+  let fellThrough = false
   while (depthNow() < want && swings < swingCap && !ctl.aborted && gameClock.now() < deadline) {
     // center (refuge): тело, сдвинутое к краю клетки (толкнул моб), стоит и на
     const was = depthNow()
     const step = await sinkOne(bot, mcData, handDesert)
     swings++
     if (step.stopped) { stopped = step.stopped; break }
+    // W15-1b: неожиданный провал под пол (> 2 блоков за один удар или всё ещё в падении) — не копать и не врать про «нору на N вниз».
+    if (depthNow() - was > 2 || bot.entity.onGround === false) {
+      fellThrough = true
+      stopped = 'пол под ногами провалился — прерываю копку норы'
+      break
+    }
     if (center && depthNow() === was) { try { await (require('.././fortify') as typeof import('.././fortify')).centerInCell(bot, 500) } catch {} await sleep(250) }
+  }
+  if (fellThrough) {
+    const note = `провалился под пол (${stopped}) — это не нора`
+    session.journal.append('убежище', note, bot.entity.position)
+    return {
+      mode: 'enter',
+      at: xyz(bot.entity.position),
+      depth: 0,
+      sealed: false,
+      torch: false,
+      note,
+      stopped
+    }
   }
   if (!stopped && depthNow() < want) {
     if (ctl.aborted) stopped = 'прервано'
@@ -214,6 +292,12 @@ async function enterShelter (session, ctl, { depth, torch, box = true, maxSwings
       dug = depthNow()
       seal = await sealAbove(bot, ctl, handDesert)
     }
+  }
+  // W21 (w20-l2-ow slot-1): яма встала на 1 блоке (вода в стенке) и потолок не закрывается из-за отсутствия стенок —
+  // строим закрытую коробку на месте (boxShelter) вместо бесконечного возврата «ПОТОЛОК ОТКРЫТ»!
+  if (!seal.ok && dug <= 1 && box && !ctl.aborted && !inWater(bot)) {
+    const boxed = await boxShelter(session, ctl)
+    if (boxed && boxed.sealed) return boxed
   }
 
   // Бока клетки тела (ноги, голова) — сплошь; открытый бок (нора у склона, у пещеры) заложить, не вышло — нора не
@@ -361,6 +445,12 @@ function nearestPlayerName (bot, radius) {
 
 async function boxShelter (session, ctl, explain = false) {
   const bot = session.bot
+  // W17B (w17a-l2-ow slot 1 suffocated@33.7m): never box in while head is already buried in a solid block!
+  const headCell = bot.entity?.position && typeof bot.blockAt === 'function'
+    ? bot.blockAt(bot.entity.position.offset(0, 1.62, 0).floored()) : null
+  if (headCell && headCell.boundingBox === 'block') {
+    return explain ? { stopped: `не удалось закрыться на месте: голова в блоке (${headCell.name})`, sealed: false } : null
+  }
   const fortify: typeof import('.././fortify') = require('.././fortify')
   try {
     const box = await fortify.boxIn(bot, { roof: true, ctl, timeoutMs: 800, hard: false })

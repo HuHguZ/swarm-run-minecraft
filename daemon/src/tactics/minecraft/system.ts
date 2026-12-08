@@ -1,12 +1,13 @@
 // Тактика: TacticalSystem — арбитр действий, эпизод, исполнение, отпуск тела.
 import { TacticalArbiter } from '../arbiter'
-import { S4D, piglinNiche, threatLevel, hasObservedTarget, canRepelLavaAttacker, meleeReachable, type TacticalState, type Candidate, type ThreatLevel, type ControlOwner, type ActionId } from '../state'
+import { S4D, piglinNiche, canClimbLava, threatLevel, hasObservedTarget, canRepelLavaAttacker, meleeReachable, type TacticalState, type Candidate, type ThreatLevel, type ControlOwner, type ActionId } from '../state'
 import { EscapeProgress, type EscapeObservation } from '../escape-progress'
-import { drinkFireResistance, climbFromLava, inLava } from '../lava-escape'
+import { drinkFireResistance, climbFromLava, inLava, canQuenchLava, quenchLavaWithWater } from '../lava-escape'
 import { createEmergencyEscape } from '../../combat/emergency-escape'
 import { webBoatEscape } from '../web-boat'
 import { runBoatHop } from '../../combat/boat-hop'
-import { blastNear, dodgeBlast, shieldBlast, shieldableBlast } from '../blast'
+import { blastNear, dodgeBlast, shieldBlast, shieldableBlast, tntCharges, TNT_REACH } from '../blast'
+import { clearWeb } from '../../rpc/hazards'
 import * as clock from '../../game-clock'
 import * as locks from '../../reflex-lock'
 import * as survival from '../../survival'
@@ -18,8 +19,246 @@ import * as pick from '../../pick'
 import { Vec3 } from 'vec3'
 import * as lavaNav from '../../lava-nav'
 import * as polarBear from '../../polar-bear'
-import { minecraftPorts, EXHAUSTION_HOLD_MS, FIGHT_RECOVERY_HP, stateSnapshot, commandedEscape, shieldCanContinue, IDLE_COOLED, rememberUnreachable, dropBehind, FLEE_SAFE_DISTANCE, foodActions, observeTactics } from './observe'
+import { minecraftPorts, EXHAUSTION_HOLD_MS, FIGHT_RECOVERY_HP, stateSnapshot, commandedEscape, shieldCanContinue, IDLE_COOLED, rememberUnreachable, dropBehind, FLEE_SAFE_DISTANCE, foodActions, observeTactics, findTwoHighOverhang } from './observe'
 import type { TacticalPorts, MinecraftEntity, Episode, Controller, MinecraftSession, TacticalSnapshot } from './observe'
+
+const AIR_POCKET_UNBREAKABLE = /^(bedrock|obsidian|crying_obsidian|reinforced_deepslate|barrier|end_portal_frame)$/
+
+/** Emergency underwater air pocket: dig ceiling or 1x2 wall alcove along visible faces and rise to breathe. */
+export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promise<{ ok: boolean; how: string; dug: number }> {
+  if (!bot?.entity?.position || ctl.aborted) return { ok: false, how: 'aborted', dug: 0 }
+  const tools = require('../../tools') as typeof import('../../tools')
+  const breathingNow = (): boolean => {
+    const head = bot.blockAt(pick.eyeOf(bot))
+    return !!head && head.boundingBox === 'empty' && (!movement.waterCell(head) || head.name === 'bubble_column')
+  }
+  let dug = 0
+  const digCell = async (pos: Vec3): Promise<boolean> => {
+    if (ctl.aborted) return false
+    const block = bot.blockAt(pos)
+    if (!block || block.boundingBox !== 'block' || AIR_POCKET_UNBREAKABLE.test(block.name || '')) return false
+    const aim = pick.blockAim(bot, pos, { range: 4.5, seeThrough: null })
+    if (!aim) return false
+    const best = tools.bestFor(bot, block)
+    // W16-3a (Slot 1): underwater mining applies a 5× (or 25× floating) digTime penalty — allow up to 12s
+    // (or fast dry blocks like dirt/gravel/sand/stone with pickaxe) instead of rejecting every block at 3.5s!
+    const dryMs = (() => {
+      try {
+        const g = Object.create(bot)
+        g.entity = Object.create(bot.entity)
+        g.entity.onGround = true
+        g.entity.isInWater = false
+        return tools.bestFor(g, block).ms
+      } catch { return best.ms }
+    })()
+    if (!Number.isFinite(best.ms) || (best.ms > 12000 && !(Number.isFinite(dryMs) && dryMs <= 2000))) return false
+    if (best.item && bot.heldItem !== best.item) {
+      try { await bot.equip(best.item, 'hand') } catch {}
+      if (ctl.aborted) return false
+    }
+    try {
+      await bot.lookAt(aim, true)
+      if (ctl.aborted) return false
+      await bot.dig(block, false, null, ctl)
+    } catch { return false }
+    if (bot.blockAt(pos)?.boundingBox !== 'block') { dug++; return true }
+    return false
+  }
+  const riseAndBreathe = async (dir: [number, number] | null, maxMs = 1200): Promise<boolean> => {
+    const end = clock.now() + maxMs
+    try {
+      if (dir) {
+        const yaw = Math.atan2(-dir[0], -dir[1])
+        await bot.look(yaw, 0, true).catch(() => {})
+        bot.setControlState('forward', true)
+      }
+      bot.setControlState('jump', true)
+      while (!ctl.aborted && clock.now() < end) {
+        if (breathingNow() || (bot.oxygenLevel ?? 0) >= 18) return true
+        await movement.sleep(50)
+      }
+      return breathingNow() || (bot.oxygenLevel ?? 0) >= 18
+    } finally {
+      bot.setControlState('forward', false)
+      bot.setControlState('jump', false)
+    }
+  }
+  const feet = bot.entity.position.floored()
+  bot.pathfinder?.setGoal?.(null)
+  bot.clearControlStates?.()
+  // 1) Dig straight into solid ceiling overhead (y+2, or y+3 if y+2 is water, or adjacent ceiling) so trapped bubbles rise into a dry pocket (W16-3a).
+  if (await digCell(feet.offset(0, 2, 0))) {
+    if (await riseAndBreathe(null, 800)) return { ok: true, how: 'ceiling_pocket', dug }
+    if (!ctl.aborted && await digCell(feet.offset(0, 3, 0))) {
+      if (await riseAndBreathe(null, 1000)) return { ok: true, how: 'ceiling_pocket', dug }
+    }
+  } else if (!ctl.aborted && bot.blockAt(feet.offset(0, 2, 0))?.boundingBox !== 'block' && await digCell(feet.offset(0, 3, 0))) {
+    if (await riseAndBreathe(null, 1000)) return { ok: true, how: 'ceiling_pocket', dug }
+  }
+  // 2) Dig a 1x2 alcove into the fastest-breaking adjacent solid wall at head height (y+1, y+2).
+  const dirs: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  const wallCandidates = dirs.map(([dx, dz]) => {
+    const b1 = bot.blockAt(feet.offset(dx, 1, dz))
+    const b2 = bot.blockAt(feet.offset(dx, 2, dz))
+    if (!b1 || b1.boundingBox !== 'block' || AIR_POCKET_UNBREAKABLE.test(b1.name || '')) return null
+    if (b2 && b2.boundingBox === 'block' && AIR_POCKET_UNBREAKABLE.test(b2.name || '')) return null
+    const ms1 = tools.bestFor(bot, b1).ms
+    const ms2 = b2?.boundingBox === 'block' ? tools.bestFor(bot, b2).ms : 0
+    if (!Number.isFinite(ms1 + ms2) || ms1 + ms2 > 16000) return null
+    return { dx, dz, ms: ms1 + ms2, digTop: b2?.boundingBox === 'block' }
+  }).filter((c): c is { dx: number; dz: number; ms: number; digTop: boolean } => !!c)
+    .sort((a, b) => a.ms - b.ms)
+  for (const w of wallCandidates) {
+    if (ctl.aborted) break
+    const lowerOk = await digCell(feet.offset(w.dx, 1, w.dz))
+    if (!lowerOk) continue
+    if (w.digTop && !ctl.aborted) await digCell(feet.offset(w.dx, 2, w.dz))
+    if (await riseAndBreathe([w.dx, w.dz], 1200)) return { ok: true, how: 'wall_pocket', dug }
+  }
+  // 3) Adjacent overhead ceiling block (dx, 2, dz) when directly above (0,2,0) was water/unbreakable (W16-3a).
+  for (const [dx, dz] of dirs) {
+    if (ctl.aborted) break
+    if (await digCell(feet.offset(dx, 2, dz))) {
+      if (await riseAndBreathe([dx, dz], 1000)) return { ok: true, how: 'ceiling_side_pocket', dug }
+    }
+  }
+  return { ok: dug > 0 && (breathingNow() || (bot.oxygenLevel ?? 0) >= 18), how: dug > 0 ? 'pocket_partial' : 'no_diggable_pocket', dug }
+}
+
+/** Fast 2-high canopy/overhang refuge against an aggroed Enderman (2.9 blocks tall cannot fit under y+2). */
+export async function buildEndermanCanopy(bot: MinecraftEntity, ctl: Controller): Promise<{ ok: boolean; how: string; placed: number }> {
+  if (!bot?.entity?.position || ctl.aborted) return { ok: false, how: 'aborted', placed: 0 }
+  const coveredNow = (): boolean => {
+    const f = bot.entity.position.floored()
+    return bot.blockAt(f.offset(0, 2, 0))?.boundingBox === 'block'
+  }
+  if (coveredNow()) return { ok: true, how: 'already_covered', placed: 0 }
+  bot.pathfinder?.setGoal?.(null)
+  bot.clearControlStates?.()
+  // Keep gaze below Enderman eye level (y+2.55) while moving to cover.
+  try { await bot.look?.(bot.entity.yaw ?? 0, -0.35, true) } catch {}
+
+  const feet = bot.entity.position.floored()
+  // 1) Free & fastest: sprint directly under an adjacent visible 2-high overhang (within 3 blocks).
+  const overhang = findTwoHighOverhang(bot, feet)
+  if (overhang) {
+    const target = overhang.offset(0.5, 0, 0.5)
+    const end = clock.now() + 1400
+    try {
+      bot.setControlState?.('forward', true)
+      bot.setControlState?.('sprint', true)
+      while (!ctl.aborted && clock.now() < end) {
+        if (coveredNow()) return { ok: true, how: 'overhang', placed: 0 }
+        const p = bot.entity.position
+        const yaw = Math.atan2(-(target.x - p.x), -(target.z - p.z))
+        try { await bot.look?.(yaw, -0.35, true) } catch {}
+        await movement.sleep(50)
+      }
+      if (coveredNow()) return { ok: true, how: 'overhang', placed: 0 }
+    } finally {
+      bot.setControlState?.('forward', false)
+      bot.setControlState?.('sprint', false)
+    }
+    if (ctl.aborted) return { ok: false, how: 'aborted', placed: 0 }
+  }
+
+  // 2) Place a 1-block steady roof cap at feet+(0, 2, 0) against an existing solid cardinal neighbor,
+  // or build the shortest cardinal support column up to y+2 and cap (0, 2, 0).
+  const buildMod = require('../../build') as typeof import('../../build')
+  const place = async (pos: Vec3, steady: boolean): Promise<boolean> => {
+    if (ctl.aborted) return false
+    if (bot.blockAt(pos)?.boundingBox === 'block') return true
+    const res = await buildMod.placeBlockAt(bot, pos, { steady, honest: true, timeoutMs: 800, ctl })
+    return !!res?.ok && bot.blockAt(pos)?.boundingBox === 'block'
+  }
+  const curFeet = bot.entity.position.floored()
+  const roof = curFeet.offset(0, 2, 0)
+  const cardinals: ReadonlyArray<readonly [number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  let placed = 0
+  if (cardinals.some(([dx, dz]) => bot.blockAt(roof.offset(dx, 0, dz))?.boundingBox === 'block')) {
+    if (await place(roof, true)) placed++
+    if (coveredNow()) return { ok: true, how: 'roof_cap', placed }
+    if (ctl.aborted) return { ok: false, how: 'aborted', placed }
+  }
+
+  const pillars = cardinals.map(([dx, dz]) => {
+    if (bot.blockAt(curFeet.offset(dx, -1, dz))?.boundingBox !== 'block') return null
+    const cells: Vec3[] = []
+    for (let dy = 0; dy <= 2; dy++) {
+      const c = curFeet.offset(dx, dy, dz)
+      const b = bot.blockAt(c)
+      if (!b) return null
+      if (b.boundingBox === 'block') continue
+      if (b.boundingBox !== 'empty' || /lava/.test(b.name || '')) return null
+      cells.push(c)
+    }
+    return { cells }
+  }).filter((p): p is { cells: Vec3[] } => !!p)
+    .sort((a, b) => a.cells.length - b.cells.length)
+
+  for (const pillar of pillars) {
+    if (ctl.aborted) return { ok: false, how: 'aborted', placed }
+    let pillarOk = true
+    for (const cell of pillar.cells) {
+      if (await place(cell, false)) placed++
+      else { pillarOk = false; break }
+    }
+    if (pillarOk && await place(roof, true)) placed++
+    if (coveredNow()) return { ok: true, how: 'pillar_canopy', placed }
+  }
+  return { ok: false, how: 'no_canopy', placed }
+}
+
+/** Sprint out of visible damaging area_effect_cloud entities (Dragon's Breath, witch lingering potions). */
+export async function escapeCloud(bot: MinecraftEntity, ctl: Controller): Promise<{ ok: boolean; how: string }> {
+  if (!bot?.entity?.position || ctl.aborted) return { ok: false, how: 'aborted' }
+  const cloudRadius = (e: MinecraftEntity): number => {
+    const keys: string[] = bot.registry?.entitiesByName?.area_effect_cloud?.metadataKeys || []
+    const idx = keys.indexOf('radius')
+    const raw = idx >= 0 ? e.metadata?.[idx] : e.metadata?.[8]
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.min(8, raw) : 3
+  }
+  const activeClouds = (): Array<{ e: MinecraftEntity; r: number }> => {
+    const me = bot.entity.position
+    return (Object.values(bot.entities || {}) as MinecraftEntity[]).filter(e =>
+      e?.name === 'area_effect_cloud' && e.position && e.isValid !== false &&
+      me.y - e.position.y >= -1.8 && me.y - e.position.y <= 1.5
+    ).map(e => ({ e, r: cloudRadius(e) }))
+      .filter(({ e, r }) => Math.hypot(me.x - e.position.x, me.z - e.position.z) <= r + 0.5)
+  }
+  const near = activeClouds()
+  if (!near.length) return { ok: true, how: 'already_clear' }
+  let ax = 0, az = 0
+  const me0 = bot.entity.position
+  for (const { e } of near) {
+    const dx = me0.x - e.position.x, dz = me0.z - e.position.z, n = Math.hypot(dx, dz) || 1
+    ax += dx / n; az += dz / n
+  }
+  const yaw0 = bot.entity.yaw || 0
+  const base = Math.hypot(ax, az) > 1e-4 ? Math.atan2(az, ax) : Math.atan2(-Math.cos(yaw0), -Math.sin(yaw0))
+  const best = [0, 1, -1, 2, -2, 3, -3, 4].map(k => {
+    const a = base + k * Math.PI / 4
+    const dir = { x: Math.cos(a), z: Math.sin(a) }
+    const run = flee.runLength(bot, dir, 6, 3)
+    return { dir, len: run.len, score: run.len * 2 - Math.abs(k) }
+  }).filter(o => o.len >= 1).sort((a, b) => b.score - a.score)[0]
+  if (!best) return { ok: false, how: 'no_safe_lane' }
+  const yaw = Math.atan2(-best.dir.x, -best.dir.z)
+  const end = clock.now() + 1500
+  bot.pathfinder?.setGoal?.(null)
+  try {
+    await bot.look(yaw, 0, true).catch(() => {})
+    bot.setControlState('forward', true)
+    bot.setControlState('sprint', (bot.food ?? 20) > 6)
+    while (!ctl.aborted && clock.now() < end && activeClouds().length > 0) {
+      if (bot.entity.onGround && flee.runLength(bot, best.dir, 1, 3).len < 1) break
+      await movement.sleep(50)
+    }
+  } finally {
+    bot.clearControlStates?.()
+  }
+  return { ok: activeClouds().length === 0, how: activeClouds().length === 0 ? 'stepped_out' : 'still_in_cloud' }
+}
 
 export class TacticalSystem {
   private readonly ports: TacticalPorts
@@ -40,8 +279,9 @@ export class TacticalSystem {
   private level: ThreatLevel = 0
   private observationError: string | undefined
   private pending: Promise<unknown> | null = null
+  private buoyancyActive = false
   private incident: { at: number; hp: number; threat: ThreatLevel; actions: Set<string>; chain: string[]; state: Record<string, unknown>; intent?: Controller } | null = null
-  private readonly onTick = () => { lavaNav.sample(this.session); this.update() }
+  private readonly onTick = () => { this.keepAfloat(); lavaNav.sample(this.session); this.update() }
   private readonly onHealth = () => { this.update(true) }
   private readonly onDamage = (packet?: MinecraftEntity) => {
     if (!packet || !this.bot?.entity || packet.entityId !== this.bot.entity.id) return
@@ -92,6 +332,47 @@ export class TacticalSystem {
     return this.pending || Promise.resolve({ acted: false })
   }
 
+  /** Passive 1.21.11 open-water buoyancy during pathfinder moves: prevents sinking onto riverbeds (W3-2). */
+  private keepAfloat(): void {
+    const bot = this.bot
+    if (!bot?.entity?.position || this.session.bot !== bot) return
+    const stopBuoyancy = () => {
+      if (!this.buoyancyActive) return
+      this.buoyancyActive = false
+      if (!locks.owner(this.session)) { try { bot.setControlState?.('jump', false) } catch {} }
+    }
+    if (locks.owner(this.session) || this.session._airManaged || bot.vehicle ||
+        !bot.pathfinder?.isMoving?.() || bot.pathfinder.isMining?.() || bot.pathfinder.isBuilding?.()) {
+      stopBuoyancy()
+      return
+    }
+    const goalY = this.session.pathGoalY
+    if (typeof goalY === 'number' && goalY < Math.floor(bot.entity.position.y)) {
+      stopBuoyancy()
+      return
+    }
+    const feet = bot.blockAt(bot.entity.position.floored())
+    const eyePos = typeof pick.eyeOf === 'function' ? pick.eyeOf(bot) : bot.entity.position.offset(0, 1.62, 0)
+    const head = bot.blockAt(eyePos)
+    if (!movement.waterCell(feet) || !movement.waterCell(head)) {
+      stopBuoyancy()
+      return
+    }
+    // Never push upward into a solid non-water ceiling (bridge, cave roof, shipwreck deck).
+    const eyeCell = eyePos.floored()
+    for (let dy = 1; dy <= 3; dy++) {
+      const above = bot.blockAt(eyeCell.offset(0, dy, 0))
+      if (!above) break
+      if (above.boundingBox === 'block' && !movement.waterCell(above)) { stopBuoyancy(); return }
+      if (above.boundingBox === 'empty' && !movement.waterCell(above)) break
+    }
+    this.buoyancyActive = true
+    try {
+      bot.setControlState?.('jump', true)
+      if ((bot.oxygenLevel ?? 20) <= 14) bot.setControlState?.('sprint', false)
+    } catch {}
+  }
+
   update(force = false): void {
     if (!this.enabled() || this.session.bot !== this.bot) return
     const now = clock.now()
@@ -111,7 +392,11 @@ export class TacticalSystem {
     // A run that sat out for "escaping" nobody is still the swim out of lava or fire (escapeFire): the cooldown of the
     // no-op flight left the body in a pool with no action for 2 s (stand fuzz-1312: TNT, then lava, level 4 unhandled).
     const swim = state.lava || state.burning && !state.fireResistance && state.water
-    const quick = [...this.failedAt].filter(([id, at]) => now2 - at < 2000 && !(swim && (id === 'Flee' || id === 'CreateDistance'))).map(([id]) => id)
+    const airUrgent = !!(state.drowning || state.criticalAir || state.waterEmergency)
+    const quick = [...this.failedAt].filter(([id, at]) => now2 - at < 2000 &&
+      !(swim && (id === 'Flee' || id === 'CreateDistance')) &&
+      !(airUrgent && id === 'Surface') &&
+      !(state.explosion && id === 'Dodge')).map(([id]) => id)
     state.failedEscapes = quick.length ? [...new Set([...escape.failed, ...quick])] : escape.failed
     // A corner is a place, not a sample: inside an incident the flag turns only after the new value held EXHAUSTION_HOLD_MS.
     // It gates LastStand against Fight/Flee/refuge, and a flag that flickered with each cell walked (or jump) swapped them
@@ -146,7 +431,7 @@ export class TacticalSystem {
     // the losing side's fight (S7 20:08, arms race). Lava, a fall, a blast, a wall or water stay with the tactics.
     const intent = this.session.current
     const arenaFight = state.protectedEncounter && intent?.name === 'fight' && !!intent.params?.arena && !!intent.ctl && !intent.ctl.aborted
-    const hazard = state.waterEmergency || state.lava || state.lavaAhead || state.dangerousFall || state.embedded || state.explosion || state.drowning || state.waterEscape
+    const hazard = state.waterEmergency || state.criticalAir || state.lava || state.lavaAhead || state.dangerousFall || state.embedded || state.explosion || state.drowning || state.waterEscape || state.inCloud
     const arena = state.protectedEncounter && !!this.session.current?.params?.arena && !hazard
     // The blaze skill under fire resistance keeps level 3 too (S1 21:01): at the spawner a crowd of 3+ blazes makes hp < 12
     // level 3, and the takeover (BlockOff/Flee off the platform) died in at least 35 of 66 such episodes in S1's farm
@@ -154,16 +439,31 @@ export class TacticalSystem {
     // Без огнестойкости — тоже (s1c 06.10, решение пользователя «FR — не допуск»): навык сам ведёт бой без неё (радар залпов, щит,
     // коробка с окном, отдых и возврат); перехват уровня 3 рвал его и кампания звала его снова — два хозяина одного боя.
     const blazeOwned = state.protectedEncounter && this.session.current?.name === 'blaze' && !hazard
+    // The dragon skill in the_end runs its own void-safe guards (fallGuard water/pearl clutch, cloudReflex, fireballAlarm,
+    // lookGuard, fightEnderman, hideAndHeal). Generic L3/L4 tactical interrupts (inCloud, dangerousFall, own bed blast,
+    // dragon/enderman hits) aborted dragon 47-79 times per fight, breaking perch bed cycles, crystal shooting, station building,
+    // and obsidian-platform bridges (w17a-l2-dragon-e2e). Keep only hazards dragon cannot self-handle (embedded/lava/drowning).
+    const dragonHazard = state.embedded || state.lava || state.waterEmergency || state.criticalAir || state.drowning
+    const dragonOwned = state.protectedEncounter && this.session.current?.name === 'dragon' &&
+      /end/i.test(String(state.dimension || this.bot?.game?.dimension || '')) && !dragonHazard
+    // Portal room search & activation (`stronghold mode=room|fill`): endportal fights silverfish, breaks the spawner,
+    // eats at hp < 12, and steps out of lava natively. Never abort room/fill on silverfish into campaign flee while hp >= 10 (w17c s2, w21 s1).
+    const threateningEnemies = state.enemies.filter(e => e.threatening)
+    const onlySilverfishThreat = threateningEnemies.length > 0 && threateningEnemies.every(e => e.kind === 'silverfish')
+    const strongholdModeEarly = String(this.session.current?.params?.mode || '')
+    const strongholdFillOwned = this.session.current?.name === 'stronghold' &&
+      (strongholdModeEarly === 'fill' || strongholdModeEarly === 'room') &&
+      !hazard && !state.endermanExposed && state.health >= 10 && onlySilverfishThreat
     // A projected lava landing can use Flee, but its all-clear is a dry landing, not distance from the arena opponent.
     if (decision.level === 0 && !hazard && this.lavaLandingComplete(state)) {
       locks.cancel(this.session)
       this.release('safe')
       return
     }
-    if (state.protectedEncounter && (decision.level < 3 && !state.waterEscape || arena || blazeOwned)) {
-      // Защищённый навык (blaze/дракон/дуэль) забирает руки у начатого раньше эпизода уровня <3: иначе Fight тактики держал
+    if ((state.protectedEncounter && (decision.level < 3 && !state.waterEscape || arena || blazeOwned || dragonOwned)) || strongholdFillOwned) {
+      // Защищённый навык (blaze/дракон/дуэль/fill портала) забирает руки у начатого раньше эпизода уровня <3: иначе Fight тактики держал
       // аренду, lookAt навыка ждал её, а ифриты били в упор (s1-post05 06.10: blaze «меч» 0 взмахов, 30 урона, смерть).
-      if (this.episode && (this.episode.level < 3 || arena || blazeOwned) && locks.owner(this.session)?.owner !== 'Emergency' &&
+      if (this.episode && (this.episode.level < 3 || arena || blazeOwned || dragonOwned || strongholdFillOwned) && locks.owner(this.session)?.owner !== 'Emergency' &&
           locks.owner(this.session)?.ctl !== this.session._refugeBuild) locks.cancel(this.session)
       else this.arbiter.restore(arbiterBefore)
       return
@@ -173,11 +473,47 @@ export class TacticalSystem {
     // действия за 8 игр. мин — goto к крепости рвался, стратегия ушла в паузу 5 мин; S6b 21:52 — то же у прыжка паркура).
     // Блок клатча ставится под арендой Emergency (reflex-lock fall-controller) — это тот же рефлекс падения (S6c 07.10: спуск
     // блоками вдоль стены, try-descent wall — goto «прервано» после каждого первого блока).
+    // Active campaign threat response (`fight`/`retaliate`/`defend`, `flee`, or active `refuge` construction/escape):
+    // do not mark substantive or preempt it in 0.1s with a competing Level 1-3 tactical action (W5-2); yield only to Level-4 lethal emergencies.
+    const lethalEmergency = !!(state.lava || state.lavaAhead || state.criticalAir || state.waterEmergency ||
+      state.dangerousFall || state.explosion || state.embedded)
+    const curName = this.session.current?.name || ''
+    const curCtl = this.session.current?.ctl
+    const curTarget = String(this.session.current?.target || this.session.current?.params?.target || '')
+    const curTargetEntity = curTarget.startsWith('#') ? this.bot?.entities?.[Number(curTarget.slice(1))] : null
+    const fightingEnderman = /^(fight|retaliate|defend)$/.test(curName) &&
+      (/enderman/i.test(curTarget) || curTargetEntity?.name === 'enderman')
+    const endermanBreakout = !!state.endermanExposed && !fightingEnderman
+    const activeThreatResponse = !!curCtl && !curCtl.aborted && !lethalEmergency && !endermanBreakout && decision.level < 4 && (
+      curName === 'flee' ||
+      /^(fight|retaliate|defend)$/.test(curName) ||
+      (curName === 'refuge' && (
+        this.session._refugeActive === curCtl ||
+        (this.session._refugeBuild === curCtl && state.health > 5) ||
+        this.session._ndShoreEscape === curCtl ||
+        !!this.session.current?.params?.shore
+      ))
+    )
+    if (activeThreatResponse && !this.episode && !this.pending) { this.arbiter.restore(arbiterBefore); return }
     const fallOnly = !decision.selected && (state.dangerousFall || state.emergencyController) && threatLevel({ ...state, dangerousFall: false, emergencyController: false }) < 3
+    // Peaceful open-water breath-bob during `goto` (observed open water: waterCeilingBlocked === false, no hostiles,
+    // not criticalAir): pause & resume goto via Emergency lease (`_ndReflexTake`) instead of aborting with STRATEGY_INTERRUPTED (W3-2).
+    const openWaterBreath = decision.selected?.id === 'Surface' && this.session.current?.name === 'goto' &&
+      state.waterCeilingBlocked === false && typeof state.oxygenLevel === 'number' &&
+      !state.criticalAir && !state.waterEmergency && !state.waterEscape &&
+      !hasObservedTarget(state) && !state.burning && !state.lava && !state.explosion && !state.inCloud
+    // Underground stronghold corridor & portal room (`stronghold mode=room|fill`): let TacticalSystem run local defense
+    // via lease while healthy (hp >= 12) without marking substantive/aborting FindStronghold or EnterEnd into a stage pause (w17a/w17c s2).
+    const strongholdMode = String(this.session.current?.params?.mode || '')
+    const strongholdRoomResume = this.session.current?.name === 'stronghold' &&
+      (strongholdMode === 'room' || strongholdMode === 'fill') &&
+      !hazard && !lethalEmergency && !state.endermanExposed &&
+      ((state.health >= 12 && decision.level <= 3) || (onlySilverfishThreat && state.health >= 10 && decision.level <= 4)) &&
+      (!decision.selected || /^(Fight|Shield|Eat|Dodge|BlockOff|Hide|Flee|CreateDistance)$/.test(decision.selected.id))
+    const resumeAfterTactical = openWaterBreath || strongholdRoomResume
     if (decision.level >= 2) {
-      // Чистое падение под рефлексом не «существенно»: по его концу release() не рвёт навык (MLG pathfinder'а, спуск блоками:
-      // goto «interrupted» сразу после посадки — s6c-desc-bucket2 4/4 в обоих плечах).
-      if (!fallOnly) this.substantive = true
+      // Чистое падение под рефлексом (и спокойный вдох на открытой воде / бой в коридоре крепости) не «существенно»: по его концу release() не рвёт навык.
+      if (!fallOnly && !resumeAfterTactical && !activeThreatResponse) this.substantive = true
       this.incident ||= { at: state.at, hp: state.health, threat: decision.level, actions: new Set(), chain: [], state: stateSnapshot(state, this.session.bot), intent: this.session.current?.ctl }
       this.incident.threat = Math.max(this.incident.threat, decision.level) as ThreatLevel
     }
@@ -185,8 +521,9 @@ export class TacticalSystem {
     // Уворот/побег по приказу (арена 12.10: рывок от зелья и булавы, джук от лука, ветер, жемчуг, элитры, укрытие) — это уже
     // ответ на угрозу: щит/бой тактики рвали его («reflex: действие прервано», mace-5: булава сверху — угроза 3-го уровня,
     // и рывок обрывался щитом). Пока он идёт — тактика не вмешивается; аварии (падение, лава) — свой рефлекс Emergency.
-    if (commandedEscape(this.session, state) && !state.waterEmergency) { this.arbiter.restore(arbiterBefore); return }
-    if ((decision.level >= 3 || state.waterEscape) && !fallOnly) this.interruptSkill(decision.level)
+    if (commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir) { this.arbiter.restore(arbiterBefore); return }
+    if (activeThreatResponse) { this.arbiter.restore(arbiterBefore); return }
+    if ((decision.level >= 3 || state.waterEscape) && !fallOnly && !resumeAfterTactical) this.interruptSkill(decision.level)
     // A fireball disappears on impact, before its later hurt sample. The observed shooter remains: cancelling the
     // started guard here dropped offhand use before the native five-tick ACK (sr1011-b ghast scene). Keep its existing
     // bounded executor unless a more valuable defence or an emergency takes over; unseen shooters do not hold it.
@@ -206,7 +543,13 @@ export class TacticalSystem {
     // Losing contact while a wall is placed must not cancel bounded defence for Shield. A flight runs to its own safe
     // distance: released at the 16-block sight edge, a pursuer still inside its FOLLOW_RANGE walked back into contact.
     // A calm sample is not the server receipt of a pending bite or recovery.
+    // Likewise, do not cancel an active creeper Dodge at d=3.5 when the creeper briefly steps around a cave corner (W8-3b).
+    const creeperStillNear = this.episode?.action.id === 'Dodge' && !!this.bot?.entity?.position &&
+      (Object.values(this.bot.entities || {}) as MinecraftEntity[]).some(e =>
+        e?.name === 'creeper' && e.isValid !== false && e.position &&
+        e.position.distanceTo(this.bot.entity.position) < 7.5)
     if (this.pending && (decision.level <= 1 && ['Fight', 'LastStand', 'BlockOff', 'PillarUp', 'DigDown', 'Hide', 'Heal', 'Eat'].includes(this.episode?.action.id || '') ||
+      decision.level <= 2 && creeperStillNear && !hazard ||
       decision.level === 0 && ['FreeEmbedded', 'FlightEscape', 'PearlEscape', 'ClimbOut', 'WebBoatEscape', 'BoatLavaHop', 'Flee', 'CreateDistance'].includes(this.episode?.action.id || ''))) {
       this.arbiter.restore(arbiterBefore)
       if (this.episode) this.arbiter.hold(this.episode.action)
@@ -227,9 +570,10 @@ export class TacticalSystem {
     if (fightBest && fightBest.score >= decision.selected.score && /^(fight|retaliate|defend)$/.test(this.session.current?.name || '') && decision.level < 3) { this.arbiter.restore(arbiterBefore); return }
     const active = locks.owner(this.session)
     const repelDuringClimb = active?.source === 'ClimbOut' && decision.selected.id === 'Fight' && canRepelLavaAttacker(state)
-    const fluidHandoff = active?.source === 'fall-controller' && state.lava
-    if (active?.owner === 'Emergency' && !state.waterEmergency && decision.selected.id !== 'FreeEmbedded' && !repelDuringClimb && !fluidHandoff) { this.arbiter.restore(arbiterBefore); return }
-    this.begin(decision.selected, decision.candidates, state, decision.level, arenaFight)
+    const fluidHandoff = (active?.source === 'fall-controller' && state.lava) ||
+      (active?.source === 'FreeEmbedded' && state.lava && !state.fireResistance)
+    if (active?.owner === 'Emergency' && !state.waterEmergency && !state.criticalAir && decision.selected.id !== 'FreeEmbedded' && !repelDuringClimb && !fluidHandoff) { this.arbiter.restore(arbiterBefore); return }
+    this.begin(decision.selected, decision.candidates, state, decision.level, arenaFight, openWaterBreath, resumeAfterTactical)
   }
 
   private lavaLandingComplete(state: TacticalState): boolean {
@@ -246,12 +590,12 @@ export class TacticalSystem {
     const current = this.session.current
     if (!current?.ctl || current.ctl.aborted) return
     const wingActed = current.name === 'wing_orbit' && (this.incident?.actions.size ?? 0) > 0
-    if (!wingActed && commandedEscape(this.session, this.state) && !this.state?.waterEmergency) return
+    if (!wingActed && commandedEscape(this.session, this.state) && !this.state?.waterEmergency && !this.state?.criticalAir) return
     current.ctl.interruptedBy = { type: 'tactical', threatLevel: level, requireObservation: true }
     current.ctl.abort()
   }
 
-  private begin(action: Candidate, candidates: Candidate[], state: TacticalState, level: ThreatLevel, arenaFight = false): void {
+  private begin(action: Candidate, candidates: Candidate[], state: TacticalState, level: ThreatLevel, arenaFight = false, openWaterBreath = false, noInterrupt = openWaterBreath): void {
     const previous = this.episode
     if (previous) { this.finish(previous, 'preempted', { by: action.id }); locks.cancel(this.session) }
     const lavaLanding = arenaFight && level === 4 && state.lavaAhead && (action.id === 'Flee' || action.id === 'CreateDistance') &&
@@ -268,7 +612,7 @@ export class TacticalSystem {
     const pending: Promise<unknown> = locks.start(this.session, async (ctl: Controller) => {
       if (lavaLanding) episode.lavaLandingCtl = ctl
       try {
-        const result = await (this.ports.execute ? this.ports.execute(action, ctl, state) : this.execute(action, ctl, state))
+        const result = await (this.ports.execute ? this.ports.execute(action, ctl, state) : this.execute(action, ctl, state, openWaterBreath))
         if (result && typeof result === 'object' && 'failed' in result && result.failed) {
           ending = 'failed'
           this.session.bus.emit('tactical_failed', { action: action.id, reason: 'reason' in result ? result.reason : 'action not confirmed', threatLevel: level })
@@ -283,9 +627,9 @@ export class TacticalSystem {
       }
       finally {
         if (ctl.aborted) ending = 'interrupted'
-        if (this.episode === episode && level >= 2 && this.session.current?.ctl === episode.intent) this.interruptSkill(level)
+        if (!noInterrupt && this.episode === episode && level >= 2 && this.session.current?.ctl === episode.intent) this.interruptSkill(level)
       }
-    }, { source: action.id, owner: level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 'Emergency' : 'Tactical', priority: level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 3 : 2, preempt: true })
+    }, { source: action.id, owner: openWaterBreath || level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 'Emergency' : 'Tactical', priority: level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 3 : 2, preempt: true })
     this.pending = pending
     void pending.then(result => {
       // A flight that reported safety ends the old hit's contact (else the 1.5 s hit memory restarts the same flight).
@@ -312,7 +656,10 @@ export class TacticalSystem {
       const escaped = !!result && typeof result === 'object' && ((result as { mode?: string }).mode === 'оторвался' || (result as { safe?: boolean }).safe === true)
       const idle = (IDLE_COOLED.has(action.id) || run) && clock.now() - episode.at < 100 &&
         !(result && typeof result === 'object' && 'killed' in result && result.killed) || run && escaped && clock.now() - episode.at < 1000
-      if ((failed || idle) && action.id !== 'FreeEmbedded' && clock.now() - episode.at < 1000) {
+      const skipCooldown = action.id === 'FreeEmbedded' ||
+        action.id === 'Dodge' && state.explosion ||
+        action.id === 'Surface' && !!(state.waterEmergency || state.criticalAir || state.drowning)
+      if ((failed || idle) && !skipCooldown && clock.now() - episode.at < 1000) {
         for (const id of run && idle ? ['Flee', 'CreateDistance'] as const : [action.id]) this.failedAt.set(id, clock.now())
       }
       this.finish(episode, ending, result)
@@ -327,7 +674,7 @@ export class TacticalSystem {
     })
   }
 
-  private async execute(action: Candidate, ctl: Controller, state: TacticalState): Promise<unknown> {
+  private async execute(action: Candidate, ctl: Controller, state: TacticalState, openWaterBreath = false): Promise<unknown> {
     const session = this.session
     const bot = session.bot
     // The strike goes to the nearest foe a sword reaches (the entity table order is arbitrary: a LastStand against a
@@ -368,8 +715,18 @@ export class TacticalSystem {
         return result
       }
       case 'FreeEmbedded': {
+        if (inLava(bot) && canQuenchLava(bot)) {
+          const quenched = await quenchLavaWithWater(session, ctl)
+          if (ctl.aborted) return { cancelled: true }
+          if (quenched.ok && !inLava(bot) && !session.autopilot?.buriedBy(bot)) return { freed: true, quenched: true, dug: 0 }
+        }
         const result = await session.autopilot?.freeIfBuried(bot, { ctl, force: true })
         if (ctl.aborted) return { cancelled: true }
+        if (inLava(bot) && canQuenchLava(bot)) {
+          const quenched = await quenchLavaWithWater(session, ctl)
+          if (ctl.aborted) return { cancelled: true }
+          if (quenched.ok && !inLava(bot) && !session.autopilot?.buriedBy(bot)) return { freed: true, quenched: true, dug: result?.dug || 0 }
+        }
         if (result?.freed === false || session.autopilot?.buriedBy(bot)) {
           const reason = result?.reason || 'body remains embedded after visible escape dig'
           session.bus.emit('tactical_failed', { action: action.id, reason, threatLevel: 4 })
@@ -406,13 +763,22 @@ export class TacticalSystem {
         }
         return (require('../../combat') as typeof import('../../combat')).fight(session, ctl, { target: enemy ? '#' + enemy.id : undefined, allowPlayer: enemy?.player, timeoutSeconds: 15, engaged: true })
       }
+      case 'ClearWeb': {
+        const hasPlayerFoe = state.enemies.some(e => e.player && e.threatening)
+        const result = await clearWeb(bot, ctl, { skipThreatCheck: !hasPlayerFoe })
+        return !result.ok && !ctl.aborted ? { ...result, failed: true, reason: result.why || 'cobweb not cleared' } : result
+      }
       case 'Dodge':
         // Primed TNT: run - out of its 8 blocks in a 2 s sprint of the 4 s fuse. The shield faces one source, and a TNT on the
-        // other side killed the shielded bot (arena 16.10, user: «не щитом надо прикрываться, а убегать»). The shield only
-        // when the run has nowhere to go.
+        // other side killed the shielded bot (arena 16.10, user: «не щитом надо прикрываться, а убегать»). If it is already too
+        // late to outrun the fuse, raise the shield immediately unless a lethal drop waits behind the body.
         if (state.blast === 'tnt') {
-          const ran = await dodgeBlast(session, ctl)
-          return ran.cornered && state.shield && !ctl.aborted ? shieldBlast(session, ctl) : ran
+          const me = bot.entity.position
+          const late = tntCharges(bot, me).some(c => c.primed && c.position.distanceTo(me) + 0.26 * c.fuse < TNT_REACH)
+          const source = late && state.shield ? shieldableBlast(bot, session._ndFoes) : null
+          if (source && !dropBehind(bot, source.entity.position)) return { late: true, ...await shieldBlast(session, ctl, session._ndFoes) }
+          const ran = await dodgeBlast(session, ctl, session._ndFoes)
+          return ran.cornered && state.shield && !ctl.aborted ? shieldBlast(session, ctl, session._ndFoes) : ran
         }
         // S4d: with a shield the blast is taken on it, facing the source (tactics/blast.ts shieldBlast) - unless a fall waits
         // behind the body: the explosion knockback still applies to a blocking player (ServerExplosion.hurtEntities pushes
@@ -423,10 +789,20 @@ export class TacticalSystem {
         }
         return state.blast ? dodgeBlast(session, ctl) : survival.dodgeCreeper(session, ctl, {})
       case 'Flee': case 'CreateDistance':
+        if (state.inCloud && !state.hotFloor && !state.lava) {
+          const cloudRes = await escapeCloud(bot, ctl)
+          if (ctl.aborted) return { cancelled: true }
+          if (!hasObservedTarget(state)) return cloudRes.ok ? { ...cloudRes, safe: true } : { ...cloudRes, failed: true, reason: cloudRes.how }
+        }
         // Lava: the swim out. Burning on dry ground: a water bucket puts it out (escapeFire pours it); without one a run does
         // not, and escapeFire's blind 1.2 s sprint-jump toward the nearest floor cell went over platform and bridge edges
         // (review g, S4c) - the run is smartFlee's from the shooters (edge guard, stepSafe, no fire cells).
         // No foe in sight while burning: smartFlee "escaped" nobody in a tick and the body stood in burning grass (s8-f3-15).
+        if (state.lava && canQuenchLava(bot)) {
+          const quenched = await quenchLavaWithWater(session, ctl)
+          if (ctl.aborted) return { cancelled: true }
+          if (quenched.ok && !inLava(bot)) return { ...quenched, safe: true }
+        }
         if (state.hotFloor || state.lava || state.burning && !state.fireResistance && (state.water || !hasObservedTarget(state))) {
           const result = await (require('../../director') as typeof import('../../director')).escapeFire(session, ctl)
           return result.status === 'failed' ? { ...result, failed: true, reason: result.detail?.how || 'contact escape not confirmed' } : result
@@ -553,10 +929,75 @@ export class TacticalSystem {
       case 'UseWater': {
         const bucket = bot.inventory.items().find((item: MinecraftEntity) => item.name === 'water_bucket')
         if (!bucket || ctl.aborted) return { unavailable: true }
+        if (inLava(bot) && canQuenchLava(bot)) {
+          const quenched = await quenchLavaWithWater(session, ctl)
+          if (ctl.aborted) return { cancelled: true }
+          return { ...quenched, extinguished: quenched.ok, ...(quenched.ok ? {} : { failed: true, reason: quenched.why || 'lava water quench not confirmed' }) }
+        }
         const result = await (require('../../director/fire') as typeof import('../../director/fire')).escapeFire(session, ctl)
         return { ...result, extinguished: result.status === 'done', ...(result.status === 'failed' ? { failed: true, reason: 'water extinguish not confirmed' } : {}) }
       }
-      case 'Surface': return movement.escapeWater(bot, ctl, { timeoutMs: 15000, visibleOnly: true })
+      case 'Surface': {
+        const headClear = () => {
+          const eye = typeof pick.eyeOf === 'function' ? pick.eyeOf(bot) : bot.entity.position.offset(0, 1.62, 0)
+          const head = bot.blockAt(eye)
+          return !!head && head.boundingBox === 'empty' && (!movement.waterCell(head) || head.name === 'bubble_column')
+        }
+        if (openWaterBreath) {
+          const until = clock.now() + 3500
+          try {
+            bot.setControlState('sprint', false)
+            bot.setControlState('jump', true)
+            while (!ctl.aborted && clock.now() < until) {
+              if (headClear() && (bot.oxygenLevel ?? 20) >= 18) return { ok: true, how: 'open_water_breath' }
+              await movement.sleep(50)
+            }
+            if (headClear()) return { ok: true, how: 'open_water_breath' }
+          } finally { bot.setControlState('jump', false) }
+          if (ctl.aborted) return { cancelled: true }
+        }
+        // Trapped under a solid cave/aquifer roof while drowning (even at y>=55 or oxygen<=10): dig an air pocket FIRST
+        // (1-2s) instead of burning 15s inside escapeWater while suffocating from 20 -> 0 HP (W5-1b, W16-3a).
+        const feetNow = bot.entity?.position?.floored?.()
+        const solidRoofNear = !!(feetNow && (bot.blockAt(feetNow.offset(0, 2, 0))?.boundingBox === 'block' || bot.blockAt(feetNow.offset(0, 3, 0))?.boundingBox === 'block'))
+        if ((state.waterCeilingBlocked || (!headClear() && solidRoofNear)) && (state.criticalAir || state.drowning || (state.oxygenLevel ?? 20) <= 12 || (bot.health ?? 20) <= 14)) {
+          const pocket = await digAirPocket(bot, ctl)
+          if (pocket.ok || ctl.aborted) return pocket
+          const shortEsc = await movement.escapeWater(bot, ctl, { timeoutMs: 4000, visibleOnly: true })
+          return shortEsc?.ok || ctl.aborted ? shortEsc : { ...shortEsc, ok: false, failed: true, reason: shortEsc?.error || pocket.how }
+        }
+        const res = await movement.escapeWater(bot, ctl, { timeoutMs: 15000, visibleOnly: true })
+        if (res?.ok || ctl.aborted || !movement.inWater(bot)) return res
+        // If head is ALREADY breathing at the water surface (waterEscape from Drowned, not underwater suffocation),
+        // do NOT run digAirPocket (which returned ok:true in 0ms and spun 30x/s — W4-3); actively swim to shore instead!
+        if (headClear() && !state.drowning && !state.criticalAir) {
+          const holdOut = require('../../survival/hold-out') as typeof import('../../survival/hold-out')
+          if (typeof holdOut.toShore === 'function') {
+            const shore = await holdOut.toShore(session, ctl, { timeoutMs: 8000 })
+            if (shore?.ok || ctl.aborted) return { ok: !!shore?.ok, how: 'to_shore', target: shore?.target }
+          }
+          return { ...res, ok: false, failed: true, reason: res?.error || 'surface shore escape not reached' }
+        }
+        const pocket = await digAirPocket(bot, ctl)
+        if (pocket.ok || ctl.aborted) return pocket
+        // Last resort when water column is open directly overhead: swim straight up until breathing.
+        if (movement.waterCell(bot.blockAt((typeof pick.eyeOf === 'function' ? pick.eyeOf(bot) : bot.entity.position.offset(0, 1.62, 0)).offset(0, 1, 0)))) {
+          const until = clock.now() + 3000
+          try {
+            bot.setControlState('jump', true)
+            while (!ctl.aborted && clock.now() < until) {
+              if (headClear()) return { ok: true, how: 'swim_up' }
+              await movement.sleep(50)
+            }
+          } finally { bot.setControlState('jump', false) }
+        }
+        return { ...res, ok: false, failed: true, reason: res?.error || pocket.how }
+      }
+      case 'EndermanCanopy': {
+        const result = await buildEndermanCanopy(bot, ctl)
+        if (ctl.aborted) return { cancelled: true }
+        return result.ok ? result : { ...result, failed: true, reason: result.how || 'enderman canopy not confirmed' }
+      }
       case 'EnterPortal': return (require('../../nether') as typeof import('../../nether')).enter(session, ctl, { scan: 4, timeoutSeconds: 20, noIgniter: true })
     }
   }
@@ -585,8 +1026,9 @@ export class TacticalSystem {
     add('FlightEscape', state.flightEscape); add('PearlEscape', state.pearlEscape); add('EnterPortal', state.portal)
     add('WebBoatEscape', state.webBoatEscape)
     add('BoatLavaHop', state.boatLavaHop)
-    add('UseFireResistance', state.fireResistancePotion && !state.fireResistance); add('ClimbOut', state.lavaClimb && state.fireResistance)
+    add('UseFireResistance', state.fireResistancePotion && !state.fireResistance); add('ClimbOut', canClimbLava(state))
     add('Hide', state.cover && !state.lava)
+    add('EndermanCanopy', state.endermanExposed)
     if (state.shelter) add(state.shelter, (state.blocks > 0 || state.shelter === 'DigDown' || state.shelter === 'Hide') && !state.lava)
     return { at: state.at, position: { x: position.x, y: position.y, z: position.z },
       threatDistance: state.enemies.filter(enemy => enemy.threatening).reduce<number | null>((distance, enemy) => distance === null ? enemy.distance : Math.min(distance, enemy.distance), null),
@@ -644,6 +1086,7 @@ export class TacticalSystem {
     bot.removeListener('end', this.onEnd)
     bot._client?.removeListener('damage_event', this.onDamage)
     this.bot = null
+    this.buoyancyActive = false
     this.state = null
     this.level = 0
     this.observationError = undefined

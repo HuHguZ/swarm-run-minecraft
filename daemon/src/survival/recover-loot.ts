@@ -147,7 +147,8 @@ function lootRoad (lr: LootRun, { radius, timeoutSeconds }) {
 const away = (lr: LootRun) => Math.round(Math.hypot(lr.bot.entity.position.x - lr.target.x, lr.bot.entity.position.z - lr.target.z))
 
 // A loot run no longer stops on `damage` (session.js), and it must not: this
-const hurt = (lr: LootRun) => Math.round(lr.bot.health ?? 20) < 6
+const aliveHpLoot = (hp: number | null | undefined): number => { const n = Number(hp ?? 20); return n > 0 ? Math.max(1, Math.round(n)) : 0 }
+const hurt = (lr: LootRun) => aliveHpLoot(lr.bot.health) < 6
 
 const refuse = (lr: LootRun, why) => {
   const { session, bot, target, slot, ageMinutes, road, plan, walkBlocks, walkSeconds, digSeconds, leftSeconds } = lr
@@ -221,7 +222,7 @@ async function lootTrip (lr: LootRun, { maxFallHp }) {
   if (plan.down >= 2 && !ctl.aborted && hurt(lr)) {
     // Going down a fresh staircase on four hearts is how the trip becomes the
     // second death and the second pile.
-    health = `здоровья ${Math.round(bot.health ?? 20)} — вниз за вещами не полезу`
+    health = `здоровья ${aliveHpLoot(bot.health)} — вниз за вещами не полезу`
   } else if (plan.down >= 2 && !ctl.aborted && (trip.ok || offStart() <= 4)) {
     const left = Math.round((deadline - PICKUP_RESERVE_MS - gameClock.now()) / 1000)
     // The depth is read again at the head of the staircase: the plan was drawn
@@ -298,7 +299,7 @@ async function lootSweep (lr: LootRun) {
   if (arrived && !stairs) {
     for (const [dx, dz] of AROUND) {
       if (ctl.aborted || gameClock.now() >= deadline - 12000) break
-      if (hurt(lr)) { lr.health = `здоровья ${Math.round(bot.health ?? 20)} — дальше по куче не хожу`; break }
+      if (hurt(lr)) { lr.health = `здоровья ${aliveHpLoot(bot.health)} — дальше по куче не хожу`; break }
       // travelXZ hands a single leg the whole remaining budget, and pathfinder
       const leg = Math.min(deadline - 6000, gameClock.now() + 8000)
       await travelXZ(bot, ctl, target.x + dx, target.z + dz, { range: 1, retries: 0, deadline: leg })

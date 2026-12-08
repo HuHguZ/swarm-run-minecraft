@@ -95,6 +95,7 @@ export function aimFor (bot, ref, face, expect) {
 // Вылить из ведра на грань face блока ref: жидкость ляжет в ref+face. Прицел
 // проверен лучом заранее — не туда не льём вовсе.
 export async function pour (bot, full, ref, face = UP, ctl?: { readonly aborted: boolean }) {
+  if (ctl?.aborted) return { ok: false, why: 'прервано' }
   if (!(await hold(bot, full))) return { ok: false, why: `нет ${full}` }
   const expect = ref.plus(face)
   const aim = aimFor(bot, ref, face, expect)
@@ -104,17 +105,24 @@ export async function pour (bot, full, ref, face = UP, ctl?: { readonly aborted:
     const d = Math.round(eyes(bot).distanceTo(c) * 10) / 10
     return { ok: false, why: d > 4.4 ? `до грани ${d} бл. — не достать` : `луч к грани ${ref.x},${ref.y},${ref.z} упирается в ${l ? `${l.hit.x},${l.hit.y},${l.hit.z}` : 'пустоту'}` }
   }
-  try { await bot.lookAt(aim, true) } catch {}
-  await sleep(60)
-  if (ctl?.aborted) return { ok: false, why: 'прервано' }
-  const before = countOf(bot, full)
-  try { bot.activateItem() } catch {}
-  const t0 = gameClock.now()
-  while (gameClock.now() - t0 < 1200) {
-    if (countOf(bot, full) < before) return { ok: true }
-    await sleep(40)
+  const prevLavaWork = bot._ndLavaWork
+  bot._ndLavaWork = true
+  try {
+    try { await bot.lookAt(aim, true) } catch {}
+    await sleep(60)
+    if (ctl?.aborted) return { ok: false, why: 'прервано' }
+    const before = countOf(bot, full)
+    try { bot.activateItem() } catch {}
+    const t0 = gameClock.now()
+    while (gameClock.now() - t0 < 1200) {
+      if (countOf(bot, full) < before) return { ok: true }
+      if (ctl?.aborted) return { ok: false, why: 'прервано' }
+      await sleep(40)
+    }
+    return { ok: false, why: 'ведро не опустело — луч упёрся не туда' }
+  } finally {
+    bot._ndLavaWork = prevLavaWork
   }
-  return { ok: false, why: 'ведро не опустело — луч упёрся не туда' }
 }
 
 // Зачерпнуть источник в клетке cell пустым ведром.
@@ -182,19 +190,30 @@ export function scoopableSources (bot, known: any = []) {
   return [...out.values()].sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))
 }
 
-export async function scoop (bot, cell, fluid = 'water') {
+export async function scoop (bot, cell, fluid = 'water', ctl?: { readonly aborted: boolean }) {
+  if (ctl?.aborted) return false
   const b = bot.blockAt(cell)
   if (!b || b.name !== fluid || levelOf(b) !== 0) return false
+  const aim = scoopAim(bot, cell)
+  // Не кликать вслепую сквозь стену или чужой источник прицелом по умолчанию: лучше вернуть false и перепозиционироваться.
+  if (!aim) return false
   if (!(await hold(bot, 'bucket'))) return false
-  const aim = scoopAim(bot, cell) || cell.offset(0.5, 0.8, 0.5)
-  try { await bot.lookAt(aim, true) } catch {}
-  await sleep(60)
-  const before = countOf(bot, `${fluid}_bucket`)
-  try { bot.activateItem() } catch {}
-  const t0 = gameClock.now()
-  while (gameClock.now() - t0 < 1200) {
-    if (countOf(bot, `${fluid}_bucket`) > before) return true
-    await sleep(40)
+  const prevLavaWork = bot._ndLavaWork
+  bot._ndLavaWork = true
+  try {
+    try { await bot.lookAt(aim, true) } catch {}
+    await sleep(60)
+    if (ctl?.aborted) return false
+    const before = countOf(bot, `${fluid}_bucket`)
+    try { bot.activateItem() } catch {}
+    const t0 = gameClock.now()
+    while (gameClock.now() - t0 < 1200) {
+      if (countOf(bot, `${fluid}_bucket`) > before) return true
+      if (ctl?.aborted) return false
+      await sleep(40)
+    }
+    return false
+  } finally {
+    bot._ndLavaWork = prevLavaWork
   }
-  return false
 }

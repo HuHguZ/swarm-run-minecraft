@@ -549,7 +549,7 @@ async function travel (session, ctl, p: any = {}) {
         }
         if (!igniter(bot)) return done({ stopped: 'поджечь новую раму нечем: огниво (железо + кремень) или огненный заряд', need: { what: 'flint_and_steel', count: 1, have: 0 } })
         let L = await step('link', () => nether.portal(session, ctl, { mode: 'link', x: target.x, z: target.z, timeoutSeconds: left() }))
-        if (!L.lit && !L.portalBlocks && siteProblem(L) && flat(bot.entity.position, N) <= 12) L = await buildHere()
+        if (!L.lit && !L.portalBlocks && (siteProblem(L) && flat(bot.entity.position, N) <= 12 || flat(bot.entity.position, N) <= 32)) L = await buildHere()
         if (!L.lit && !L.portalBlocks) return done({ stopped: `рамы у точки Ада ${N.x},${N.z} нет: ${L.stopped || L.reason || 'не зажглась'}`, link: L })
       }
       if (process.env.ND_EXIT_CHAMBER !== '0') { const od = await openDoorway(session, ctl, deadline); if (!od.already) legs.push({ what: 'doorwayDig', ok: od.ok, dug: od.dug, why: od.why }) }

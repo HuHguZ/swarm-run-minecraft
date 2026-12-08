@@ -20,6 +20,7 @@ import { loopNight } from './loop/night'
 import { loopSelect } from './loop/select'
 import { loopIdle } from './loop/idle'
 import { loopStage } from './loop/stage'
+import { intelligence } from './strategy-bridge'
 import type { CampaignTurn } from './loop/turn'
 import * as gameClock from '../src/game-clock'
 
@@ -95,13 +96,17 @@ async function runCampaign () {
       }
       fails.set(key, f)
     }
-    const resetPauses = why => { if (fails.size) { log(`паузы этапов сняты: ${why}`); fails.clear() } }
+    const resetPauses = why => {
+      if (fails.size) { log(`паузы этапов сняты: ${why}`); fails.clear() }
+      intelligence.director.reset()
+    }
     const loop: CampaignTurn = { fails, failureKey, cooling, failStage, resetPauses, lastProgressAt: gameClock.now(), lastStage: '-',
-      netherThreatWaits: 0, threatHp0: 20, threatBurrowAt: -Infinity }
+      netherThreatWaits: 0, threatHp0: 20, threatBurrowAt: -Infinity, netherRecoveryEmpty: 0, watchdogNextAt: 0, watchdogRecoveredThisTurn: false }
     let lastDim = dim()
     let arrivalPending = dim() === 'the_nether'
     let wasNight = !!sit.night
-    for (let turn = 1; turn <= 5000 || (process.env.ND_NE_NO_GIVEUP === '1' && dim() === 'the_nether' && !died); turn++) {
+    for (let turn = 1; turn <= 5000 || (process.env.ND_NE_NO_GIVEUP === '1' && dim() === 'the_nether' && !died && (loop.netherRecoveryEmpty ?? 0) < 12); turn++) {
+      loop.watchdogRecoveredThisTurn = false
       await refresh()
       await sense()
       if (state.playPolicy?.mode === 'free') { log('режим free — кампания уступает управление игроку'); break }
@@ -113,7 +118,7 @@ async function runCampaign () {
         if (state.connected === false) await gameClock.wall.sleep(30000)
         continue
       }
-      if (dim() !== lastDim) { resetPauses(`смена измерения ${lastDim} → ${dim()}`); await readMemory(); seamSnapshot(`observed:${lastDim}->${dim()}`); lastDim = dim(); arrivalPending = dim() === 'the_nether' }
+      if (dim() !== lastDim) { resetPauses(`смена измерения ${lastDim} → ${dim()}`); loop.netherRecoveryEmpty = 0; (loop as any).surfaceStallAt = null; await readMemory(); seamSnapshot(`observed:${lastDim}->${dim()}`); lastDim = dim(); arrivalPending = dim() === 'the_nether' }
       if (arrivalPending && dim() === 'the_nether' && !died) { arrivalPending = false; setStage('-'); try { await netherArrival() } catch (e) { if (e.stopCampaign) throw e; log(`прибытие: ${e.message}`) } }
       if (wasNight && !sit.night && dim() === 'overworld') resetPauses('рассвет')
       wasNight = !!sit.night
@@ -121,10 +126,17 @@ async function runCampaign () {
         setStage('-')
         try { await recoverGuard() } catch (e) { if (e.stopCampaign) throw e; log(`после смерти: ${e.message}`) }
       }
-      if (gameClock.now() - loop.lastProgressAt >= WATCHDOG_MIN * 60000) {
+      if (gameClock.now() - loop.lastProgressAt >= WATCHDOG_MIN * 60000 && gameClock.now() >= (loop.watchdogNextAt ?? 0)) {
         setStage('-')
-        if (process.env.ND_NE_NO_GIVEUP === '1' && dim() === 'the_nether' && !died) {
-          if (!await changeNetherCause(why => { resetPauses(why); loop.lastProgressAt = gameClock.now() })) break
+        if (process.env.ND_NE_NO_GIVEUP === '1' && dim() === 'the_nether' && !died && (loop.netherRecoveryEmpty ?? 0) < 12) {
+          let progressed = false
+          loop.watchdogRecoveredThisTurn = true
+          const ok = await changeNetherCause(why => { progressed = true; resetPauses(why); loop.lastProgressAt = gameClock.now(); loop.netherRecoveryEmpty = 0 })
+          if (!ok) break
+          if (!progressed) {
+            loop.netherRecoveryEmpty = (loop.netherRecoveryEmpty ?? 0) + 1
+            loop.watchdogNextAt = gameClock.now() + 60000
+          }
           // New observations may reopen a strategy even without a physical receipt: run the normal selector below.
         } else {
         log(`БЛОКЕР: сторож — ${Math.round((gameClock.now() - loop.lastProgressAt) / 60000)} мин без прогресса ни в одном этапе (последний этап ${loop.lastStage}); останавливаю кампанию`)

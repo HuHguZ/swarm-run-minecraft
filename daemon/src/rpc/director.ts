@@ -45,7 +45,16 @@ function directorMethods ({ session, director }: RpcContext) {
         surface: s.surface && !pit,
         pit,
         buried,
-        fight: undefined,
+        fight: f ? {
+          foes: typeof f.foes === 'number' ? f.foes : Array.isArray(f.order) ? f.order.length : 0,
+          order: Array.isArray(f.order) ? f.order : [],
+          first: f.order && f.order[0] ? f.order[0] : null,
+          expectedDamage: typeof f.expectedDamage === 'number' ? f.expectedDamage : 0,
+          effectiveHp: f.effectiveHp ?? null,
+          ourArmor: f.ourArmor ?? 0,
+          verdict: f.verdict || 'чисто',
+          text: f.text || ''
+        } : null,
         fightText: f ? f.text : null,
         first: f && f.order && f.order[0] ? f.order[0] : null,
         pickLeft: items.toolBudget(bot, 'pickaxe'),

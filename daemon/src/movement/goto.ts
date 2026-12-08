@@ -281,7 +281,8 @@ export function gotoGoal (bot, goal, opts: any = {}) {
           const commit = !!bn?.parent && (
             arena
               ? visited >= 1200 && ((movedFromRoot >= 4 && stagnantTicks >= 16 && stagMs >= 800) || (stagnantTicks >= 24 && stagMs >= 1200))
-              : visited >= 2000 && movedFromRoot >= 8 && stagnantTicks >= 25 && stagMs >= 1500
+              : (visited >= 2000 && movedFromRoot >= 8 && stagnantTicks >= 25 && stagMs >= 1500) ||
+                (visited >= 3000 && stagnantTicks >= 32 && stagMs >= 1800)
           )
           if (commit) r.context.timeout = Math.min(r.context.timeout, r.time)
         }

@@ -101,17 +101,23 @@ async function breathe (bot, ctl, ms = 15000, session = null) {
   try {
     let lastY = bot.entity.position.y
     let still = gameClock.now()
-    let retraced = false
+    let retraceTries = 0
     while (!ctl.aborted && gameClock.now() - t0 < ms && headWet(bot)) {
       await sleep(100, ctl)
       if (ctl.aborted) break
       if (bot.entity.position.y > lastY + 0.1) { lastY = bot.entity.position.y; still = gameClock.now() }
-      // Вверх не идёт — над головой палуба: назад по следу (им пришёл), не вышло — плыть к месту, где голова была над
-      // водой (swimTo копает, что на пути).
+      // Вверх не идёт — над головой палуба: чередуем возврат по следу (до 3 попыток) и swimTo к последней точке воздуха
+      // (swimTo прокопает перекрывшую палубу), чтобы не утонуть после единственного неудачного retrace.
       if (gameClock.now() - still > 600) {
         bot.setControlState('jump', false)
-        if (!retraced && (bot._ndTrail || []).length) { retraced = true; await retrace(bot, ctl, Math.max(0, ms - (gameClock.now() - t0))) }
-        else if (session && bot._ndLastAir) await swimTo(session, ctl, bot._ndLastAir.offset(0, 1, 0), { reach: 1.2, ms: Math.max(0, ms - (gameClock.now() - t0)) })
+        const leftMs = Math.max(0, ms - (gameClock.now() - t0))
+        if (retraceTries < 3 && (retraceTries % 2 === 0 || !session || !bot._ndLastAir) && (bot._ndTrail || []).length) {
+          retraceTries++
+          await retrace(bot, ctl, Math.min(leftMs, 4500))
+        } else if (session && bot._ndLastAir) {
+          retraceTries++
+          await swimTo(session, ctl, bot._ndLastAir.offset(0, 1, 0), { reach: 1.2, ms: Math.min(leftMs, 6000) })
+        }
         if (ctl.aborted) break
         bot.setControlState('jump', true)
         still = gameClock.now()

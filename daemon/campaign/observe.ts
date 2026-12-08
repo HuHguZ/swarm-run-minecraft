@@ -8,7 +8,16 @@ import { seamSnapshot, log } from './log'
 import * as gameClock from '../src/game-clock'
 let lastDeathSeen
 let goldSeenLogged = false
+let pendingOwPortal: { x: number; y: number; z: number; dimension: string; note: string } | null = null
+let portalOverride: { staleKey: string; place: { x: number; y: number; z: number; dimension: string; note: string } } | null = null
+const portalPlaceKey = (p: any) => p && Number.isFinite(p.x) && Number.isFinite(p.z)
+  ? `${Math.round(p.x)},${Math.round(p.y ?? 64)},${Math.round(p.z)}` : ''
+const portalPlaceStale = (old: any, arrival: { x: number; y: number; z: number }) =>
+  !old || (old.dimension && old.dimension !== 'overworld') ||
+  Math.hypot((old.x ?? 0) - arrival.x, (old.z ?? 0) - arrival.z) > 12 ||
+  Math.abs((old.y ?? arrival.y) - arrival.y) > 8
 function acceptResult (r) {
+  const prevDim = state.dimension
   const event = r.by?.type === 'death' ? r.by : (r.events || []).find(e => e.type === 'death')
   const stamp = r.state?.lastDeathAt
   const changed = stamp && lastDeathSeen !== undefined && stamp !== lastDeathSeen
@@ -16,6 +25,7 @@ function acceptResult (r) {
     setLostBag(state.inventory || {})
     setLostAt(event?.pos || state.pos || null)
     setDied(true)
+    pendingOwPortal = null
   }
   if (stamp !== undefined) lastDeathSeen = stamp
   if (r.state) {
@@ -23,13 +33,36 @@ function acceptResult (r) {
     if (strategyExecuting && revision !== tacticalRevision) setStrategyInterrupted(true)
     setTacticalRevision(revision)
     setState(r.state)
+    const nextDim = r.state.dimension
+    if (nextDim && nextDim !== 'overworld') {
+      pendingOwPortal = null
+    } else if (!event && !changed && prevDim === 'the_nether' && nextDim === 'overworld' &&
+        (r.state.health ?? 20) > 0 && r.state.pos &&
+        Number.isFinite(r.state.pos.x) && Number.isFinite(r.state.pos.y) && Number.isFinite(r.state.pos.z)) {
+      // W13-2b: unplanned Nether→Overworld exit (e.g. stepping back through a linked portal) must update known.portal immediately.
+      const arrival = {
+        x: Math.round(r.state.pos.x),
+        y: Math.round(r.state.pos.y),
+        z: Math.round(r.state.pos.z),
+        dimension: 'overworld',
+        note: 'портал выхода из Ада'
+      }
+      pendingOwPortal = arrival
+      if (portalPlaceStale(known.portal, arrival)) known.portal = arrival
+    }
     // Телеметрия (bast2 27.10, поведение не меняет): первая золотая броня на теле — минута в журнал (доля и минута ботинок в сериях).
     if (!goldSeenLogged && /golden_(helmet|chestplate|leggings|boots)/.test(JSON.stringify(r.state.armor || {}))) {
       goldSeenLogged = true
       log(`ВЕХА золото на теле: ${JSON.stringify(r.state.armor)} (${r.state.dimension || '?'})`)
     }
   }
-  if (strategyExecuting && (r.status === 'interrupted' || [...(r.by ? [r.by] : []), ...(r.events || [])].some(e => /^(tactical|tactical_released|emergency)$/.test(e.type)))) setStrategyInterrupted(true)
+  if (strategyExecuting) {
+    const allEvs = [...(r.by ? [r.by] : []), ...(r.events || [])]
+    const hardInterrupt = r.status === 'interrupted' || allEvs.some(e => e && /^(tactical|emergency)$/.test(e.type))
+    const releasedWithInjury = allEvs.some(e => e && e.type === 'tactical_released') &&
+      (allEvs.some(e => e && e.type === 'damage') || (r.state?.tactics?.threatLevel ?? 0) >= 1)
+    if (hardInterrupt || releasedWithInjury) setStrategyInterrupted(true)
+  }
   if (E2E && (event || changed)) {
     seamSnapshot('death')
     throw Object.assign(new Error('E2E_DEATH: смерть = провал сквозного прогона'), { stopCampaign: true, code: 'E2E_DEATH' })
@@ -69,7 +102,48 @@ async function readMemory () {
     setMemorySnapshot({ updatedAt: memory.updatedAt || null, places: memory.places || {}, deaths: (memory.deaths || []).length })
     const places = { ...(memory.places || {}) }
     if (process.env.ND_EXTRA_PLACES) { try { Object.assign(places, JSON.parse(process.env.ND_EXTRA_PLACES)) } catch {} }
-    known.portal = places['портал'] || null
+    let portalPlace = places['портал'] || null
+    if (typeof pendingOwPortal !== 'undefined' && pendingOwPortal && state.dimension === 'overworld') {
+      const arrival = pendingOwPortal
+      pendingOwPortal = null
+      if (!portalPlaceStale(portalPlace, arrival)) {
+        portalOverride = null
+      } else {
+        let seenPortal: { x: number; y: number; z: number; dimension: string; note: string } | null = null
+        try {
+          const seen: any = await call('perceive', { mode: 'seen', block: 'nether_portal', max: 1, maxDist: 10 })
+          const c = seen && seen.detail && Array.isArray(seen.detail.seen) && seen.detail.seen[0]
+          if (c && Number.isFinite(c.x) && Number.isFinite(c.y) && Number.isFinite(c.z)) {
+            seenPortal = { x: Math.round(c.x), y: Math.round(c.y), z: Math.round(c.z), dimension: 'overworld', note: 'портал выхода из Ада' }
+          }
+        } catch {}
+        const updated = seenPortal || arrival
+        const staleKey = portalPlaceKey(portalPlace)
+        const stillNear = !state.pos || Math.hypot(state.pos.x - arrival.x, state.pos.z - arrival.z) <= 16
+        if (stillNear) {
+          try {
+            await call('remember', { kind: 'портал', place: 'портал', text: `портал выхода из Ада (${updated.x},${updated.y},${updated.z})` })
+          } catch {}
+        }
+        const oldDesc = portalPlace
+          ? `${portalPlace.x},${portalPlace.y},${portalPlace.z} (${Math.round(Math.hypot((portalPlace.x ?? 0) - updated.x, (portalPlace.z ?? 0) - updated.z))} бл.)`
+          : 'не было'
+        log(`выход из Ада на ${arrival.x},${arrival.y},${arrival.z} — обновил «портал» → ${updated.x},${updated.y},${updated.z} (было ${oldDesc})`)
+        portalOverride = { staleKey, place: updated }
+        portalPlace = updated
+        places['портал'] = updated
+        setMemorySnapshot({ updatedAt: memory.updatedAt || null, places, deaths: (memory.deaths || []).length })
+      }
+    } else if (typeof portalOverride !== 'undefined' && portalOverride) {
+      if (portalPlaceKey(portalPlace) === portalOverride.staleKey) {
+        portalPlace = portalOverride.place
+        places['портал'] = portalPlace
+        setMemorySnapshot({ updatedAt: memory.updatedAt || null, places, deaths: (memory.deaths || []).length })
+      } else {
+        portalOverride = null
+      }
+    }
+    known.portal = portalPlace
     known.netherPortal = places['портал (ад)'] || null
     known.fortress = places['крепость (ад)'] || known.fortress
     known.bastion = places['бастион (ад)'] || known.bastion

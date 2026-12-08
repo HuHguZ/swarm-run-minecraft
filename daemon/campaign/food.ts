@@ -28,6 +28,12 @@ async function foodRun () {
   const wantWool = () => !entrySupplies() && (huntWool || !have(/_bed$/)) && have(/_bed$/) + Math.floor(woolMax() / 3) < wantBeds
   if (!foodShort() && !wantWool()) return
   await sense()
+  // W35 (w34-l3-fullrun slot-4@120.9m): after returning from Nether at night with critically low HP (<=10),
+  // do not march into dark caves/surface hunting for food straight into zombies.
+  if (typeof known !== 'undefined' && known.portal && typeof dim === 'function' && dim() === 'overworld' && sit.night && (state.health ?? 20) <= 10) {
+    log(`еда: возврат из Ада ночью при хп ${Math.round(state.health ?? 0)} — в темноту за едой не выхожу`)
+    return
+  }
   if (process.env.ND_OW_FOOD_VISIBLE === '1' && !known.portal && dim() === 'overworld' && !sit.surface && (state.food ?? 20) >= 8 &&
       !weakAndHungry() && !(have(/bucket$/) && have(/^(flint_and_steel|fire_charge)$/))) { log('еда: до набора портала с глубины за охотой не поднимаюсь — сытость хватает'); return }
   if (OW_DEEP && known.portal && !sit.surface && y() < 40 && netherFoodHave() >= netherFoodNeed()) { log(`еды ${netherFoodHave()} — на вход в Ад хватает, с глубины за запасом не поднимаюсь`); return }
@@ -62,16 +68,38 @@ async function foodRun () {
     }
     // Visible water alone is no attacker. Actual drowning/hostiles remain handled by act and the body's reflexes.
     const myY = y()
+    const foodMemo = foodRun['_w34'] || (foodRun['_w34'] = { badPrey: new Map(), lastWalk: null })
+    const badPrey = foodMemo.badPrey
+    const preyKey = p => p && Number.isFinite(p.x) && Number.isFinite(p.z) ? `${Math.round(p.x / 16)},${Math.round(p.z / 16)}` : ''
+    const nowMs = gameClock.now()
     const animals = ents.filter(e => /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/.test(String(e.name || '').toLowerCase()) &&
-      !(e.pos && Math.abs(e.pos.y - myY) > 6))
+      !(e.pos && Math.abs(e.pos.y - myY) > 6) &&
+      !(e.pos && (badPrey.get(preyKey(e.pos)) || 0) > nowMs))
     const woolFor = !entrySupplies() && have(/_bed$/) + Math.floor(woolMax() / 3) < Math.max(2, wantBeds)
     const foodFull = !foodShort()
     const prey = (woolFor && animals.find(e => /^sheep$/i.test(e.name))) || (foodFull ? null : animals[0])
     if (prey) {
       const kind = String(prey.name).toLowerCase()
-      if ((prey.dist ?? 0) > 20 && prey.pos) await act('goto', { x: prey.pos.x, z: prey.pos.z, range: 8, timeoutSeconds: 45, surface: 'strict' })
+      if ((prey.dist ?? 0) > 20 && prey.pos) {
+        const pk = preyKey(prey.pos)
+        let gr = null
+        try {
+          gr = await act('goto', { x: prey.pos.x, z: prey.pos.z, range: 8, timeoutSeconds: 45, surface: 'strict' })
+        } catch (err) {
+          if (pk) badPrey.set(pk, gameClock.now() + 300000)
+          throw err
+        }
+        if (pk && gr && (gr.status !== 'done' || gr.code === 'TACTICAL')) badPrey.set(pk, gameClock.now() + 300000)
+      }
       for (let k = 0; k < 4 && gameClock.now() < deadline && (foodShort() > 0 || (kind === 'sheep' && wantWool())) && !died; k++) {
-        const f = await act('fight', { target: kind, timeoutSeconds: 40, retreatAtHealth: 0,
+        await sense()
+        const starving = (typeof weakAndHungry === 'function' && weakAndHungry()) || (!have(FOOD) && !have(RAW) && (state.health ?? 20) < 12)
+        // W26 (w25-l3-fullrun slot-3@22m): if chasing distant prey dropped us into a dark cave (!sit.surface),
+        // stop surface hunting instead of calling fight { target: "pig" } underground and pulling cave zombies.
+        if (!sit.surface || sit.night || sit.dusk || (sit.foes ?? 0) > 0 || ((state.health ?? 20) < 12 && !starving)) break
+        const passivePrey = /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/.test(kind)
+        const f = await act('fight', { target: kind, timeoutSeconds: 40,
+          retreatAtHealth: passivePrey && !((sit.foes ?? 0) > 0) ? 0 : (starving ? 2 : 8),
           purpose: kind === 'sheep' && wantWool() && !foodShort() ? 'resource' : 'food',
           ...(kind === 'sheep' && wantWool() && !foodShort() ? { resourceGoal: { item: 'wool', count: have(/_wool$/) + wantBeds * 3 - woolMax() } } : {}) })
         if (f.detail?.stopped) return
@@ -80,21 +108,38 @@ async function foodRun () {
       await refresh()
       if (have(RAW) >= 1 && ((state.health ?? 20) < 14 || (state.food ?? 20) < 14)) {
         await cook()
-        if (have(FOOD) && (state.food ?? 20) < 20) await act('eat')
+        if ((have(FOOD) || (have(RAW) && (state.food ?? 20) <= 4)) && (state.food ?? 20) < 20) await act('eat')
       }
     } else {
       // ND_OW_PREP_NEAR=1: портал горит — звери только в поле зрения у портала, без ходов по 64 бл. (owC1-03: после литья на 21-й мин
       // сборы еды увели на 400 бл. от портала, сумерки, ночь — в Ад не вошёл до 40-й мин). Вход — по READY.nether с ценой голода.
       // Пустая охота засчитывается этапом food (foodHuntEmpty) — READY.nether её видит.
-      if (typeof process !== 'undefined' && process.env.ND_OW_PREP_NEAR === '1' && known.portal && dim() === 'overworld') break
-      // ND_OW_FOOD_VISIBLE=1: до набора портала (ведро и огниво) — только видимые звери, без ходов по 64 бл. за едой при сытости ≥ 8
-      // (до вехи iron этап food — 3.1 игр. мин на прогон, C12/R32/R37/D0, 90 прогонов; owR37-10: 5 мин овец и хода на 100 бл. до шахты).
+      // W12-2a (Slot 1 +83m..+120m): при голоде/низком хп без еды (starvingNow) НЕ прерывать поиск — уходить на 48–64 бл. вглубь суши!
+      const starvingNow = (typeof weakAndHungry === 'function' && weakAndHungry()) ||
+        (!have(FOOD) && !have(RAW) && ((state.health ?? 20) < 12 || (state.food ?? 20) < 12))
+      if (typeof process !== 'undefined' && process.env.ND_OW_PREP_NEAR === '1' && typeof known !== 'undefined' && known.portal && dim() === 'overworld' && !starvingNow) break
+      // ND_OW_FOOD_VISIBLE=1: до набора портала (ведро и огниво) — только видимые звери, без ходов по 64 бл. за едой при сытости ≥ 8;
+      // W18 (slot-4): при готовом наборе (ведро+огниво) и уже имеющейся еде (>=3 порций, сытость >=12) тоже не уходить на 4×64 бл. до воды/портала!
       if (process.env.ND_OW_FOOD_VISIBLE === '1' && !known.portal && dim() === 'overworld' && (state.food ?? 20) >= 8 && !weakAndHungry() &&
-          !(have(/bucket$/) && have(/^(flint_and_steel|fire_charge)$/))) break
+          (!(have(/bucket$/) && have(/^(flint_and_steel|fire_charge)$/)) || ((state.food ?? 20) >= 12 && netherFoodHave() >= 3))) break
       if (!(await toSurface(4, deadline))) break
       const y0 = y()
-      const w = await walkAway(64, blocked || climbing ? Math.PI / 2 : 0)
+      // W34 (w33-l3-fullrun slot-3@77.3m WATCHDOG:food): persist last walkAway origin across TACTICAL-interrupted
+      // foodRun calls so jumping into the same lake -> refuge(shore) -> same spot rotates +90° inland instead of looping 45m!
+      const prevWalk = foodMemo.lastWalk
+      const sameSpot = !!(prevWalk && state.pos && (gameClock.now() - prevWalk.at) < 300000 &&
+        Math.hypot(state.pos.x - prevWalk.x, state.pos.z - prevWalk.z) < 16)
+      const turnAngle = (blocked || climbing || sameSpot) ? Math.PI / 2 : 0
+      if (state.pos) foodMemo.lastWalk = { x: state.pos.x, z: state.pos.z, at: gameClock.now() }
+      const w = await walkAway(64, turnAngle)
       blocked = !(w && w.status === 'done')
+      if (!blocked && state.pos && prevWalk && Math.hypot(state.pos.x - prevWalk.x, state.pos.z - prevWalk.z) >= 24) {
+        foodMemo.lastWalk = null
+      }
+      if (blocked && starvingNow && !died && gameClock.now() < deadline) {
+        const w2 = await walkAway(48, Math.PI)
+        blocked = !(w2 && w2.status === 'done')
+      }
       climbing = y() - y0 >= 12 || (y() > 100 && y() >= y0)
     }
     await makeBed()
@@ -109,12 +154,14 @@ async function quickHunt () {
   setHunting(true)
   try {
     for (let k = 0; k < 3 && gameClock.now() < until && !died; k++) {
+      await sense()
+      if (sit.night || sit.dusk || (sit.foes ?? 0) > 0 || (state.health ?? 20) < 12) break
       const o = await act('observe', { radius: 32 })
       const ents = (o.detail && o.detail.entities) || []
       const prey = ents.filter(e => /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/.test(String(e.name || '').toLowerCase()) &&
         (e.dist ?? 99) <= 24 && !(e.pos && Math.abs(e.pos.y - y()) > 4)).sort((a, b) => (a.dist ?? 99) - (b.dist ?? 99))[0]
       if (!prey) break
-      const f = await act('fight', { target: String(prey.name).toLowerCase(), timeoutSeconds: 25, retreatAtHealth: 0, purpose: 'food' })
+      const f = await act('fight', { target: String(prey.name).toLowerCase(), timeoutSeconds: 25, retreatAtHealth: 8, purpose: 'food' })
       if (f.detail?.stopped) return
       if (f.status !== 'done') break
     }
@@ -125,6 +172,14 @@ async function quickHunt () {
 
 async function makeBed () {
   if (have(/_bed$/) >= Math.max(2, wantBeds)) return
+  const maxSingleWool = () => Math.max(0, ...Object.entries(state.inventory || {}).filter(([k]) => /_wool$/.test(k)).map(([, v]) => Number(v)))
+  if (maxSingleWool() < 3 && have('string') >= 4) {
+    const canCraftWool = Math.min(Math.max(0, 3 - have('white_wool')), Math.floor(have('string') / 4))
+    if (canCraftWool > 0) {
+      await craft('white_wool', canCraftWool)
+      await refresh()
+    }
+  }
   if (have(/_wool$/) < 3) return
   await unclutter()
   const inv = state.inventory || {}
@@ -164,16 +219,40 @@ async function cook ({ reserveHunger = Infinity } = {}) {
   const batch = async () => {
     for (const r of raw()) {
       const max = needed(r)
-      if (max > 0) { await smeltAll(r, `cooked_${r}`, { max }); await refresh() }
+      if (max > 0) {
+        const beforeRaw = have(r)
+        await smeltAll(r, `cooked_${r}`, { max })
+        await refresh()
+        // W18 (w17c-l2-ow slot-3): if smelting made no progress and we have neither furnace nor 8 cobble,
+        // stop repeating doomed smelt calls for every remaining raw meat type before mining 8 stone.
+        if (have(r) >= beforeRaw && !have('furnace') && have(COBBLE) < 8) break
+      }
     }
   }
   if (!raw().length) return
+  // W59 (w58-l25-ne-run slot-3@19.1m: smelt fired under Blaze fireballs at hp=3, foes=2, cooked_mutton×9 -> DIED):
+  // never open a furnace to cook meat under fire, lava, foes, tactical threat, or in Nether when already carrying >=4 cooked food / low hp / exposed!
+  const sNow = typeof sit !== 'undefined' ? sit : null
+  const inNether = typeof dim === 'function' && dim() === 'the_nether'
+  const cookedNow = typeof FOOD !== 'undefined' && typeof have === 'function' ? have(FOOD) : 0
+  const dangerCook = !!(sNow?.onFire || sNow?.inLava || (sNow?.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1)
+  const netherUnsafeCook = inNether && (cookedNow >= 4 || (state.health ?? 20) < 12 || (sNow?.work && sNow.work.sealed === false))
+  if (dangerCook || netherUnsafeCook) {
+    log('жарка: опасно или в Аду уже есть готовая еда — откладываю smelt')
+    return
+  }
   await batch()
   await refresh()
   if (complete() || have('furnace') || have(COBBLE) >= 8) { if (complete()) await furnaceBack(); return }
   // Без настоящего топлива новая печь не поможет: камень на неё не копать.
   // (s8-r2-8: quickHunt у портала → cook → mine stone 8 за 34 с, жарить всё равно нечем).
   if (!have(/^(coal|charcoal)$/) && !have('lava_bucket') && !have(/^(?!crimson_|warped_).*_(log|planks)$/)) { log('жарить нечем: топлива нет — печь не копаю'); return }
+  if (typeof sense === 'function') await sense()
+  const s = typeof sit !== 'undefined' ? sit : null
+  if (s?.night || s?.dusk || (s?.foes ?? 0) > 0 || (state.health ?? 20) < 12) {
+    log('жарка: сейчас опасно копать камень на печь (ночь/враги/хп) — откладываю')
+    return
+  }
   await act('mine', { block: 'stone', count: 8, radius: 32, dry: true, timeoutSeconds: 120 })
   if (have(COBBLE) < 8) await act('dig_down', { mode: 'stairs', depth: 6, torchEvery: 0, timeoutSeconds: 120 })
   await batch()

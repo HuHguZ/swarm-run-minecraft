@@ -19,8 +19,10 @@ const air = block => !!block && /^(air|cave_air|void_air)$/.test(block.name)
 /** Automatic retreat makes a single placement in a doorway that it can actually obstruct. */
 export async function blockBehind(bot, foe, { ctl = null, retreatYaw = null, deadline = Infinity, stop = null, arena = null }: any = {}) {
   const fleeing = retreatYaw != null
-  const seen = () => bot.entity && foe?.position && !isAlly(bot, foe) && bot.players?.[foe.username]?.gamemode !== 3 &&
-    (!foe.username || bot.players?.[foe.username]?.entity === foe) && seesPlayer(bot, foe)
+  const seen = () => bot.entity && foe?.position && foe.isValid !== false && !isAlly(bot, foe) &&
+    (foe.username
+      ? bot.players?.[foe.username]?.gamemode !== 3 && bot.players?.[foe.username]?.entity === foe && seesPlayer(bot, foe)
+      : !!(require('../pick') as typeof import('../pick')).aim(bot, foe, { range: 16 })?.point)
   if (!seen()) return { ok: false, why: 'не вижу его' }
   const from = bot.entity.position.floored(), delta = foe.position.minus(bot.entity.position)
   const axis = Math.abs(delta.x) >= Math.abs(delta.z) ? 'x' : 'z', other = axis === 'x' ? 'z' : 'x'

@@ -295,7 +295,16 @@ export class Director {
   // ------------------------------------------------------ свои короткие дела
 
   // Module function: the tactics call it without a Director (was Director.prototype.escapeFire.call({ session }, ctl)).
-  escapeFire (ctl: any = null) { return escapeFire(this.session, ctl) }
+  async escapeFire (ctl: any = null) {
+    const bot = this.session?.bot
+    const lavaEsc: typeof import('../tactics/lava-escape') = require('../tactics/lava-escape')
+    if (bot && lavaEsc.inLava(bot) && lavaEsc.canQuenchLava(bot)) {
+      const qCtl = ctl || (require('../reflex-lock') as typeof import('../reflex-lock')).owner(this.session)?.ctl || { aborted: false, onAbort: [] }
+      const q = await lavaEsc.quenchLavaWithWater(this.session, qCtl)
+      if (q.ok && !lavaEsc.inLava(bot)) return { status: 'done', detail: { how: 'вода в лаву', extinguished: true, ...q } }
+    }
+    return escapeFire(this.session, ctl)
+  }
 
   async swimUp () {
     const bot = this.session.bot

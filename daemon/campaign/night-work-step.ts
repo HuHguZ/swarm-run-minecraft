@@ -9,8 +9,9 @@ import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_IRON, portalFar, portalBuck
 import { sense, refresh, readMemory } from './observe'
 import { READY, netherFoodNeed, near3, lavaApproachSeconds, stageRun } from './stages/table'
 import { act } from './act'
-import { leaveWater, awayFromWater, MOB_BLOCKED, CAVE_FOES } from './danger'
-import { spares, smeltAll, torches } from './kit'
+import { leaveWater, awayFromWater, waitDugOut, MOB_BLOCKED, CAVE_FOES } from './danger'
+import { spares, smeltAll, torches, ensurePreNetherKit, lumber } from './kit'
+import { toSurface } from './underground'
 import { spendIron } from './gear'
 import { cook } from './food'
 import { castForKit, kitWaterHere } from './portal-kit'
@@ -25,6 +26,8 @@ const nightWorkSafe = process.env.ND_NIGHT_WORK_SAFE !== '0'
 const nightWorkSafety = nightWorkSafe ? require('../src/night-work') : null
 const nightWorkFailures = new Map()
 const nightRelocated = new Set<string>()
+// W4-4a: кэш слуха лавы в ночной работе — не звать portal cast listen:16 50× на одной клетке.
+let lastNightListen: { x: number; y: number; z: number; t: number; sound: any } | null = null
 let nightWorkFoes = ''
 let nightWorkLavaView = ''
 const nightWorkCastCause = () => JSON.stringify([known.lava, nightWorkLavaView])
@@ -56,7 +59,10 @@ function nightWorkDependency (why, need, mouth = null) {
   if (process.env.ND_NIGHT_FAIL_KEY !== '1') {
     if (/NIGHT_RISK|закрыться на месте|факел/.test(why)) return JSON.stringify([sit.work, state.health, state.food, nightWorkFoes, sit.fight?.order, materials()])
   // Положение далёкого моба не исправляет основание коробки и не добавляет опору для блока.
-  } else if (/закрыться на месте/.test(why)) return JSON.stringify([sit.work, materials()])
+  // W22 (w21-l2-ow slot-4): spending 1 cobble during a failed box attempt does not fix unclosable cell geometry;
+  // only gaining blocks from 0 -> >0 or changing sit.work geometry makes cover retryable.
+  } else if (/закрыться на месте/.test(why)) return JSON.stringify([sit.work,
+    have(/^(cobblestone|cobbled_deepslate|dirt|netherrack|andesite|diorite|granite|tuff|stone|deepslate)$|_planks$/) > 0])
   else if (/NIGHT_RISK|факел/.test(why)) {
     // Горизонты native tunnel/stairs: движение врага меняет решение, когда меняет допустимость работы,
     // а не при каждом новом subpixel dist/order. sealed убирает prior, оставляя видимый боевой риск.
@@ -72,10 +78,15 @@ function nightWorkDependency (why, need, mouth = null) {
 }
 function nightWorkBlocked (id, cause) {
   const f = nightWorkFailures.get(id)
-  return !!f && f.cause === cause && f.dependency === nightWorkDependency(f.why, f.need, f.mouth) && !!state.pos &&
-    (process.env.ND_NIGHT_FAIL_KEY === '1' && f.mouth
-      ? ['x', 'y', 'z'].every(axis => Math.floor(state.pos[axis]) === f.mouth.from[axis])
-      : Math.hypot(state.pos.x - f.at.x, state.pos.y - f.at.y, state.pos.z - f.at.z) < 8)
+  if (!f || f.cause !== cause || f.dependency !== nightWorkDependency(f.why, f.need, f.mouth) || !state.pos) return false
+  // W17C (w17b-l2-ow slot-1): a local 1-step stall ("не смог шагнуть") is specific to the exact cell,
+  // not an 8-block cube — descending 2 blocks (e.g. y=60 -> y=58 on Night 2) must clear stale step refusals.
+  if (/не смог шагнуть/.test(String(f.why || ''))) {
+    return ['x', 'y', 'z'].every(axis => Math.floor(state.pos[axis]) === Math.floor(f.at[axis]))
+  }
+  return process.env.ND_NIGHT_FAIL_KEY === '1' && f.mouth
+    ? ['x', 'y', 'z'].every(axis => Math.floor(state.pos[axis]) === f.mouth.from[axis])
+    : Math.hypot(state.pos.x - f.at.x, state.pos.y - f.at.y, state.pos.z - f.at.z) < 8
 }
 // M: all alternatives are priced to a portal, not to one cheap digging action.
 const nightKitRoute = () => process.env.ND_NIGHT_KIT_ROUTE === '1' && nightWorkSafe &&
@@ -218,6 +229,7 @@ async function nightWorkStep () {
 async function nightWorkStepInner () {
   if (!nightWorkEnabled || died || dim() !== 'overworld' || !state.pos) return null
   if (sit.inWater) { await leaveWater(); return { progress: false } }
+  if (sit.buried && typeof waitDugOut === 'function') { await waitDugOut(); return { progress: false } }
   const jobs = []
   const stationaryPrice = process.env.ND_OW_NIGHT_STATIONARY_PRICE === '1' && nightWorkSafe
   const stationary = /^(torches|eat|pick|craft|cook|smelt|flint)$/
@@ -235,7 +247,11 @@ async function nightWorkStepInner () {
   const eyesNeed = Math.max(1, Math.min(12, Number(process.env.ND_EYES_NEED) || 12))
   const netherOwes = have('ender_pearl') + have('ender_eye') < eyesNeed || 2 * have('blaze_rod') + have('blaze_powder') + have('ender_eye') < eyesNeed
   if (known.portal && netherOwes && READY.nether() && portalFar() < 96) add('enter', portalFar() / 2.5 + 10, null,
-    () => JSON.stringify([known.portal, state.dimension]), () => enterNether())
+    () => JSON.stringify([known.portal, state.dimension]), async () => {
+      if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit()
+      if (died || strategyInterrupted) return { status: 'interrupted' }
+      return enterNether()
+    })
   const castJob = () => add('cast', 120, 'LavaPoolPortal',
     nightWorkCastCause, async () => {
       // The caster opens visible windows, resumes its own frame and validates reachable sources.
@@ -257,9 +273,18 @@ async function nightWorkStepInner () {
     const fuel = () => nightWorkItems(/^(coal|charcoal|lava_bucket)$|_log$|_planks$|^stick$/)
     if (nightWorkSafe) {
       const w = sit.work || {}, dark = !(Number(w.block) > 0 || !sit.night && Number(w.sky) > 7)
-      if (!w.sealed && (dark || sit.foes)) add('cover', w.coverSeconds || 3, null,
+      // W17: in a dry dug 1x2 corridor (walls>=3, roof, 0 foes, hp>=16) with no stationary smelt/craft/cook/heal pending,
+      // skip building a box that the very next down/tunnel step would immediately break!
+      const hasStationary = (state.health ?? 20) < 20 || have(RAW) > 0 || (have('iron_ingot') < ironNeed && have('raw_iron') > 0) ||
+        (!kit && (have('iron_ingot') >= 3 && have(/bucket$/) < portalBuckets() || !lighter() && have('flint') && have('iron_ingot'))) ||
+        (known.portal && ironNeed > 0 && have('iron_ingot') >= ironNeed) ||
+        (!lighter() && !have('flint') && have('gravel') > 0)
+      const alreadyCorridor = (w.walls ?? 0) >= 3 && w.roof === true && !sit.foes && !hasStationary && (state.health ?? 20) >= 16
+      if (!w.sealed && (dark || sit.foes) && !alreadyCorridor) add('cover', w.coverSeconds || 3, null,
         () => JSON.stringify(w), () => act('shelter', { mode: 'box' }))
-      if (dark && !have('torch') && have(/^(coal|charcoal)$/) >= 2) add('torches', 1.6, null,
+      const saveSticksForIronPick = !have(PICK_IRON) && have('iron_ingot') + have('raw_iron') >= 3 &&
+        have(LOGS) === 0 && have(/_planks$/) < 2 && have('stick') <= 2
+      if (dark && !have('torch') && have(/^(coal|charcoal)$/) >= 2 && !saveSticksForIronPick) add('torches', 1.6, null,
         () => nightWorkItems(/^(coal|charcoal|stick|torch)$|_planks$|_log$/), () => torches())
       if (dark && have('torch')) add('light', .8, null, () => JSON.stringify(w) + have('torch'),
         () => act('shelter', { mode: 'light' }))
@@ -277,7 +302,8 @@ async function nightWorkStepInner () {
     if ((!kit && (have('iron_ingot') >= 3 && have(/bucket$/) < portalBuckets() || !lighter() && have('flint') && have('iron_ingot'))) ||
         (known.portal && ironNeed && have('iron_ingot') >= ironNeed)) add('craft', 20, null,
       () => nightWorkItems(/^(iron_ingot|iron_nugget|iron_block|flint|stick|crafting_table|shield)$|bucket$|_pickaxe$|_log$|_planks$/), () => spendIron())
-    if (!lighter() && !have('flint') && have('gravel')) add('flint', 20, null, () => String(have('gravel')),
+    // W17C (w17b-l2-ow slot-3): stable cause 'flint' prevents gravel 1->0->1 ping-pong (flint_grind abort <-> mine gravel x12 / 6 min).
+    if (!lighter() && !have('flint') && have('gravel')) add('flint', 20, null, () => 'flint',
       () => act('flint_grind', { max: 40, timeoutSeconds: 90 }))
     const wantOre = have('raw_iron') + have('iron_ingot') < ironNeed
     const wantCoal = have(/^(coal|charcoal)$/) < 2 && (wantOre || have('raw_iron') || have(RAW))
@@ -288,10 +314,29 @@ async function nightWorkStepInner () {
       add(`ore:${p.name}:${JSON.stringify(p.at)}`, 10, 'MineIron', () => JSON.stringify(p.at),
         () => nightWorkSafe && !near3(p.at, 3) ? nightWorkPath(p.at) : act('mine_seen', { at: p.at, timeoutSeconds: 90 }))
     }
-    const gravel = blocks.find(b => b.name === 'gravel' && b.nearest)
+    // W22 (w21-l2-ow slot-3): remember unreachable gravel spots across 8-block water/tunnel swings so nightWork
+    // does not ping-pong 26x between gravel (mine failed) and water (tunnel 8 bl. away -> unblocks gravel)!
+    const badGravel: Set<string> = (nightWorkStepInner as any)._badGravel || ((nightWorkStepInner as any)._badGravel = new Set<string>())
+    const gravelTries: Map<string, number> = (nightWorkStepInner as any)._gravelTries || ((nightWorkStepInner as any)._gravelTries = new Map<string, number>())
+    if (have('gravel') > 0 || have('flint') > 0 || lighter()) { badGravel.clear(); gravelTries.clear() }
+    const gravel = blocks.find(b => b.name === 'gravel' && b.nearest && !badGravel.has(JSON.stringify(b.nearest)))
     if (wantGravel && gravel) add('gravel', 15, 'MineIron', () => JSON.stringify(gravel.nearest),
-      () => nightWorkSafe && !near3(gravel.nearest, 3) ? nightWorkPath(gravel.nearest)
-        : act('mine', { block: 'gravel', count: 4, radius: nightWorkSafe ? 4 : 24, dry: true, timeoutSeconds: 60 }))
+      async () => {
+        const gKey = JSON.stringify(gravel.nearest)
+        const nearStart = near3(gravel.nearest, 3)
+        const res = nightWorkSafe && !nearStart ? await nightWorkPath(gravel.nearest)
+          : await act('mine', { block: 'gravel', count: 4, radius: nightWorkSafe ? 4 : 24, dry: true, timeoutSeconds: 60 })
+        if (!have('gravel') && !have('flint') && res?.status !== 'interrupted') {
+          if (nearStart && (/не вижу gravel/.test(String(res?.error || '')) || !(res?.detail?.dug > 0))) {
+            badGravel.add(gKey)
+          } else if (!nearStart && Number(res?.detail?.dug) === 0) {
+            const n = (gravelTries.get(gKey) || 0) + 1
+            gravelTries.set(gKey, n)
+            if (n >= 2) badGravel.add(gKey)
+          }
+        }
+        return res
+      })
     if (!known.portal && have('bucket') && !have('water_bucket')) add('water', 40, 'GetWater',
       () => JSON.stringify(knownWater), () => nightWorkSafe ? nightWorkWater() : kitWaterHere())
     if (!known.portal && kit && have('water_bucket')) {
@@ -303,16 +348,30 @@ async function nightWorkStepInner () {
     }
     const search = !known.portal && (!kit || !have('water_bucket') || !near3(known.lava, 12) || nightWorkBlocked('cast', nightWorkCastCause()) ||
       nightKitRoute() && (!nightKitCastHere() || nightKitPrices().lava > nightKitPrices().deep))
-    if (search || known.portal && (wantOre || wantCoal || have(COBBLE) < 64)) {
+    const endgameTransit = !!known.portal && (have('ender_eye') >= 6 || !!known.stronghold || !!known.endPortal)
+    const postPortalDig = !!known.portal && !endgameTransit && y() < 52 && (wantOre || wantCoal || have(COBBLE) < 64)
+    if (search || postPortalDig) {
       // Do not send an empty bucket to deep lava. First water/kit/iron, then the deep lava band.
       const goal = !known.portal && kit && have('water_bucket') ? DEEP_Y : Math.min(16, y())
       const purpose = !kit ? 'набор: железо/гравий' : !have('water_bucket') ? 'вода' : 'лава'
       if (OW_HEAR && kit && have('water_bucket') && !known.portal) {
-        const h = await act('portal', { mode: 'cast', listen: 16, timeoutSeconds: 30 })
-        if (h.status === 'interrupted' || died || strategyInterrupted) return { progress: false }
-        const sound = h.detail?.heard?.[0]
+        const nowT = typeof gameClock !== 'undefined' ? gameClock.now() : 0
+        const cached = typeof lastNightListen !== 'undefined' ? lastNightListen : null
+        const needListen = !cached || !state.pos ||
+          Math.hypot(state.pos.x - cached.x, state.pos.z - cached.z) >= 12 ||
+          Math.abs(state.pos.y - cached.y) >= 8 ||
+          (nowT - cached.t) >= 120000
+        let sound = cached?.sound || null
+        if (needListen) {
+          const h = await act('portal', { mode: 'cast', listen: 16, timeoutSeconds: 30 })
+          if (h.status === 'interrupted' || died || strategyInterrupted) return { progress: false }
+          sound = h.detail?.heard?.[0] || null
+          if (typeof lastNightListen !== 'undefined' && state.pos) {
+            lastNightListen = { x: state.pos.x, y: state.pos.y, z: state.pos.z, t: nowT, sound }
+          }
+        }
         if (sound) {
-          setHeardLava({ ...sound, from: { ...state.pos }, t: gameClock.now() })
+          setHeardLava({ ...sound, from: { ...state.pos }, t: nowT })
           const vertical = Math.abs(sound.height || 0) > (sound.flat || 0)
           const direction = vertical ? (sound.height > 0 ? 'up' : 'down') : sound.dir
           const length = Math.max(1, Math.min(16, vertical ? Math.abs(sound.height) : (sound.flat || 0) + 3))
@@ -320,14 +379,33 @@ async function nightWorkStepInner () {
             () => act('tunnel', { direction, length, torchEvery: nightWorkSafe && have('torch') ? 8 : 0, timeoutSeconds: 90 }))
         }
       }
-      for (const direction of ['north', 'east', 'south', 'west']) {
-        const remaining = Math.max(0, y() - goal), depth = Math.min(12, Math.ceil(remaining))
-        const searchPrice = remaining * 3.25 + (!kit ? structureValue.SECONDS.iron : 60)
-        // shortcut: stairs 3.25 s/level (467 receipts A1-A5), horizontal leg ~2 s/block; verify on paired snapshots.
-        if (depth) add(`down:${direction}`, searchPrice, 'MineIron', () => `${purpose}:${goal}`,
-          () => act('dig_down', { mode: 'stairs', direction, depth, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
-        add(`tunnel:${direction}`, searchPrice + 16 * 2, 'MineIron', () => `${purpose}:${goal}`,
-          () => act('tunnel', { direction, length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
+      const hasTableOrPlanks = have('crafting_table') > 0 || have(/_planks$/) + 4 * have(LOGS) >= 4
+      const canCraftPick = hasTableOrPlanks &&
+        (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1) &&
+        (have(COBBLE) >= 3 || have('iron_ingot') >= 3 || have(/_planks$/) >= 3)
+      const pickTooLow = typeof sit.pickLeft === 'number' && sit.pickLeft < 45 && !canCraftPick
+      if (!pickTooLow) {
+        for (const direction of ['north', 'east', 'south', 'west']) {
+          const remaining = Math.max(0, y() - goal), depth = Math.min(12, Math.ceil(remaining))
+          const searchPrice = remaining * 3.25 + (!kit ? structureValue.SECONDS.iron : 60)
+          // shortcut: stairs 3.25 s/level (467 receipts A1-A5), horizontal leg ~2 s/block; verify on paired snapshots.
+          if (depth) add(`down:${direction}`, searchPrice, 'MineIron', () => `${purpose}:${goal}`,
+            () => act('dig_down', { mode: 'stairs', direction, depth, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
+          add(`tunnel:${direction}`, searchPrice + 16 * 2, 'MineIron', () => `${purpose}:${goal}`,
+            () => act('tunnel', { direction, length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
+        }
+      } else if (!sit.night) {
+        add('wood-for-pick', 35, null,
+          () => nightWorkItems(/_pickaxe$|_log$|_planks$|^stick$/), async () => {
+            log(`рассвет: кирка на исходе (${sit.pickLeft ?? 0}), дерева нет — наверх за брёвнами`)
+            if (!sit.surface && typeof toSurface === 'function') await toSurface(2)
+            await sense()
+            if ((sit.surface || y() >= 50) && typeof lumber === 'function') {
+              await lumber(4)
+              await spares(200)
+            }
+            return { status: 'done' }
+          })
       }
     }
     if ((sit.pickLeft ?? 0) < 48) add('pick', 20, null,
@@ -386,7 +464,8 @@ async function nightWorkStepInner () {
     // Отказ — в клетке старта: оттуда это направление пусто, из другой клетки оно снова по цене.
     const ownLeg = process.env.ND_NIGHT_OWN_TUNNEL === '1' && /^(tunnel:|down:)/.test(job.id) && Number(r?.detail?.dug) === 0 &&
       !Object.entries(state.inventory || {}).some(([k, v]) => Number(v) > (Number(bagBefore[k]) || 0))
-    const progress = !ownLeg && (before !== JSON.stringify([state.inventory, state.health, state.food, known.lava, known.portal, dim()]) ||
+    const coverFail = job.id === 'cover' && /не удалось закрыться/.test(String(r?.detail?.stopped || ''))
+    const progress = !ownLeg && !coverFail && (before !== JSON.stringify([state.inventory, state.health, state.food, known.lava, known.portal, dim()]) ||
       Math.hypot(at.x - state.pos.x, at.y - state.pos.y, at.z - state.pos.z) >= 1 || (r?.detail?.dug || 0) > 0)
     const why = String(r?.detail?.stopped || r?.error || (ownLeg ? 'свой ход: новых блоков 0' : !progress ? 'без прогресса' : ''))
     if (why) {

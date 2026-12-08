@@ -12,6 +12,9 @@ export interface CampaignTurn {
   netherThreatWaits: number
   threatHp0: number
   threatBurrowAt: number
+  netherRecoveryEmpty?: number
+  watchdogNextAt?: number
+  watchdogRecoveredThisTurn?: boolean
 }
 
 // Чем кончилась часть хода: следующий ход, конец кампании или дальше по ходу.

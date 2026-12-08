@@ -341,6 +341,42 @@ async function explore (session, ctl, {
   const surfaceScope = sw ? sw.startSurfaceWalk(bot) : null
   const stopSurface = () => sw?.stopSurfaceWalk(bot, surfaceScope)
   ctl.onAbort?.push(stopSurface)
+  // W31 (w30-l25-ne-run s1@24м, s2@21м, s4@17м, w30-l3 s4@69м): explore в Аду (AcquireNetherTools/HuntEndermen)
+  // стирал единственную iron_pickaxe в 0 о незерак! Бережём резерв 36 взмахов строго под gold_block/руды, не трогая OW.
+  const isNether = (() => { try { return (require('../worlds') as typeof import('../worlds')).worldOf(bot) === 'the_nether' } catch { return false } })()
+  const filter0 = bot._ndToolFilter
+  const reserve0 = bot._ndBastionSearchReserve
+  const rawDig0 = typeof bot.dig === 'function' ? bot.dig : null
+  let netherPickGuard = false
+  if (isNether && process.env.ND_BASTION_SEARCH_RESERVE !== '0') {
+    try {
+      const tunnelMod: typeof import('../tunnel') = require('../tunnel')
+      if (typeof tunnelMod?.makeToolFilter === 'function') {
+        const hasHighPick = () => (bot.inventory?.items?.() || []).some((i: any) => /^(iron|diamond|netherite)_pickaxe$/.test(i.name))
+        const netherFilter = tunnelMod.makeToolFilter(bot, false, { reserve: 36 })
+        const combinedFilter = (it: any, blk: any) => (!filter0 || filter0(it, blk)) && netherFilter(it, blk)
+        bot._ndToolFilter = combinedFilter
+        bot._ndBastionSearchReserve = hasHighPick()
+        netherPickGuard = true
+        if (rawDig0) {
+          bot.dig = async function (blk: any, ...rest: any[]) {
+            const nonPick = typeof tunnelMod.isNonPickaxeBlock === 'function' && tunnelMod.isNonPickaxeBlock(blk, session?.mcData)
+            const needsHigh = !!(tunnelMod.NEEDS_HIGH && blk?.name && tunnelMod.NEEDS_HIGH.test(blk.name))
+            const held = bot.heldItem
+            if (!nonPick && !needsHigh && held && /^(iron|diamond|netherite)_pickaxe$/.test(held.name) && !combinedFilter(held, blk)) {
+              const low = (bot.inventory?.items?.() || []).find((i: any) => i.name === 'stone_pickaxe') ||
+                (bot.inventory?.items?.() || []).find((i: any) => /^(stone|wooden|golden)_pickaxe$/.test(i.name))
+              if (low) { try { await bot.equip(low, 'hand') } catch {} }
+              else throw new Error(`BASTION_SEARCH_SUPPLY: preserve ${held.name} reserve in nether explore (block=${blk?.name})`)
+            }
+            const prevRes = bot._ndBastionSearchReserve
+            bot._ndBastionSearchReserve = !nonPick && !needsHigh && hasHighPick()
+            try { return await rawDig0.call(this, blk, ...rest) } finally { bot._ndBastionSearchReserve = prevRes }
+          }
+        }
+      }
+    } catch {}
+  }
   try {
   const walk = async (x, z, options): Promise<any> => {
     session.surfaceWalk = walkTop
@@ -443,6 +479,11 @@ async function explore (session, ctl, {
     note: 'не нашёл за отведённое время — позови ещё раз, поиск продолжится с текущего места'
   }
   } finally {
+    if (netherPickGuard) {
+      if (rawDig0) bot.dig = rawDig0
+      bot._ndToolFilter = filter0
+      bot._ndBastionSearchReserve = reserve0
+    }
     stopSurface()
     const off = ctl.onAbort?.indexOf(stopSurface) ?? -1
     if (off >= 0) ctl.onAbort.splice(off, 1)

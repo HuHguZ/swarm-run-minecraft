@@ -167,13 +167,16 @@ function score (item, bot: any = null) {
   const a = ARMOR[item.name]
   if (!a) return null
   const ench = readEnchants(bot, item)
+  const dim = String(bot?.game?.dimension || '').replace(/^minecraft:/, '')
+  const fireWeight = dim === 'the_nether' ? 1.1 : 0.45
+  const ffWeight = (dim === 'the_nether' || dim === 'the_end') ? 0.9 : 0.5
   const prot = ench.protection || 0
   const ff = ench.feather_falling || 0
-  const spec = (ench.blast_protection || 0) + (ench.fire_protection || 0) + (ench.projectile_protection || 0)
+  const spec = (ench.blast_protection || 0) * 0.45 + (ench.fire_protection || 0) * fireWeight + (ench.projectile_protection || 0) * 0.45
   const unb = ench.unbreaking || 0
   const util = (ench.thorns || 0) * 0.15 + unb * 0.1 + (ench.mending ? 0.2 : 0) +
     ((ench.depth_strider || 0) + (ench.soul_speed || 0) + (ench.swift_sneak || 0) + (ench.respiration || 0) + (ench.aqua_affinity || 0)) * 0.08
-  const eff = a.points + a.tough * 0.35 + prot * 1.1 + ff * 0.5 + spec * 0.45 + util
+  const eff = a.points + a.tough * 0.35 + prot * 1.1 + ff * ffWeight + spec + util
   const max = item.maxDurability || 0
   const rawLeft = max ? Math.max(0, max - wear(item)) : Infinity
   const effLeft = Number.isFinite(rawLeft) ? rawLeft / (0.6 + 0.4 / (unb + 1)) : Infinity

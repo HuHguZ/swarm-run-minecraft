@@ -35,6 +35,51 @@ async function enterLadder (ctx, from) {
   return false
 }
 
+// Экстренное тушение лавы/огня в верхнем мире/Энде ведром воды прямо внутри unstuck (W13-3a, Slot 2):
+// если во время освобождения из завала (in_wall) или застревания на нас полилась лава/огонь — не копать в лаву, а сразу потушить водой.
+export async function quenchIfLavaOrFire (ctx): Promise<{ attempted: boolean; ok: boolean; inLavaNow: boolean; why: string }> {
+  const { bot, session, ctl } = ctx || {}
+  if (!bot?.entity?.position || aborted(ctx)) return { attempted: false, ok: false, inLavaNow: false, why: '' }
+  const lavaEscape: typeof import('../tactics/lava-escape') = require('../tactics/lava-escape')
+  const inLavaNow = !!lavaEscape.inLava(bot) || lavaB(at(bot, bot.entity.position.floored())) || lavaB(at(bot, bot.entity.position.offset(0, 0.9, 0).floored()))
+  const burning = !!(bot.entity.metadata?.[0] & 1)
+  const hasFr = !!(bot._ndFrUntil && gameClock.now() < bot._ndFrUntil) || (() => {
+    try { return !!(require('../fightkit') as typeof import('../fightkit')).hasEffect?.(bot, 'fire_resistance') } catch { return false }
+  })()
+  if (!inLavaNow && !(burning && !hasFr)) return { attempted: false, ok: false, inLavaNow: false, why: '' }
+  const dim = String(bot.game?.dimension || '')
+  if (/nether/.test(dim)) return { attempted: false, ok: false, inLavaNow, why: 'в Аду вода испаряется' }
+  const hasBucket = !!(bot.inventory?.items?.().some((i: any) => i?.name === 'water_bucket'))
+  if (!hasBucket) return { attempted: false, ok: false, inLavaNow, why: 'нет ведра воды' }
+  const sess = session || { bot }
+  const ctrl = ctl || { aborted: false, onAbort: [] }
+  if (inLavaNow && lavaEscape.canQuenchLava(bot)) {
+    const res = await lavaEscape.quenchLavaWithWater(sess, ctrl)
+    const stillLava = !!lavaEscape.inLava(bot)
+    return {
+      attempted: true,
+      ok: !!res?.ok && !stillLava,
+      inLavaNow: stillLava,
+      why: res?.ok && !stillLava ? 'потушил лаву ведром воды' : (res?.why || 'лава осталась после воды')
+    }
+  }
+  if (!inLavaNow && burning && !hasFr) {
+    try {
+      const fireMod: typeof import('../director/fire') = require('../director/fire')
+      const res = await fireMod.escapeFire(sess, ctrl)
+      return {
+        attempted: true,
+        ok: res?.status === 'done',
+        inLavaNow: false,
+        why: res?.status === 'done' ? 'потушил огонь ведром воды' : (res?.detail?.how || 'огонь не потушен')
+      }
+    } catch (e: any) {
+      return { attempted: true, ok: false, inLavaNow: false, why: String(e?.message || e).slice(0, 80) }
+    }
+  }
+  return { attempted: false, ok: false, inLavaNow, why: '' }
+}
+
 export const RUNGS = {
   // Флаг копки pathfinder'а без копки (смерть посреди копки, чанк ушёл): сбросить.
   async clearDig (ctx) {
@@ -55,17 +100,31 @@ export const RUNGS = {
     const p0 = bot.entity.position.clone()
     const feet = p0.floored()
     const dir = axisTo(bot, toward)
+    if (!dir) return { applied: false, why: 'нет направления для прыжка' }
     let yaw = bot.entity.yaw
     if (toward) yaw = Math.atan2(-(toward.x - p0.x), -(toward.z - p0.z))
     try { await bot.look(yaw, 0, true) } catch {}
-    const frontOk = dir ? groundNear(bot, feet.plus(dir)) || solid(at(bot, feet.plus(dir))) : true
+    const front = feet.plus(dir)
+    const frontOk = solid(at(bot, front)) ? groundNear(bot, front.offset(0, 1, 0)) : groundNear(bot, front)
     if (frontOk) await hold(ctx, ['forward', 'jump'], 450)
     if (bot.entity.position.distanceTo(p0) >= 0.5) return { applied: true, why: 'шаг с прыжком' }
     const back = new Vec3(Math.sin(yaw), 0, Math.cos(yaw))
     const behind = p0.plus(back).floored()
     if (groundNear(bot, behind) && !solid(at(bot, behind)) && !solid(at(bot, behind.offset(0, 1, 0)))) await hold(ctx, ['back'], 350)
-    const side = (Math.floor(gameClock.now() / 1000) % 2) ? 'left' : 'right'
-    if (frontOk) await hold(ctx, ['forward', 'jump', side], 550)
+    const pref = (Math.floor(gameClock.now() / 1000) % 2) ? 'left' : 'right'
+    const other = pref === 'left' ? 'right' : 'left'
+    const { keyDir }: typeof import('../moves') = require('../moves')
+    const curPos = bot.entity.position
+    const fwdV = keyDir(bot, 'forward')
+    const sideSafe = (s: 'left' | 'right') => {
+      const sv = keyDir(bot, s)
+      const sideCell = curPos.offset(sv.x, 0, sv.z).floored()
+      const diagCell = curPos.offset(fwdV.x + sv.x, 0, fwdV.z + sv.z).floored()
+      const okCell = (c: any) => solid(at(bot, c)) ? groundNear(bot, c.offset(0, 1, 0)) : groundNear(bot, c)
+      return okCell(sideCell) && okCell(diagCell)
+    }
+    const chosenSide = sideSafe(pref) ? pref : sideSafe(other) ? other : null
+    if (frontOk && chosenSide) await hold(ctx, ['forward', 'jump', chosenSide], 550)
     const moved = bot.entity.position.distanceTo(p0)
     return { applied: moved >= 0.3, why: `назад и прыжок, сдвиг ${moved.toFixed(2)}` }
   },
@@ -73,8 +132,12 @@ export const RUNGS = {
   async breakAhead (ctx) { return breakToward(ctx, 1) },
   async breakAhead2 (ctx) { return breakToward(ctx, 2) },
   // Завалило: твёрдое в клетке головы/ног — выкопать (глаза внутри блока — он и есть под прицелом).
+  // Если уже в лаве/огне с ведром воды (W13-3a, Slot 2) — сразу потушить водой и прервать копку в лаву.
   async digOut (ctx) {
     const { bot } = ctx
+    const pre = await quenchIfLavaOrFire(ctx)
+    if (pre.attempted) return { applied: pre.ok, quenched: pre.ok, why: pre.why }
+    if (pre.inLavaNow) return { applied: false, why: 'в лаве — отменяю копку завала' }
     const feet = bot.entity.position.floored()
     const dug = []
     for (const c of [feet.offset(0, 1, 0), feet]) {
@@ -82,6 +145,9 @@ export const RUNGS = {
       if (!overlapsBody(bot, b) && !(b && /^(powder_snow|cobweb|sweet_berry_bush)$/.test(b.name))) continue
       const r = await digVisible(ctx, c)
       if (r.ok) dug.push(r.name)
+      const post = await quenchIfLavaOrFire(ctx)
+      if (post.attempted) return { applied: post.ok || dug.length > 0, quenched: post.ok, why: `${dug.length ? `выкопался: ${dug.join(', ')}; ` : ''}${post.why}` }
+      if (post.inLavaNow) return { applied: dug.length > 0, why: 'пошла лава — прервал копку завала' }
       if (aborted(ctx)) break
     }
     return { applied: dug.length > 0, why: dug.length ? `выкопался: ${dug.join(', ')}` : 'нечего копать' }
@@ -94,12 +160,14 @@ export const RUNGS = {
     // Берег вплавь в 16 бл. (с прыжком на уступ в 1 блок); нет — сразу ступенька/лесенка (пруд в яме, берег на 2+ выше).
     return swimTo(ctx, waterB, () => m.inWater(bot), { radius: 16, ms: 10000 })
   },
-  // Из лавы (тонет с огнестойкостью — neF-mB26-1: goto ×214 «путь кончился» из лавового моря и смерть): путь по клеткам
-  // лавы до сухой опоры, вверх и к ней.
+  // Из лавы (тонет с огнестойкостью — neF-mB26-1: goto ×214 «путь кончился» из лавового моря и смерть): в верхнем мире с ведром
+  // воды сперва мгновенно потушить лаву (W13-3a), иначе путь по клеткам лавы до сухой опоры, вверх и к ней.
   async swimOutLava (ctx) {
     const { bot } = ctx
     const inLava = () => !!bot.entity.isInLava || lavaB(at(bot, bot.entity.position.floored())) || lavaB(at(bot, bot.entity.position.offset(0, 0.9, 0).floored()))
-    if (!inLava()) return { applied: false, why: 'не в лаве' }
+    const q = await quenchIfLavaOrFire(ctx)
+    if (q.attempted && q.ok && !inLava()) return { applied: true, quenched: true, why: q.why }
+    if (!inLava()) return { applied: q.ok, why: q.attempted ? q.why : 'не в лаве' }
     return swimTo(ctx, lavaB, inLava, { radius: 10, ms: 6000 })
   },
   // Ещё раз к берегу (после выемки или ступеньки берег вплавь мог появиться).
@@ -151,15 +219,16 @@ export const RUNGS = {
     const wet = waterB(at(bot, feet)) || waterB(ff)
     const higher = !!toward && toward.y > bot.entity.position.y + 0.9
     // (а) Впереди вода или пусто (под ней опора), а выше по ходу — уступ: блок в клетку ног впереди и прыжок на него.
-    if (!solid(ff) && !solid(fh) && !lavaB(ff) && (wet || higher)) {
+    if (!solid(ff) && !solid(fh) && !lavaB(ff) && !lavaB(fh) && (wet || higher)) {
       const r = await build.placeBlockAt(bot, front, { honest: true, steady: true, timeoutMs: 2500 })
       if (!r.ok) return { applied: false, why: `ступенька: ${r.reason}` }
+      if (!groundNear(bot, front.offset(0, 1, 0))) return { applied: false, why: 'над ступенькой опасно' }
       try { await bot.look(yaw, 0, true) } catch {}
       await hold(ctx, ['forward', 'jump'], 600)
       return { applied: true, why: 'ступенька и прыжок' }
     }
-    // (б) Стена в два блока, над ней и над головой свободно: столб на 1 и шаг на стену.
-    if (solid(ff) && solid(fh) && !solid(fa) && !solid(at(bot, feet.offset(0, 2, 0))) && !wet) {
+    // (б) Стена в два блока, над ней и над головой свободно и безопасно: столб на 1 и шаг на стену.
+    if (solid(ff) && solid(fh) && !solid(fa) && !lavaB(fa) && !solid(at(bot, feet.offset(0, 2, 0))) && !lavaB(at(bot, feet.offset(0, 2, 0))) && groundNear(bot, front.offset(0, 2, 0)) && !wet) {
       const up = await build.towerUp(bot, ctl, 1, { sneak: false })
       if (!up.placed) return { applied: false, why: `столб: ${up.reason || (up.why && up.why[0]) || 'не встал'}` }
       try { await bot.look(yaw, 0, true) } catch {}

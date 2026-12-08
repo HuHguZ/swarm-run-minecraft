@@ -48,7 +48,8 @@ const DOCTRINE: Record<string, { radius: number; weight: number; range?: number;
   // Скелет пустыни 1.21.11 (стрелы замедления); trap3 02.10: «arrow parched» — раньше его не видел ни отход, ни бег.
   parched: { radius: 5, weight: 4, range: 15 },
   pillager: { radius: 5, weight: 5, range: 32 },
-  witch: { radius: 5, weight: 5, range: 8, fight: 'рывком, пока пьёт' },
+  // Ведьма (jar 1.21.11 RangedAttackGoal attackRadius 10.0F + радиус брызг ~4): яд/замедление/вред игнорируют броню и щит (W11).
+  witch: { radius: 6, weight: 8, range: 12, fight: 'рывком, пока пьёт' },
   creeper: { radius: 7, weight: 9, blast: 7, fight: 'спринт-удар и отход, не стоять рядом' },
   spider: { radius: 9, weight: 5, fast: true, fight: 'не убежать — драться' },
   cave_spider: { radius: 8, weight: 6, fast: true },
@@ -100,8 +101,8 @@ function hostilesAround (bot, radius = 32, foes: number[] = []) {
   let seenBrutes: Set<number> | null = null
   if (process.env.ND_BRUTE_MEMORY === '1') {
     seenBrutes = new Set()
-    try { for (const e of (require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot, { radius, rememberMs: 0, hearMs: 0 })) {
-      if (e.seen && e.name === 'piglin_brute') seenBrutes.add(e.id)
+    try { for (const e of (require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot, { radius, rememberMs: 4000, hearMs: 3000 })) {
+      if ((e.seen || e.lastPos || e.heard) && e.name === 'piglin_brute') seenBrutes.add(e.id)
     } } catch {}
   }
   const me = bot.entity.position
@@ -118,6 +119,9 @@ function hostilesAround (bot, radius = 32, foes: number[] = []) {
     const d = (bear?.e ?? e).position.distanceTo(me)
     if (d > radius) continue
     let doc = DOCTRINE[e.name]
+    if (e.name === 'drowned' && [e.equipment?.[0] ?? e.heldItem, e.equipment?.[1]].some(item => item?.name === 'trident')) {
+      doc = { ...DOCTRINE.drowned, weight: 9, range: 22 }
+    }
     if (bear) doc = { ...DOCTRINE.polar_bear, radius: bear.avoiding ? (require('./polar-bear') as typeof import('./polar-bear')).MECH.followMax : (require('./polar-bear') as typeof import('./polar-bear')).MECH.cubMax + (require('./polar-bear') as typeof import('./polar-bear')).MECH.reach }
     if (e.username) {
       // Both hands share one visible body layer. A head above a slab does not reveal the weapon below.
@@ -148,9 +152,14 @@ function dangerAt (bot, P, h) {
   if (doc.blast && d < doc.blast) v += (h.swelling ? 60 : 12) * (doc.blast - d) / doc.blast
   if (doc.range && d < doc.range) {
     // Стрелок опасен, только если из точки видно его глаза.
+    // Постоянный штраф за открытую линию огня (+2.5..3.5×weight) гарантирует, что уход за склон/укрытие (!raySees)
+    // перевешивает «открытую равнину» даже при food <= 6, когда спринта нет (wave7-ab Slot 2).
     const eye = P.offset(0, 1.62, 0)
     const his = e.position.offset(0, (e.height || 1.8) * 0.9, 0)
-    if (raySees(bot, eye, his)) v += doc.weight * (1 - d / doc.range) * 4
+    if (raySees(bot, eye, his)) {
+      const losBias = (bot.food ?? 20) <= 6 ? 4.5 : (h.d <= 6 ? 5.0 : 2.5)
+      v += doc.weight * (losBias + (1 - d / doc.range) * 4)
+    }
   }
   return v
 }
@@ -329,26 +338,43 @@ function descentCost(bot, hs, end, goals, hurt, ticks, states = []) {
   }
   return cost
 }
+function isDrownedWaterRisk (bot, hs, wetStart: boolean): boolean {
+  if (wetStart || !hs.some(h => h.e?.name === 'drowned' && h.d <= 24)) return false
+  if ((bot.health ?? 20) <= 10) return true
+  const ARMOR_MAP = (require('./armor') as typeof import('./armor')).ARMOR || {}
+  const wornArmor = [5, 6, 7, 8].reduce((s, slot) => s + (ARMOR_MAP[bot.inventory?.slots?.[slot]?.name]?.points || 0), 0)
+  const hasWeapon = !!bot.inventory?.items?.().some(i => /_(sword|axe)$|^trident$|^mace$|_spear$/.test(i.name))
+  return !hasWeapon || wornArmor < 6
+}
 function pickDirection (bot, hs, prevYaw: number | null = null, goals: any[] = [], arena = null, extra: ((o: { dir: { x: number, z: number }, run: number, end: any }) => number) | null = null, drops = false, allowStay = false) {
   bot = cells(bot)
   const me = bot.entity.position
   let best = null
   const options = []
+  const shortOptions = []
   const wetStart = inWater(bot)
   const arenaExit = drops && arena && hs.some(h => h.e.username)
+  const swellingCreeper = hs.some(h => h.swelling)
+  const drownedWaterRisk = isDrownedWaterRisk(bot, hs, wetStart)
   if (allowStay && !arenaExit) return null
   for (let k = 0; k < 24; k++) {
     const yaw = (k / 24) * Math.PI * 2
     const dir = { x: -Math.sin(yaw), z: -Math.cos(yaw) }
     const run = runLength(bot, dir, 10, 3, arena)
-    if (run.len < 2) continue
+    if (run.len < 1) continue
     const E = run.end
     if (!insideArena(E, arena)) continue
     let cost = 0
+    let endDanger = 0
     for (const h of hs) {
-      cost += dangerAt(bot, E, h)
+      const ed = dangerAt(bot, E, h)
+      cost += ed
+      endDanger += ed
       // Пробег и падение оплачивают время под ударом одинаково; тихий конец пути не делает сам путь бесплатным.
-      if (arenaExit) cost += run.path.reduce((sum, st) => sum + dangerAt(bot, st.pos, h) * st.ticks, 0) / 20
+      // В спидране — также для стрелков, быстрых преследователей и шипящего крипера.
+      if ((arenaExit || h.doc.range || h.doc.fast || h.swelling) && run.path?.length) {
+        cost += run.path.reduce((sum, st) => sum + dangerAt(bot, st.pos, h) * st.ticks, 0) / 20
+      }
       // Пробегать мимо моба ближе его досягаемости — хуже, чем стоять.
       const pass = segDist(me, E, h.e.position)
       if (h.doc.radius && pass < 3) cost += h.doc.weight * (3 - pass) * 6
@@ -359,20 +385,29 @@ function pickDirection (bot, hs, prevYaw: number | null = null, goals: any[] = [
     if (extra) cost += extra({ dir, run: run.len, end: E })
     // Короткий пробег — это тупик впереди.
     cost += (10 - run.len) * 1.5
-    // Бег в воду — с суши: в воде тело ~2 бл/с (втрое медленнее спринта), там утопленники, нора и коробка не
-    // строятся (trap0 02.10, ночь: отход убежал в озеро, «IN_WATER», утопленник добил). Уже в воде — не штраф.
-    // Мост по воде (water-bridge: блок к грани опоры у края, бег по своим блокам) — блоков хватает и берег есть:
-    // вода почти не дороже суши (ND_WATER_BRIDGE=0 — без моста).
-    if (run.wet && !wetStart) cost += run.wet * (bridgeable(bot, yaw) ? 0.5 : 2.5)
+    // Бег в воду — с суши: в воде тело ~2 бл/с (втрое медленнее спринта), от шипящего крипера в воде не уйти,
+    // там утопленники, нора и коробка не строятся (trap0 02.10; wave6-ab Slot 3: крипер в пещерной луже). Уже в воде — не штраф.
+    if (run.wet && !wetStart) {
+      cost += run.wet * (swellingCreeper ? 25 : drownedWaterRisk ? (bridgeable(bot, yaw) ? 1.5 : 18) : (bridgeable(bot, yaw) ? 0.5 : 2.5))
+    }
     if (prevYaw !== null) {
       let dy = Math.abs(yaw - prevYaw) % (Math.PI * 2)
       if (dy > Math.PI) dy = Math.PI * 2 - dy
       cost += dy * 2
     }
-    options.push({ yaw, dir, cost, run: run.len, end: E })
+    if (run.len >= 2) options.push({ yaw, dir, cost, run: run.len, end: E })
+    else shortOptions.push({ yaw, dir, cost, run: run.len, end: E, endDanger })
   }
-  // Шаг вниз — такой же вариант, как бег по ярусу; в основной мир эту оценку арены не переносим.
-  if (arenaExit) options.push(...dropOptions(bot, arena,
+  // Узкий уступ/карниз (W11 Slot 2): если нет 2-блочного разбега, допускаем 1-блочный шаг, строго снижающий опасность (уход с линии огня).
+  if (!options.length && shortOptions.length && !arena) {
+    const hereDanger = hs.reduce((sum, h) => sum + dangerAt(bot, me, h), 0)
+    for (const o of shortOptions) {
+      if (o.endDanger < hereDanger - 0.5) options.push(o)
+    }
+  }
+  // Шаг вниз — такой же вариант, как бег по ярусу; в спидране (arena=null) включаем при плохом/зажатом горизонтальном отходе.
+  const speedrunDrop = drops && !arena && hs.length > 0 && (!options.length || Math.max(...options.map(o => o.run)) < 5)
+  if (arenaExit || speedrunDrop) options.push(...dropOptions(bot, arena,
     (end, hurt, ticks, states) => descentCost(bot, hs, end, goals, hurt, ticks, states)))
   // Штрафы неотрицательны: останавливаемся лишь когда следующий уже дороже лучшего с краем и теснотой.
   // Сначала известные пути; осмотр пролома нужен, когда геометрии для исполнимого выхода ещё нет.
@@ -408,6 +443,9 @@ function pickDirection (bot, hs, prevYaw: number | null = null, goals: any[] = [
 function escapeRoute (bot, hs, maxNodes = 1500, radius = 20, goals: any[] = [], arena = null) {
   bot = cells(bot)
   const me = bot.entity.position
+  const wetStart = inWater(bot)
+  const swellingCreeper = hs.some(h => h.swelling)
+  const drownedWaterRisk = isDrownedWaterRisk(bot, hs, wetStart)
   const walkers = hs.filter(h => h.doc.radius > 0 && h.d < 32)
   const start = { x: Math.floor(me.x), y: Math.floor(me.y + 0.01), z: Math.floor(me.z) }
   const key = (c) => `${c.x},${c.y},${c.z}`
@@ -429,7 +467,11 @@ function escapeRoute (bot, hs, maxNodes = 1500, radius = 20, goals: any[] = [], 
       let cost = 0; let near = Infinity
       for (const h of hs) cost += dangerAt(bot, P, h)
       for (const h of walkers) near = Math.min(near, P.distanceTo(h.e.position))
-      const score = cost - Math.min(near, 16) * 2 + edgeRisk(bot, P) * 2 + goalPull(P, goals)
+      const wf = bot.blockAt(new Vec3(c.x, c.y, c.z))
+      const wg = bot.blockAt(new Vec3(c.x, c.y - 1, c.z))
+      const wetCell = !wetStart && (wf?.name === 'water' || wg?.name === 'water')
+      const wetPenalty = wetCell ? (swellingCreeper ? 50 : drownedWaterRisk ? 40 : 4) : 0
+      const score = cost - Math.min(near, 16) * 2 + edgeRisk(bot, P) * 2 + goalPull(P, goals) + wetPenalty
       cands.push({ c, score, s })
     }
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -555,6 +597,13 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
 
       const now = gameClock.now()
       const swell = hs.find(h => h.swelling && h.d < 6)
+      if (swell && swell.d <= 5 && !barrierTried && (!plan || inWater(bot))) {
+        barrierTried = true
+        stop()
+        const bar = await (require('./survival/refuge-body') as typeof import('./survival/refuge-body')).placeCreeperBarrier(bot, swell.e, ctl).catch(() => ({ put: 0, cell: null }))
+        if (bar.put) rearBarrier = 'creeper_barrier'
+        if (ctl.aborted) break
+      }
       const retryEscape = !plan && (bot.entity.onGround !== false || !airborneMiss || !airborneMiss.equals(bot.entity.position.floored()))
       if (retryEscape || now >= replanAt || swell) {
         plan = pickDirection(bot, hs, prevYaw, goals, arena, null, true)
@@ -606,7 +655,13 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
           airborneMiss = null
           cornered = 0
           prevYaw = plan.yaw
-          if (!barrierTried && arena && bot.entity.onGround && walker?.e.username && !walker.doc.range && walker.d < walker.doc.radius &&
+          const HEAVY_MELEE_MOB = /^(piglin_brute|wither_skeleton|hoglin|zombie|creeper|vindicator)$/
+          const packMod: typeof import('./pack') = require('./pack')
+          const dimName = /nether/.test(String(bot.game?.dimension || '')) ? 'the_nether' : 'overworld'
+          const canBlockMob = !arena && !!bot.inventory && walker && !walker.e.username && HEAVY_MELEE_MOB.test(walker.e.name || '') &&
+            packMod.buildCount(bot, dimName) > packMod.RESERVE.build
+          if (!barrierTried && bot.entity.onGround && walker && !walker.doc.range && walker.d < walker.doc.radius &&
+            ((arena && walker.e.username) || canBlockMob) &&
             !hs.some(h => h !== walker && h.d < h.doc.radius)) {
             const barrier = await (require('./combat/rear-barrier') as typeof import('./combat/rear-barrier')).blockBehind(bot, walker.e, {
               ctl, retreatYaw: plan.yaw, arena, deadline, stop() { barrierTried = true; stop() }

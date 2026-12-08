@@ -18,7 +18,8 @@ export function install (session, free) {
   const reportedGliders = new Set<number>()
   let brace: any = null, equipping = false
   const seen = new Map<number, { x: number, y: number, z: number, t: number }>()
-  let mix: Record<string, boolean> = {}, closed = false, shield: any = null, memo: any = null, memoBoost: any, stamp = -Infinity, guard: any, ownUse = false
+  const evasionDraws = new WeakMap<object, { id: number; from: any; to: any; until?: number }>()
+  let mix: Record<string, boolean> = {}, closed = false, shield: any = null, memo: any = null, memoBoost: any, stamp = -Infinity, guard: any, ownUse = false, activeDefense = false
   // Прогноз исключает только ожидаемые стрелы своих; чужая угроза остаётся угрозой во время разгона.
   const enabled = () => !closed && session.bot === bot && !!bot.entity && (bot.health ?? 20) > 0 && !session.current?.ctl?.aborted &&
     !bot._ndHandLock?.on?.() && !(bot._ndElytra?.driving > 0) && !bot._ndElytra?.boundaryReturn && free()
@@ -29,14 +30,17 @@ export function install (session, free) {
     memoBoost = bot._ndBoostFrom
     guard = undefined
     const d = projectileDangers(bot, { foes: session._ndFoes ?? null })
-    // Тот же наблюдаемый выстрел скелета до первого пакета стрелы; срок уже считает существующая баллистика.
-    if (bot.game?.dimension === 'overworld') {
+    // Тот же наблюдаемый выстрел лучника/арбалетчика (скелет, пиглин, разбойник) во всех измерениях до первого пакета стрелы;
+    // срок уже считает существующая баллистика. Своя карта evasionDraws и реальные входящие снаряды (incoming=null), чтобы не стирать ow-shield.draws.
+    {
       const g = (require('./ow-shield') as typeof import('./ow-shield')).rangedGuard(bot,
-        (Object.values(bot.entities || {}) as any[]).filter(e => e !== bot.entity && !e.username), [])
-      if (g && /bow/.test(g.kind)) {
+        (Object.values(bot.entities || {}) as any[]).filter(e => e !== bot.entity && !e.username), null, { store: evasionDraws, allDimensions: true })
+      if (g) {
         guard = g
-        const dx = bot.entity.position.x - g.point.x, dz = bot.entity.position.z - g.point.z, n = Math.hypot(dx, dz) || 1
-        return (memo = { ...d, aims: d.aims.length ? d.aims : [{ id: g.id, name: String(g.id), weapon: 'bow', at: g.point, side: { x: -dz / n, z: dx / n } }] })
+        if (/bow|crossbow/.test(g.kind)) {
+          const dx = bot.entity.position.x - g.point.x, dz = bot.entity.position.z - g.point.z, n = Math.hypot(dx, dz) || 1
+          return (memo = { ...d, aims: d.aims.length ? d.aims : [{ id: g.id, name: String(g.id), weapon: g.kind.includes('crossbow') ? 'crossbow' : 'bow', at: g.point, side: { x: -dz / n, z: dx / n } }] })
+        }
       }
     }
     return (memo = d)
@@ -98,7 +102,7 @@ export function install (session, free) {
   }
   const tick = () => {
     try {
-      if (!enabled()) { note('off'); restore(); return }
+      if (!enabled()) { activeDefense = false; note('off'); restore(); return }
       // Поднятое готовое копьё ведёт взгляд и в прыжке пути (cl28q: копьё готово, бот прыгал по пути — угрозу не спрашивали, таран).
       const ready0 = !!brace && brace.ackAt !== undefined && clock.now() - brace.ackAt >= brace.delay * 50
       const d = observe(), gliders = (bot.entity.onGround && !wanted.jump && !wanted.sneak || ready0) && !bot.entity.elytraFlying && !bot.vehicle
@@ -224,6 +228,7 @@ export function install (session, free) {
         }
       }
       const old = mix; mix = next
+      activeDefense = !!(shield || braced || Object.values(next).some(Boolean))
       for (const k of new Set([...Object.keys(old), ...Object.keys(next)])) raw(k, mix[k] ?? wanted[k])
       if (braced && !reportedGliders.has(glide.id)) {
         reportedGliders.add(glide.id)
@@ -237,18 +242,19 @@ export function install (session, free) {
         bot.emit('nd_guard_reflex', { source: 'incoming_glider', id: response.id, eta: response.ticks,
           during: session.current?.name || null, how: shielded ? 'shield' : 'step' })
       }
-    } catch { restore(); if (enabled()) release() }
+    } catch { activeDefense = false; restore(); if (enabled()) release() }
   }
   Object.defineProperty(tick, '_ndLatePacketAim', { value: true })
   bot._ndProjectileEvasion = {
     get pressure () { try { if (closed || !bot.entity) return false; const d = observe(); return !!(d.arrows.length || d.aims.length || d.potions.length) } catch { return false } },
-    get guard () { try { if (!closed && bot.entity) { observe(); return guard } } catch {} }
+    get guard () { try { if (!closed && bot.entity) { observe(); return guard } } catch {} },
+    get active () { try { return !closed && enabled() && activeDefense } catch { return false } }
   }
   bot.on('physicTick', tick)
   const cooldown = p => { if (String(p.cooldownGroup || '').split(':').pop() === 'shield' && p.cooldownTicks > 0)
     bot._ndShieldDisabledUntil = Math.max(bot._ndShieldDisabledUntil || 0, clock.now() + p.cooldownTicks * 50) }
   bot._client?.on?.('set_cooldown', cooldown)
-  const reset = () => { mix = {}; stamp = -Infinity; memo = null; reportedGliders.clear(); seen.clear(); for (const k of keys) { wanted[k] = false; raw(k, false) }; release(); brace?.charge.close(); brace = null }
+  const reset = () => { activeDefense = false; mix = {}; stamp = -Infinity; memo = null; reportedGliders.clear(); seen.clear(); for (const k of keys) { wanted[k] = false; raw(k, false) }; release(); brace?.charge.close(); brace = null }
   bot.on('death', reset)
   if (traceOn) bot.on('death', () => { if (trace.length) console.log('[glider-trace]', JSON.stringify(trace.splice(0))) })
   bot.once('end', () => { closed = true; bot.removeListener('physicTick', tick); bot._client?.removeListener?.('set_cooldown', cooldown); reset() })

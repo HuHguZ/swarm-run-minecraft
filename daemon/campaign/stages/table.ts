@@ -66,7 +66,11 @@ const READY = {
   nether: () => have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (dim() === 'the_nether' || netherFoodHave() >= netherFoodNeed() ||
     owFastTrack() || (process.env.ND_OW_PREP_NEAR === '1' && !!known.portal && (foodHuntEmpty >= 1 || !!sit.night || !!sit.dusk) && (state.food ?? 20) >= Number(process.env.ND_OW_PREP_NEAR_FOOD || 12))),
   pearls: () => (have(PICK_IRON) > 0 || have(/^(iron|diamond|netherite)_sword$/) > 0),
-  bastion: () => (have(PICK_IRON) > 0 || (!ironChestTried && dim() === 'the_nether' && have('iron_ingot') + have('raw_iron') + have('iron_nugget') / 9 >= 1)) && (foodUnits() >= 6 || (state.food ?? 0) >= 18)
+  // W13-1a: in the Nether with stone pickaxes and !ironChestTried, bastion runs in chestsOnly mode (run-setup.ts:86-87)
+  // to loot Bastion chests for iron/iron_pickaxe/gold (and sets ironChestTried=true if chests lack iron); >=18 gold can barter directly.
+  bastion: () => (have(PICK_IRON) > 0 || have('gold_ingot') + 9 * have('gold_block') >= 18 ||
+    (!ironChestTried && dim() === 'the_nether' && (have(PICK_STONE) > 0 || have('iron_ingot') + have('raw_iron') + have('iron_nugget') / 9 >= 1))) &&
+    (foodUnits() >= 6 || (state.food ?? 0) >= 18)
 }
 function netherFoodNeed () {
   const base = rodsNow() >= 5 ? 3 : 6

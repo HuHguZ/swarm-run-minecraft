@@ -458,6 +458,44 @@ async function fightSealFirst (fb: FightCtx) {
   }
 }
 
+const ENDERMAN_STARE_COS = Math.cos(12 * Math.PI / 180)
+
+// Честный контроль взгляда на эндерменов (W6-3, 1.21.11 EnderMan.isBeingStaredBy):
+// проверяет, не проходит ли луч прицела через конус ±12° к глазам нейтрального эндермена (y + 2.55).
+function endermanEyeCone (bot, dir: { x: number; y: number; z: number }, target: any = null, maxDist = 64) {
+  if (!bot?.entity?.position || target?.name === 'enderman') return null
+  const len = Math.hypot(dir.x, dir.y, dir.z)
+  if (len < 1e-6) return null
+  const ux = dir.x / len, uy = dir.y / len, uz = dir.z / len
+  const pick = require('./pick') as typeof import('./pick')
+  const eye = typeof pick.eyeOf === 'function' ? pick.eyeOf(bot) : bot.entity.position.offset(0, 1.62, 0)
+  const creepyIdx = bot.registry?.entitiesByName?.enderman?.metadataKeys?.indexOf('creepy') ?? -1
+  for (const e of Object.values(bot.entities || {}) as any[]) {
+    if (!e || e === target || e.name !== 'enderman' || e.isValid === false || !e.position) continue
+    if (creepyIdx >= 0 && e.metadata?.[creepyIdx] === true) continue
+    const ex = e.position.x - eye.x, ey = e.position.y + 2.55 - eye.y, ez = e.position.z - eye.z
+    const dist = Math.hypot(ex, ey, ez)
+    if (dist < 0.5 || dist > maxDist) continue
+    if ((ux * ex + uy * ey + uz * ez) / dist > ENDERMAN_STARE_COS) return e
+  }
+  return null
+}
+
+// Смещает точку прицела вниз (в ноги цели), если луч на цель пересекает конус глаз нейтрального эндермена.
+function avoidEndermanStare (bot, point, target: any = null) {
+  if (!bot?.entity?.position || !point || target?.name === 'enderman') return point
+  const pick = require('./pick') as typeof import('./pick')
+  const eye = typeof pick.eyeOf === 'function' ? pick.eyeOf(bot) : bot.entity.position.offset(0, 1.62, 0)
+  const dir = { x: point.x - eye.x, y: point.y - eye.y, z: point.z - eye.z }
+  if (!endermanEyeCone(bot, dir, target)) return point
+  const lowY = target?.position ? target.position.y + 0.25 : point.y - 1.1
+  const low = point.clone ? point.clone() : { x: point.x, y: point.y, z: point.z }
+  low.y = Math.min(point.y - 0.6, lowY)
+  if (!endermanEyeCone(bot, { x: low.x - eye.x, y: low.y - eye.y, z: low.z - eye.z }, target)) return low
+  low.y = Math.min(low.y, eye.y - Math.max(1.0, Math.hypot(low.x - eye.x, low.z - eye.z) * 0.45))
+  return low
+}
+
 // Штрек: старая доктрина — сближение, удар раз в перезарядку, щит против стрелка; отход по порогу хп.
 async function fightCorridor (fb: FightCtx) {
   const { session, ctl, guard, bot, entity, decision, label, ranged, retreatAtHealth, reach, timeoutSeconds, collectSafeDrops } = fb
@@ -541,7 +579,8 @@ async function fightCorridor (fb: FightCtx) {
     if (dist <= reach) {
       await guard.raise(false)
       try {
-        await bot.lookAt(entity.position.offset(0, (entity.height || 1.8) * 0.85, 0), true)
+        const aimPt = avoidEndermanStare(bot, entity.position.offset(0, (entity.height || 1.8) * 0.85, 0), entity)
+        await bot.lookAt(aimPt, true)
         bot.attack(entity)
         swings++
         guard.swung()
@@ -556,7 +595,7 @@ async function fightCorridor (fb: FightCtx) {
       // stops steering the head the moment the goal is reached (index.js:607 is
       // inside its path loop). Standing at an archer's feet with the shield up
       // and the back turned is a shield that measures as doing nothing.
-      try { await bot.lookAt(threatPoint(entity), true) } catch {}
+      try { await bot.lookAt(avoidEndermanStare(bot, threatPoint(entity), entity), true) } catch {}
       await guard.raise(guard.measure ? guard.phase() : true)
     }
     // Sword cooldown is 0.625s; swinging faster just wastes damage. Sleeping
@@ -572,7 +611,7 @@ async function fightCorridor (fb: FightCtx) {
   return { timeout: true, target: label, swings, targetAlive: entity.isValid, stoodGround: stood || undefined }
 }
 
-export { fight, requestStrategicYield, requestFightGuard, watchFight, dressForFight, fightsInOpen, ARMOR_GAP, SWING_MS }
+export { fight, requestStrategicYield, requestFightGuard, watchFight, dressForFight, fightsInOpen, ARMOR_GAP, SWING_MS, endermanEyeCone, avoidEndermanStare }
 export { HOSTILES, RANGED, trackAttackers, liveAttacker, findTarget, nearestHostile, countHostiles } from './combat/foes'
 export { corridorShape, sealCorridor, openRun, headroomAt, openSides, shieldFlanks } from './combat/corridor'
 export { retreat, coverSpots } from './combat/retreat'

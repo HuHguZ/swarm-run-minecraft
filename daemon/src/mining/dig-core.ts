@@ -1,7 +1,7 @@
 'use strict'
 import * as gameClock from '../game-clock'
 import { sleep } from '../movement'
-import { equipBestTool, missingHarvestTool } from '../items'
+import { equipBestTool, missingHarvestTool, usesLeft, toolShortfall, bestOfKind, conserveTool, toolKindFor, TOOL_RESERVE } from '../items'
 import { withTimeout, FILLER, FALLING, occupiedByEntity } from '../build'
 import { plugWaterEnabled, liquidSeen, plugBudget, plugVisibleLiquids, digVisibleBlock } from './dig-water'
 
@@ -213,7 +213,7 @@ async function digColumn (bot, mcData, ctl, cell, height, deadline, watch = null
       // time is 2.4 ticks, the slot reads as air, the body steps in and the column lands in its head.
       const settle = typeof process !== 'undefined' && process.env.ND_OW_GRAVEL_SETTLE === '1' && FALLING.has(bot.blockAt(pos.offset(0, 1, 0))?.name)
       try {
-        await equipBestTool(bot, block)
+        await equipBestDigTool(bot, block)
         // A dig whose block update never arrives would eat the whole intent.
         await withTimeout(digVisibleBlock(bot, block, ctl), 20000, `${block.name} не ломается`)
         dug++
@@ -238,18 +238,65 @@ async function digColumn (bot, mcData, ctl, cell, height, deadline, watch = null
   return { dug, stopped: wet }
 }
 
+// W15-3b: check honest visible floor support under a tunnel/drop cell before stepping on it.
+// Rejects open cliff drops > maxDrop, lava below, and unsupported falling sand/gravel over a drop.
+function hasUnsafeDrop (bot, cell, maxDrop = 3): { unsafe: boolean; reason?: string; drop: number } {
+  const floorPos = cell.offset(0, -1, 0)
+  const floor = bot.blockAt(floorPos)
+  if (floor && floor.boundingBox === 'block') {
+    if (!FALLING.has(floor.name)) return { unsafe: false, drop: 0 }
+    // Falling block (sand/gravel) resting on a solid block is safe; suspended over a deep drop/lava can collapse!
+    const below = bot.blockAt(cell.offset(0, -2, 0))
+    if (below && below.boundingBox === 'block') return { unsafe: false, drop: 0 }
+    for (let d = 2; d <= maxDrop + 1; d++) {
+      const b = bot.blockAt(cell.offset(0, -d, 0))
+      if (isLava(b)) return { unsafe: true, reason: 'lava', drop: d }
+      if (b && b.boundingBox === 'block') return d <= maxDrop ? { unsafe: false, drop: d } : { unsafe: true, reason: 'unstable_falling', drop: d }
+    }
+    return { unsafe: true, reason: 'unstable_falling', drop: maxDrop + 1 }
+  }
+  for (let d = 1; d <= maxDrop + 1; d++) {
+    const b = bot.blockAt(cell.offset(0, -d, 0))
+    if (isLava(b)) return { unsafe: true, reason: 'lava', drop: d }
+    if (b && b.boundingBox === 'block') return d <= maxDrop ? { unsafe: false, drop: d } : { unsafe: true, reason: 'cliff', drop: d }
+  }
+  return { unsafe: true, reason: 'cliff', drop: maxDrop + 1 }
+}
+
+// True when any open horizontal neighbor of `cell` opens directly over an unsafe drop (sneak prevents overshoot!).
+function edgeNearDrop (bot, cell, dir = null, maxDrop = 2): boolean {
+  const offsets = dir
+    ? [[dir.dx, dir.dz], [-dir.dz, dir.dx], [dir.dz, -dir.dx], [-dir.dx, -dir.dz]]
+    : [[1, 0], [-1, 0], [0, 1], [0, -1]]
+  for (const [dx, dz] of offsets) {
+    const adj = cell.offset(dx, 0, dz)
+    const feet = bot.blockAt(adj)
+    if (feet && feet.boundingBox === 'block') continue
+    if (hasUnsafeDrop(bot, adj, maxDrop).unsafe) return true
+  }
+  return false
+}
+
 // A block or so of walking on manual controls. Pathfinder re-plans the whole
 // route for a single step, and with canDig on it happily digs its own detour
 // out of the corridor we are trying to keep straight.
-async function walkTo (bot, ctl, cell, ms = STEP_MS) {
+async function walkTo (bot, ctl, cell, ms = STEP_MS, opts: { sneak?: boolean; allowUnfloored?: boolean } = {}) {
+  // W15-3b: never hold forward into an unfloored cliff cell; sneak automatically when bordering an open drop!
+  if (!opts.allowUnfloored) {
+    const floor = bot.blockAt(cell.offset(0, -1, 0))
+    if (!floor || floor.boundingBox !== 'block') return false
+  }
+  const useSneak = !!opts.sneak || edgeNearDrop(bot, cell)
   const centre = cell.offset(0.5, 0, 0.5)
   const until = gameClock.now() + ms
   try {
     await bot.lookAt(centre.offset(0, 1.6, 0), true)
+    if (useSneak) bot.setControlState('sneak', true)
     bot.setControlState('forward', true)
     while (gameClock.now() < until && !ctl.aborted) {
       if (flatDist(bot.entity.position, centre) < 0.35) break
-      await sleep(60)
+      if (bot.entity.position.y < cell.y - 1.25) break
+      await sleep(useSneak ? 35 : 60)
     }
   } catch {
     // A refused look is not a reason to give up the step — the body may have
@@ -258,7 +305,7 @@ async function walkTo (bot, ctl, cell, ms = STEP_MS) {
     try { bot.clearControlStates() } catch {}
   }
   await sleep(120)
-  return flatDist(bot.entity.position, centre) < 0.75
+  return flatDist(bot.entity.position, centre) < 0.75 && bot.entity.position.y >= cell.y - 1.25
 }
 
 // ---------------------------------------------------------------- the axis
@@ -298,9 +345,23 @@ async function sweepDrops (bot, ctl, onLine, budgetMs, abandoned) {
     if (!drop) break
     tried.add(drop.id)
     if (!onLine(drop.position)) { abandoned.add(drop.id); continue }
+    const target = drop.position.floored()
+    const start = me.floored()
+    // W15-3b: never walk onto an unfloored ledge or down a cliff to collect a dropped item!
+    if (Math.abs(target.y - start.y) > 1 || hasUnsafeDrop(bot, target, 1).unsafe) { abandoned.add(drop.id); continue }
+    const steps = Math.max(Math.abs(target.x - start.x), Math.abs(target.z - start.z))
+    let pathSafe = true
+    for (let s = 1; s <= steps; s++) {
+      const ix = start.x + Math.round((target.x - start.x) * (s / steps))
+      const iz = start.z + Math.round((target.z - start.z) * (s / steps))
+      const stepCell = target.offset(ix - target.x, 0, iz - target.z)
+      const fl = bot.blockAt(stepCell.offset(0, -1, 0))
+      if (!fl || fl.boundingBox !== 'block' || hasUnsafeDrop(bot, stepCell, 1).unsafe) { pathSafe = false; break }
+    }
+    if (!pathSafe) { abandoned.add(drop.id); continue }
     // Standing on top of an item is enough; the server hands it over a beat
     // later, and mineflayer has no event to wait on that is worth the wiring.
-    await walkTo(bot, ctl, drop.position.floored(), 1200)
+    await walkTo(bot, ctl, target, 1200, { sneak: edgeNearDrop(bot, target) })
     await sleep(250)
   }
 }
@@ -323,8 +384,62 @@ function quickBreak (bot, block) {
   } catch { return false }
 }
 
+// Все кирки при себе (рюкзак + вторая рука): суммарный запас прочности и выбор самой свежей.
+function allCarriedPickaxes (bot) {
+  const carried = ((bot.inventory && typeof bot.inventory.items === 'function' ? bot.inventory.items() : []) || [])
+    .filter(i => i && /_pickaxe$/.test(i.name))
+  const off = bot.inventory?.slots?.[45]
+  if (off && /_pickaxe$/.test(off.name) && !carried.some(i => i.slot === off.slot)) carried.push(off)
+  return carried
+}
+
+function pickaxeBudget (bot) {
+  const picks = allCarriedPickaxes(bot)
+  if (!picks.length) return 0
+  return picks.reduce((sum, i) => sum + Math.max(0, usesLeft(i)), 0)
+}
+
+function pickaxeShortfall (bot, mcData, opts: any = {}) {
+  const need = opts.need ?? 0
+  const reserve = opts.reserve ?? TOOL_RESERVE
+  const total = pickaxeBudget(bot)
+  if (!Number.isFinite(total)) return null
+  if (total >= Math.ceil(need) + reserve) return null
+  return toolShortfall(bot, mcData, { ...opts, kind: 'pickaxe', need, reserve })
+}
+
+// В отличие от items.equipBestTool (проверяет только type !== type), при изношенной кирке в руке (<= 8 ударов)
+// переключается на более свежую кирку того же типа/материала в другом слоте (или во второй руке).
+async function equipBestDigTool (bot, block) {
+  const kind = toolKindFor(block?.name || '')
+  let tool = await equipBestTool(bot, block)
+  if (kind === 'pickaxe') {
+    const picks = allCarriedPickaxes(bot)
+    const held = bot.heldItem
+    const heldIsPick = !!(held && /_pickaxe$/.test(held.name))
+    const heldLeft = heldIsPick ? usesLeft(held) : 0
+    if (heldIsPick && heldLeft <= 8) {
+      const best = conserveTool(bot, block, bestOfKind(bot, 'pickaxe')) ||
+        picks.slice().sort((a, b) => usesLeft(b) - usesLeft(a))[0]
+      const altSame = picks
+        .filter(i => i.name === held.name && i.slot !== held.slot && usesLeft(i) > heldLeft)
+        .sort((a, b) => usesLeft(b) - usesLeft(a))[0]
+      const target = (best && best.slot !== held.slot && usesLeft(best) > heldLeft) ? best : altSame
+      if (target) {
+        try { await bot.equip(target, 'hand'); tool = target } catch {}
+      }
+    } else if (!tool && picks.length) {
+      const target = picks.slice().sort((a, b) => usesLeft(b) - usesLeft(a))[0]
+      if (target) {
+        try { await bot.equip(target, 'hand'); tool = target } catch {}
+      }
+    }
+  }
+  return tool
+}
+
 export {
   DIRS, MAX_LENGTH, MOB_RADIUS, MOB_RADIUS_HURT, ERRAND_LOOK, LOW_HEALTH, SEAL_MS, at, flatDist, isLava, isWater,
-  clamp, resolveDirection, danger, firstSolidAhead, fillerCount, columnSolid, walkableCell, digColumn, walkTo,
-  axisLine, axisSign, sweepDrops, quickBreak
+  clamp, resolveDirection, danger, firstSolidAhead, fillerCount, columnSolid, walkableCell, hasUnsafeDrop, edgeNearDrop,
+  digColumn, walkTo, axisLine, axisSign, sweepDrops, quickBreak, allCarriedPickaxes, pickaxeBudget, pickaxeShortfall, equipBestDigTool
 }

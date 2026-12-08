@@ -136,6 +136,15 @@ async function explore (session, ctl, p: any = {}) {
     }, 1)
   }
   rec = { ...rec, tf: K.handler === 'avoid' && !p.force ? null : (tf || templateFit(session, orig, out)) }
+  const hp0 = bot.health ?? 20
+  const hurtStop = () => {
+    if (p.force) return null
+    const now = bot.health ?? 20
+    const label = now > 0 ? Math.ceil(now) : 0
+    if (now < 10) return `${label} хп — сначала поесть/отлечиться`
+    if (now <= hp0 - 4) return `получил урон (${Math.ceil(hp0)} → ${label} хп) — прерываю обход постройки`
+    return null
+  }
   // Не узнан с места подхода (вплотную к стене иглу видно 9 блоков — ферма 14.10, иглу 164,-215) — обойти: до 4 точек
   // вокруг на расстоянии обзора, взглянуть на постройку и узнать снова (увиденное копится в памяти глаз).
   if (!rec.tf && !wetKind && templatesOn() && TEMPLATE_KINDS[rec.kind] && rec.kind !== 'village' && (K.handler !== 'avoid' || p.force)) {
@@ -143,6 +152,8 @@ async function explore (session, ctl, p: any = {}) {
     const me0 = bot.entity.position
     const a0 = Math.atan2(me0.x - rec.x, me0.z - rec.z)
     for (let i = 0; i < 4 && !rec.tf && !ctl.aborted; i++) {
+      const hs = hurtStop()
+      if (hs) { out.stopped = hs; return out }
       const a = a0 + (i + 1) * Math.PI / 2
       try { await walk(session, ctl, new goals.GoalNear(Math.round(rec.x + Math.sin(a) * ring), Number.isFinite(rec.y) ? rec.y : Math.floor(me0.y), Math.round(rec.z + Math.cos(a) * ring), 2), 15000) } catch {}
       try { await bot.lookAt(v3(rec).offset(0.5, 1, 0.5), true) } catch {}
@@ -151,10 +162,14 @@ async function explore (session, ctl, p: any = {}) {
       if (t) { rec = { ...rec, tf: t }; out.lines.push(`▸ шаблон: ${t.name} (сундуков по шаблону ${t.chests.length}) — узнан с обхода, точка ${i + 1}`) }
     }
   }
-  const hp = bot.health ?? 20
-  if (hp < 10 && !p.force) { out.stopped = `${Math.round(hp)} хп — сначала поесть/отлечиться`; return out }
+  const hsBefore = hurtStop()
+  if (hsBefore) { out.stopped = hsBefore; return out }
   await HANDLERS[K.handler](session, ctl, rec, out, p)
+  const hsAfterHandler = hurtStop()
+  if (hsAfterHandler && !out.abort) { out.abort = true; out.stopped = hsAfterHandler }
   if (!out.abort && !ctl.aborted && p.loot !== false) await lootAll(session, ctl, rec, out, p)
+  const hsAfterLoot = hurtStop()
+  if (hsAfterLoot && !out.abort) { out.abort = true; out.stopped = hsAfterLoot }
   if (!out.abort && !ctl.aborted && !rec.stay && !p.chestsOnly) await extras(session, ctl, rec, out, p)
   // Подвал иглу — наверх по лестнице.
   if (rec.ladderUp && !ctl.aborted && bot.entity.position.y < rec.ladderUp.y) out.lines.push(await ladderUp(session, ctl, rec.ladderUp) ? '▸ из подвала иглу поднялся' : '⚠ из подвала иглу по лестнице не поднялся')

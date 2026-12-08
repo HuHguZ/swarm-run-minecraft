@@ -62,6 +62,19 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
     if (h >= 2) { base = f.offset(0, -h, 0); mark(`уже на столбе ${h}`) }
   }
   const hp0 = bot.health
+  const prevRefugeBuild = session._refugeBuild
+  const hasOtherHostile = () => {
+    const me = bot.entity?.position
+    if (!me) return false
+    const OTHER_FOE = /^(zombie|husk|drowned|skeleton|stray|bogged|parched|creeper|spider|cave_spider|witch|pillager|vindicator|evoker|ravager|phantom|enderman|slime|zombie_villager)$/
+    return (Object.values(bot.entities || {}) as any[]).some((e: any) =>
+      e && e.id !== id && e.isValid !== false && e.position && OTHER_FOE.test(String(e.name || '')) &&
+      e.position.distanceTo(me) <= 10)
+  }
+  const setPillarGuard = (on: boolean) => {
+    if (on) session._refugeBuild = ctl
+    else if (session._refugeBuild === ctl) session._refugeBuild = prevRefugeBuild
+  }
   try {
     // An existing supported perch needs no new building material to keep fighting.
     if (!base && filler() < GOLEM_PILLAR) return { ...out, stopped: `на столб нужно ${GOLEM_PILLAR} блока` }
@@ -112,6 +125,9 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
         continue
       }
       mark(`столб ${h}`)
+      // W20 (w19-l2-ow slot-1): стоя безопасно на 3-блоковом столбе при hp>=12 и без других врагов рядом,
+      // защищаем golemKill от тактического прерывания из-за самого злого голема под столбом (observe.ts:632 _refugeBuild).
+      setPillarGuard((bot.health ?? 20) >= 12 && safe() && !hasOtherHostile())
       // 3. Бить, только пока безопасно; голем после удара сам подойдёт к столбу. Ранен — ещё блок вверх.
       const w = weapon()
       if (w) { try { await bot.equip(w, 'hand') } catch {} }
@@ -125,8 +141,11 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
         if (!g || g.isValid === false) { gone = true; break }
         const cell = g.position.floored().toString()
         if (cell !== threatCell) { needY = Math.max(base.y + GOLEM_PILLAR, golemTopNear(bot, base, g) + 3.0); threatCell = cell }
-        if (bot.entity.position.y < base.y + GOLEM_PILLAR - 0.5) { mark('сошёл со столба'); break }
+        if (bot.entity.position.y < base.y + GOLEM_PILLAR - 0.5) { setPillarGuard(false); mark('сошёл со столба'); break }
+        const pillarSafe = (bot.health ?? 20) >= 12 && safe() && bot.entity.position.y >= needY - .01 && !hasOtherHostile()
+        setPillarGuard(pillarSafe)
         if (bot.health < lastHp - 0.5 || !safe() || bot.entity.position.y < needY - .01) {
+          setPillarGuard(false)
           mark(`опасно (хп ${Math.round(bot.health)}) — блок вверх`)
           const t = await towerUp(bot, ctl, 1, { sneak: true })
           out.pillar += t.placed || 0
@@ -163,6 +182,7 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
         else if (gameClock.now() - farSince > 30000) { mark('злой голем не подходит 30 с'); break }
         await sleep(60, ctl)
       }
+      setPillarGuard(false)
       if (gone || late()) break
       // Слезать к живому голему рядом нельзя — он внизу и зол (lab ow-golem1: хп 20 → 4).
       const gNow = bot.entities[id]
@@ -171,6 +191,7 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
       base = null
     }
   } finally {
+    setPillarGuard(false)
     bot.removeListener('entityGone', onGone)
   }
   out.killed = gone

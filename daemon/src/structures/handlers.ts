@@ -232,8 +232,30 @@ async function extras (session, ctl, rec, out, p) {
         ? `▸ обсидиан: ${have} в рюкзаке + ${obs} в рамке руин (алмазная кирка есть — выкопать) → на рамку нужно 10`
         : `▸ обсидиан: ${have} из 10; рамку руин без алмазной кирки не выкопать — достроить отливкой из лавы ведром воды (mc_obsidian), ${cry} плачущих не годятся`)
   }
-  // Деревня: кровати (ночь, дракон), сено на хлеб, спелые грядки.
+  // Деревня: железный голем (3–5 слитков со столба), кровати (ночь, дракон), сено на хлеб, спелые грядки.
   if (rec.kind === 'village') {
+    if (p.golem !== false && !ctl.aborted && (bot.health ?? 20) >= 12) {
+      const { visible }: typeof import('../fauna/basics') = require('../fauna/basics')
+      const seenGolem = (Object.values(bot.entities || {}) as any[]).find((e: any) =>
+        e && e.name === 'iron_golem' && e.position && e.isValid !== false &&
+        flat(e.position, rec) <= Math.max(48, KINDS.village.lootR) &&
+        e.position.distanceTo(bot.entity.position) <= 48 && visible(bot, e))
+      if (seenGolem) {
+        try {
+          const { golemKill }: typeof import('../fauna/golem') = require('../fauna/golem')
+          const gk = await golemKill(session, ctl, { radius: 48, timeoutSeconds: 75 })
+          if (gk.killed) {
+            out.fought.push('iron_golem')
+            if (gk.iron > 0) out.took.iron_ingot = (out.took.iron_ingot || 0) + gk.iron
+            out.disarmed.push(`железный голем убит: iron_ingot×${gk.iron || 0}`)
+          } else if (gk.stopped) {
+            out.lines.push(`⚠ голем: ${gk.stopped}`)
+          }
+        } catch (e) {
+          out.lines.push(`⚠ голем: ${e.message}`)
+        }
+      }
+    }
     const beds = count(bot, /_bed$/)
     const want = Math.max(0, (p.beds ?? 3) - beds)
     if (want > 0) {

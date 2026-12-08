@@ -28,7 +28,7 @@ export const MECH = {
   regenSlow: 80, regenFast: 10, iframes: 20, shieldDelay: 5, shieldDisable: 100, eatTicks: 32,
   sprint: 5.6, walk: 4.3, playerAttackTicks: 13
 }
-const BYPASS_ARMOR = new Set(['on_fire', 'in_wall', 'drown', 'fall', 'ender_pearl'])
+const BYPASS_ARMOR = new Set(['on_fire', 'in_wall', 'drown', 'fall', 'ender_pearl', 'magic'])
 const SHIELDABLE = new Set(['mob', 'player', 'arrow', 'explosion'])
 const WEAPON: Record<string, { dmg: number; ticks: number; disablesShield?: boolean }> = {
   fist: { dmg: 1, ticks: 5 }, wooden_sword: { dmg: 4, ticks: 13 }, stone_sword: { dmg: 5, ticks: 13 }, iron_sword: { dmg: 6, ticks: 13 }, diamond_sword: { dmg: 7, ticks: 13 },
@@ -44,16 +44,16 @@ export const jumpHeight = (w: SimWorld): number => JUMP[w.tick - w.body.jumpAt] 
 // 06.10 round 2); the rest inherit Monster/Zombie/Spider/AbstractSkeleton defaults. A ghast hovers at range (flying .06).
 const FOLLOW: Record<string, number> = { zombie: 35, husk: 35, drowned: 35, piglin_brute: 12, phantom: 64, ghast: 100, enderman: 64, blaze: 48 }
 const MOB_SPEED: Record<string, number> = { phantom: .55, zombie: .23, husk: .23, drowned: .23, skeleton: .25, creeper: .25, spider: .3, cave_spider: .3,
-  piglin_brute: .35, piglin: .35, wither_skeleton: .25, enderman: .3, magma_cube: .2, hoglin: .3, vindicator: .35, ghast: .1 }
+  piglin_brute: .35, piglin: .35, wither_skeleton: .25, enderman: .3, magma_cube: .2, hoglin: .3, vindicator: .35, ghast: .1, witch: .25 }
 FOLLOW.polar_bear = polar.MECH.follow
-const WALKER = /^(zombie|husk|drowned|zombie_villager)$/
+const WALKER = /^(zombie|husk|drowned|zombie_villager|piglin)$/
 const BOW = /^(skeleton|stray|bogged|parched)$/
 const MELEE_REACH = Math.sqrt(Math.fround(2.04)) - Math.fround(.6) // Mob.DEFAULT_ATTACK_REACH
 export type SimBox = [number, number, number, number, number, number]
 
 export type SimEvent =
   | { at: number; type: 'enemy'; kind: string; distance: number; angle?: number; player?: boolean; damage?: number; hp?: number;
-      armor?: number; toughness?: number; every?: number; charged?: boolean; axe?: boolean; breakTicks?: number; hostile?: boolean; y?: number; swell?: number }
+      armor?: number; toughness?: number; every?: number; charged?: boolean; axe?: boolean; breakTicks?: number; hostile?: boolean; y?: number; swell?: number; ranged?: boolean }
   | { at: number; type: 'tnt'; distance: number; fuse?: number }
   | { at: number; type: 'lava' }
   | { at: number; type: 'fall'; height: number }
@@ -71,7 +71,7 @@ export interface BodySpec {
 // S7 status.physicsTicks/clock.ticks). Body movement and block placing go that much slower in game time; the server-timed
 // effects (mobs, eating, fuses, damage) do not.
 // rough: stage B ground with 1-block steps (natural terrain; the farm's slot-18 deaths of 06.10 22:57 MSK), the mirror ignores it.
-export interface WorldSpec { exits: boolean; cover: boolean; nether: boolean; floorDiggable: boolean; lavaExit: boolean; landing: boolean; portal: boolean; physics: number; rough?: boolean; difficulty?: 1 | 2 | 3; obstacles?: SimBox[] }
+export interface WorldSpec { exits: boolean; cover: boolean; nether: boolean; floorDiggable: boolean; lavaExit: boolean; landing: boolean; portal: boolean; physics: number; rough?: boolean; difficulty?: 1 | 2 | 3; obstacles?: SimBox[]; waterCeiling?: boolean; blazeIgnite?: boolean }
 // skill: the long job the distractions interrupt (default mine): dig blocks, walk a path, or craft through window clicks.
 export interface Scenario { name: string; seed?: number; ticks?: number; body?: Partial<BodySpec>; world?: Partial<WorldSpec>; skill?: boolean | 'mine' | 'walk' | 'craft'; events: SimEvent[] }
 
@@ -89,7 +89,7 @@ export interface ActionRun { id: ActionId; started: number; data: Record<string,
 
 export interface SimWorld {
   tick: number; spec: WorldSpec; body: BodySpec & {
-    x: number; z: number; saturation: number; burning: number; fireRes: number; inLava: boolean; embedded: boolean; air: number
+    x: number; z: number; saturation: number; burning: number; poison: number; fireRes: number; inLava: boolean; embedded: boolean; air: number
     submerged: number; falling: { height: number; ticks: number } | null; shelter: Shelter | null; shieldUp: number; shieldOff: number
     invul: number; lastHurt: number; hurtAt: number; hurtByMob: boolean; hurtBy: number | null; regen: number; escaped: boolean
     jumpAt: number; y: number; vx: number; vy: number; vz: number; faceX: number; faceZ: number; shieldAt: number
@@ -108,7 +108,7 @@ export function createWorld(scenario: Scenario): SimWorld {
     waterBucket: false, frPotion: 0, pearls: 0, knockbackResistance: 0, saturation: 5, ...scenario.body }
   const spec: WorldSpec = { exits: true, cover: false, nether: false, floorDiggable: true, lavaExit: true, landing: true, portal: false, physics: 1, ...scenario.world }
   if (spec.obstacles?.some(box => box.length !== 6 || box.some(v => !Number.isFinite(v)) || box.slice(0, 3).some((v, i) => v >= box[i + 3]))) throw new Error('invalid simulation obstacle')
-  return { tick: 0, spec, body: { ...body, x: 0, z: 0, burning: 0, fireRes: 0, inLava: false, embedded: false, air: MECH.airMax,
+  return { tick: 0, spec, body: { ...body, x: 0, z: 0, burning: 0, poison: 0, fireRes: 0, inLava: false, embedded: false, air: MECH.airMax,
     submerged: 0, falling: null, shelter: null, shieldUp: 0, shieldOff: 0, invul: 0, lastHurt: 0, hurtAt: -1e9, hurtByMob: false, hurtBy: null,
     regen: 0, escaped: false, jumpAt: -1e9, y: 0, vx: 0, vy: 0, vz: 0, faceX: 1, faceZ: 0, shieldAt: -1e9 },
   enemies: [], tnts: [], arrows: [], events: [...scenario.events].sort((a, b) => a.at - b.at), nextId: 2, rng: rng(scenario.seed ?? 1),
@@ -198,7 +198,10 @@ export function hurt(w: SimWorld, amount: number, type: string, source: SimEnemy
   b.hp = Math.max(0, b.hp - applied)
   b.hurtAt = w.tick; b.hurtByMob = !!source || type === 'explosion' || type === 'arrow'; b.hurtBy = source?.id ?? null
   if (source?.player) source.provoked = true
-  if (fresh && source && !source.player && type !== 'explosion' && impact) knockback(w, impact.x, impact.z)
+  if (fresh && source && !source.player && type !== 'explosion' && impact) {
+    if (source.kind === 'hoglin') { knockback(w, impact.x, impact.z, 1.0); b.vy = Math.max(b.vy, .42) }
+    else knockback(w, impact.x, impact.z)
+  }
   w.log.push(`${w.tick} hurt ${type} ${applied.toFixed(1)} -> ${b.hp.toFixed(1)}`)
   if (b.hp <= 0) w.died = type
   w.onHurt?.()
@@ -222,10 +225,10 @@ function spawn(w: SimWorld, e: Extract<SimEvent, { type: 'enemy' }>): void {
   const angle = e.angle ?? 0
   const player = !!e.player
   const doctrine = flee.DOCTRINE[e.kind]
-  const ranged = !player && !!mob.ranged
+  const ranged = !player && (e.ranged !== undefined ? e.ranged : !!mob.ranged)
   // Shooters cap at 15 blocks, a ghast fires from 64 (Ghast$GhastShootFireballGoal: distanceToSqr < 4096), a blaze from its
-  // follow range 48 (BlazeAttackGoal.getFollowDistance; javap 06.10 round 2): a 17-block flight is no escape from them.
-  const shot = e.kind === 'ghast' ? 64 : e.kind === 'blaze' ? 48 : Math.min(15, doctrine?.range ?? 15)
+  // follow range 48 (BlazeAttackGoal.getFollowDistance; javap 06.10 round 2), a witch from 10 (RangedAttackGoal).
+  const shot = e.kind === 'ghast' ? 64 : e.kind === 'blaze' ? 48 : e.kind === 'witch' ? 10 : Math.min(15, doctrine?.range ?? 15)
   w.enemies.push({ id: w.nextId++, kind: e.kind, x: w.body.x + Math.cos(angle) * e.distance, z: w.body.z + Math.sin(angle) * e.distance,
     hp: e.hp ?? (player ? 20 : mob.hp), damage: e.damage ?? (player ? 7 : mob.dmg), every: e.every ?? (player ? MECH.playerAttackTicks : Math.round(mob.every * 20)),
     reach: ranged ? shot : e.kind === 'creeper' ? 0 : e.kind === 'polar_bear' ? polar.MECH.reach : 2.5,
@@ -312,6 +315,15 @@ export function stepWorld(w: SimWorld): void {
   if (b.inLava) { hurt(w, MECH.lavaDamage, 'lava'); b.burning = Math.max(b.burning, MECH.lavaIgniteTicks) }
   else if (b.burning > 0) { if (b.burning % MECH.fireEvery === 0) hurt(w, MECH.fireDamage, 'on_fire'); b.burning-- }
   if (b.fireRes > 0 && !b.inLava) b.burning = 0
+  if (b.poison > 0) {
+    if (b.poison % 25 === 0 && b.hp > 1) {
+      b.hp = Math.max(1, b.hp - 1)
+      b.hurtAt = w.tick; b.hurtByMob = true
+      w.log.push(`${w.tick} hurt magic 1.0 -> ${b.hp.toFixed(1)}`)
+      w.onHurt?.()
+    }
+    b.poison--
+  }
   if (b.embedded) hurt(w, MECH.inWall, 'in_wall')
   if (b.submerged > 0) { b.submerged--; b.burning = 0; if (--b.air <= -20) { b.air = 0; hurt(w, MECH.drown, 'drown') } }
   else b.air = Math.min(MECH.airMax, b.air + 4)
@@ -329,7 +341,15 @@ export function stepWorld(w: SimWorld): void {
     if (a.baseDamage !== undefined) continue
     const shooter = w.enemies.find(enemy => enemy.id === a.from) ?? null
     const covered = b.shelter && b.shelter.kind !== 'pillar' && b.shelter.breach <= 0
-    if (!covered && w.rng() < .8) hurt(w, a.damage, 'arrow', shooter)
+    if (!covered && w.rng() < .8) {
+      if (shooter?.kind === 'witch') {
+        if (b.poison <= 0 && b.hp >= 8) { b.poison = Math.max(b.poison, 200); b.hurtAt = w.tick; b.hurtByMob = true; b.hurtBy = shooter.id; w.log.push(`${w.tick} poison 200`); w.onHurt?.() }
+        else hurt(w, a.damage || 6, 'magic', shooter)
+      } else {
+        const applied = hurt(w, a.damage, 'arrow', shooter)
+        if (w.spec.blazeIgnite && shooter?.kind === 'blaze' && applied > 0 && b.fireRes <= 0) b.burning = Math.max(b.burning, 100)
+      }
+    }
   }
   // enemies
   for (const e of alive(w)) {
@@ -416,7 +436,7 @@ export function threatTruth(w: SimWorld): { level4: boolean; why: string } {
   if (b.hp <= 0 || b.escaped) return { level4: false, why: '' }
   if (b.inLava && b.fireRes <= 0) return { level4: true, why: 'lava' }
   if (b.embedded) return { level4: true, why: 'embedded' }
-  if (b.submerged > 0 && b.air <= 60) return { level4: true, why: 'drown' }
+  if (b.submerged > 0 && b.air <= (w.spec.waterCeiling ? 90 : 60)) return { level4: true, why: 'drown' }
   if (w.enemies.some(e => e.hp > 0 && e.kind === 'creeper' && e.swell > 0 && dist(w, e.x, e.z) <= 5)) return { level4: true, why: 'creeper' }
   if (w.tnts.some(t => t.fuse <= 40 && dist(w, t.x, t.z) < MECH.tntPower * 2)) return { level4: true, why: 'tnt' }
   return { level4: false, why: '' }
@@ -476,11 +496,14 @@ export function observeWorld(w: SimWorld, session: Record<string, unknown> = {})
     polarBear,
     enemies, incomingProjectiles: w.arrows.filter(a => incomingArrow(w, a)).length, burning: b.burning > 0, lava, lavaAhead: false,
     fireResistance: b.fireRes > 0, explosion: !!creeper || tnt, blast: tntNear ? 'tnt' : chargedNear ? 'charged_creeper' : null, dangerousFall: falling && b.waterBucket && !w.spec.nether, emergencyController: false,
-    inWater: b.submerged > 0, drowning: b.submerged > 0 && b.air <= 120, cover: w.spec.cover && !lava, portal: w.spec.portal && b.hp >= 10 && b.hp < 12, escapeRoute: w.spec.exits && !b.falling,
+    inWater: b.submerged > 0, oxygenLevel: Math.max(0, Math.min(20, Math.round(b.air / 15))), waterCeilingBlocked: b.submerged > 0 && !!w.spec.waterCeiling,
+    drowning: b.submerged > 0 && (b.air <= 120 || !!w.spec.waterCeiling && b.air <= 150),
+    criticalAir: b.submerged > 0 && b.hp > 0 && (b.air <= 60 || !!w.spec.waterCeiling && b.air <= 90),
+    poison: b.poison > 0, cover: w.spec.cover && !lava, portal: w.spec.portal && b.hp >= 10 && b.hp < 12, escapeRoute: w.spec.exits && !b.falling,
     blocks: b.blocks, water: !w.spec.nether && b.waterBucket, edible: b.meals > 0, canFight: hostile.length > 0 && sustainableFight(verdict, b.hp), contact,
     shelter, digDownCostHp, buildCostHp, protectedEncounter: false, embedded: b.embedded, airborne: !!b.falling || jumpHeight(w) > 0 || b.y > 0, aerialCombat: false,
     flightEscape: false, pearlEscape: lava && b.pearls > 0 && w.spec.landing, fireResistancePotion: (lava || b.burning > 0) && b.frPotion > 0,
-    lavaClimb: w.spec.lavaExit, lavaEscapePending: false, webBoatEscape: false, boatLavaHop: false }
+    lavaClimb: w.spec.lavaExit && b.fireRes > 0, lavaEscapePending: false, webBoatEscape: false, boatLavaHop: false }
 }
 
 
@@ -605,7 +628,7 @@ export function stepAction(w: SimWorld, run: ActionRun): Record<string, unknown>
       if (t < 4) return null
       b.burning = 0
       return { extinguished: true }
-    case 'Surface': if (t >= 20) { b.submerged = 0; return { ok: true } } return null
+    case 'Surface': if (t >= (w.spec.waterCeiling ? 40 : 20)) { b.submerged = 0; b.air = MECH.airMax; return { ok: true } } return null
     case 'EnterPortal': if (t >= 80) { b.escaped = true; return { entered: true } } return null
     case 'FreeEmbedded': if (t >= 20) { b.embedded = false; return { freed: true } } return null
     case 'FlightEscape': case 'PearlEscape':

@@ -3,7 +3,7 @@
 import * as gameClock from '../game-clock'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { waterB, at, sleepReal, towardOf, diagnose, ladder } from './diagnose'
-import { RUNGS } from './rungs'
+import { RUNGS, quenchIfLavaOrFire } from './rungs'
 
 // ------------------------------------------------------------------ детектор
 // Застревание при живой цели: (а) still — за stillMs тело не сдвинулось на minMove; (б) noprogress — за progressMs
@@ -234,6 +234,14 @@ export async function freeHere (session, ctl, { toward = null, maxRungs = 5, log
   const p0 = bot.entity.position.clone()
   const tried = []
   for (let i = 0; i < maxRungs && !(ctl && ctl.aborted); i++) {
+    // Лава или огонь с ведром воды в верхнем мире (W13-3a, Slot 2): сразу тушим водой и не копаем в лаву.
+    const q = await quenchIfLavaOrFire({ bot, session, ctl, sleep: sleepReal })
+    if (q.attempted) {
+      tried.push('quenchLava')
+      log('[unstuck] free', JSON.stringify({ cls: 'lava', rung: 'quenchLava', applied: q.ok, why: q.why }))
+      const after = diagnose(bot, toward)
+      if (q.ok && !after.lava && !after.buried) return { ok: true, cls: 'lava', tried, quenched: true }
+    }
     const d: any = diagnose(bot, toward)
     const rung = ladder(d.cls).find(r => !tried.includes(r))
     if (!rung) break
@@ -241,7 +249,7 @@ export async function freeHere (session, ctl, { toward = null, maxRungs = 5, log
     let res
     try { res = await RUNGS[rung]({ bot, session, ctl, toward, diag: d, mcData: session.mcData, sleep: sleepReal }) } catch (err) { res = { applied: false, why: err.message } }
     log('[unstuck] free', JSON.stringify({ cls: d.cls, rung, applied: !!(res && res.applied), why: res && res.why }))
-    if (bot.entity.position.distanceTo(p0) >= 1.5) return { ok: true, cls: d.cls, tried }
+    if (bot.entity.position.distanceTo(p0) >= 1.5 || (res && res.quenched && !diagnose(bot, toward).lava && !diagnose(bot, toward).buried)) return { ok: true, cls: d.cls, tried, ...(res?.quenched ? { quenched: true } : {}) }
   }
   const d: any = diagnose(bot, toward)
   return { ok: bot.entity.position.distanceTo(p0) >= 1.5, cls: d.cls, tried }

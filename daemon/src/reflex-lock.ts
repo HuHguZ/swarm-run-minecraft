@@ -5,8 +5,8 @@ const gameClock: typeof import('./game-clock') = require('./game-clock')
 // One session owns the hands. AsyncLocalStorage distinguishes a suspended worker,
 // its late continuations, and the reflex, including callbacks created before takeover.
 const { AsyncLocalStorage }: typeof import('node:async_hooks') = require('node:async_hooks')
-// Хранилище контекста: сессия, ctl навыка, захвативший руки рефлекс и операция (эпоха) плагина.
-const context = new AsyncLocalStorage<{ session?: any; ctl?: any; reflex?: any; op?: { epoch: number } }>()
+// Хранилище контекста: сессия, ctl навыка, захвативший руки рефлекс, срочный отбой шара и операция (эпоха) плагина.
+const context = new AsyncLocalStorage<{ session?: any; ctl?: any; reflex?: any; swat?: boolean; op?: { epoch: number } }>()
 interface ControlLease {
   owner: 'Skill' | 'Tactical' | 'Emergency'
   priority: number
@@ -56,8 +56,13 @@ function keepMagmaSneak (s) {
 }
 function allowed (s) {
   const st = state(s); const c = context.getStore()
+  if (c && c.session === s && c.swat) return true
   if (c && c.session === s && (c.ctl?.aborted || (c.reflex && st.active !== c.reflex))) return false
   return !st.active || !!(c && c.session === s && c.reflex === st.active)
+}
+function asSwat<T> (s, fn: () => T): T {
+  if (!s) return fn()
+  return context.run({ session: s, reflex: state(s).active, swat: true }, fn)
 }
 function owner (s): ControlLease | null { return state(s).active }
 async function wait (s, ctl) {
@@ -178,6 +183,7 @@ function inventoryCount (b, id, metadata) {
 }
 async function operation (s, obj, name, raw, args) {
   const parent = context.getStore()
+  if (parent?.session === s && parent.swat) return raw.apply(obj, args)
   if (parent?.session === s && parent.op) {
     // Unwind an interrupted plugin stack rather than clicking slots of a CLOSED
     // crafting/container window after resumption. Its root restarts locally.
@@ -336,5 +342,5 @@ function install (s) {
     }
   }
 }
-module.exports = { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, emergency, protectedClimb, shieldHold, keepMagmaSneak }
-export { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, emergency, protectedClimb, shieldHold, keepMagmaSneak }
+module.exports = { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, asSwat, emergency, protectedClimb, shieldHold, keepMagmaSneak }
+export { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, asSwat, emergency, protectedClimb, shieldHold, keepMagmaSneak }

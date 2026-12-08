@@ -142,21 +142,33 @@ export function rewind(s: Body): boolean {
   return true
 }
 // Called immediately after each dig, before any step forward. Report breach even when the server refuses the plug.
+// Plug ALL visible breaching lava cells (ceiling/above first, then closest), not just the first one.
 export async function sealOpened(s: Body, ctl: Body, cells: Vec3[]): Promise<boolean> {
   if (!on(s)) return false
   const D: typeof import('./endportal-descent') = require('./endportal-descent')
   const bot=s.bot, body=bodyBox(bot,bot.entity.position), seen=new Set<string>()
-  let breach=false, attempted=false
+  const feet = bot.entity.position.floored()
+  const lavaCells: Vec3[] = []
   for (const c of cells) for (const [dx,dy,dz] of [[0,0,0],[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
     const p=c.offset(dx,dy,dz), key=`${p.x},${p.y},${p.z}`
     if (seen.has(key)) continue
     seen.add(key)
     if (D.seen(bot,p)?.name!=='lava') continue
-    breach=true
-    // Never entomb the current body; only a ray-visible face, with a bounded receipt wait.
-    if (attempted || ctl.aborted || intersects(body,{minX:p.x,minY:p.y,minZ:p.z,maxX:p.x+1,maxY:p.y+1,maxZ:p.z+1})) continue
-    attempted=true
-    await placeBlockAt(bot,p,{steady:true,honest:true,exactAim:true,timeoutMs:250,ctl}).catch(()=>({ok:false}))
+    lavaCells.push(p)
   }
-  return breach
+  if (!lavaCells.length) return false
+  // Prioritize lava above feet/head (flows down fast in Nether), then closest to body.
+  const eye = bot.entity.position.offset(0, 1.2, 0)
+  lavaCells.sort((a, b) => {
+    const aTop = a.y > feet.y ? 0 : 1
+    const bTop = b.y > feet.y ? 0 : 1
+    return (aTop - bTop) || (a.offset(0.5, 0.5, 0.5).distanceTo(eye) - b.offset(0.5, 0.5, 0.5).distanceTo(eye))
+  })
+  for (const p of lavaCells) {
+    if (ctl.aborted || (bot.health ?? 20) <= 0) break
+    // Never entomb the current body; only a ray-visible face, with a bounded receipt wait.
+    if (intersects(body,{minX:p.x,minY:p.y,minZ:p.z,maxX:p.x+1,maxY:p.y+1,maxZ:p.z+1})) continue
+    await placeBlockAt(bot,p,{steady:true,honest:true,exactAim:true,timeoutMs:450,ctl}).catch(()=>({ok:false}))
+  }
+  return true
 }

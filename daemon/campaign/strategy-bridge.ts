@@ -2,7 +2,7 @@
 // Мост к стратегии (src/campaign/intelligence): наблюдение для графа и исполнение его команд.
 import { EYES_NEED, BEDS_END, END_PREP_PRICE } from './flags'
 import { call, sleep } from './rpc'
-import { T0, stage, strategyInterrupted, state, sit, died, known, netherExplored, quickHuntAt, lavaSourceKnown,
+import { T0, stage, strategyInterrupted, state, sit, died, known, netherExplored, quickHuntAt, lavaSourceKnown, nearEmptySkySurvey,
   routeDeadline, routeStructureSeconds, bastionGoldDug, bastionIngotsTraded, barterZero, setBarterZero, setBastionIngotsTraded,
   setQuickHuntAt, setRouteDeadline, setRouteStructureSeconds, setStage, setStrategyExecuting, setStrategyInterrupted,
   setStrategyTail } from './state'
@@ -10,12 +10,12 @@ import { telemetry, log } from './log'
 import { have, dim, foodUnits, lighter, fireResNow, fireResReady } from './queries'
 import { sense, refresh, readMemory } from './observe'
 import { STAGES, READY, DONE, stageRun } from './stages/table'
-import { EXIT_KIT, pendingExitFrame, obsShort, eyesWant, nextBastion, activeBastion, barterExhausted, barterSite,
+import { EXIT_KIT, pendingExitFrame, obsShort, eyesWant, notePortalEyes, nextBastion, activeBastion, barterExhausted, barterSite,
   bastionSearchWanted, bastionPearlsPending, netherRetryState, endermenSecondsPerPearl, bastionPriceChoice, netherSupply,
   netherSupplyState } from './nether-plan'
 import { act } from './act'
 import { rest } from './guards'
-import { returnFromNether } from './travel'
+import { returnFromNether, walkAway } from './travel'
 import { eatTo, craft } from './kit'
 import { spendIron } from './gear'
 import { quickHunt } from './food'
@@ -25,7 +25,7 @@ import { runDeepLava } from '../src/campaign/deep-lava'
 import { dayLavaStep, lavaLookout, skyLavaLook, lavaAtSeenRuins, structureValue, dayLeft } from './scout'
 import { routeMod, routeStep } from './route-wiring'
 import { enterNether, replenishNetherSupply, goldUp } from './nether-trip'
-import { checkEndEntry, SH_NETHER, canLink } from './endgame'
+import { ENDKIT_OFF, checkEndEntry, SH_NETHER, canLink } from './endgame'
 import * as gameClock from '../src/game-clock'
 import { createCampaignIntelligence } from '../src/campaign/intelligence'
 import type { ExecutionResult } from '../src/core/environment'
@@ -42,6 +42,11 @@ async function intelligenceObservation () {
   await sense()
   await readMemory()
   graphFact('nether_ready', READY.nether())
+  if (Number.isFinite(sit.tod)) graphFact('tod', sit.tod)
+  graphFact('nether_portal', !!known.netherPortal)
+  if (known.netherPortal && Number.isFinite(known.netherPortal.x) && Number.isFinite(known.netherPortal.z)) {
+    graphFact('nether_portal_position', { x: known.netherPortal.x, y: known.netherPortal.y ?? 64, z: known.netherPortal.z })
+  }
   if (process.env.ND_OW_DEEP_LAVA === '1') graphFact('deep_lava_pick_swings', sit.pickLeft ?? 0)
   graphFact('nether_tools_ready', netherSupply.netherToolsReady(netherSupplyState()))
   graphFact('nether_wood_seen', !!netherSupplyState().woodAt)
@@ -69,6 +74,7 @@ async function intelligenceObservation () {
 const lavaScoutCells = new Set<string>()
 let lavaScoutViews = 0
 let lavaEmptySearches = 0
+const structureEmptyFails = new Map()
 async function executeStrategy (command, signal) {
   if (signal.aborted) return { outcome: 'INTERRUPTED', reason: String(signal.reason), events: [] }
   setStrategyExecuting(true)
@@ -95,7 +101,13 @@ async function executeStrategy (command, signal) {
         setRouteDeadline(0)
         setStage(oldStage)
       }
-      if (!visited && !strategyInterrupted) return { outcome: 'FAILURE', reason: 'подход или посещение постройки не завершены', events: [] }
+      if (!visited && !strategyInterrupted) {
+        const sk = `${place}:${Math.round(Number(at.x) / 16)},${Math.round(Number(at.z) / 16)}`
+        const n = (structureEmptyFails.get(sk) || 0) + 1
+        structureEmptyFails.set(sk, n)
+        if (!died && n >= 2) graphFact(`${place}_exhausted`, true)
+        return { outcome: 'FAILURE', reason: 'подход или посещение постройки не завершены', events: [] }
+      }
       if (visited && !strategyInterrupted) graphFact(`${place}_exhausted`, true)
     } else if (skill === 'scoutStructures') {
       // Хвост шага разведки за сумерками (11840) — секунды поверху ночью по цене structure-value.NIGHT_SECONDS (в воде — вдвое)
@@ -128,7 +140,7 @@ async function executeStrategy (command, signal) {
         },
         move: async (at, timeoutSeconds) => { await act('goto', { ...at, range: 6, surface: 'strict', timeoutSeconds }) },
         interrupted: () => signal.aborted || strategyInterrupted || died || dusk, fact: graphFact, log
-      }, routeStructureSeconds * 1000)
+      }, routeStructureSeconds * 1000, process.env.ND_OW_SCOUT_MS ? Number(process.env.ND_OW_SCOUT_MS) : 180000)
       setRouteStructureSeconds(search.spentMs / 1000)
       if (search.blocked) return { outcome: 'FAILURE', reason: 'путь поиска построек заблокирован до исчерпания бюджета', events: [] }
     } else if (skill === 'netherTools') {
@@ -163,11 +175,21 @@ async function executeStrategy (command, signal) {
       } finally { setRouteDeadline(previous); setStage(previousStage) }
     } else if (skill === 'scoutLava') {
       const scoutViewsBefore = lavaScoutViews
+      const alreadyEmptyHere = typeof nearEmptySkySurvey === 'function' && nearEmptySkySurvey(state.pos, 96)
       const cell = () => state.pos && [dim(), ...['x', 'y', 'z'].map(axis => Math.floor(state.pos[axis] / 16))].join(':')
       if (cell()) lavaScoutCells.add(cell())
-      if (!(await dayLavaStep())) {
+      if (alreadyEmptyHere) {
+        log('поиск лавы: обзор 128 бл. здесь уже пуст — не строю вышку на месте, смещаюсь в сторону')
+        if (!lavaSourceKnown) await lavaAtSeenRuins()
+        if (!known.lava && !died && !strategyInterrupted) {
+          const from = state.pos && { ...state.pos }
+          await act('explore', { block: 'lava', lavaSource: true, radius: 48, stepDistance: 96, timeoutSeconds: 90, surface: true })
+          const moved = from && state.pos ? Math.hypot(state.pos.x - from.x, state.pos.z - from.z) : 0
+          if (!known.lava && !died && !strategyInterrupted && moved < 64 && typeof walkAway === 'function') await walkAway(100, Math.PI / 3)
+        }
+      } else if (!(await dayLavaStep())) {
         await skyLavaLook()
-        if (!known.lava) await lavaLookout()
+        if (!known.lava && !(typeof nearEmptySkySurvey === 'function' && nearEmptySkySurvey(state.pos, 96))) await lavaLookout()
         if (!lavaSourceKnown) await lavaAtSeenRuins()
         await act('observe', { radius: 64 })
         if (!known.lava) await act('explore', { block: 'lava', lavaSource: true, radius: 48, stepDistance: 60, timeoutSeconds: 90, surface: true })
@@ -175,17 +197,21 @@ async function executeStrategy (command, signal) {
       const viewed = cell()
       if (viewed && !lavaScoutCells.has(viewed)) { lavaScoutCells.add(viewed); lavaScoutViews++ }
       graphFact('lava_scout_views', lavaScoutViews)
-      if (process.env.ND_OW_DEEP_LAVA === '1' && lavaScoutViews > scoutViewsBefore && !known.lava && !died && !strategyInterrupted) {
+      if (process.env.ND_OW_DEEP_LAVA === '1' && (lavaScoutViews > scoutViewsBefore || alreadyEmptyHere) && !known.lava && !died && !strategyInterrupted) {
         lavaEmptySearches++
         graphFact('lava_empty_searches', lavaEmptySearches)
       }
     } else if (skill === 'ruinedPortal') {
-      const at = campaignMap()?.rp
-      if (!at) return { outcome: 'FAILURE', reason: 'руины без известного места', events: [] }
-      await routeStep({ kind: 'ruin', at })
+      const at = campaignMap()?.rp || graphFacts.ruined_portal_position?.value
+      if (!at || typeof at !== 'object') {
+        graphFact('ruined_portal_exhausted', true)
+        return { outcome: 'FAILURE', reason: 'руины без известного места', events: [] }
+      }
+      const visited = await routeStep({ kind: 'ruin', at })
       if (have('obsidian') >= 10) await stageRun('portal')()
-      else if (!known.portal) await stageRun('cast')()
-      graphFact('ruined_portal_exhausted', true)
+      else if (!known.portal && have('water_bucket') > 0 && lighter()) await stageRun('cast')()
+      if (!strategyInterrupted && !died) graphFact('ruined_portal_exhausted', true)
+      if (!visited && !known.portal && !strategyInterrupted) return { outcome: 'FAILURE', reason: 'руины не дали портал', events: [] }
     } else if (skill === 'bedsNear') {
       // ND_GRAPH2_BEDS: овцы на виду — шерсть сейчас (fauna.wool: стадо одного цвета, убой или стрижка); кровати скуёт набор на дракона.
       const w0 = have(/_wool$/)
@@ -200,7 +226,14 @@ async function executeStrategy (command, signal) {
       if (SH_NETHER && known.stronghold && !known.endPortal && canLink() && !obsShort()) { await stageRun('stronghold')(); await refresh() }
       if (dim() === 'the_nether' && !died && !pendingExitFrame()) await returnFromNether()
     }
-    else if (skill === 'enterEnd') { await checkEndEntry(); await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 120 }) }
+    else if (skill === 'enterEnd') {
+      if (!ENDKIT_OFF) await act('kit', { for: 'end' })
+      await checkEndEntry()
+      if (!died && dim() === 'overworld') {
+        notePortalEyes(await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 120 }))
+        await refresh()
+      }
+    }
     else if (skill === 'heal') await rest(18)
     else if (skill === 'eatFood') await eatTo(20, () => signal.aborted || strategyInterrupted)
     else if (skill === 'prepareBread') {
@@ -241,6 +274,8 @@ async function executeStrategy (command, signal) {
       await readMemory()
       if (!nextBastion() && !bastionSearchWanted()) graphFact('bastion', false)
     } else if (skill === 'findFortress') await stageRun('nether')()
+    else if (skill === 'bastionGold') await stageRun('bastion')()
+    else if (skill === 'bastionMove') await stageRun('bastion')(true)
     else {
       const executor = STAGES.find(entry => entry.name === skill)
       if (!executor) return { outcome: 'FAILURE', reason: `нет навыка ${skill}`, events: [] }

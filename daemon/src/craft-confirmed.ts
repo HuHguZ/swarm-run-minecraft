@@ -52,13 +52,16 @@ export async function putSlotAway(bot: Bot, window: Window, slot: number, preser
 
 async function openTable(bot: Bot, table: Parameters<Bot['activateBlock']>[0]): Promise<Window> {
   if (bot.currentWindow) throw new Error('another inventory window is already open')
+  try { bot.setControlState('sneak', false) } catch {}
   return new Promise<Window>((resolve, reject) => {
-    let timer: ReturnType<typeof setTimeout>
+    let gameTimer: any
+    let wallTimer: ReturnType<typeof setTimeout>
     let finished = false
     const finish = (window?: Window, error?: Error) => {
       if (finished) return
       finished = true
-      clock.wall.clearTimeout(timer)
+      try { clock.clearTimeout(gameTimer) } catch {}
+      clock.wall.clearTimeout(wallTimer)
       bot.removeListener('windowOpen', onOpen)
       bot.removeListener('end', onEnd)
       if (error) reject(error); else resolve(window!)
@@ -67,7 +70,10 @@ async function openTable(bot: Bot, table: Parameters<Bot['activateBlock']>[0]): 
     const onEnd = () => finish(undefined, new Error('crafting table disconnected'))
     bot.once('windowOpen', onOpen)
     bot.once('end', onEnd)
-    timer = clock.wall.setTimeout(() => finish(undefined, new Error('windowOpen: crafting table did not open')), 6000)
+    // W18 (w17c-l2-ow slot-1): use game-clock 4s (80 ticks) + 6s wall fallback so at 400 TPS lockstep
+    // an unopenable table fails in 4 game seconds instead of burning 120 game seconds (2 full minutes!).
+    gameTimer = clock.setTimeout(() => finish(undefined, new Error('windowOpen: crafting table did not open')), 4000)
+    wallTimer = clock.wall.setTimeout(() => finish(undefined, new Error('windowOpen: crafting table did not open')), 6000)
     bot.activateBlock(table).catch(error => finish(undefined, error))
   })
 }
@@ -77,6 +83,8 @@ export async function craftConfirmed(bot: Bot, recipe: CraftRecipe, times: numbe
   const width = table ? 3 : 2
   if (table && !String(window.type).startsWith('minecraft:crafting')) throw new Error('opened window is not a crafting table')
   const preserve = new Set(recipe.delta.filter(ingredient => ingredient.count < 0).map(ingredient => bot.registry.items[ingredient.id].name))
+  const resultName = bot.registry.items[recipe.result.id]?.name
+  if (resultName) preserve.add(resultName)
   let failed = false
   try {
     for (let slot = 1; slot <= width * width; slot++) await putSlotAway(bot, window, slot, preserve)

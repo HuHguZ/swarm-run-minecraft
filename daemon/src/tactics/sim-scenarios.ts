@@ -103,7 +103,42 @@ export const SCENARIOS: Scenario[] = [
   // 14.10 (offline, 40 000 rough tapes): the hole was priced for endermen only - DigDown under a zombie's blows outbid the run,
   // 14 -> 6 hp before the floor sank, then a run at 6 hp; 9.4% of the tapes died where a simple policy lived (state.digDownCost).
   { ...roughScenario(1443), name: 'regress-dig-under-zombie' },
-  { ...roughScenario(49), name: 'regress-fist-dig-under-zombie' }
+  { ...roughScenario(49), name: 'regress-fist-dig-under-zombie' },
+  // Speedrun Wave 10-15 killer scenarios (Witch magic bypass, unarmored Piglin pack, Bastion Hoglin KB, Blaze without FR, underwater cave Drowned).
+  { name: 'speedrun-witch-unarmored', seed: 101, ticks: 600,
+    body: { hp: 16, food: 18, armor: 0, weapon: 'stone_sword', shield: true, blocks: 16, meals: 4 },
+    events: [{ at: 10, type: 'enemy', kind: 'witch', distance: 8.5, angle: .4 }] },
+  { name: 'speedrun-piglin-pack-no-gold', seed: 102, ticks: 600,
+    body: { hp: 18, food: 18, armor: 0, weapon: 'iron_sword', shield: true, blocks: 32, meals: 4 },
+    world: { nether: true, floorDiggable: true },
+    events: [
+      { at: 10, type: 'enemy', kind: 'piglin', distance: 5.5, angle: 0, damage: 8 },
+      { at: 14, type: 'enemy', kind: 'piglin', distance: 6.5, angle: .8, damage: 8 },
+      { at: 18, type: 'enemy', kind: 'piglin', distance: 9, angle: -.6, ranged: true, damage: 5, every: 45 }] },
+  { name: 'speedrun-hoglin-bastion', seed: 103, ticks: 600,
+    body: { hp: 18, food: 18, armor: 0, weapon: 'stone_sword', shield: false, blocks: 32, meals: 4 },
+    world: { nether: true, floorDiggable: false },
+    events: [{ at: 10, type: 'enemy', kind: 'hoglin', distance: 6.5, angle: .2 }] },
+  { name: 'speedrun-blaze-no-fr', seed: 104, ticks: 600,
+    body: { hp: 18, food: 18, armor: 0, weapon: 'stone_sword', shield: true, blocks: 32, meals: 8, frPotion: 0 },
+    world: { nether: true, floorDiggable: false, blazeIgnite: true },
+    events: [
+      { at: 10, type: 'enemy', kind: 'blaze', distance: 7, angle: .3 },
+      { at: 20, type: 'enemy', kind: 'blaze', distance: 11, angle: 1.5 }] },
+  { name: 'speedrun-drowned-cave-ceiling', seed: 105, ticks: 600,
+    body: { hp: 14, food: 16, armor: 0, weapon: 'stone_sword', blocks: 16, meals: 4 },
+    world: { waterCeiling: true },
+    events: [
+      { at: 5, type: 'water', ticks: 450 },
+      { at: 20, type: 'enemy', kind: 'drowned', distance: 6, angle: .5 }] },
+  // Speedrun Wave 23 killer scenario: unarmored skeleton encounter in cave/stronghold without shield (w23-l3-fullrun s2/s4, w23-l2-sh-dragon s1).
+  { name: 'speedrun-skeleton-cave-no-shield', seed: 106, ticks: 600,
+    body: { hp: 16, food: 18, armor: 0, weapon: 'stone_sword', shield: false, blocks: 16, meals: 4 },
+    world: { exits: true, cover: false, floorDiggable: true },
+    skill: 'mine',
+    events: [
+      { at: 10, type: 'enemy', kind: 'skeleton', distance: 8.5, angle: .2 },
+      { at: 28, type: 'enemy', kind: 'skeleton', distance: 11, angle: -1.1 }] }
 ]
 
 // Round 4 (S4c): zombies (a spider in every fifth) around a body without blocks on stage B's rough ground (1-block steps),
@@ -150,7 +185,7 @@ export function randomScenario(seed: number): Scenario {
 
 // Round 2: the encounters of the farm's deaths (S1: magma cubes in the basalt deltas, wither skeletons in fortress halls,
 // blazes in crowds at the spawner, ghasts) and crowds of one kind; a seed of v1 keeps its old tape (journals cite them).
-const KINDS2 = [...KINDS, 'wither_skeleton', 'magma_cube', 'ghast', 'enderman', 'cave_spider', 'vindicator', 'hoglin', 'drowned', 'piglin']
+const KINDS2 = [...KINDS, 'wither_skeleton', 'magma_cube', 'ghast', 'enderman', 'cave_spider', 'vindicator', 'hoglin', 'drowned', 'piglin', 'witch']
 export function randomScenario2(seed: number): Scenario {
   const base = randomScenario(seed)
   const r = rng(seed * 7919 + 17)

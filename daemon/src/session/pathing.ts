@@ -5,7 +5,7 @@ import { Movements } from 'mineflayer-pathfinder'
 import { biomeName } from '../perception'
 // Цена шага по воде — статическим импортом: ленивый require('../movement') из папки части шёл бы в разбор пути на каждую
 // клетку A* (кеш Node по (папка, spec) заполняет только первая загрузка модуля).
-import { sprintOn, waterStepCost, waterCell } from '../movement'
+import { sprintOn, waterStepCost, waterCell, inWater } from '../movement'
 import * as flee from '../flee'
 import * as packMod from '../pack'
 import * as worlds from '../worlds'
@@ -23,8 +23,9 @@ function updateMovements (this: Session, force = false): void {
     const canDig = items.some(i => /_(pickaxe|shovel|axe)$/.test(i.name))
     // Арена (ND_SCAFFOLD_ANY=1): столбы и мосты pathfinder ставит и блоками постройки (build.ARENA_FILLER).
     const arenaScaffold = process.env.ND_SCAFFOLD_ANY === '1'
+    const STEADY_SCAFFOLD = /^(dirt|cobblestone|cobbled_deepslate|netherrack|stone|oak_planks|spruce_planks|birch_planks|sandstone|smooth_sandstone|cut_sandstone|stone_bricks|smooth_stone|polished_blackstone|nether_bricks|end_stone)$/
     const scaffold = items
-      .filter(i => /^(dirt|cobblestone|cobbled_deepslate|netherrack|stone|oak_planks|spruce_planks|birch_planks)$/.test(i.name) || (arenaScaffold && (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)))
+      .filter(i => STEADY_SCAFFOLD.test(i.name) || (arenaScaffold && (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)))
       .reduce((n, i) => n + i.count, 0)
     const towers = scaffold > 0
 
@@ -61,7 +62,13 @@ function updateMovements (this: Session, force = false): void {
     }
     movements.canDig = canDig && !this.surfaceStrict
     movements.allow1by1towers = towers && !this.surfaceStrict
-    if (arenaScaffold) movements.scafoldingBlocks = [...new Set([...(movements.scafoldingBlocks || []), ...items.filter(i => (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)).map(i => i.type)])]
+    const extraSteadyIds = ['sandstone', 'smooth_sandstone', 'cut_sandstone', 'stone_bricks', 'smooth_stone', 'polished_blackstone', 'nether_bricks', 'end_stone']
+      .map(n => bot.registry?.blocksByName?.[n]?.id).filter(id => id !== undefined)
+    const steadyTypes = [
+      ...extraSteadyIds,
+      ...items.filter(i => STEADY_SCAFFOLD.test(i.name) || (arenaScaffold && (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name))).map(i => i.type)
+    ]
+    if (steadyTypes.length) movements.scafoldingBlocks = [...new Set([...(movements.scafoldingBlocks || []), ...steadyTypes])]
     movements.maxDropDown = dropDown
     movements.allowSprinting = sprint
     // Арена: воду — мостом, а не вплавь (пользователь 21.10: «плывут по воде вместо прыжков по блокам»): в воде бот медленный
@@ -77,23 +84,45 @@ function updateMovements (this: Session, force = false): void {
     if (Array.isArray(movements.exclusionAreasStep)) movements.exclusionAreasStep.push(block => !surfaceLayer && this.surfaceWalk && typeof this.scoutFromY === 'number' && block?.position && block.position.y < this.scoutFromY - 10 ? 10 : 0)
     // Путь по дну водоёма: воздух кончается за ~9 с, тактика всплывает и рвёт goto, кампания зовёт тот же путь снова
     // (cl-e 14.10: 20 кругов «к деревне по дну озера» → Surface → берег за 3 мин). Клетка воды под водой — ещё цена воды
-    // сверху (liquidCost), чтобы путь плыл поверху или шёл в обход.
+    // сверху (liquidCost), чтобы путь плыл поверху или шёл в обход. При видимом утопленнике в 20 бл. без оружия/брони
+    // вход с суши в воду дополнительно штрафуется (+60), чтобы ранний спидраннер не лез в береговую воду к drowned.
+    let drownedCheckAt = -Infinity, drownedRiskCached = false
+    const drownedWaterRisk = () => {
+      const now = gameClock.now()
+      if (now - drownedCheckAt < 250) return drownedRiskCached
+      drownedCheckAt = now
+      if (!bot.entity?.position || inWater(bot)) { drownedRiskCached = false; return false }
+      const ARMOR_MAP = (require('../armor') as typeof import('../armor')).ARMOR || {}
+      const wornArmor = [5, 6, 7, 8].reduce((s, slot) => s + (ARMOR_MAP[bot.inventory?.slots?.[slot]?.name]?.points || 0), 0)
+      const hasWeapon = !!bot.inventory?.items?.().some(i => /_(sword|axe)$|^trident$|^mace$|_spear$/.test(i.name))
+      if (hasWeapon && wornArmor >= 6) { drownedRiskCached = false; return false }
+      const pick = require('../pick') as typeof import('../pick')
+      const me = bot.entity.position
+      drownedRiskCached = (Object.values(bot.entities || {}) as any[]).some(e =>
+        e?.name === 'drowned' && e.position && e.isValid !== false &&
+        e.position.distanceTo(me) <= 20 && !!pick.aim(bot, e, { range: 20 })?.point)
+      return drownedRiskCached
+    }
     if (Array.isArray(movements.exclusionAreasStep)) movements.exclusionAreasStep.push(block => {
-      if (waterLayer && bot._ndOwWaterRoute) return 0
-      if (process.env.ND_WATER_ESCAPE_BUDGET !== '0') return Math.max(waterStepCost(bot, block),
-        block?.position && waterCell(block) && waterCell(bot.blockAt(block.position.offset(0, 1, 0), false)) ? (movements.liquidCost ?? 1) : 0)
-      if (!block || block.name !== 'water' || !block.position) return 0
-      const above = bot.blockAt(block.position.offset(0, 1, 0), false)
-      return above && above.name === 'water' ? (movements.liquidCost ?? 1) : 0
+      const drownedPen = block?.position && waterCell(block) && drownedWaterRisk() ? 60 : 0
+      if (waterLayer && bot._ndOwWaterRoute) return drownedPen
+      const submergedPen = (() => {
+        if (!block?.position || !waterCell(block)) return 0
+        const above = bot.blockAt(block.position.offset(0, 1, 0), false)
+        if (!waterCell(above)) return 0
+        const above2 = bot.blockAt(block.position.offset(0, 2, 0), false)
+        // Сильно дороже плыть по дну под толщей воды, чем по поверхности с головой на воздухе (W3-2).
+        return Math.max(movements.liquidCost ?? 1, waterCell(above2) ? 24 : 14)
+      })()
+      if (process.env.ND_WATER_ESCAPE_BUDGET !== '0') return Math.max(drownedPen, waterStepCost(bot, block), submergedPen)
+      return Math.max(drownedPen, submergedPen)
     })
-    // Арена (goto с arena): узел над лавой и клетка у неё — дорого (pvp/movement.burnStepCost). Ямы колизея — лава вровень
-    // с полом: путь с запасом блоков «мостил» её, неудачная поставка — шаг в лаву (поток enc, стенд 15×15, 21.10). Только на
-    // арене — мост через лаву в Аду спидрану нужен.
-    // Цена — по памяти на Block из кеша, как у лавы ниже (fastblocks: версия растёт на любом сбросе кеша): без неё 18 клеток
-    // на узел у 30 ботов разом — поход «стоит 5 с» (стенд 15×15, 21.10: 🧊 goto 16 → 45 за раунд).
-    if (this.gotoArena && Array.isArray(movements.exclusionAreasStep)) {
+    // Узел над лавой/огнём и клетка рядом (3×3, ноги и пол) — delta-цена (pvp/movement.priceBurnSteps): работает во всех
+    // измерениях, пока нет намеренной работы у лавы (_ndLavaWork). Если тело уже у огня/лавы, шаг прочь стоит 0.
+    if (!bot._ndLavaWork && Array.isArray(movements.exclusionAreasStep)) {
       ;(require('../pvp/movement') as typeof import('../pvp/movement')).priceBurnSteps(bot, movements)
     }
+    const inNether = worlds.worldOf(bot) === 'the_nether'
     if (Array.isArray(movements.exclusionAreasStep)) {
       const fbm = bot._ndFastBlocks
       // На Block из кеша — память цены лавы (версия кеша fastblocks, флаг строгости, цена).
@@ -103,14 +132,15 @@ function updateMovements (this: Session, force = false): void {
         // Цена зависит только от блоков вокруг и флага строгости — по памяти на Block из кеша, пока мир не менялся
         // (fastblocks: версия растёт на любом сбросе кеша). Описание блока — по номеру состояния, а не Block
         // (fastblocks.defReader): 5 клеток на кандидата — 21 % CPU маршрута.
-        const strict = !!bot._ndLavaStrict
+        // В Аду строгая цена лавы и обрывов над лавой включена по умолчанию (P0-S8; ND_NETHER_LAVA_STRICT=0 — выкл.).
+        const strict = !!bot._ndLavaStrict || (inNether && !bot._ndLavaWork && process.env.ND_NETHER_LAVA_STRICT !== '0')
         if (fbm && fbm.live && block._ndLavaVer === fbm.ver && block._ndLavaK === strict) return block._ndLavaV
         const v = lavaStepCost(p, strict)
         if (fbm && fbm.live) { block._ndLavaVer = fbm.ver; block._ndLavaK = strict; block._ndLavaV = v }
         return v
       })
     }
-    const lavaEdge = process.env.ND_BLZ_EDGE_LAVA === '1'
+    const lavaEdge = process.env.ND_BLZ_EDGE_LAVA === '1' || (inNether && !bot._ndLavaWork && process.env.ND_BLZ_EDGE_LAVA !== '0')
     // ND_OW_LAVA_EDGE=1: в верхнем мире край лавы — почти запрет (200, как strict), угол лавы по диагонали — 40. Шаг вдоль озера
     // стоил 8: explore за деревом со спавна шёл кромкой озера, срывался в лаву — 15 с горения без воды (int8-s22-1, owE2-02: хп 16→7).
     const owEdge = process.env.ND_OW_LAVA_EDGE === '1' && worlds.worldOf(bot) === 'overworld' && !bot._ndLavaWork
@@ -192,13 +222,12 @@ function updateMovements (this: Session, force = false): void {
     if (bridge && !this.surfaceStrict) { blockmoves.addBridge(movements, { reserve: reserveNether ? 0 : packMod.RESERVE.build, depthMax: worlds.worldOf(bot) === 'the_nether' ? 64 : 24, voidOk: worlds.worldOf(bot) !== 'the_end', goalY: () => this.pathGoalY, ...(process.env.ND_BRIDGE_LETHAL !== '0' ? { lethalDepth: 20 } : {}) }); blockmoves.install(this) }
     if (this.surfaceStrict) {
       movements.canDig = false; movements.allow1by1towers = false
-      // Арена по поверхности: блок ставится только мостом над водой. Без этого путь к цели за рвом плыл (стенд
-      // бота-противника 22.10, остров во рву: 0 блоков в ров, по 8–18 пловцов); столбы и мосты над ямами — нет.
-      // Мост — спидраннерский на ходу (blockmoves), постановки самого pathfinder'а — нет (посреди воды он искал опору и не
-      // находил: «не к чему прислонить блок»).
-      if (arenaScaffold && this.gotoArena && towers && bridge) {
+      // Поверхностный строгий режим (surfaceStrict): блок ставится только мостом над водой (waterOnly: true) через
+      // blockmoves; столбы и мосты над сухими ямами запрещены, в спидране сохраняется RESERVE.build. На арене без
+      // ND_SCAFFOLD_ANY=1 постановка блоков в strict-режиме остаётся выключенной (scafoldingBlocks = []).
+      if ((!this.gotoArena || arenaScaffold) && towers && bridge) {
         movements.exclusionAreasPlace.push(() => 100)
-        blockmoves.addBridge(movements, { reserve: 0, waterOnly: true, descend: false, goalY: () => this.pathGoalY }); blockmoves.install(this)
+        blockmoves.addBridge(movements, { reserve: this.gotoArena ? 0 : packMod.RESERVE.build, waterOnly: true, descend: false, goalY: () => this.pathGoalY }); blockmoves.install(this)
       } else movements.scafoldingBlocks = []
     }
     if (this.gotoArena) {

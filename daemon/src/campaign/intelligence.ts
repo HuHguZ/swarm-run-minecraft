@@ -127,12 +127,20 @@ export function createCampaignIntelligence(port: CampaignPort) {
       const blockedNames = new Set(activeRecovery ? stages.filter(stage => ['nether', 'bastion', 'pearls'].includes(stage.name) && blocked(stage)).map(stage => stage.name) : [])
       const group = (strategy: Strategy) => ['bastionGold', 'bastionMove', 'bastionSupply'].includes(strategy.skill) ? 'bastion' : stageFor(strategy)
       const owPause = process.env.ND_OW_PAUSE_CAUSE === '1' && before.dimension === 'overworld'
-      const permitted = (candidate: Strategy) => !blockedNames.has(group(candidate)) && (!owPause || !strategyPaused(candidate.id))
-      const allowed = blockedNames.size || owPause ? new Set(registry.all().filter(permitted).map(candidate => candidate.id)) : undefined
-      const desired = director.decide(before, allowed)
+      const stageByName = new Map(stages.map(stage => [stage.name, stage]))
+      const unavailableDirectStage = (candidate: Strategy) => {
+        const direct = stageByName.get(candidate.skill)
+        return !!direct && (direct.defer() || !direct.ready())
+      }
+      const permitted = (candidate: Strategy) => !blockedNames.has(group(candidate)) &&
+        (!owPause || !strategyPaused(candidate.id))
+      // Direct stage defer()/!ready() applies ONLY to the immediate first step (depth 0), never to future milestones in A* lookahead.
+      const rootExcluded = new Set(registry.all().filter(unavailableDirectStage).map(candidate => candidate.id))
+      const allowed = blockedNames.size > 0 || owPause ? new Set(registry.all().filter(permitted).map(candidate => candidate.id)) : undefined
+      const desired = director.decide(before, allowed, rootExcluded.size > 0 ? { rootExcluded } : {})
       let strategy = desired.steps[0]
       if (!strategy && activeRecovery && blockedNames.size) {
-        const excluded = new Set(registry.all().filter(candidate => !allowed!.has(candidate.id) || !director.canRun(candidate, before)).map(candidate => candidate.id))
+        const excluded = new Set(registry.all().filter(candidate => !allowed!.has(candidate.id) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
         const alternative = plan(registry, before, state => netherStageProgress('nether', before, state) || netherStageProgress('bastion', before, state) ||
           netherSupplyProgress(before, state) || ['fortress', 'bastion'].some(name => state.facts[name]?.value === true && before.facts[name]?.value !== true),
           { excluded, maxDepth: 1 })
@@ -140,17 +148,24 @@ export function createCampaignIntelligence(port: CampaignPort) {
         if (strategy) port.record({ level: 'decision', reason: 'Nether alternative after refusal', before, plan: [strategy.id],
           alternatives: registry.all().filter(candidate => !excluded.has(candidate.id)).map(candidate => ({ id: candidate.id, cost: candidate.estimateCost(before), risk: candidate.estimateRisk(before) })) })
       }
-      if (!strategy && desired.reason !== 'goal' && ['overworld', 'the_nether'].includes(before.dimension)) {
+      const needSurvival = before.health < 18 || before.hunger <= 14 || before.dimension === 'the_nether'
+      const pickSurvivalRecovery = () => {
         const excluded = new Set(registry.all().filter(candidate => !['food', 'eatFood', 'heal', 'prepareBread'].includes(candidate.skill) ||
-          !permitted(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
+          !permitted(candidate) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
         const recovery = plan(registry, before, state => state.health > before.health || state.hunger > before.hunger ||
           amount(state, 'food') > amount(before, 'food'), { excluded, maxDepth: 1 })
-        strategy = recovery.steps[0]
-        if (strategy) port.record({ level: 'decision', reason: `survival recovery: ${desired.reason}`, before, plan: [strategy.id] })
+        if (recovery.steps[0]) {
+          port.record({ level: 'decision', reason: `survival recovery: ${desired.reason}`, before, plan: [recovery.steps[0].id] })
+          return recovery.steps[0]
+        }
+        return undefined
+      }
+      if (!strategy && desired.reason !== 'goal' && ['overworld', 'the_nether'].includes(before.dimension) && (needSurvival || !owPause)) {
+        strategy = pickSurvivalRecovery()
       }
       if (!strategy && owPause && desired.reason !== 'goal') {
         // The dragon path may need a paused producer. Compete useful one-step alternatives by the same cost/risk model.
-        const excluded = new Set(registry.all().filter(candidate => !permitted(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
+        const excluded = new Set(registry.all().filter(candidate => !permitted(candidate) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
         const alternative = plan(registry, before, after => after.health > before.health || after.hunger > before.hunger ||
           Object.entries(after.resources).some(([name, count]) => count > amount(before, name)) ||
           Object.entries(after.facts).some(([name, value]) => value.value === true && before.facts[name]?.value !== true),
@@ -158,11 +173,15 @@ export function createCampaignIntelligence(port: CampaignPort) {
         strategy = alternative.steps[0]
         if (strategy) port.record({ level: 'decision', reason: 'OW alternative after refusal', before, plan: [strategy.id] })
       }
+      if (!strategy && owPause && !needSurvival && desired.reason !== 'goal' && before.dimension === 'overworld' && (before.health < 20 || before.hunger < 20)) {
+        strategy = pickSurvivalRecovery()
+      }
       if (strategy) {
         const stage = available.find(stage => stage.name === stageFor(strategy))
         if (stage) return { stage: wrapStrategy(strategy, stage), strategy, before }
-        const special = ['wood', 'food', 'iron', 'structureIron', 'scoutStructures', 'scoutLava', 'deepLavaCast', 'portalKit', 'ruinedPortal', 'enterNether', 'findFortress', 'findBastions', 'piglinBarter', 'leaveNether', 'enterEnd', 'heal', 'eatFood', 'prepareBread', 'netherTools', 'bastionSupply', 'pearls', 'bastion', 'nether', 'endkit', 'bastionGold', 'bastionMove']
-        if (special.includes(strategy.skill)) {
+        const special = ['wood', 'food', 'iron', 'structureIron', 'scoutStructures', 'scoutLava', 'deepLavaCast', 'portalKit', 'ruinedPortal', 'enterNether', 'findFortress', 'findBastions', 'piglinBarter', 'leaveNether', 'enterEnd', 'heal', 'eatFood', 'prepareBread', 'netherTools', 'bastionSupply', 'pearls', 'bastion', 'nether', 'endkit',
+          ...(process.env.ND_GRAPH_ECONOMY === '1' ? ['bastionGold', 'bastionMove'] : [])]
+        if (special.includes(strategy.skill) && !unavailableDirectStage(strategy)) {
           return { stage: wrapStrategy(strategy), strategy, before }
         }
       }

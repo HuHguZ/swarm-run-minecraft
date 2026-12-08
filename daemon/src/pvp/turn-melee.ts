@@ -147,7 +147,12 @@ export async function creeperFleeTurn (ctx: DuelCtx, turn: TurnFrame) {
       ctx.swellPlanAt = now + 300
     }
     ctx.aim = 'free'
-    if (ctx.swellPlan) await bot.look(ctx.swellPlan.yaw, 0, true).catch(() => {})
+    if (ctx.swellPlan) {
+      const combatMod = require('../combat') as Partial<typeof import('../combat')>
+      const dir = { x: -Math.sin(ctx.swellPlan.yaw), y: 0, z: -Math.cos(ctx.swellPlan.yaw) }
+      const pitch = typeof combatMod.endermanEyeCone === 'function' && combatMod.endermanEyeCone(bot, dir, ctx.entity) ? -0.38 : 0
+      await bot.look(ctx.swellPlan.yaw, pitch, true).catch(() => {})
+    }
     if (guard) await guard.raise(false)
     const f = keyDir(bot, 'forward')
     set('back', false); set('left', false); set('right', false)
@@ -380,7 +385,7 @@ export function edgeTurn (ctx: DuelCtx, turn: TurnFrame) {
   // Спиной к стене (пользователь 14.10: «у стен стоят, не убегают в сторону от меня, а вперёд ко мне идут — я мечом
   // забиваю их в прыжке»): отбросу некуда, и он бьёт крит за критом. Стена в шаге за спиной (по линии от него), он
   // в 4 бл. — вбок вдоль стены, где пробег длиннее (flee.runLength: стены и ширина тела); вперёд — только на свой удар.
-  if (!turn.pushing && !behind && !ctx.behindDrop && ctx.prof.player && theirR < 4) {
+  if (!turn.pushing && !behind && !ctx.behindDrop && !ctx.fort && !bot._ndInFoxhole?.() && theirR < 4) {
     const ax = me.x - ctx.entity.position.x, az = me.z - ctx.entity.position.z, an = Math.hypot(ax, az) || 1
     const c = me.offset(ax / an * 0.8, 0, az / an * 0.8)
     if ([0, 1].some(dy => bot.blockAt(c.offset(0, dy, 0).floored())?.boundingBox === 'block')) {
@@ -678,6 +683,15 @@ export async function strikeTurn (ctx: DuelCtx, turn: TurnFrame) {
         const sprintHit = mf.clock.srvSprint && charge > 0.9
         ctx.swingCrit = falling && !mf.clock.srvSprint
         const after = sprintHit ? (closing > 0.1 && theirR < 3.2 && !turn.pushing ? 'stap' : 'wtap') : null
+        if (!ctx.prof.player && ctx.entity?.name !== 'enderman') {
+          const combatMod = require('../combat') as Partial<typeof import('../combat')>
+          const yaw = bot.entity.yaw || 0, pitch = bot.entity.pitch || 0
+          const lookVec = { x: -Math.sin(yaw) * Math.cos(pitch), y: Math.sin(pitch), z: -Math.cos(yaw) * Math.cos(pitch) }
+          if (typeof combatMod.endermanEyeCone === 'function' && combatMod.endermanEyeCone(bot, lookVec, ctx.entity)) {
+            const safePt = combatMod.avoidEndermanStare?.(bot, ctx.entity.position.offset(0, (ctx.entity.height || 1.8) * 0.5, 0), ctx.entity)
+            if (safePt) await bot.lookAt(safePt, true).catch(() => {})
+          }
+        }
         if (mf.hit(ctx.entity, { swapTo, after, kind: ctx.hitKind, diag: { jumped: ctx.jumpedForCrit, race: race && theirR <= 2.6 } }) === false) return NEXT
         // Щит (пункт H): удар по поднятому щиту — топором (выключит) или сбоку/сзади вне его 90° (BlocksAttacks);
         // урон, прошедший при поднятом щите, считает onTickDmg (окно 600 мс). Звено комбо — вид удара.

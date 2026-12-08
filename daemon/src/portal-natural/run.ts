@@ -24,8 +24,13 @@ export async function run (session, ctl, p: any = {}) {
   // Точка обзора: сначала естественная высота (≥ +8 в 24 бл. — глаза почти как на столбе) — дойти и осмотреться;
   // иначе (или не дошёл) — столб 10 своими блоками, обзор 128, спуск с копкой столба.
   let lastLook = null
+  const hazardNow = (at = bot.entity.position) => process.env.ND_CAST_SAFE === '0' ? null : (require('../fauna') as typeof import('../fauna')).castHazard(bot, at)
+  const startThreat = hazardNow()
+  if (startThreat) return { found: false, code: 'CAST_UNSAFE', hazard: startThreat, seconds: 0, steps, stopped: `CAST_UNSAFE: ${startThreat.name}` }
   const lookout = async (tag) => {
     lastLook = null
+    const th = hazardNow()
+    if (th) { mark(`${tag}: CAST_UNSAFE`, { who: th.name }); return survey(bot, { radius: R }) }
     if (inWater(bot)) await escapeWater(bot, ctl).catch(() => null)
     const spot = lookoutSpot(bot)
     if (spot && spot.y >= bot.entity.position.y + Math.min(8, pillar || 8)) {
@@ -99,6 +104,8 @@ export async function run (session, ctl, p: any = {}) {
   // вокруг старта (pn-pool 02.10: четвёртый луч вернулся на спавн). Здесь — восемь направлений на 64, потом на 128.
   // Конец луча — сушей (legTarget): в воду не идти; направление без суши пропускается и луча не стоит.
   for (let i = 0, k = 0; !s.best && i < legs && k < SWEEP.length * 2 && !late(); k++) {
+    const th = hazardNow()
+    if (th) return { found: false, code: 'CAST_UNSAFE', hazard: th, hintUsed: hint || null, seconds: Math.round((gameClock.now() - t0) / 1000), steps, order: searchOrder(s.biome), last: s.sites.slice(0, 3), ruins: s.ruins, stopped: `CAST_UNSAFE: ${th.name}` }
     const [dx, dz] = SWEEP[k % SWEEP.length]
     const spread = 1 + Math.floor(k / SWEEP.length)
     const step = p.stepDistance ?? 64
@@ -149,6 +156,12 @@ export async function run (session, ctl, p: any = {}) {
   // Заходов — до 30: предел ставят время (deadline) и стороны (tries; без прироста — к следующей, кончились — стоп).
   // pn-hint 02.10: −1438… — восемь заходов кончились на 304-й с из 570, 8388… (мангры) — двенадцать на 126-й с.
   for (let attempt = 0; attempt < 30 && !late(); attempt++) {
+    const th = hazardNow()
+    if (th) {
+      cast = { ...(cast || {}), code: 'CAST_UNSAFE', hazard: th, built: false, stopped: `CAST_UNSAFE: ${th.name}` }
+      mark('опасность у лавы', { who: th.name })
+      break
+    }
     if (approach) {
       const [ox, oz] = tries[Math.min(side, tries.length - 1)]
       const goal = { x: site.at.x + ox, y: site.at.y + 1, z: site.at.z + oz }
@@ -257,7 +270,7 @@ export function rpc (session, p: any = {}) {
     }, {
       timeoutMs: (Math.min(900, p.timeoutSeconds ?? 600) + 90) * 1000,
       params: p,
-      interruptOn: ['chat', 'low_health', 'death', 'kicked', 'disconnected']
+      interruptOn: ['chat', 'damage', 'low_health', 'death', 'kicked', 'disconnected']
     })
   }
   return Promise.resolve({ status: 'failed', error: `mode: survey | order | run, не ${mode}` })
