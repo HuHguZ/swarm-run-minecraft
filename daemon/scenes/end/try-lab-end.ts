@@ -21,6 +21,8 @@ import { spawn, execFileSync } from 'child_process'
 import { connect, createKit, sleep } from '../lib/scene-kit'
 
 const KEEPINV = process.env.KEEPINV === 'true' ? 'true' : 'false'
+// HONEST_OW=1: не выключать spawn_mobs и advance_time в Верхнем мире (честная RSG-проверка дороги к крепости).
+const HONEST_OW = process.env.HONEST_OW === '1'
 const WS = process.env.ND_WS || 'ws://127.0.0.1:8801'
 const PLAYER = process.env.MC_USERNAME || 'NeuroFarm1'
 const LOG = process.env.ND_SERVER_LOG || ''
@@ -85,9 +87,9 @@ async function main () {
   await kit.setDifficulty('normal')
   for (const d of ['overworld', 'the_nether', 'the_end']) {
     await kit.cmd(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`)
-    await kit.cmd(`/execute in minecraft:${d} run gamerule spawn_mobs ${d === 'overworld' ? 'false' : 'true'}`)
+    await kit.cmd(`/execute in minecraft:${d} run gamerule spawn_mobs ${d === 'overworld' && !HONEST_OW ? 'false' : 'true'}`)
   }
-  await kit.cmd('/execute in minecraft:overworld run gamerule advance_time false')
+  await kit.cmd(`/execute in minecraft:overworld run gamerule advance_time ${HONEST_OW ? 'true' : 'false'}`)
   await kit.gamerule('send_command_feedback', 'true')
   await kit.cmd('/clear @s'); await kit.cmd('/effect clear @s'); await kit.cmd('/time set 1000')
   await kit.cmd('/give @s minecraft:obsidian 10'); await kit.cmd('/give @s minecraft:flint_and_steel'); await kit.cmd('/give @s minecraft:cobblestone 16')
@@ -202,13 +204,33 @@ async function main () {
   await kit.cmd('/time set 1000')
   const truth = (() => { const m = /\[(-?\d+), [^,]+, (-?\d+)\] \((\d+) blocks/.exec(rcon(`execute in minecraft:overworld positioned ${start.x} 70 ${start.z} run locate structure minecraft:stronghold`)); return m ? { x: +m[1], z: +m[2], dist: +m[3] } : null })()
   if (process.env.START === 'sh' && truth) {
+    const tx = truth.x + 4
+    const tz = truth.z + 4
     await kit.cmd('/gamemode creative')
-    await kit.cmd(`/spreadplayers ${truth.x + 4} ${truth.z + 4} 0 3 false @s`)
-    await sleep(4000)
+    // Сначала телепорт в чанк крепости, чтобы чанк прогрузился до spreadplayers.
+    await kit.cmd(`/tp @s ${tx}.5 130 ${tz}.5`)
+    await sleep(2500)
+    await kit.cmd(`/spreadplayers ${tx} ${tz} 0 8 false @s`)
+    await sleep(2500)
+    let sp = (await status()).pos
+    const nearSh = (p: any) => !!p && Math.hypot(p.x - tx, p.z - tz) <= 24 && p.y >= 60 && p.y <= 125
+    if (!nearSh(sp)) {
+      // Над океаном/обрывом spreadplayers отказывает — ставим стартовый плот 3×3 на y=63 (постановка сцены).
+      await kit.cmd(`/fill ${tx - 1} 63 ${tz - 1} ${tx + 1} 63 ${tz + 1} minecraft:stone`)
+      await kit.cmd(`/fill ${tx - 1} 64 ${tz - 1} ${tx + 1} 66 ${tz + 1} minecraft:air`)
+      await kit.cmd(`/tp @s ${tx}.5 64 ${tz}.5`)
+      await sleep(1500)
+      sp = (await status()).pos
+    }
+    await kit.cmd('/effect give @s minecraft:slow_falling 5 0 true')
     await kit.cmd('/spawnpoint @s')
     await kit.cmd('/gamemode survival')
+    await kit.cmd('/effect clear @s')
+    await kit.cmd('/effect give @s minecraft:instant_health 1 5 true')
+    await kit.cmd('/effect give @s minecraft:saturation 1 20 true')
     await kit.cmd('/time set 1000')
     await sleep(1000)
+    console.log('START=sh перенос к крепости:', JSON.stringify({ target: { x: tx, z: tz }, pos: sp }))
   }
   const inv0 = (await status()).inventory || {}
   const eyes0 = process.env.EYES_RAW === '1' ? eyes : cnt(inv0, /^ender_eye$/)
@@ -269,7 +291,7 @@ async function main () {
   const ticks = clock0 && clock1 ? clock1.ticks - clock0.ticks : null
   const ok = deaths.length === 0 && (UNTIL === 'dragon' ? marks.dragon != null : UNTIL === 'room' ? marks.room != null : marks.end != null)
   const rec = {
-    at: new Date().toISOString(), scene: 'try-lab-end', until: UNTIL, seed: seedOf(), mapSh: MAP_SH, blind: !MAP_SH, ok, stoppedBy,
+    at: new Date().toISOString(), scene: 'try-lab-end', until: UNTIL, seed: seedOf(), mapSh: MAP_SH, blind: !MAP_SH, honestOw: HONEST_OW, keepInv: KEEPINV === 'true', ok, stoppedBy,
     minutes: Math.round((gameClock.now() - tc) / 6000) / 10, marks, endMin: marks.end ?? null, dragonMin: marks.dragon ?? null,
     eyes0, eyesAtEnd, eyesSpent: eyesAtEnd === null ? null : eyes0 - eyesAtEnd, need, shMap, grid: gridInfo, truth, start,
     deathCount: deaths.length, deaths, health: s.health ?? null, dimension: s.dimension ?? null, pos: s.pos ?? null,

@@ -46,6 +46,9 @@ const CAMPAIGN = process.env.CAMPAIGN || 'campaign.js'
 const KIT_NAME = process.env.KIT || 'std'
 const ENDERMEN = process.env.ENDERMEN ?? '1'
 const PEARLS_NEED = Number(process.env.PEARLS || 12)
+const PEARLS_EXPLICIT = process.env.PEARLS ? Number(process.env.PEARLS) : 0
+const RODS_NEED = process.env.RODS ? Number(process.env.RODS) : 0
+const KNOWLEDGE = process.env.ND_KNOWLEDGE || (process.env.MAP === '1' ? 'scan' : 'rsg')
 let CENV: Record<string, any> = {} as Record<string, any>
 try { CENV = JSON.parse(process.env.CENV || '{}') } catch {}
 
@@ -116,6 +119,13 @@ const KITS = {
     'crafting_table'],
   entryi: ['water_bucket', 'flint_and_steel', 'iron_pickaxe', 'stone_pickaxe', 'stone_axe', 'stone_sword', 'cobblestone 107', 'stick 11',
     'cooked_mutton 4', 'crafting_table'],
+  // rsg / rsggold — честный набор входа в Ад Уровня 2.5 (как после w21-l2-ow / w24-l3-fullrun): железная кирка,
+  // 3 каменных кирки, щит, ведро воды, огниво, еда, блоки, палки/доски, верстак; без брони, зелий FR и жемчуга.
+  // 10 обсидиана — только на сборку входного портала в OW, удаляются (/clear minecraft:obsidian) до старта часов.
+  rsg: ['water_bucket', 'flint_and_steel', 'iron_pickaxe', 'stone_pickaxe 3', 'stone_sword', 'stone_axe', 'shield',
+    'cooked_mutton 10', 'cobblestone 64', 'cobbled_deepslate 64', 'crafting_table', 'oak_planks 8', 'stick 8', 'obsidian 10'],
+  rsggold: ['water_bucket', 'flint_and_steel', 'iron_pickaxe', 'stone_pickaxe 3', 'stone_sword', 'stone_axe', 'shield',
+    'golden_boots', 'cooked_mutton 10', 'cobblestone 64', 'cobbled_deepslate 64', 'crafting_table', 'oak_planks 8', 'stick 8', 'obsidian 10'],
   contractarmor: ['bucket', 'flint_and_steel', 'iron_pickaxe', 'stone_pickaxe', 'iron_sword', 'shield', 'golden_boots',
     'iron_helmet', 'iron_chestplate', 'cooked_mutton 8', 'cobblestone 64', 'crafting_table']
 }
@@ -131,6 +141,11 @@ let _deathT = null
 function deathLines (from) { if (!_deathT || _deathT.from !== from) _deathT = { from, f: (require('../lib/try-lab-ne-util') as typeof import('../lib/try-lab-ne-util')).deaths(LOG, PLAYER, from) }; return _deathT.f() }
 const cnt = (inv, re) => Object.entries<any>(inv || {} as Record<string, any>).filter(([k]: any) => re.test(k)).reduce((n, [, v]: any) => n + v, 0)
 function seedOf () {
+  try {
+    const props = fs.readFileSync(path.join(REPO_ROOT, 'farm', `server-${process.env.FARM_SLOT}`, 'server.properties'), 'utf8')
+    const m = /^level-seed=(-?\d+)\s*$/m.exec(props)
+    if (m) return m[1]
+  } catch {}
   try { return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'farm/slots.json'), 'utf8')).slots[process.env.FARM_SLOT].seed } catch { return null }
 }
 
@@ -179,8 +194,11 @@ async function setup () {
   await kit.setDifficulty('normal')
   await kit.gamerule('keep_inventory', KEEPINV) // правило пользователя 02.10: боевой режим — false, смерть = провал
   // У Paper правила игры свои у каждого мира: из верхнего мира /gamerule не трогает Ад и Край (слот 26 02.10 умер в Аду
-  // и потерял весь рюкзак при keep_inventory=true наверху).
-  for (const d of ['the_nether', 'the_end']) await kit.cmd(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`)
+  // и потерял весь рюкзак при keep_inventory=true наверху). Подтверждаем во всех 3 мирах.
+  for (const d of ['overworld', 'the_nether', 'the_end']) {
+    await kit.must(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`,
+      new RegExp(`^Gamerule keep_inventory is now set to: ${KEEPINV}$`), 'keep_inventory ' + d)
+  }
   for (const d of ['overworld', 'the_nether', 'the_end']) {
     await kit.must(`/execute in minecraft:${d} run gamerule spawn_mobs ${d === 'overworld' ? 'false' : 'true'}`,
       new RegExp(`^Gamerule spawn_mobs is now set to: ${d === 'overworld' ? 'false' : 'true'}$`), 'спавн подготовки ' + d)
@@ -235,21 +253,44 @@ async function nrBody (nr: NeRun) {
   nr.pr = null
   const p0 = (await status()).pos || { x: 0, z: 0 }
   let moves = 0
-  for (let k = 0; k < 5; k++) {
+  const isLit = (pr: any) => !!((pr && pr.detail && pr.detail.lit) || /горит/.test(JSON.stringify(pr || '')))
+  for (let k = 0; k < 2; k++) {
     nr.pr = await call('portal', { timeoutSeconds: 240 }).catch(e => ({ status: 'failed', error: e.message }))
     const st = await status()
     console.log('портал подготовки, попытка', k + 1, JSON.stringify(nr.pr).slice(0, 240))
-    if ((nr.pr.detail && nr.pr.detail.lit) || /горит/.test(JSON.stringify(nr.pr))) break
-    if (st.dimension !== 'overworld') break
+    if (isLit(nr.pr) || st.dimension !== 'overworld') break
     // «Обсидиан принеси» (рама начата, обсидиан ушёл в неё/выпал: neF-B10f23-1 03.10) — подготовка: выдать ещё.
     if (/обсидиан принеси|нет обсидиана|не хватает обсидиана/.test(JSON.stringify(nr.pr))) { await kit.cmd('/give @s minecraft:obsidian 10'); await kit.cmd('/give @s minecraft:flint_and_steel'); await sleep(800); continue }
-    // Место у спавна не годится под раму (лес, песок — bz01-s18-1 21.10: «портала с безопасным местом нет», сцена кончилась кодом 1) —
-    // постановка: другое место на поверхности в 12 бл., как у try-lab-end.
-    moves++
-    console.log('портал подготовки не встал:', JSON.stringify(nr.pr).slice(0, 240), '— другое место')
-    await kit.cmd(`/spreadplayers ${Math.round(p0.x + 12 * Math.sin(moves * 2.1))} ${Math.round(p0.z + 12 * Math.cos(moves * 2.1))} 0 4 false @s`)
-    await sleep(2500)
-    await kit.cmd('/give @s minecraft:obsidian 10'); await kit.cmd('/give @s minecraft:flint_and_steel'); await sleep(800)
+    // Место у спавна не годится под раму (лес, песок, склон) — сдвиг на 12 бл. на 1-й неудаче.
+    if (k === 0) {
+      moves++
+      console.log('портал подготовки не встал:', JSON.stringify(nr.pr).slice(0, 240), '— другое место')
+      await kit.cmd(`/spreadplayers ${Math.round(p0.x + 12 * Math.sin(moves * 2.1))} ${Math.round(p0.z + 12 * Math.cos(moves * 2.1))} 0 4 false @s`)
+      await sleep(2500)
+      await kit.cmd('/give @s minecraft:obsidian 10'); await kit.cmd('/give @s minecraft:flint_and_steel'); await sleep(800)
+    }
+  }
+  // Фоллбек creative-подготовки входного портала на неровном рельефе (w27-l25-ne-run s2/s3/s4: «грань постановки не видна»):
+  // ставим ровную площадку и горящую раму 4×5 рядом с телом и принимаем её нативным portal(mode='build', scan=16) до старта замера.
+  const stAfterBuild = await status()
+  if (!isLit(nr.pr) && stAfterBuild.dimension === 'overworld') {
+    const bp = stAfterBuild.pos || p0
+    const bx = Math.floor(bp.x), by = Math.floor(bp.y), bz = Math.floor(bp.z)
+    console.log('портал подготовки не встал — creative /fill-фоллбек у', bx, by, bz)
+    await kit.cmd(`/fill ${bx - 3} ${by - 1} ${bz - 3} ${bx + 3} ${by - 1} ${bz + 3} minecraft:cobblestone`)
+    await kit.cmd(`/fill ${bx - 3} ${by} ${bz - 3} ${bx + 3} ${by + 5} ${bz + 3} minecraft:air`)
+    await kit.cmd(`/fill ${bx - 1} ${by} ${bz + 2} ${bx + 2} ${by + 4} ${bz + 2} minecraft:obsidian`)
+    await kit.cmd(`/fill ${bx} ${by + 1} ${bz + 2} ${bx + 1} ${by + 3} ${bz + 2} minecraft:air`)
+    await kit.cmd(`/setblock ${bx} ${by + 1} ${bz + 2} minecraft:fire`)
+    await kit.cmd(`/tp @s ${bx + 0.5} ${by} ${bz - 0.5}`)
+    await sleep(1000)
+    nr.pr = await call('portal', { mode: 'build', scan: 16, timeoutSeconds: 60 }).catch(e => ({ status: 'failed', error: e.message }))
+    if (!isLit(nr.pr)) {
+      await kit.cmd(`/setblock ${bx} ${by + 1} ${bz + 2} minecraft:fire`)
+      await sleep(1000)
+      nr.pr = await call('portal', { mode: 'build', scan: 16, timeoutSeconds: 60 }).catch(e => ({ status: 'failed', error: e.message }))
+    }
+    console.log('портал подготовки (/fill-фоллбек):', JSON.stringify(nr.pr).slice(0, 240))
   }
 }
 
@@ -502,7 +543,7 @@ async function nrStart (nr: NeRun) {
   nr.startClock = gameClock.snapshot()
   nr.child = spawn(process.execPath, [CAMPAIGN, ...(process.env.STAGES ? [process.env.STAGES] : [])], {
     cwd: path.join(__dirname, '..', '..'),
-    env: { ...process.env, ND_WS: WS, ND_CAMPAIGN_LOG: nr.clog, ...(ENDERMEN === '1' ? { ND_ENDERMEN: '1' } : {} as Record<string, any>), ...(process.env.ENDKIT === '1' ? {} as Record<string, any> : { ND_ENDKIT: '0' }), ND_WATCHDOG_MIN: String(MINUTES + 5), ...(process.env.EYES ? { ND_EYES_NEED: process.env.EYES } : {} as Record<string, any>), ...CENV },
+    env: { ...process.env, ND_KNOWLEDGE: KNOWLEDGE, ND_WS: WS, ND_CAMPAIGN_LOG: nr.clog, ...(ENDERMEN === '1' ? { ND_ENDERMEN: '1' } : {} as Record<string, any>), ...(process.env.ENDKIT === '1' ? {} as Record<string, any> : { ND_ENDKIT: '0' }), ND_WATCHDOG_MIN: String(MINUTES + 5), ...(process.env.EYES ? { ND_EYES_NEED: process.env.EYES } : {} as Record<string, any>), ...CENV },
     stdio: 'ignore'
   })
   nr.exited = null
@@ -570,7 +611,10 @@ async function nrWatch (nr: NeRun) {
       if (pl['спавнер блейзов']) nr.mark('spawner')
       if (pl['крепость']) nr.mark('stronghold')
       if (pl['портал в Край']) nr.mark('room')
-      if (nr.netherPassAt === null && netherPass({ dimension: s.dimension || null, health: s.health ?? 0, deaths: deathLines(nr.size).length, inventory: inv, eyesNeed: nr.eyesNeed() })) {
+      const rodsTotal = cnt(inv, /^blaze_rod$/) + Math.floor(cnt(inv, /^blaze_powder$/) / 2) + Math.floor(cnt(inv, /^ender_eye$/) / 2)
+      const pearlsTotal = cnt(inv, /^ender_pearl$/) + cnt(inv, /^ender_eye$/)
+      const extraMet = (RODS_NEED <= 0 || rodsTotal >= RODS_NEED) && (PEARLS_EXPLICIT <= 0 || pearlsTotal >= PEARLS_EXPLICIT)
+      if (nr.netherPassAt === null && extraMet && netherPass({ dimension: s.dimension || null, health: s.health ?? 0, deaths: deathLines(nr.size).length, inventory: inv, eyesNeed: nr.eyesNeed() })) {
         nr.netherPassAt = Math.round((gameClock.now() - nr.tc) / 6000) / 10
         nr.mark('netherPass')
         if (nr.UNTIL_NETHER) { nr.stoppedBy = 'Nether PASS'; break }
@@ -610,7 +654,10 @@ async function nrFinish (nr: NeRun) {
   const deaths = deathLines(nr.size)
   nr.ok = deathFreeEnd({ reachedEnd: nr.ok, health: s.health ?? 0, deaths: deaths.length })
   // PASS — снимок в цикле (netherPassAt) и ни одной смерти до конца сцены; при UNTIL=nether ещё и итоговый снимок.
-  const passFinal = netherPass({ dimension: s.dimension || null, health: s.health ?? 0, deaths: deaths.length, inventory: inv, eyesNeed: nr.eyesNeed() })
+  const rodsFinal = cnt(inv, /^blaze_rod$/) + Math.floor(cnt(inv, /^blaze_powder$/) / 2) + Math.floor(cnt(inv, /^ender_eye$/) / 2)
+  const pearlsFinal = cnt(inv, /^ender_pearl$/) + cnt(inv, /^ender_eye$/)
+  const extraFinal = (RODS_NEED <= 0 || rodsFinal >= RODS_NEED) && (PEARLS_EXPLICIT <= 0 || pearlsFinal >= PEARLS_EXPLICIT)
+  const passFinal = extraFinal && netherPass({ dimension: s.dimension || null, health: s.health ?? 0, deaths: deaths.length, inventory: inv, eyesNeed: nr.eyesNeed() })
   const passNow = nr.netherPassAt !== null && deaths.length === 0 && (!nr.UNTIL_NETHER || passFinal)
   if (nr.UNTIL_NETHER) nr.ok = passNow
   // UNTIL=pearls (поток bast 27.10) — «вход в Ад → ≥ PEARLS жемчуга (или очей) живым», где бы ни был: ни одной смерти, тело живо.
@@ -627,6 +674,10 @@ async function nrFinish (nr: NeRun) {
   } catch {}
   const rec: Record<string, any> = {
     at: new Date().toISOString(),
+    scene: 'try-lab-ne-run',
+    until: process.env.UNTIL || 'end',
+    knowledge: KNOWLEDGE,
+    keepInv: KEEPINV === 'true',
     worldState: nr.reuseEntry ? 'reused' : 'fixture',
     reuseEntry: nr.reuseEntry,
     seed: seedOf(),
@@ -651,6 +702,7 @@ async function nrFinish (nr: NeRun) {
     map: nr.map,
     shMap: nr.shMap,
     eyesNeed: nr.eyesNeed(),
+    rodsNeed: Math.max(Math.ceil(nr.eyesNeed() / 2), RODS_NEED),
     best: nr.best,
     marks: nr.marks,
     pearls: cnt(inv, /^ender_pearl$/),

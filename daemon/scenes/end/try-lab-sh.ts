@@ -12,12 +12,16 @@ import path = require('path')
 import { spawn } from 'child_process'
 import { connect, createKit, sleep } from '../lib/scene-kit'
 
-const WS = process.env.ND_WS || 'ws://127.0.0.1:8801'
-const PLAYER = process.env.MC_USERNAME || 'NeuroFarm1'
-const LOG = process.env.ND_SERVER_LOG || ''
+const FARM_SLOT = process.env.FARM_SLOT ? Number(process.env.FARM_SLOT) : null
+const WS = process.env.ND_WS || (FARM_SLOT ? `ws://127.0.0.1:${8800 + FARM_SLOT}` : 'ws://127.0.0.1:8801')
+const PLAYER = process.env.MC_USERNAME || (FARM_SLOT ? `NeuroFarm${FARM_SLOT}` : 'NeuroFarm1')
+const LOG = process.env.ND_SERVER_LOG || (FARM_SLOT ? path.join(REPO_ROOT, `farm/server-${FARM_SLOT}/logs/latest.log`) : '')
 const OUT = process.env.LAB_OUT || path.join(REPO_ROOT, 'daemon/lab-chain.jsonl')
 const MINUTES = Number(process.env.MINUTES || 120)
 const EYES = Number(process.env.EYES || 10)
+// keep_inventory: по умолчанию false (правило пользователя 02.10 — смерть в спидране = провал прогона).
+const KEEPINV = process.env.KEEPINV === 'true' ? 'true' : 'false'
+const DEATHS_MAX = Number(process.env.DEATHS_MAX || (KEEPINV === 'false' ? 1 : 3))
 // Рюкзак основного тела (server-run playerdata 30.09, 01:5x): прочность — как у него.
 const KIT = ['iron_helmet', 'iron_chestplate', 'iron_leggings', 'golden_boots',
   'iron_pickaxe[damage=100]', 'stone_pickaxe', 'stone_pickaxe', 'iron_sword', 'shield', 'bow', 'arrow 64', 'ender_eye 10',
@@ -38,9 +42,12 @@ function deathLines (from) {
 const cnt = (inv, re) => Object.entries<any>(inv || {} as Record<string, any>).filter(([k]: any) => re.test(k)).reduce((n, [, v]: any) => n + v, 0)
 
 async function scene () {
+  await kit.randomReset()
   await kit.cmd('/gamemode survival')
   await kit.setDifficulty('normal')
-  await kit.gamerule('keep_inventory', 'true') // как на server-run
+  for (const d of ['overworld', 'the_nether', 'the_end']) {
+    await kit.cmd(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`)
+  }
   await kit.gamerule('send_command_feedback', 'true')
   await kit.cmd('/clear @s')
   for (const g of KIT) {
@@ -76,7 +83,7 @@ async function main () {
   try { fs.writeFileSync(clog, '') } catch {}
   const child = spawn(process.execPath, ['campaign.js'], {
     cwd: path.join(__dirname, '..', '..'),
-    env: { ...process.env, ND_WS: WS, ND_CAMPAIGN_LOG: clog, ND_EYES_NEED: String(EYES) },
+    env: { ND_KNOWLEDGE: 'rsg', ...process.env, ND_WS: WS, ND_CAMPAIGN_LOG: clog, ND_EYES_NEED: String(EYES) },
     stdio: 'ignore'
   })
   let exited = null
@@ -88,7 +95,7 @@ async function main () {
   while (gameClock.now() < until) {
     await sleep(5000)
     if (exited !== null) { stoppedBy = `кампания вышла (${exited})`; break }
-    if (deathLines(size).length >= 3) { stoppedBy = 'три смерти'; break }
+    if (deathLines(size).length >= DEATHS_MAX) { stoppedBy = `смертей ${deathLines(size).length}`; break }
     if (gameClock.now() - lastCheck > 30000) {
       lastCheck = gameClock.now()
       const s = await status()
@@ -108,8 +115,12 @@ async function main () {
   let text = ''
   try { text = fs.readFileSync(clog, 'utf8') } catch {}
   const miles = [...text.matchAll(/ВЕХА (\S+): готово в (\S+), (\d+) мин/g)].map(m => `${m[1]}@${m[3]}м`)
+  const deaths = deathLines(size)
   const rec = {
     at: new Date().toISOString(),
+    slot: FARM_SLOT,
+    keepInv: KEEPINV === 'true',
+    ok: stoppedBy === 'крепость найдена' && deaths.length === 0,
     minutes: Math.round((gameClock.now() - t0) / 6000) / 10,
     stoppedBy,
     eyes: cnt(inv, /^ender_eye$/),
@@ -120,7 +131,8 @@ async function main () {
     stonePicks: cnt(inv, /^stone_pickaxe$/),
     rods: cnt(inv, /^blaze_rod$/),
     food: s.food,
-    deaths: deathLines(size),
+    deathCount: deaths.length,
+    deaths,
     miles,
     tail: text.split('\n').filter(l => /бастион|выработан|жемчуг|БЛОКЕР|штрек|ВЕХА|умер|эндермен|pearls|iron/.test(l)).slice(-14).map(l => l.slice(0, 240))
   }

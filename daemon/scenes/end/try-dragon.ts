@@ -36,9 +36,11 @@ const gameClock: typeof import('../../src/game-clock') = require('../../src/game
 const path: typeof import('path') = require('path')
 const { connect, createKit, sleep }: typeof import('../lib/scene-kit') = require('../lib/scene-kit')
 
-const WS = process.env.ND_WS || 'ws://127.0.0.1:8773'
-const PLAYER = process.env.MC_USERNAME || 'NeuroEnd'
-const LOG = process.env.ND_SERVER_LOG || path.join(REPO_ROOT, 'server-end/logs/latest.log')
+const FARM_SLOT = process.env.FARM_SLOT ? Number(process.env.FARM_SLOT) : null
+const WS = process.env.ND_WS || (FARM_SLOT ? `ws://127.0.0.1:${8800 + FARM_SLOT}` : 'ws://127.0.0.1:8773')
+const PLAYER = process.env.MC_USERNAME || (FARM_SLOT ? `NeuroFarm${FARM_SLOT}` : 'NeuroEnd')
+const LOG = process.env.ND_SERVER_LOG || (FARM_SLOT ? path.join(REPO_ROOT, `farm/server-${FARM_SLOT}/logs/latest.log`) : path.join(REPO_ROOT, 'server-end/logs/latest.log'))
+const KEEPINV = process.env.KEEPINV === 'true' || process.env.E2E_KEEPINV === '1' ? 'true' : 'false'
 const RESIST = process.env.RESIST === '1'
 const conn = connect(WS)
 const call = conn.call
@@ -603,7 +605,9 @@ async function caseE2E () {
   const params = process.env.E2E_PARAMS ? JSON.parse(process.env.E2E_PARAMS) : {} as Record<string, any>
   console.log(`\n(e2e) с платформы до выходного портала, попыток ${N}; набор: ${kitName}${Object.keys(params).length ? `; параметры ${JSON.stringify(params)}` : ''}`)
   // Боевой режим (правило пользователя 02.10): keep_inventory=false во всех трёх мирах — смерть = провал прогона.
-  await kit.gamerule('keep_inventory', process.env.E2E_KEEPINV === '1' ? 'true' : 'false')
+  for (const d of ['overworld', 'the_nether', 'the_end']) {
+    await kit.cmd(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`)
+  }
   await kit.cmd(end('forceload add -16 -16 15 15'))
   // Обелиски (42 от центра) — тоже: сервер считает кристаллы до и после боя.
   await kit.cmd(end('forceload add -48 -48 47 47'))
@@ -668,8 +672,9 @@ async function caseE2E () {
     const traces = []
     // Счёт по всем вызовам (2026-09-30, «только кровати»): кровати, посадки с
     // кроватями, урон по посадкам; кристаллы — сколько видит сервер до и после.
-    let bedsUsed = 0; let perchCount = 0
+    let bedsUsed = 0; let perchCount = 0; let meleeSwings = 0
     const bedPerches = []
+    const meleeByPerch = []
     // Срок на бой (2026-09-30): E2E_MIN минут (по умолчанию 30) вызовами по ≤ 600 с. Трёх вызовов
     // по 600 с бывало мало: d12-27 оборвался при драконе 2 хп.
     const budgetMs = Number(process.env.E2E_MIN || 30) * 60000
@@ -686,6 +691,10 @@ async function caseE2E () {
         bedsUsed += (dg.beds && dg.beds.used) || 0
         perchCount += dg.perchCount || 0
         for (const p of dg.bedPerches || []) bedPerches.push(p)
+        if (dg.melee) {
+          meleeSwings += dg.melee.swings || 0
+          for (const mp of dg.melee.byPerch || []) meleeByPerch.push(mp)
+        }
       }
       const tm = last.d.timing || {} as Record<string, any>
       const off = Math.round((tc - t0) / 1000)
@@ -732,11 +741,12 @@ async function caseE2E () {
     // центр острова держит forceload, обелиски в 42 блоках могут быть не
     // прогружены: тогда null, а не «сбиты»).
     const crystals1 = await serverCountOnce('end_crystal')
-    const r: Record<string, any> = { a, kit: kitName, mode: process.env.E2E_MODE || 'default', params: Object.keys(params).length ? params : undefined, calls: callsMade, killed: dragons === 0 && (won || portal || credits), portal, died, home: st.dimension === 'overworld', secs, wallSecs, gameTicks, serverTicks, rate: clock0?.tickRate ?? null, lagTicks: clock1?.lagTicks ?? null, killSecs, crystalSecs, centerSecs, stationSecs, pearl, hp: d.hp, dragonHp: d.dragon && d.dragon.hp, crystals: d.crystals && `${d.crystals.destroyed}/${d.crystals.seen}`, crystalsServer: `${crystals0}->${crystals1}`, crysWait: d.crystals && d.crystals.wait, perches: perchCount, meleePerches: d.dragon && d.dragon.melee && d.dragon.melee.perches, perchCount, bedsTotal: bedsUsed, dragonHpMin: bedPerches.reduce((m, p) => p.hp1 != null ? Math.min(m, p.hp1) : m, 200), bestPerch: bedPerches.reduce((m, p) => p.hp0 != null && p.hp1 != null ? Math.max(m, p.hp0 - p.hp1) : m, 0), bedPerches: bedPerches.map(p => ({ at: p.at, hp0: p.hp0, hp1: p.hp1, beds: p.beds, why: p.why || p.lastWhy, s: p.secs })), beds: d.dragon && d.dragon.beds && d.dragon.beds.used, arrows: d.dragon && d.dragon.arrows, sword: d.dragon && d.dragon.sword, dodged: d.dodged, ate: d.ate, clutch: d.clutch, credits: d.home && d.home.credits, stopped: d.stopped, traces }
+    const r: Record<string, any> = { a, kit: kitName, mode: process.env.E2E_MODE || 'default', params: Object.keys(params).length ? params : undefined, calls: callsMade, killed: dragons === 0 && (won || portal || credits), portal, died, home: st.dimension === 'overworld', secs, wallSecs, gameTicks, serverTicks, rate: clock0?.tickRate ?? null, lagTicks: clock1?.lagTicks ?? null, killSecs, crystalSecs, centerSecs, stationSecs, pearl, hp: d.hp, dragonHp: d.dragon && d.dragon.hp, crystals: d.crystals && `${d.crystals.destroyed}/${d.crystals.seen}`, crystalsServer: `${crystals0}->${crystals1}`, crysWait: d.crystals && d.crystals.wait, perches: perchCount, meleePerches: d.dragon && d.dragon.melee && d.dragon.melee.perches, meleeSwings, meleeByPerch: meleeByPerch.slice(-8), perchCount, bedsTotal: bedsUsed, dragonHpMin: bedPerches.reduce((m, p) => p.hp1 != null ? Math.min(m, p.hp1) : m, 200), bestPerch: bedPerches.reduce((m, p) => p.hp0 != null && p.hp1 != null ? Math.max(m, p.hp0 - p.hp1) : m, 0), bedPerches: bedPerches.map(p => ({ at: p.at, hp0: p.hp0, hp1: p.hp1, beds: p.beds, why: p.why || p.lastWhy, s: p.secs })), beds: d.dragon && d.dragon.beds && d.dragon.beds.used, arrows: d.dragon && d.dragon.arrows, sword: d.dragon && d.dragon.sword, dodged: d.dodged, ate: d.ate, clutch: d.clutch, credits: d.home && d.home.credits, stopped: d.stopped, traces }
     if (died && traces.length) r.cause = deathCause(traces[traces.length - 1])
     results.push(r)
     console.log(`   попытка ${a}: ${JSON.stringify(r)}`)
-    if (process.env.E2E_OUT) (require('fs') as typeof import('fs')).appendFileSync(process.env.E2E_OUT, JSON.stringify({ at: new Date().toISOString(), ...r }) + '\n')
+    const outFile = process.env.E2E_OUT || process.env.LAB_OUT
+    if (outFile) (require('fs') as typeof import('fs')).appendFileSync(outFile, JSON.stringify({ at: new Date().toISOString(), slot: FARM_SLOT, ok: r.killed && !r.died, deathCount: r.died ? 1 : 0, keepInv: KEEPINV === 'true', ...r }) + '\n')
   }
   await kit.cmd(end('forceload remove -16 -16 15 15'))
   await kit.cmd(end('forceload remove -48 -48 47 47'))
@@ -769,7 +779,11 @@ const RUN = { kit: caseKit, arrive: caseArrive, crystals: caseCrystals, perch: c
     await call('connect')
     await sleep(1500)
     await call('stop').catch(() => {})
+    await kit.randomReset()
     await kit.setDifficulty('normal')
+    for (const d of ['overworld', 'the_nether', 'the_end']) {
+      await kit.cmd(`/execute in minecraft:${d} run gamerule keep_inventory ${KEEPINV}`)
+    }
     if (RESIST) note('RESIST=1: боту сопротивление V — движение проверяется, хп нет')
     for (const c of CASES) {
       if (!RUN[c]) { console.log(`нет случая ${c}`); failures++; continue }

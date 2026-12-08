@@ -42,8 +42,15 @@ test('pricing: the graph records a decision without inventing beds, water or blo
 test('pricing: portal-room collection remains available with only the empty frames worth of eyes', () => {
   const { emptyWorld, fact }: typeof import('../src/core/world-state') = require('../src/core/world-state')
   const s = emptyWorld(); s.resources.eyes = 7; s.facts.end_portal = fact(true, 'observed', 0)
-  assert.equal(speedrunRegistry({ endPrepPrice: true }).get('PrepareEnd').preconditions(s), true)
-  assert.equal(speedrunRegistry().get('PrepareEnd').preconditions(s), false)
+  const prevEndOrder = process.env.ND_GRAPH_END_ORDER
+  process.env.ND_GRAPH_END_ORDER = '0'
+  try {
+    assert.equal(speedrunRegistry({ endPrepPrice: true }).get('PrepareEnd').preconditions(s), true)
+    assert.equal(speedrunRegistry().get('PrepareEnd').preconditions(s), false)
+  } finally {
+    if (prevEndOrder === undefined) delete process.env.ND_GRAPH_END_ORDER
+    else process.env.ND_GRAPH_END_ORDER = prevEndOrder
+  }
 })
 
 test('pricing: a readiness decision does not turn off survival food when the bag is empty', () => {
