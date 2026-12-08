@@ -220,6 +220,16 @@ test('W37-2a: enterNether breaks 17x portal ping-pong after immediate 0-food ret
   assert.equal(res2.detail?.pingPongBlocked, true, 'must block immediate 0-food re-entry ping-pong')
   assert.equal(calls.includes('portal'), false, 'must NOT step back into the portal on ping-pong')
   assert.ok(calls.includes('walkAway:64'), 'must walk 64 bl. away from barren portal chunk on daytime surface')
+  ctx.sit.night = true
+  ctx.routeHunt = async (radius, seconds) => { calls.push(`hunt:${radius}:${seconds}`) }
+  ctx.routeFood = async () => { calls.push('bread') }
+  calls.length = 0
+  await ctx.enterNether()
+  assert.deepEqual(calls, ['hunt:12:25'])
+  inv.hay_block = 1
+  calls.length = 0
+  await ctx.enterNether()
+  assert.deepEqual(calls, ['bread'])
 })
 
 // ============================================================================

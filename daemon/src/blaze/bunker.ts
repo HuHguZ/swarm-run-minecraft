@@ -116,15 +116,26 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
   if (!rested) return { rested: false, why: 'лечение в коробке не завершено', placed: box.placed,
     sealed: enc.sealed, seconds: Math.round((gameClock.now() - t0) / 1000), hp: healed, ate, exited: false }
   onPhase('выход из коробки')
-  const out: Awaited<ReturnType<typeof fortify.breakOut>> = await fortify.breakOut(bot, box.cell, { toward }).catch(e => ({ ok: false, steps: [e.message] }))
-  // Выломанное — в рюкзак (коробка ест 10 блоков, запас 64).
-  try { await actions.collectNearbyDrops(bot, ctl, { radius: 3, timeoutMs: 2500 }) } catch {}
+  const eyes: typeof import('../perception/eyes') = require('../perception/eyes')
+  const pick: typeof import('../pick') = require('../pick')
+  const nearby = () => eyes.knownEntities(bot, { radius: 8 }).filter(e =>
+    e?.isValid !== false && /^(blaze|wither_skeleton|magma_cube|piglin_brute)$/.test(e?.name) &&
+    e.position?.distanceTo(bot.entity.position) <= 8).sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
+  const threatened = () => nearby().some(e => pick.canHit(bot, e, { range: 8 }))
+  const out: Awaited<ReturnType<typeof fortify.breakOut>> = await fortify.breakOut(bot, box.cell, { toward, away: nearby()[0]?.position }).catch(e => ({ ok: false, steps: [e.message] }))
+  // После пролома в руке кирка. У открывшегося врага драгоценны первые тики:
+  // передаём бой мечу, не ходим мимо него за выпавшим блоком.
+  const weapon = (require('../items') as typeof import('../items')).bestWeapon(bot, i => /_sword$|_axe$/.test(i.name))
+  if (weapon && bot.heldItem?.name !== weapon.name) await bot.equip(weapon, 'hand').catch(() => {})
+  if (!ctl.aborted && !threatened()) {
+    try { await actions.collectNearbyDrops(bot, ctl, { radius: 3, timeoutMs: 2500, canContinue: () => !threatened() }) } catch {}
+  }
   // Дыра в стене ещё не выход. Сбор своего дропа оставлял тело внутри
   // коробки: второй бой 400 с не видел ни одного ифрита. Выйти ногами и
   // проверить клетку после сбора, пока следующая тактика не взяла руки.
   let exited = false
-  if (out.ok && out.outside && !ctl.aborted) {
-    await walkNear(bot, ctl, out.outside, 0, 5000)
+  if (out.ok && out.outside && !ctl.aborted && !threatened()) {
+    await walkNear(bot, ctl, out.outside, 0, 5000, { stopIf: threatened })
     exited = bot.entity.position.floored().equals(out.outside)
   }
   return {

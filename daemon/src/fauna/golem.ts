@@ -16,7 +16,8 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
   const mark = (s) => out.steps.push(`${Math.round((gameClock.now() - t0) / 100) / 10}с ${s}`)
   const golems = () => (Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'iron_golem' && e.position && e.isValid !== false &&
     e.position.distanceTo(bot.entity.position) <= radius).sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
-  let g: any = golems().find(e => visible(bot, e)) || golems()[0]
+  const seen = e => !!e && (visible(bot, e) || (golemReach(bot, e) <= 2.95 && !!(require('../pick') as typeof import('../pick')).aim(bot, e)))
+  let g: any = golems().find(seen)
   if (!g) return { ...out, stopped: `голема не вижу в ${radius} бл.` }
   const { towerUp, pickFiller }: typeof import('../build') = require('../build')
   // Блоки любых годных видов вместе (столб ставится по блоку, каждый раз берёт, что есть): rt-R2 слот 12 — «нужно 5»
@@ -69,7 +70,7 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
     const OTHER_FOE = /^(zombie|husk|drowned|skeleton|stray|bogged|parched|creeper|spider|cave_spider|witch|pillager|vindicator|evoker|ravager|phantom|enderman|slime|zombie_villager)$/
     return (Object.values(bot.entities || {}) as any[]).some((e: any) =>
       e && e.id !== id && e.isValid !== false && e.position && OTHER_FOE.test(String(e.name || '')) &&
-      e.position.distanceTo(me) <= 10)
+      e.position.distanceTo(me) <= 10 && visible(bot, e))
   }
   const setPillarGuard = (on: boolean) => {
     if (on) session._refugeBuild = ctl
@@ -83,12 +84,14 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
       if (!base) {
         g = bot.entities[id]
         if (!g) { gone = true; break }
-        if (!(await approach(bot, ctl, g, 3, Math.min(20000, deadline - gameClock.now())))) { mark('не подошёл'); continue }
+        if (!seen(g)) { mark('потерял голема из виду'); break }
+        if (!(await approach(bot, ctl, { position: g.position.clone() }, 3, Math.min(20000, deadline - gameClock.now())))) { mark('не подошёл'); continue }
         bot.pathfinder.setGoal(null)
         await sleep(150, ctl)
         // Ровное место в 1.8–2.8 бл. от голема: вокруг (3 бл.) голему не на что встать выше пола столба, над головой
         // пусто на 5 (lab ow-golem3: в деревне у стен домов столб рос до 6 и голем уходил из досягаемости).
         g = bot.entities[id] || g
+        if (!seen(g)) { mark('потерял голема из виду'); break }
         const spot = golemSpotNear(bot, g)
         if (!spot) {
           out.noSpot = true
@@ -139,6 +142,7 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
       while (!gone && !late()) {
         g = bot.entities[id]
         if (!g || g.isValid === false) { gone = true; break }
+        if (!seen(g)) { mark('голем скрылся'); break }
         const cell = g.position.floored().toString()
         if (cell !== threatCell) { needY = Math.max(base.y + GOLEM_PILLAR, golemTopNear(bot, base, g) + 3.0); threatCell = cell }
         if (bot.entity.position.y < base.y + GOLEM_PILLAR - 0.5) { setPillarGuard(false); mark('сошёл со столба'); break }

@@ -133,6 +133,7 @@ function loadScene (envOverrides: Record<string, string>, opts: {
         }
       }
       if (id === '../../src/campaign/nether-supply') return { netherToolsReady }
+      if (id === '../../src/barter-marks') return require('../src/barter-marks')
       if (id === '../../src/campaign/nether-progress') {
         return {
           deathFreeEnd: ({ reachedEnd, health, deaths }: any) => reachedEnd && health > 0 && deaths === 0,

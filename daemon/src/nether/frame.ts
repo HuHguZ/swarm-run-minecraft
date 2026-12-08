@@ -38,12 +38,12 @@ function placeLeash (leftMs) {
 
 async function putFrameBlock (bot, at, item, leftMs) {
   const leash = placeLeash(leftMs)
-  const r = await placeBlockAt(bot, at, { item: item || undefined, timeoutMs: leash })
+  const r = await placeBlockAt(bot, at, { item: item || undefined, timeoutMs: leash, honest: true, exactAim: true })
   if (r.ok) return { ok: true, already: !!r.already }
   await sleep(250) // пакет мог быть ещё в воздухе, когда поводок кончился
   const now = bot.blockAt(at)
   if (now && now.boundingBox === 'block' && (!item || now.name === item)) return { ok: true, late: true }
-  return { ok: false, why: r.reason }
+  return { ok: false, why: r.reason, noFace: r.noFooting || r.reason === 'грань постановки не видна' }
 }
 
 async function buildFrame (session, ctl, plan, deadline) {
@@ -98,6 +98,19 @@ async function buildFrame (session, ctl, plan, deadline) {
         return true
       }
       why = r.why
+      if (!n && !ctl.aborted && r.noFace) {
+        const { faceAim, eyeHeight } = require('../pick') as typeof import('../pick')
+        const { canSeePoint } = require('../perception') as typeof import('../perception')
+        const sides = neighbours(c).filter(p => isSolid(bot.blockAt(p)))
+        const views = standSpots(plan.origin, plan.axis, [...plan.frame, ...plan.inner])
+          .map(s => s.pos)
+          .filter(p => !p.equals(bot.entity.position.floored()) && standable(reader(bot), p, { allowDig: false }) &&
+            canSeePoint(bot, p.offset(0.5, 1, 0.5)))
+          .sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
+        const stand = views.find(p => sides.some(ref => faceAim(bot, ref, c.minus(ref),
+          { eye: p.offset(0.5, eyeHeight(bot), 0.5), range: REACH })))
+        if (stand) await walkNear(session, ctl, stand, 0)
+      }
     }
     failed.set(k(c), why)
     return false
@@ -414,8 +427,15 @@ async function portal (session, ctl, p: any = {}) {
     await walkNear(session, ctl, plan.stand, 0)
   }
 
-  const blocked = plan.inner.find(c => { const b = bot.blockAt(c); return !b || !PORTAL_EMPTY.test(b.name) })
-  if (blocked) return { mode: 'build', built: true, lit: false, stopped: `отверстие рамы не расчищено: ${blocked.x},${blocked.y},${blocked.z}` }
+  // Walking up to the top row may leave scaffolding inside the completed frame.
+  const blocked = plan.inner.filter(c => { const b = bot.blockAt(c); return !b || !PORTAL_EMPTY.test(b.name) })
+  if (blocked.length) {
+    const reopened = await clearCells(session, ctl, blocked)
+    if (reopened.stopped || blocked.some(c => !PORTAL_EMPTY.test(bot.blockAt(c)?.name ?? ''))) {
+      return { mode: 'build', built: true, lit: false, stopped: `отверстие рамы не расчищено: ${reopened.stopped || blocked[0]}` }
+    }
+    cleared.dug += reopened.dug
+  }
   // W17-3c: после постройки верхних блоков бот мог отойти — подойти к plan.stand, чтобы поджиг (огниво/fire_charge) достал до низа рамы.
   if (eyes(bot).distanceTo(centre(plan.frame[0])) > REACH && !ctl.aborted) {
     await walkNear(session, ctl, plan.stand, 0)

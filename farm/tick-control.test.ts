@@ -109,7 +109,7 @@ function farmHarness ({ running = [], prepareChanged = false, failReload = 0, un
     'listeners = ports => { probes.push(ports); return new Map([...running.map(i => [25600+i, 123]), ...unknownOwners.filter(p => ports.includes(p)).map(port => [port, 0])]) };\n' +
     'prepareSlot = (s, options) => { events.push({kind:"prepare",slot:s.i,options}); return prepareChanged };\n' +
     'startServer = async s => events.push({kind:"server",slot:s.i});\n' +
-    'waitPort = async () => true; portOpen = async () => false;\n' +
+    'waitPort = async (port, want, ms) => { events.push({ kind:"waitPort", port, ms }); return true }; portOpen = async () => false;\n' +
     'let mockRate = 20; slotRcon = async (s,command) => { events.push({kind:"rcon",slot:s.i,command}); if(command === "paper reload" && failReload-- > 0) return "Unknown command"; if(command.startsWith("tick rate ")) mockRate=Number(command.slice(10)); return command === "tick query" ? `Target tick rate: ${mockRate.toFixed(1)} per second.` : "ok" };', context)
   return { api: context.api, events, files, probes }
 }
@@ -134,6 +134,8 @@ test('up configures each ready server before spawning its daemon and records sel
   const { api, events, files } = farmHarness()
   await api.cmdUp({ _: ['2'], 'tick-rate': '80' })
   for (const slot of [1, 2]) {
+    const rconWait = events.find(event => event.kind === 'waitPort' && event.port === 25700 + slot)
+    assert.ok(rconWait.ms > 60000 && rconWait.ms <= 300000, 'Paper may finish world loading over a minute after opening the Minecraft socket')
     const commands = events.filter(event => event.kind === 'rcon' && event.slot === slot)
     assert.deepEqual(commands.map(event => event.command), ['tick unfreeze', 'tick rate 80', 'tick query'])
     const spawn = events.find(event => event.kind === 'spawn' && event.env.MC_PORT === String(25600 + slot))

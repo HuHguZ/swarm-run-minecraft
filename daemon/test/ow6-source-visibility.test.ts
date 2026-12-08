@@ -9,8 +9,8 @@ const registry = (require('prismarine-registry') as typeof import('prismarine-re
 const Block: any = (require('prismarine-block') as typeof import('prismarine-block'))(registry)
 const World = (require('prismarine-world') as typeof import('prismarine-world').default)('1.21.11')
 import { visibleSources } from '../src/obsidian'
-import { liveLava } from '../src/cast'
-import { judge1, geom1 } from '../src/cast1'
+import { liveLava, aimFor, scoopAim } from '../src/cast'
+import { cells, judge1, geom1 } from '../src/cast1'
 
 function waterWorld() {
   const cells = new Map<string, any>(), waters: any[] = []
@@ -81,4 +81,19 @@ test('ten reachable sources suffice; the frame switch restores the old eleven-so
   } finally {
     if(previous===undefined)delete process.env.ND_OW_KIT_FRAME;else process.env.ND_OW_KIT_FRAME=previous
   }
+})
+
+test('W87: с низкого столба видны дальняя лава, стенка жёлоба и бок девятого обсидиана', () => {
+  const { bot, put } = waterWorld()
+  const g = geom1(new Vec3(100, 65, 100), 'z', 1)
+  const target = cells(g).at(-1)
+  for (const [q, name] of [[g.at(0, 3), 'obsidian'], [g.at(1, 2), 'stone'], [g.F(2, 3), 'stone']] as const) put(q.x, q.y, q.z, name)
+  const source = g.J(1, -1)
+  put(source.x, source.y, source.z, 'lava', { level: 0 })
+  bot.entity.position = g.G(1, 2).offset(0.5, 0, 0.5)
+  assert.equal(scoopAim(bot, source), null)
+  bot.entity.position.y--
+  assert.ok(scoopAim(bot, source))
+  assert.ok(target.water.some(([ref, face]) => aimFor(bot, ref, face, target.w)))
+  assert.ok(target.lava.some(([ref, face]) => aimFor(bot, ref, face, target.c)))
 })

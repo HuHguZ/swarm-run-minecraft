@@ -22,7 +22,7 @@ const sealed = sourceModule('sealed')
 const surface = sourceModule('survival/surface-body', { '../sealed': sealed })
 const state = sourceModule('tactics/state')
 
-function field({ wetFeet = false, pool = false, y = pool ? 60.5 : 60, boundary = 'stone' }: any = {}) {
+function field({ wetFeet = false, pool = false, y = pool ? 60.5 : 60, boundary = 'stone', openExterior = false }: any = {}) {
   const bot: any = {
     version: '1.21.11', registry: (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11'), health: 10, food: 15,
     entity: { id: 1, position: new Vec3(.5, y, .5), onGround: !pool && Number.isInteger(y), isInWater: wetFeet || pool, height: 1.8, metadata: [0], effects: {} },
@@ -32,6 +32,7 @@ function field({ wetFeet = false, pool = false, y = pool ? 60.5 : 60, boundary =
       const q = p.floored(), own = q.x === 0 && q.z === 0 && [60, 61].includes(q.y)
       const name = pool ? q.y < 60 ? 'stone' : q.y <= 62 ? 'water' : 'air'
         : own ? q.y === 60 && wetFeet ? 'water' : 'air'
+          : openExterior && q.x >= 2 && q.y >= 60 ? 'air'
           : boundary === 'air' && q.x >= 1 && q.y === 60 && q.z === 0 ? 'air'
           : q.x === 1 && q.y === 60 && q.z === 0 ? boundary : 'stone'
       if (name === null) return null
@@ -65,12 +66,12 @@ for (const boundary of ['water', 'lava', 'air', 'oak_slab', null]) test(`a ${bou
   assert.equal(surface.pocketOf(bot, []), null)
 })
 
-function observe(session: any) {
+function observe(session: any, distance = 4.4) {
   const bot = session.bot
-  const foe = { id: 2, name: 'zombie', position: bot.entity.position.offset(4.4, 0, 0), isValid: true }
+  const foe = { id: 2, name: 'zombie', position: bot.entity.position.offset(distance, 0, 0), isValid: true }
   bot.entities[2] = foe
   const flee = { DOCTRINE: { ghast: { range: 64 }, zombie: { radius: 1.45 } },
-    hostilesAround: () => [{ e: foe, d: 4.4, doc: { radius: 1.45 } }] }
+    hostilesAround: () => [{ e: foe, d: distance, doc: { radius: 1.45 } }] }
   const hold = sourceModule('survival/hold-out', { './surface-body': surface, '../flee': flee,
     '../fortify': { feetCell: (b: any) => sealed.bodyCells(b)[0], refugeCell: () => null, pickaxeOf: () => null, refugeFiller: () => null } })
   const tactics = sourceModule('tactics/minecraft', { '../survival': hold, '../flee': flee,
@@ -80,8 +81,22 @@ function observe(session: any) {
   const look = hold.refugeLook(session)
   const observed = tactics.observeTactics(session)
   assert.ok(observed, 'actual observer must run, not silently skip geometry')
-  return { look, observed, choices: state.candidates(observed, 3) } // Replay the logged level-3 incident.
+  return { look, observed, refuge: hold.chooseRefuge(look), choices: state.candidates(observed, 3) }
 }
+
+test('W92: a zombie 2.1 blocks beyond a completed box wall cannot force another run from cover', () => {
+  const { look, refuge } = observe(field({ openExterior: true }), 2.1)
+  assert.equal(look.pocket, 2)
+  assert.equal(refuge.how, 'pocket')
+})
+
+test('a zombie overlapping the body cell or behind a gap still prevents calling that space a safe pocket', () => {
+  for (const [options, distance] of [[{}, .6], [{ boundary: 'oak_slab' }, 2.1]] as const) {
+    const { look, refuge } = observe(field(options), distance)
+    assert.equal(look.pocket, 0)
+    assert.notEqual(refuge.how, 'pocket')
+  }
+})
 
 test('actual refugeLook and tactical cover/Hide consumer reject open water', () => {
   const { look, observed, choices } = observe(field({ pool: true }))

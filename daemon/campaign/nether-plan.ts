@@ -2,7 +2,7 @@
 // Учёт Ада и Края без действий: бастионы и бартер, стержни, рамка выхода, жемчуг, запас для Ада.
 import { only, EYES_NEED } from './flags'
 import { state, sit, memorySnapshot, known, netherExplored, netherViewRevision, lavaSourceKnown, exitFrameTarget,
-  bastionDry, barterZero, bastionSearchRuns, bastionSearchSeconds, bastionPausedUntil, lastBastionGoldLeft,
+  bastionDry, barterZero, bastionSearchRuns, bastionSearchSeconds, bastionPausedUntil, lastBastionGoldLeft, ironChestTried,
   supplyBlockedAt, supplyBlockedState, setBastionDry } from './state'
 import { log } from './log'
 import { have, dim, foodUnits, PICK_DIAMOND, lighter, fireResReady, fireResNow, pearlsNow } from './queries'
@@ -82,9 +82,11 @@ const bastionsFromMap = () => (known.bastions || []).some(b => Array.isArray(b.g
 const BASTION_SEARCH_S = Number(process.env.ND_BASTION_SEARCH_S) || 900
 const bastionSearchWanted = () => !activeBastion() && bastionSearchRuns < 8 && bastionSearchSeconds < BASTION_SEARCH_S && !bastionsFromMap()
 const BASTION_FIRST = process.env.ND_BASTION_FIRST !== '0'
+export const chestApproachReady = (b = nextBastion()) => !!b && !ironChestTried && dim() === 'the_nether' && !!state.pos &&
+  netherSupply.bastionChestToolsReady(netherSupplyState(), Math.hypot(b.x - state.pos.x, (b.y ?? 64) - state.pos.y, b.z - state.pos.z))
 const bastionSupplyBlocked = () => (process.env.ND_NE_RECOVER === '1'
   ? supplyBlockedState?.observed === netherFailureState('netherTools', supplyBlockedState?.origin)
-  : gameClock.now() - supplyBlockedAt < 300000) && !netherSupply.netherToolsReady(netherSupplyState())
+  : gameClock.now() - supplyBlockedAt < 300000) && !netherSupply.netherToolsReady(netherSupplyState()) && !chestApproachReady()
 let lastPauseWhy = ''
 function pauseWaitPays () {
   if (gameClock.now() >= bastionPausedUntil) return true
@@ -160,7 +162,7 @@ const pearlTrips = { seconds: 0, pearls: 0, zero: 0 }
 // Пустые места (2 захода без эндерменов в виду): лес в 48 бл. от них не берём снова; запись глаз хранит и другие увиденные леса (alts).
 const emptyForests = []
 const failedHuntSites = []
-const failedHuntSite = p => process.env.ND_NE_RECOVER === '1' && failedHuntSites.some(s => Math.hypot(s.x-p.x,s.y-p.y,s.z-p.z) < 8)
+export const failedHuntSite = p => process.env.ND_NE_RECOVER === '1' && failedHuntSites.some(s => Math.hypot(s.x-p.x,s.y-p.y,s.z-p.z) < 8)
 const forestEmpty = p => emptyForests.some(e => Math.hypot(e.x - p.x, e.z - p.z) < 48)
 function forestToHunt () {
   const rec = memorySnapshot?.places?.['искажённый лес (ад)']

@@ -2,7 +2,41 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Vec3 } from 'vec3'
-import { pickTrader, inZone3d, recentMemoryFoes } from '../src/pearls/seek'
+import * as gameClock from '../src/game-clock'
+import { pickTrader, inZone3d, recentMemoryFoes, tradingTunnelExit, openTradingPocketWall } from '../src/pearls/seek'
+
+test('opening a trading pocket only reads visible cells and leaves the lower wall when a peek reveals lava', async () => {
+  for (const behind of ['air', 'lava']) {
+    const solids = new Set([0, 1])
+    const dug: number[] = []
+    const sees = (_bot, p) => p.x === 1 || !solids.has(1)
+    const bot = {
+      entity: { position: new Vec3(0, 0, 0), onGround: true },
+      blockAt(p) {
+        assert.ok(sees(bot, p))
+        const name = p.x === 2 ? behind : p.y === -1 || solids.has(p.y) ? 'blackstone' : 'air'
+        return { position: p, name, hardness: 1.5, boundingBox: name === 'blackstone' ? 'block' : 'empty' }
+      },
+      async dig(b) { dug.push(b.position.y); solids.delete(b.position.y) }
+    }
+    assert.equal(await openTradingPocketWall(bot, {}, 1, 0, true, sees), true)
+    assert.deepEqual(dug, behind === 'lava' ? [1] : [1, 0])
+  }
+})
+
+test('a miner returns to the observed tunnel entrance on its own level and prices a known brute at the doorway', () => {
+  const world = {}
+  const origin = { world, at: new Vec3(-83, 32, 24) }, exit = { world, at: new Vec3(-97, 68, 26) }
+  const bot = { world, _ndBastionOrigin: origin, _ndBastionExit: exit }
+  const at = new Vec3(-96, 68, 24)
+  assert.equal(tradingTunnelExit(bot, at, () => 0), exit)
+  origin.at = new Vec3(-90, 68, 24)
+  assert.equal(tradingTunnelExit(bot, at, p => p === exit.at ? 16 : 0), origin)
+  assert.equal(tradingTunnelExit({ ...bot, world: {} }, at, () => 0), undefined)
+  const spot = { world, pos: at, at: gameClock.now() }
+  assert.equal(tradingTunnelExit({ ...bot, _ndLastTradeSpot: spot }, at, () => 0).at, at)
+  assert.equal(tradingTunnelExit({ ...bot, _ndLastTradeSpot: { ...spot, at: spot.at - 300001 } }, at, () => 0), exit)
+})
 
 function stubModule (id: string, overrides: Record<string, any>) {
   const resolved = require.resolve(id)
@@ -60,6 +94,7 @@ test('W18-1: seek unpacks gold_block upfront, uses lureTrade fallback on 0-spent
   let tunnelToCalls = 0
   let lureCalls = 0
   let barterCalls = 0
+  let brute = false
 
   const piglinPos = new Vec3(4, 41, 0)
   const bot: any = {
@@ -99,7 +134,7 @@ test('W18-1: seek unpacks gold_block upfront, uses lureTrade fallback on 0-spent
       }
     }),
     stubModule('../src/perception/eyes', {
-      entities: () => [{ id: 101, name: 'piglin', seen: true, pos: piglinPos, dist: 3.0 }]
+      entities: () => [{ id: 101, name: brute ? 'piglin_brute' : 'piglin', seen: true, pos: piglinPos, dist: 3.0 }]
     }),
     stubModule('../src/brute-memory', {
       observe: () => {},
@@ -132,6 +167,13 @@ test('W18-1: seek unpacks gold_block upfront, uses lureTrade fallback on 0-spent
     assert.equal(lureCalls >= 1, true, 'must fall back to lureTrade when barter returns 0 spent on close piglin')
     assert.equal(res.spent, 9, 'must record ingots spent via lure fallback')
     assert.equal(tunnelToCalls, 0, 'must not enter 60s blind tunnelTo')
+    brute = true; ctl.aborted = false; blocks = 10; ingots = 0
+    const previousUnpacks = unpackCalls
+    bot._ndBastionOrigin = { world: bot.world, at: new Vec3(0, 20, 0) }
+    const threatened = await seek(session, ctl, { pearls: 12, timeoutSeconds: 60 })
+    assert.equal(threatened.threat?.name, 'piglin_brute')
+    assert.equal(unpackCalls, previousUnpacks, 'a visible brute leaves the inventory closed')
+    assert.equal(tunnelToCalls, 0)
   } finally {
     fresh.restore()
     for (const fn of restore) fn()
@@ -139,6 +181,7 @@ test('W18-1: seek unpacks gold_block upfront, uses lureTrade fallback on 0-spent
 })
 
 test('W18-1: barter tosses ingot to visible adult piglin within 7 blocks even when walkable says unreachable', async () => {
+  for (const accepts of [false, true]) {
   let ingots = 3
   let tossedCount = 0
   const mePos = new Vec3(0, 41, 0)
@@ -156,7 +199,10 @@ test('W18-1: barter tosses ingot to visible adult piglin within 7 blocks even wh
       items: () => (ingots > 0 ? [{ name: 'gold_ingot', type: 10, count: ingots }] : [])
     },
     lookAt: async () => {},
-    toss: async () => { tossedCount++; ingots--; ctl.aborted = true },
+    toss: async () => {
+      tossedCount++; ingots--; ctl.aborted = true
+      if (accepts) bot.entities[7].equipment[1] = { name: 'gold_ingot' }
+    },
     game: { dimension: 'the_nether' }
   }
   const ctl: any = { aborted: false, onAbort: [] }
@@ -178,9 +224,13 @@ test('W18-1: barter tosses ingot to visible adult piglin within 7 blocks even wh
     const r = await barter({ bot }, ctl, { count: 2, timeoutSeconds: 30 })
     assert.equal(tossedCount, 1, 'should toss ingot via tossFallback across 1-block bastion gap')
     assert.equal(r.thrown, 1)
+    assert.equal(r.accepted, Number(accepts))
+    assert.equal(r.unconfirmed, accepts ? 0 : 1)
+    assert.equal(r.delivered, 0)
   } finally {
     fresh.restore()
     for (const fn of restore) fn()
+  }
   }
 })
 

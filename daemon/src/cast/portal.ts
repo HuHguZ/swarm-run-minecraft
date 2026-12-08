@@ -4,10 +4,10 @@ import { Vec3 } from 'vec3'
 import { xyz } from '../movement'
 import * as gameClock from '../game-clock'
 import { goals } from 'mineflayer-pathfinder'
-import { missingHarvestTool, equipBestTool } from '../items'
+import { equipBestTool } from '../items'
 import { placeBlockAt } from '../build'
 import {
-  FILLER_STEADY, LAVA_KEEP, MAX_DIG, PLACE, REACH, SOFT_PLANT, UP, centre, clearanceKeys, countOf, digRisk, digVisible,
+  FILLER_STEADY, LAVA_KEEP, MAX_DIG, PLACE, REACH, SOFT_PLANT, UP, centre, clearanceDig, clearanceKeys, countOf, digRisk, digVisible,
   eyes, feetCell, frameKeys, geom, geomOf, isAir, isSolid, levelOf
 } from './base'
 import { hearLava, hearWater, lavaSources, planCast, refillState, resumeOnePlan } from './plan'
@@ -220,9 +220,9 @@ export async function clearSite (session, ctl, plan, g, report, late) {
     if (!b || isAir(b) || /lava|water/.test(b.name)) return null
     const risk = digRisk(p => bot.blockAt(p), p)
     if (risk) return risk
-    const problem = b.boundingBox === 'empty' ? null : missingHarvestTool(bot, b, session.mcData)
+    const { problem, timeout } = clearanceDig(bot, b, session.mcData)
     if (problem) return problem
-    try { await equipBestTool(bot, b); await digVisible(bot, b, 8000); report.dug++ } catch {}
+    try { await equipBestTool(bot, b); await digVisible(bot, b, timeout); report.dug++ } catch {}
     const after = bot.blockAt(p)
     return after && isAir(after) ? null : 'клетка не выкопана'
   }

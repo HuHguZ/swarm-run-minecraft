@@ -6,6 +6,7 @@ import * as tickPlugins from '../tick-plugins'
 import mcDataLoader = require('minecraft-data')
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { xyz, pathKeepAlive } from '../movement'
+import { rememberDryGround } from '../movement/water'
 import combat = require('../combat')
 import { withTimeout } from '../build'
 import * as gamedata from '../gamedata'
@@ -239,8 +240,9 @@ function wire (this: Session): void {
       const e = bot.entity, trail = bot._ndBodyTrail ||= []
       if (e?.position && e.velocity) trail.push([bot.ndClock?.ticks ?? null, e.position.x, e.position.y, e.position.z, e.velocity.x, e.velocity.y, e.velocity.z, !!e.onGround, bot.oxygenLevel ?? null])
       if (trail.length > 40) trail.shift()
+      if (this.ticks % 10 === 0) rememberDryGround(bot)
     })
-    bot.on('respawn', () => { bot._ndBodyTrail = [] })
+    bot.on('respawn', () => { bot._ndBodyTrail = []; bot._ndLastDryGround = null })
     // Падение в выкопанную клетку перед следующей копкой — не проезжать её (steerIntoDig выше). Узлы — живой массив
     // pathfinder'а (path_update отдаёт тот же массив, что он сдвигает по ходу).
     bot.on('physicsTick', () => {

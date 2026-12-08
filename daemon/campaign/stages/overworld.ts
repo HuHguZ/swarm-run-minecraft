@@ -2,11 +2,11 @@
 // Этапы верхнего мира: wood, stone, food, iron, water, cast, diamond, obsidian, portal.
 import { OW_DEEP, OW_HEAR } from '../flags'
 import { stage, strategyInterrupted, state, sit, died, known, fightGearWanted, foodHuntEmpty, foodSpentMs,
-  waterSearchView, knownWater, lavaSourceKnown, castSurfaceFailed, deepLava, skyLavaSeen, naturalTried, shaftWaterSeen, setCastSurfaceFailed,
+  waterSearchView, knownWater, lavaSourceKnown, castSurfaceFailed, deepLava, descendLava, skyLavaSeen, naturalTried, shaftWaterSeen, setCastSurfaceFailed,
   setDeepLava, setFoodHuntEmpty, setFoodSpentMs, setHunting, setLavaSourceKnown, setShaftWaterSeen, setSkyLavaSeen, setSkyLookAt,
   setWaterDeepFailAt, setWaterSearchFailedView } from '../state'
 import { log } from '../log'
-import { have, y, dim, LOGS, COBBLE, FOOD, foodUnits, PICK_STONE, PICK_IRON, PICK_DIAMOND, planksFor, woodNow,
+import { have, y, dim, LOGS, COBBLE, FOOD, foodUnits, PICK_STONE, PICK_IRON, PICK_DIAMOND, planksFor, woodNow, fillerCount,
   portalBuckets, rodsNow, goldOn, shieldOn, lighter } from '../queries'
 import { sense, readMemory, lavaBadSites, refresh } from '../observe'
 import { canWorkAtNight, nightHold, weakAndHungry, fightReady, defStage, FOOD_STOCK, foodShort, near3,
@@ -15,12 +15,12 @@ import { act } from '../act'
 import { awayFromWater, leaveWater, mobInTheWay, inlandWaterOrigin } from '../danger'
 import { nightGuard, recoverGuard } from '../guards'
 import { walkAway, awayFrom, goToward } from '../travel'
-import { craft, sticks, spares, lumber, unclutter, bucketOnTheWay, mineSeenAll, ironToSmelt, smeltAll, lightUp,
+import { craft, sticks, spares, lumber, unclutter, ensurePick, bucketOnTheWay, mineSeenAll, ironToSmelt, smeltAll, lightUp,
   torches, ensurePreNetherKit } from '../kit'
 import { descend, toSurface } from '../underground'
 import { spendIron, ARMOR_COST, ARMOR_SLOT, gearWorth, worn } from '../gear'
 import { foodRun, quickHunt, cook } from '../food'
-import { castForKit, kitWaterHere, waterSearchDirection, ensureFlint, earlyFlint } from '../portal-kit'
+import { castForKit, kitWaterHere, nightWaterLeg, waterSearchDirection, ensureFlint, earlyFlint } from '../portal-kit'
 import { NATURAL, dayLavaStep, skyLavaLook, castSiteFails, castSiteFailAt, lavaAtSeenRuins, lootSeenStructures,
   surfaceLavaSurvey, naturalCast, lavaLookout, getEmptySurfaceLavaSurveys, recordEmptySurfaceLavaSurvey } from '../scout'
 import { deepBad, listenForLava, deepCast, surfaceShaftNear, waterViaShaft, deepWater, approachCastLava } from '../deep-cast'
@@ -82,6 +82,46 @@ function scoreInlandWoodDirection (
   }
   return s
 }
+async function harvestHighWood(at, count) {
+  if (!at || !state.pos || !Number.isFinite(at.y) || have(/_pickaxe$/) || !sit.surface) return false
+  const rise = Math.ceil(at.y - state.pos.y - 4)
+  const across = Math.hypot(at.x - state.pos.x, at.z - state.pos.z)
+  // A distant tree high above the player can require a staircase up a cliff.
+  // A shallow approach usually costs less on foot than gathering and placing supports.
+  if (rise < 4 || rise * 2 < across) return false
+  const remaining = () => Math.max(0, rise - fillerCount() - have('coarse_dirt'))
+  if (remaining()) {
+    await act('mine', { block: 'dirt,coarse_dirt', count: remaining(), radius: 8, dry: true, timeoutSeconds: 2 * remaining() + 10 })
+    if (died || strategyInterrupted) return false
+  }
+  if (remaining()) {
+    // Sandstone is craftable in the player's 2x2 grid and stays in a horizontal step.
+    const sandOnHand = () => have('sand') + have('red_sand')
+    const wanted = remaining() * 4
+    const deadline = gameClock.now() + Math.min(300, 2 * Math.max(0, wanted - sandOnHand()) + 10) * 1000
+    while (sandOnHand() < wanted && gameClock.now() < deadline) {
+      const before = sandOnHand()
+      await act('mine', { block: 'sand,red_sand', count: wanted - before, radius: 14, dry: true,
+        timeoutSeconds: Math.max(1, Math.ceil((deadline - gameClock.now()) / 1000)) })
+      if (died || strategyInterrupted) return false
+      if (sandOnHand() <= before) break
+    }
+    for (const [sand, stone] of [['sand', 'sandstone'], ['red_sand', 'red_sandstone']]) {
+      const blocks = Math.min(remaining(), Math.floor(have(sand) / 4))
+      if (blocks) await act('craft', { item: stone, count: blocks })
+      if (died || strategyInterrupted) return false
+    }
+  }
+  if (remaining() >= rise) return false
+  // Keep the observed tree height and allow construction for this approach. The strict
+  // walking profile disallows towers even with enough sandstone in the inventory.
+  await act('goto', { x: at.x, y: at.y, z: at.z, range: 4, surface: true, timeoutSeconds: 90 })
+  if (died || strategyInterrupted) return false
+  const treeRange = Math.hypot(at.x - state.pos.x, at.y - state.pos.y, at.z - state.pos.z)
+  const cut = await act('mine', { block: 'any_log', count, radius: Math.ceil(treeRange) + 8,
+    dry: true, timeoutSeconds: 120 })
+  return !!cut.detail?.dug
+}
 async function sprintInlandForWood () {
   if (sit.inWater) {
     if (typeof leaveWater === 'function') await leaveWater()
@@ -113,17 +153,17 @@ async function sprintInlandForWood () {
   const at = e.detail && e.detail.found && e.detail.at
   const atKey = at && Number.isFinite(at.x) && Number.isFinite(at.z) ? `${Math.round(at.x / 16)},${Math.round(at.z / 16)}` : ''
   const atBlocked = !!(atKey && typeof woodBlockedTargets !== 'undefined' && (woodBlockedTargets.get(atKey) || 0) >= 1)
-  if (at && !atBlocked && state.pos && Math.hypot(at.x - state.pos.x, at.z - state.pos.z) > 40) {
+  if (at && !atBlocked && state.pos && Math.hypot(at.x - state.pos.x, (at.y ?? state.pos.y) - state.pos.y, at.z - state.pos.z) > 4) {
     let g: any
     try {
-      g = await act('goto', { x: at.x, z: at.z, range: 8, timeoutSeconds: 60, surface: 'strict' })
+      g = await act('goto', { x: at.x, y: at.y, z: at.z, range: 4, timeoutSeconds: 60, surface: 'strict' })
     } catch (err: any) {
       if (atKey && typeof woodBlockedTargets !== 'undefined' && err && err.strategyInterrupted) {
         woodBlockedTargets.set(atKey, (woodBlockedTargets.get(atKey) || 0) + 1)
       }
       throw err
     }
-    if (atKey && typeof woodBlockedTargets !== 'undefined' && (g.status === 'interrupted' || g.code === 'TACTICAL' || g.status !== 'done')) {
+    if (atKey && typeof woodBlockedTargets !== 'undefined' && (g.status !== 'done' || g.code === 'TACTICAL' || g.detail?.stopped)) {
       woodBlockedTargets.set(atKey, (woodBlockedTargets.get(atKey) || 0) + 1)
     }
     return
@@ -165,6 +205,20 @@ defStage('wood', () => !have(/_pickaxe$/) ||
     ? have(/_pickaxe$/) ? 0 : Math.ceil(Math.max(0, starterPlanks() - have(/_planks$/) - 4 * have(LOGS)) / 4)
     : want - stock()
   await sense()
+  // Library floors and mineshaft supports can supply the missing handle without leaving these corridors.
+  if (known.stronghold?.entered && !sit.surface && dim() === 'overworld' && !have(/_pickaxe$/) &&
+      have(COBBLE) >= 3 && have('crafting_table')) {
+    const missingPlanks = have('stick') >= 2 || have(LOGS) ? 0 : Math.max(0, 2 - have(/_planks$/))
+    if (missingPlanks > 0) {
+      const m = await act('mine', { block: 'any_planks', count: missingPlanks, radius: 16, fair: true, dry: true, timeoutSeconds: 20 })
+      if (m.status === 'interrupted' || died || strategyInterrupted) return
+      await refresh()
+    }
+    if ((have('stick') >= 2 || have(LOGS) || have(/_planks$/) >= 2) && await ensurePick()) {
+      log('крепость: собрал рабочую кирку на месте')
+      return
+    }
+  }
   if (!firstPick && !sit.surface && !sit.night) {
     const ex = await act('shelter', { mode: 'exit' })
     const exWhy = String((ex && ex.detail && ex.detail.stopped) || (ex && ex.error) || '')
@@ -226,6 +280,7 @@ defStage('wood', () => !have(/_pickaxe$/) ||
       const e = await act('explore', { block: 'any_log', radius: firstPick ? 128 : 96, stepDistance: 80,
         timeoutSeconds: firstPick ? 60 : 120, ...(firstPick ? { surface: true, dry: true } : {}) })
       const at = e.detail && e.detail.found && e.detail.at
+      if (died || strategyInterrupted) break
       const targetKey = at && Number.isFinite(at.x) && Number.isFinite(at.z) ? `${Math.round(at.x / 16)},${Math.round(at.z / 16)}` : ''
       if (at && targetKey && typeof woodBlockedTargets !== 'undefined' && (woodBlockedTargets.get(targetKey) || 0) >= 1) {
         woodEmptySearches++
@@ -235,10 +290,13 @@ defStage('wood', () => !have(/_pickaxe$/) ||
         if (died || strategyInterrupted) break
         continue
       }
-      if (at && state.pos && Math.hypot(at.x - state.pos.x, at.z - state.pos.z) > 40) {
+      if (at && typeof harvestHighWood === 'function' && await harvestHighWood(at, missingLogs())) continue
+      if (died || strategyInterrupted) break
+      if (at && state.pos && Math.hypot(at.x - state.pos.x, (at.y ?? state.pos.y) - state.pos.y, at.z - state.pos.z) > 4) {
         let g: any
         try {
-          g = await act('goto', { x: at.x, z: at.z, range: 8, timeoutSeconds: 90, surface: 'strict' })
+          // A log seen on a mesa or canopy can be directly above a separate cave floor.
+          g = await act('goto', { x: at.x, y: at.y, z: at.z, range: 4, timeoutSeconds: 90, surface: 'strict' })
         } catch (err: any) {
           if (targetKey && typeof woodBlockedTargets !== 'undefined' && err && err.strategyInterrupted) {
             woodBlockedTargets.set(targetKey, (woodBlockedTargets.get(targetKey) || 0) + 1)
@@ -246,7 +304,7 @@ defStage('wood', () => !have(/_pickaxe$/) ||
           }
           throw err
         }
-        if (targetKey && typeof woodBlockedTargets !== 'undefined' && (g.status === 'interrupted' || g.code === 'TACTICAL' || g.status !== 'done')) {
+        if (targetKey && typeof woodBlockedTargets !== 'undefined' && (g.status !== 'done' || g.code === 'TACTICAL' || g.detail?.stopped)) {
           woodBlockedTargets.set(targetKey, (woodBlockedTargets.get(targetKey) || 0) + 1)
           if (g.status === 'interrupted' || g.code === 'TACTICAL') {
             woodEmptySearches++
@@ -422,8 +480,15 @@ defStage('stone', () => !have(PICK_STONE) || !have(/_sword$/), async () => {
 defStage('food', () => foodShort() > 0, async () => {
   setHunting(true)
   const before = foodUnits()
+  const origin = state.pos && { ...state.pos }
   const t0 = gameClock.now()
   try { await foodRun() } finally { setHunting(false); if (OW_DEEP && !known.portal) setFoodSpentMs(foodSpentMs + (gameClock.now() - t0)) }
+  if (known.foodReturnSeconds && !died && dim() === 'overworld') {
+    const moved = origin && state.pos && Math.hypot(origin.x - state.pos.x, origin.y - state.pos.y, origin.z - state.pos.z) >= 1
+    // An inaccessible food step releases the remaining estimate; an actual ascent or search spends its game time.
+    known.foodReturnSeconds = !moved && foodUnits() <= before && !strategyInterrupted ? 0
+      : Math.max(0, known.foodReturnSeconds - (gameClock.now() - t0) / 1000)
+  }
   if (foodUnits() > before) setFoodHuntEmpty(0)
   else if (!died && setFoodHuntEmpty(foodHuntEmpty + 1) === 2) log('охота пуста дважды подряд — железо пойдёт и при сытости ≥ 8 (в горах оно на склонах)')
 })
@@ -817,14 +882,21 @@ defStage('water', () => have(/^bucket$/) > 0 && !have('water_bucket') && !known.
     await nightGuard()
     const r2 = await act('bucket', { fluid: 'water', radius: 32 })
     if (have('water_bucket') || (r2.detail && r2.detail.need)) break
+    if ((sit.night || sit.dusk) && await nightWaterLeg()) return
     // ND_OW_WATER_MEMORY=1: вода, увиденная раньше (knownWater — ближайшая из обзоров), — сперва к ней, а не слепой разведкой
     // (owC2-05: после набора на +15 вода не нашлась до +40 — 150-секундные разведки с новой точки, озеро у спавна осталось позади).
-    if (process.env.ND_OW_WATER_MEMORY === '1' && knownWater && state.pos && !waterMemoryTried.has(`${knownWater.x},${knownWater.z}`) &&
+    const waterKey = knownWater && `${knownWater.x},${knownWater.y},${knownWater.z}`
+    const legKey = waterKey && state.pos && `${waterKey}:${Math.floor(state.pos.x / 8)},${Math.floor(state.pos.z / 8)}`
+    if (process.env.ND_OW_WATER_MEMORY === '1' && knownWater && state.pos && !waterMemoryTried.has(waterKey) && !waterMemoryTried.has(legKey) &&
         Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) > 20 && Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) < 320) {
-      waterMemoryTried.add(`${knownWater.x},${knownWater.z}`)
+      const target = { ...knownWater }
+      const before = Math.hypot(target.x - state.pos.x, target.z - state.pos.z)
       log(`вода: видел у ${knownWater.x},${knownWater.y},${knownWater.z} — иду туда`)
-      await act('goto', { x: knownWater.x, z: knownWater.z, range: 6, surface: 'strict', timeoutSeconds: 120 })
-      if (died || strategyInterrupted) return
+      const trip = await act('goto', { x: target.x, z: target.z, range: 6, surface: 'strict', timeoutSeconds: 120 })
+      if (died || strategyInterrupted || trip.status === 'interrupted') return
+      const remaining = state.pos ? Math.hypot(target.x - state.pos.x, target.z - state.pos.z) : Infinity
+      if (remaining <= 8) waterMemoryTried.add(waterKey)
+      else if (remaining >= before - 1) waterMemoryTried.add(legKey)
       continue
     }
     const direction = await waterSearchDirection()
@@ -950,6 +1022,20 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
     setLavaSourceKnown(false)
     await deepCast()
     return
+  }
+  // W87/s12: the direct 3D goto dug from y65 toward y-55 through a flooded cave.
+  // Cross the surface to the remembered pool, then let descend handle visible water and cave drops.
+  if (state.pos && typeof known.lava?.y === 'number' && known.lava.y < y() - 16 &&
+      sit.surface && state.playPolicy?.mode === 'speedrun' && typeof descend === 'function') {
+    const target = known.lava
+    if (Math.hypot(target.x - state.pos.x, target.z - state.pos.z) > 8) {
+      if (!await goToward({ x: target.x, z: target.z }, 8) || died || strategyInterrupted) return
+    }
+    await descend(target.y + 2, { stopAtLava: true })
+    if (died || strategyInterrupted) return
+    await sense()
+    if (descendLava) known.lava = { ...descendLava }
+    else if (y() > target.y + 16) return
   }
   if (known.lava && state.pos && Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) > 16) {
     const distBefore = Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z)

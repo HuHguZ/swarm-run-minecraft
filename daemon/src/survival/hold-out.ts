@@ -420,9 +420,20 @@ function refugeLook (session, { radius = 16, stayIn = false }: any = {}) {
   const localBox: any = hereNeed && hereNeed.blocks <= blocks
     ? { cell: stand, dist: 0, cost: 0, ...hereNeed }
     : ledgeBoxPlan(bot, stand, blocks)
+  let sealDoor = false
+  if (stayIn && dim.replace(/^minecraft:/, '') === 'overworld' && !lava && !hotFloor && !creeper && hereNeed?.roofSolid && hereNeed.walls === 3 && hereNeed.blocks <= blocks) {
+    // The only horizontal way out is also the attacker's line into this cell.
+    // Close the doorway from cover while its two cells are still vacant.
+    const pick: typeof import('../pick') = require('../pick')
+    const build: typeof import('../build') = require('../build')
+    const seesFoe = foes.some(h => pick.aim(bot, h.e, { range: radius })?.point)
+    if (seesFoe && !build.occupiedByEntity(bot, stand, { visibleOnly: true })) {
+      sealDoor = fortify.refugePlan(bot, stand).every(p => !build.occupiedByEntity(bot, p.pos, { visibleOnly: true }))
+    }
+  }
   // При stayIn=true и запасе блоков >= 16 без ближнего врага в досягаемости строим коробку НА МЕСТЕ,
   // а не идём 2-4 бл. к «выгодной» клетке у стены через магму/уступ (W13-3c, Slot 1).
-  let cell: any = (stayIn && blocks >= 16 && !lava && !hotFloor && !creeper && (!near || near.d > 3.5) && localBox)
+  let cell: any = (sealDoor || stayIn && blocks >= 16 && !lava && !hotFloor && !creeper && (!near || near.d > 3.5) && localBox)
     ? localBox
     : fortify.refugeCell(bot, from, { have: blocks, foes: foes.map(h => h.e) })
   if (!cell || (cell.dist > 1.2 && !ledgePathClear(bot, stand, cell.cell))) {
@@ -436,6 +447,7 @@ function refugeLook (session, { radius = 16, stayIn = false }: any = {}) {
     dim,
     nether,
     stayIn: !!stayIn,
+    sealDoor,
     water: inWater(bot),
     lava,
     onFire,
@@ -468,6 +480,11 @@ function refugeLook (session, { radius = 16, stayIn = false }: any = {}) {
     pillar: pillarPlan(bot, blocks, foes, shooters, { onFire, hotFloor }),
     pocket: 0,
     cell: cell || null
+  }
+  if (cell?.ledge && near && !shooters.length) {
+    const away = me.minus(near.e.position)
+    a.ledgeRetreat = LEDGE_SIDES.some(d => d.dot(away) > 0 &&
+      ledgePathClear(bot, stand, stand.plus(d.scaled(3))))
   }
   const pocket = pocketOf(bot, foes)
   a.pocket = pocket ? pocket.size : 0
@@ -545,6 +562,7 @@ function chooseRefuge (a) {
     (!a.shooters || (netherHoleOk && (a.ghastThreat || a.hole.ms <= 1500)) || (!a.nether && !canBuildShelter && a.hole.ms <= 4500))
   const boxWhy = () => `коробка: ${a.cell.walls ? `стен готовых ${a.cell.walls}, ` : ''}${a.cell.blocks} бл. из ${a.blocks}` +
     (a.cell.dist ? `, клетка в ${a.cell.dist} бл.` : '')
+  if (a.sealDoor && box) return { how: 'box', why: `закрываю единственный проём перед врагом: ${boxWhy()}` }
   const pillarWhy = `столб в ${a.pillar ? a.pillar.height : PILLAR}: ходячие рукой не достанут (блоков ${a.blocks})`
   // Под обстрелом гаста в Аду: при наличии взрывоустойчивых блоков (>= 6.0) на коробку — взрывостойкая коробка;
   // иначе на твёрдом хребте сразу в нору на 2–3 вниз, а не строить хрупкий незерак (W14-2a, Slot 1).
@@ -612,8 +630,9 @@ function hasQuickLosCorner (bot, shooterPos, maxSteps = 3): boolean {
 
 function outrun (a, how) {
   if (how !== 'box' && how !== 'hole' && how !== 'pillar' && how !== 'niche') return false
-  // На узком уступе/столбе 1×1 (ledgeBoxPlan) бег срывается в CORNERED или обрыв — сразу закрываться на месте (W11 Slot 2).
-  if (a.cell?.ledge && how === 'box' && (!a.nearest || a.nearest.d > 2.2)) return false
+  if (how === 'box' && a.sealDoor) return false
+  // На вершине столба отступать некуда. Уступ у пещерного пола может иметь свободный выход от преследователя.
+  if (a.cell?.ledge && !a.ledgeRetreat && how === 'box' && (!a.nearest || a.nearest.d > 2.2)) return false
   // Ближний лучник (≤ 5.5 бл.) в прямой пещере/коридоре без быстрого угла: поворот спиной и бег 2.5–5 с = расстрел (W12-3b, Slot 4).
   if (a.closeArcherNoCorner && (how === 'box' || how === 'niche')) return false
   // W16-1b (Slot 2): от ближнего хоглина не бежать в CORNERED — сразу прыгать на 3-блочный столб на месте.
@@ -683,11 +702,13 @@ function holdMouth (session, ctl) {
   if (!session.current || session.current.name === 'wait') session.current = entry
 }
 
-async function holdOut (session, ctl, { kind, box = null, minHp, deadline, note, topY = null }: any) {
+async function holdOut (session, ctl, { kind, box = null, minHp, deadline, note, topY = null, stayIn = false }: any) {
   const bot = session.bot
   const fortify: typeof import('.././fortify') = require('.././fortify')
   const flee: typeof import('.././flee') = require('.././flee')
   const st: any = { ate: [], patched: 0, breaches: 0, why: null }
+  const top = kind === 'pillar' && stayIn ? bot.entity.position.floored() : null
+  const canShoot = h => h.doc.range && h.d <= h.doc.range && (require('.././assess') as typeof import('.././assess')).inSight(bot, h.e)
   let lastHp = bot.health ?? 0
   let hurtAt = 0
   const hurtTimes = []
@@ -732,7 +753,7 @@ async function holdOut (session, ctl, { kind, box = null, minHp, deadline, note,
     // На столбе: достают — стрелок видит или бьют — слезать и бежать.
     if (kind === 'pillar') {
       if (topY !== null && bot.entity.position.y < topY - 0.6 && !st.fell) { st.fell = true; note(`со столба упал: ноги y${bot.entity.position.y.toFixed(1)} при верхе ${topY}`) }
-      const shot = refugeThreats(bot, session).some(h => h.doc.range && h.d <= h.doc.range && (require('.././assess') as typeof import('.././assess')).inSight(bot, h.e))
+      const shot = refugeThreats(bot, session).some(canShoot)
       if (shot) { st.why = 'breached'; break }
       if (gameClock.now() - hurtAt < 700) {
         // Достают снизу — выше, пока есть блоки (до +2), и только потом слезать. Горение/магма — не повод растить столб (W13-3b).
@@ -760,6 +781,14 @@ async function holdOut (session, ctl, { kind, box = null, minHp, deadline, note,
     await sleep(250)
   }
   if (!st.why) st.why = ctl.aborted ? 'aborted' : 'stopped'
+  if (top && !ctl.aborted && (bot.health ?? 0) > 0 && !st.fell && st.why !== 'breached') {
+    const me = bot.entity.position, cell = me.floored()
+    if (cell.x === top.x && cell.z === top.z && me.y >= top.y - .1 &&
+        bot.blockAt(me.offset(0, -.2, 0))?.boundingBox === 'block' && !bot.entity.isInLava && !isOnFire(bot) && !isOnHotFloor(bot)) {
+      st.safeTop = !refugeThreats(bot, session).some(h => canShoot(h) || h.swelling ||
+        (h.doc.radius > 0 && h.d <= h.doc.radius + 1 && h.e.position.y + (h.e.height || 1.8) >= me.y))
+    }
+  }
   return st
 }
 
@@ -1333,6 +1362,7 @@ async function toShore (session, ctl, { timeoutMs = 15000, step = () => {} }: an
   let planAt = 0
   let target = null
   let far = null
+  let rememberedDistance = null
   let limit = timeoutMs
   try {
     while (!ctl.aborted && gameClock.now() - t0 < limit && (bot.health ?? 0) > 0 && !dry()) {
@@ -1354,10 +1384,15 @@ async function toShore (session, ctl, { timeoutMs = 15000, step = () => {} }: an
           // Дальше 24 бл. — плыть по поверхности к ближайшей видимой суше; время — по расстоянию (~1.9 бл/с вплавь со спринтом).
           if (!far) {
             far = farShore(bot)
+            if (!far && bot._ndLastDryGround) {
+              far = (require('../movement/water') as typeof import('../movement/water')).rememberedSurfaceLand(bot)
+              if (far) rememberedDistance = Math.hypot(far.x + .5 - bot.entity.position.x, far.z + .5 - bot.entity.position.z)
+            }
             if (!far) { step('берега в 64 бл. не вижу'); break }
             const d = Math.hypot(far.x + 0.5 - bot.entity.position.x, far.z + 0.5 - bot.entity.position.z)
-            limit = Math.max(limit, Math.min(60000, (gameClock.now() - t0) + d / 1.5 * 1000 + 4000))
-            step(`берег далеко: плыву к ${far.x},${far.y},${far.z} (${Math.round(d)} бл.)`)
+            if (rememberedDistance === null) limit = Math.max(limit, Math.min(60000, (gameClock.now() - t0) + d / 1.5 * 1000 + 4000))
+            target = far
+            step(`${rememberedDistance === null ? 'берег далеко' : 'возвращаюсь на сушу, где стоял'}: плыву к ${far.x},${far.y},${far.z} (${Math.round(d)} бл.)`)
           }
           route = { target: far, path: [], far: true }
         } else if (!target || !target.equals(route.target)) { target = route.target; step(`к берегу ${target.x},${target.y},${target.z} (${route.path.length} кл.)`) }
@@ -1415,7 +1450,9 @@ async function toShore (session, ctl, { timeoutMs = 15000, step = () => {} }: an
       }
     } catch {} finally { stop() }
   }
-  return { ok, seconds: Math.round((gameClock.now() - t0) / 100) / 10, target: target ? xyz(target) : null }
+  const shoreProgress = far && rememberedDistance !== null &&
+    rememberedDistance - Math.hypot(far.x + .5 - bot.entity.position.x, far.z + .5 - bot.entity.position.z) > 2
+  return { ok, shoreProgress: !!shoreProgress, seconds: Math.round((gameClock.now() - t0) / 100) / 10, target: target ? xyz(target) : null }
 }
 
 module.exports = { desertHolePlan, ledgeBoxPlan, ledgePathClear, placeEdgeFooting, emergencyCoverWall, hasQuickLosCorner, CLOSE_ARCHERS, CLOSE_HOGLIN, closeHoglinPillar, TUNNEL_MELEE, BLAST_RESISTANT_FILLER, blastResistantFiller, isCorridorAhead, isOnFire, isOnHotFloor, stepOffHotFloor, findNearbyWater, standCellOf, pillarPlan, standTop, grounded, refugeFoe, refugeLook, nicheOn, neHole, chooseRefuge, buildMsOf, outrun, lookLine, REFUGE_FOOD_BAD, hasFood, healStep, holdMouth, holdOut, planksFromLogs, takeNiche, takeBox, stepTo, SIT_CAP_MS, outsideDanger, openSkyOver, sitTight, waitClear, leaveBox, shoreRoute, toShore, farShore }

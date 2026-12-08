@@ -48,11 +48,17 @@ function kit (this: any, p: any = {}) {
   }
 
 function bucket (this: any, p: any = {}) {
-    return this.runIntent('bucket', ctl => {
-      this.require()
+    return this.runIntent('bucket', async ctl => {
+      const bot = this.require()
       this.updateMovements()
-      return obsidianMod.fillBucket(this, ctl, { fluid: p.fluid === 'lava' ? 'lava' : 'water', radius: p.radius ?? 24,
+      const result = await obsidianMod.fillBucket(this, ctl, { fluid: p.fluid === 'lava' ? 'lava' : 'water', radius: p.radius ?? 24,
         walk: process.env.ND_NIGHT_KIT_ROUTE === '1' ? p.walk !== false : true, nightKitWater: p.nightKitWater })
+      if (p.fluid !== 'lava' && result.filled && !ctl.aborted && (require('../movement/water') as typeof import('../movement/water')).inWater(bot)) {
+        const { escapeWater }: typeof import('../movement/escape-water') = require('../movement/escape-water')
+        const shore = await escapeWater(bot, ctl, { visibleOnly: true })
+        return { ...result, shore }
+      }
+      return result
     }, { timeoutMs: 60000, interruptOn: ['chat', 'low_health', 'death', 'kicked', 'disconnected'] })
   }
 

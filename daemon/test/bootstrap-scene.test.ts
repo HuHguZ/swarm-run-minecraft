@@ -4,6 +4,23 @@ import fs from 'node:fs'
 import path from 'node:path'
 import vm from 'node:vm'
 import { cjsContext } from './cjs-context'
+import os from 'node:os'
+
+test('only a new complete native Free the End line for the measured player confirms the dragon', () => {
+  const { createServerLog } = require('../scenes/lib/scene-kit')
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-advancement-'))
+  const file = path.join(folder, 'latest.log')
+  const line = '[12:34:56] [Server thread/INFO]: NeuroFarm4 has made the advancement [Free the End]'
+  try {
+    fs.writeFileSync(file, line + '\n')
+    const read = createServerLog(file, 'NeuroFarm4').followDragonKill()
+    fs.appendFileSync(file, line.replace('NeuroFarm4', 'NeuroFarm5') + '\n' + line.replace('NeuroFarm4', '<chat> NeuroFarm4') + '\n' + line)
+    assert.equal(read(), null)
+    fs.appendFileSync(file, '\n')
+    assert.equal(read(), line)
+    assert.equal(read(), line)
+  } finally { fs.rmSync(folder, { recursive: true, force: true }) }
+})
 
 function sceneFixture(name: 'try-lab-fresh' | 'try-lab-ne-run', kitName: string) {
   const calls: any[] = [], commands: any[] = []
@@ -26,7 +43,7 @@ function sceneFixture(name: 'try-lab-fresh' | 'try-lab-ne-run', kitName: string)
     if (text.startsWith('/give ')) inventory++
     return { ok: true }
   }
-  const kit = { cmd: command, must: command, gamerule: async () => {}, setDifficulty: async () => {}, randomReset: async () => 1, ensureWorld: async () => {} }
+  const kit = { cmd: command, must: command, gamerule: async () => {}, setDifficulty: async () => {}, randomReset: async () => 1, ensureWorld: async () => {}, serverLog: { followDragonKill: () => () => null } }
   const clock = { now: () => now, wall: { now: () => now, sleep: async ms => { now += ms } } }
   const environment = { KIT: kitName, UNTIL: 'dragon', MINUTES: '1', LAB_OUT: 'fixture.jsonl', FARM_SLOT: '21' }
   const stage = { 'try-lab-fresh': 'ow', 'try-lab-ne-run': 'nether' }[name]
@@ -34,6 +51,7 @@ function sceneFixture(name: 'try-lab-fresh' | 'try-lab-ne-run', kitName: string)
   const body = fs.readFileSync(source, 'utf8')
   const context: any = { module: { exports: {} }, __dirname: path.dirname(source), console: { log() {}, error() {} }, process: { env: environment, execPath: process.execPath, exit() {} }, require(id) {
     if (id === '../../src/game-clock') return clock
+    if (id === '../../src/barter-marks') return require('../src/barter-marks')
     if (id === '../lib/farm-bootstrap') return { farmBootstrap: async rpc => rpc('connect', { bootstrapPaused: true }) }
     if (id === '../lib/scene-kit') return { connect: () => ({ ready: Promise.resolve(), call, heard: [] }), createKit: () => kit, sleep: async ms => { now += ms } }
     if (id === '../lib/scene-nether-entry') return { prepareOverworldEntry: async () => state.pos, cleanupPreparationThreats: async () => [], confirmSurvivalReadiness: async port => { await port.sample(); return {} } }

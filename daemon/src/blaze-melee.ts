@@ -46,7 +46,7 @@ function climbCell (bot, spawner, blazes) {
   return cells.sort((a, b) => (spawner ? 0 : a.y - b.y) || flat(me, a) - flat(me, b))[0] || null
 }
 
-async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhase = (_: string) => {} }: any) {
+async function meleeCamp (session, ctl, { spawner, want, deadline, dead, allowRanged = false, setPhase = (_: string) => {} }: any) {
   const bot = session.bot
   const B: typeof import('./blaze') = require('./blaze')
   const pick: typeof import('./pick') = require('./pick')
@@ -96,7 +96,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
   // W57 (w56-l25-ne-run s3@11м: у спавнера (85,77,12) backstep(340) без sneak шагнул за край балкона → падение 15 бл. до (74,62,2)!):
   // проверяем пол на 1.0 и 1.8 бл. назад; если на 1.8 бл. обрыв — зажимаем sneak и ограничиваем шаг 180мс!
   const backstep = async (e, ms = 240) => {
-    const me = bot.entity.position, dx = me.x - e.position.x, dz = me.z - e.position.z, L = Math.hypot(dx, dz) || 1
+    const me = bot.entity.position.clone(), dx = me.x - e.position.x, dz = me.z - e.position.z, L = Math.hypot(dx, dz) || 1
     const c = me.offset(dx / L, 0, dz / L).floored()
     const c2 = me.offset((dx / L) * 1.8, 0, (dz / L) * 1.8).floored()
     const okFloor = b => !!b && b.boundingBox === 'block' && !/magma|lava|fire/.test(b.name)
@@ -112,6 +112,8 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       bot.setControlState('back', false)
       if (cliffBehind) bot.setControlState('sneak', false)
     }
+    const at = bot.entity.position
+    if (((at.x - me.x) * dx + (at.z - me.z) * dz) / L <= 0.05) return false
     out.backsteps = (out.backsteps || 0) + 1
     return true
   }
@@ -165,6 +167,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
     return false
   }
   const reflex = reflexOn ? (require('./blaze/dodge') as typeof import('./blaze/dodge')).attachReflex(bot, radar, reflexStep, {
+    fireImmune: () => B.hasEffect(bot, 'fire_resistance'),
     onStart: () => { stopWalk(); bot.setControlState('jump', false) },
     // Окно — с 0.5 с до первого шара (quietFor ≤ 500: телу набрать ход) и до конца залпа; в 10 бл. (rx7: шары с 2–4 бл. появлялись
     // уже в зазоре < 0 по всем сторонам — уйти можно только заранее).
@@ -395,7 +398,8 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
       const blazes = B.liveBlazes(bot, dead, 24)
       const others = skeletons ? knownEntities(bot, { radius: 24 }).filter(e => e && e.position && e.isValid !== false &&
         (OTHER_FOES.has(e.name) || e.name === 'stray') && pick.canHit(bot, e, { range: 24 })) :
-        (Object.values(bot.entities) as any[]).filter(e => e && /^(wither_skeleton|magma_cube)$/.test(e.name) && e.position && e.isValid !== false)
+        (Object.values(bot.entities) as any[]).filter(e => e && /^(wither_skeleton|magma_cube)$/.test(e.name) && e.position && e.isValid !== false &&
+          feetDist(e) <= 24 && (B.seesMe(bot, e) || pick.canHit(bot, e, { range: 24 })))
       const archer = skeletons && others.filter(e => /^(skeleton|stray|wither_skeleton)$/.test(e.name) &&
         e.equipment?.[0]?.name === 'bow' && B.reachTo(bot, e) > REACH).sort((a,b) => B.reachTo(bot,a)-B.reachTo(bot,b))[0]
       // W19-2: приоритет заслона (screenCells) и лечебной ямы над превентивным рефлексом уклонения!
@@ -448,7 +452,10 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         out.bail = true
         break
       }
-      if (earlyFireCover || earlyBurnCover || earlyWitherCover || earlyWitherBalcony) {
+      // Еда занимает 32 тика. Разящий в упор скелет успевает ударить вновь через 20.
+      // Сначала ближний бой и отход, пока между нами действительно не появится укрытие.
+      const witherInReach = earlyWitherNear && B.reachTo(bot, earlyWitherNear) <= REACH && pick.canHit(bot, earlyWitherNear)
+      if (!witherInReach && (earlyFireCover || earlyBurnCover || earlyWitherCover || earlyWitherBalcony)) {
         stopWalk(); bot.setControlState('jump', false)
         try { await guard.raise(false) } catch {}
         if (earlyWitherNear) {
@@ -541,14 +548,27 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           out.bail = true
           break
         }
+        // Пока бот ел или лечился за заслоном, изменились хп и обстановка.
+        // Остальные решения этого оборота используют снимок до лечения.
+        if (curHp !== hp) continue
       }
       if (reflex?.active() && (flyingNow ? (!reflexStuck || (!wallPending && !pitCritical)) : (!wallPending && !pitUrgent))) {
         phaseTo('уклонение')
-        const e = [...blazes, ...others].filter(x => B.reachTo(bot, x) <= REACH && pick.canHit(bot, x) && hasSweepSafeWeapon(x)).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))[0]
-        if (e && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem)) {
-          if (await equipForTarget(e)) {
-            const aim = pick.aim(bot, e)
-            if (aim?.point) { try { await bot.lookAt(aim.point, true); reflex.reapply(); bot.attack(e); lastSwing = gameClock.now(); out.melee++; out.dodgeHits = (out.dodgeHits || 0) + 1 } catch {} }
+        const reachable = [...blazes, ...others].filter(x => B.reachTo(bot, x) <= REACH && pick.canHit(bot, x) && hasSweepSafeWeapon(x)).sort((a, b) => B.reachTo(bot, a) - B.reachTo(bot, b))
+        const e = reachable.find(x => x.name === 'wither_skeleton') || reachable.find(x => x.id === focus) || reachable[0]
+        if (e && await equipForTarget(e) && gameClock.now() - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem)) {
+          const aim = pick.aim(bot, e)
+          if (aim?.point) {
+            try {
+              await guard.raise(false)
+              await bot.lookAt(aim.point, true)
+              reflex.reapply()
+              bot.attack(e)
+              focus = e.id
+              lastSwing = gameClock.now()
+              out.melee++
+              out.dodgeHits = (out.dodgeHits || 0) + 1
+            } catch {}
           }
         } else if (reflexStuck && guard.stats?.worn) {
           const threatB = blazes.filter(x => B.seesMe(bot, x)).sort((a, b) => feetDist(a) - feetDist(b))[0]
@@ -666,7 +686,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         // W71: без FR отходить из ближнего боя также при hp < 11 (даже без еды) или при 2+ ифритах вплотную (<3.2 бл.) на hp < 14!
         const crowdMeleeDanger = blazes.filter(e => feetDist(e) < 3.2).length >= 2 && hp < 14
         if (!fr() && ((hp < 13 && (canHealMelee || hp < 11)) || crowdMeleeDanger) && bot.entity.onGround && !others.some(x => x.name === 'wither_skeleton' && B.reachTo(bot, x) <= REACH)) {
-          const threat = blazes.slice().sort((a, b) => feetDist(a) - feetDist(b))[0] || inReach[0]
+          const threat = inReach.find(e => e.name === 'blaze') || inReach[0]
           if (hp >= 9 && meleeReady && feetDist(threat) < 2.2 && (out.disengageStreak || 0) >= 1 && hasSweepSafeWeapon(threat)) {
             if (await equipForTarget(threat)) {
               const aimK = pick.aim(bot, threat)
@@ -695,7 +715,9 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
               steer(cv.pos.x, cv.pos.y, cv.pos.z, 0)
             }
           }
-          if (stepped || blazes.some(x => !B.seesMe(bot, x))) { await sleep(50); continue }
+          // Заслон мог закрыть только одного стрелка. Если отход упёрся в стену,
+          // проверяем остальных противников в досягаемости после установки блока.
+          if (stepped || !inReach.some(e => pick.canHit(bot, e))) { await sleep(50); continue }
         }
         out.disengageStreak = 0
         // Бить одного до смерти (отбрасывание и смена цели размазывали урон: bn-5974-601 — 26 попаданий, 1 убийство).
@@ -710,7 +732,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         // Прыжок за откат до готовности; удар — на спуске. Без опоры над головой (потолок гасит прыжок).
         const v = bot.entity.velocity, falling = !bot.entity.onGround && v.y < -0.08 && !bot.entity.isInWater
         // W17C-2: без FR не прыгать за критом, когда ифрит уже ближе 2.3 бл. (в воздухе нельзя сделать backstep → 6 урона вплотную, slot-2).
-        const safeJumpCrit = fr() || !blazes.some(b => feetDist(b) < 2.3)
+        const safeJumpCrit = !witherInReach && (fr() || !blazes.some(b => feetDist(b) < 2.3))
         if (!ready && safeJumpCrit && bot.entity.onGround && now - jumpAt > 500 && now - Math.max(lastSwing, swapAt) >= (require('./pvp') as typeof import('./pvp')).cooldownMs(bot.heldItem) - 350) {
           const head = bot.blockAt(bot.entity.position.offset(0, 2.2, 0))
           if ((!head || head.boundingBox === 'empty') && jumpOk(blazes)) { jumpAt = now; bot.setControlState('jump', true); gameClock.setTimeout(() => bot.setControlState('jump', false), 100) }
@@ -719,7 +741,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
         // w22-l2-blaze s1: 13.1 dmg mob_attack при 7 убийствах!), чтобы бить на REACH=2.95 без получения 6 dmg в ответ.
         const crowd = stance && bot.entity.onGround && now - jumpAt > 450 ? blazes.filter(b => feetDist(b) < 2.3).sort((a, b) => feetDist(a) - feetDist(b)) : []
         const tooCloseNoFr = !fr() && bot.entity.onGround && now - jumpAt > 450 ? blazes.filter(b => feetDist(b) < 2.35).sort((a, b) => feetDist(a) - feetDist(b))[0] : null
-        if (crowd.length >= 2 && await backstep(crowd[0], 340)) {
+        if (!ready && crowd.length >= 2 && await backstep(crowd[0], 340)) {
           phaseTo('шаг назад от толпы')
           out.crowdSteps = (out.crowdSteps || 0) + 1
         } else if (tooCloseNoFr && !ready && await backstep(tooCloseNoFr, 280)) {
@@ -924,6 +946,7 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
           if (blazes.some(e => B.seesMe(bot, e))) await W.placeBlazeScreen(bot, ctl, blazes, { maxTargets: 2, timeoutMs: 400, charged: x => radar.charged(x), onPlaced: recordOwnWall })
         } catch {}
         if (hasFoodInv() && (bot.food ?? 20) < 20) { try { await actions.eat(session, {}); out.eats++ } catch {} }
+        if (fr() || (bot.health ?? hp) > 8.5) continue
         out.stopped = `хп мало в огне без FR (${Math.round(bot.health ?? hp)}) — ухожу лечиться`
         out.bail = true
         break
@@ -1273,7 +1296,19 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, setPhas
             await clearOwnWall(target.position)) {
             chase.at = gameClock.now(); continue
           }
-          else if (now - chase.at > 3500) { chase.skip.set(target.id, now + 25000); chase.id = null; out.chaseSkips = (out.chaseSkips || 0) + 1; stopWalk(); continue }
+          else if (now - chase.at > 3500) {
+            stopWalk()
+            // W111: 322 подхода за 159 с, без единого взмаха по семи видимым ифритам, с луком и стрелами.
+            if (allowRanged && B.seesMe(bot, target) && !others.some(e => B.reachTo(bot, e) <= 4) &&
+                (fr() || !radar.incoming(now).length && !blazes.some(e => radar.charged(e) && B.seesMe(bot, e))) &&
+                bot.inventory.items().some(i => i.name === 'bow') && bot.inventory.items().some(i => /^(?:spectral_|tipped_)?arrow$/.test(i.name))) {
+              phaseTo('лук по недосягаемому ифриту')
+              const { campShoot } = require('./blaze/camp/moves') as typeof import('./blaze/camp/moves')
+              const shot = await campShoot({ bot, ctl, dead, equipSword: sword }, target)
+              if (shot.shot) { out.arrows++; chase.at = gameClock.now(); continue }
+            }
+            chase.skip.set(target.id, now + 25000); chase.id = null; out.chaseSkips = (out.chaseSkips || 0) + 1; continue
+          }
         }
         out.engagedAt = now
         if (now - goalAt > 400) {

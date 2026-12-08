@@ -3,13 +3,13 @@
 import { EYES_NEED, BEDS_END, END_PREP_PRICE } from './flags'
 import { strategyInterrupted, state, sit, died, known, exitFrameTarget, endkitRuns, setExitFrameTarget } from './state'
 import { log } from './log'
-import { have, dim, LOGS, COBBLE, FOOD, PICK_DIAMOND, planksFor, rodsNow, lighter, arrowsNow } from './queries'
+import { have, dim, LOGS, COBBLE, FOOD, RAW, PICK_DIAMOND, planksFor, rodsNow, lighter, arrowsNow } from './queries'
 import { sense, refresh, readMemory } from './observe'
 import { FOOD_STOCK } from './stages/table'
 import { EXIT_KIT, exitKitNow, pendingExitFrame, nextBastion } from './nether-plan'
 import { act } from './act'
 import { rest, nightGuard } from './guards'
-import { walkAway, goToward } from './travel'
+import { walkAway, goToward, buildLocalExitPortal } from './travel'
 import { eatTo, craft, sticks } from './kit'
 import { enterNether } from './nether-trip'
 import * as gameClock from '../src/game-clock'
@@ -104,6 +104,7 @@ async function checkEndEntry () {
   // Еда и отдых — до 3 заходов: у комнаты еду рвёт тактика (чешуйницы), один отказ ещё не голод (S5d s5d-N-5: «hunger 17/18» → БЛОКЕР).
   for (let k = 0; k < 3 && !died; k++) {
     await eatTo(18)
+    if ((state.food ?? 0) < 18 && !have(FOOD) && !have(RAW)) break
     if ((state.health ?? 0) < 16) await rest()
     await refresh()
     if ((state.food ?? 0) >= 18 && (state.health ?? 0) >= 16) break
@@ -133,7 +134,7 @@ async function checkEndEntry () {
   if (lack.length && process.env.ND_END_GEAR_PRICE !== '0') {
     const canHurt = canHurtEnd()
     if (canHurt) {
-      if ((state.health ?? 0) < 10) { await rest(); await refresh() }
+      if ((state.health ?? 0) < 10 && (state.food ?? 0) >= 18) { await rest(); await refresh() }
       log(`РИСК END_SEAM: ${lack.join(', ')} — вхожу (снаряжение — цена: сборов ${endkitRuns}/3, кроватей ${have(/_bed$/)}, стрел ${arrowsNow()}, меч ${have(/_sword$/) ? 'есть' : 'нет'})`)
       lack.length = 0
     }
@@ -185,6 +186,7 @@ function shRouteChoice (o: {
   hasDiamondPick?: boolean
   hasIgniter?: boolean
   hasBoat?: boolean
+  pickSwings?: number
   shNether?: boolean
   canLinkNow?: boolean
 }) {
@@ -196,18 +198,24 @@ function shRouteChoice (o: {
   const obs = o.obsidian ?? 0
   const hasFrame = obs >= 10 || !!o.hasDiamondPick
   const canNether = shNether && (o.canLinkNow !== false) && !!o.hasIgniter && hasFrame
+  const walkSpeed = o.hasBoat ? 3.5 : 3.0
+  // Two body cells per metre, plus turns. Bare-hand netherrack costs 2.0 s vs 0.15 s with stone.
+  const shortPickSeconds = (blocks: number) => 1.85 * Math.max(0, Math.ceil(2.2 * blocks) - (o.pickSwings ?? Infinity))
   if (o.dimension === 'the_nether') {
     const nx = Math.floor(S.x / 8); const nz = Math.floor(S.z / 8)
     const nDist = Math.hypot(nx - P.x, nz - P.z)
-    const netherS = Math.round(nDist / 1.8 + 60 + 20)
-    return { route: canNether ? ('nether' as const) : ('walk' as const), dist: Math.round(nDist), walkS: Infinity, netherS, reason: canNether ? 'in_nether' : 'no_link_kit' }
+    const netherS = Math.round(nDist / 1.8 + shortPickSeconds(nDist) + 60 + 20)
+    const walkS = obs >= 10 && o.hasIgniter ? Math.round(80 + 8 * nDist / walkSpeed) : Infinity
+    const earlyExit = walkS < netherS * 0.85
+    return { route: canNether && !earlyExit ? ('nether' as const) : ('walk' as const), dist: Math.round(nDist), walkS, netherS, reason: earlyExit ? 'surface_cheaper' : canNether ? 'in_nether' : 'no_link_kit' }
   }
-  const walkSpeed = o.hasBoat ? 3.5 : 3.0
   const walkS = Math.round(dist / walkSpeed)
   const toPortal = o.portal && Number.isFinite(o.portal.x) && Number.isFinite(o.portal.z) ? Math.hypot(o.portal.x - P.x, o.portal.z - P.z) : 0
   const takeFrameS = obs >= 10 ? 0 : (o.hasDiamondPick ? 110 : Infinity)
+  const netherDistance = o.portal
+    ? Math.hypot(S.x - o.portal.x, S.z - o.portal.z) / 8 : dist / 8
   const netherS = canNether && Number.isFinite(takeFrameS)
-    ? Math.round(toPortal / walkSpeed + 20 + takeFrameS + (dist / 8) / 1.8 + 60 + 20)
+    ? Math.round(toPortal / walkSpeed + 20 + takeFrameS + netherDistance / 1.8 + shortPickSeconds(netherDistance) + 60 + 20)
     : Infinity
   const useNether = canNether && dist > SH_NETHER_MIN && netherS < walkS * 0.85
   return {
@@ -366,6 +374,14 @@ async function viaNetherTo (T, why) {
   if (tKey && tKey !== shNetherTargetKey) { shNetherTargetKey = tKey; shNetherTries = 0; shNetherBestDist = Infinity; shNetherInterrupts = 0 }
   const N = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
   const distN = () => dim() === 'the_nether' && state.pos ? Math.hypot(state.pos.x - N.x, state.pos.z - N.z) : Infinity
+  if (dim() === 'the_nether' && state.pos && !sit.foes && !sit.inLava && !sit.onFire && Number.isFinite(sit.pickLeft)) {
+    const choice = shRouteChoice({ pos: state.pos, stronghold: T, dimension: 'the_nether', obsidian: have('obsidian'),
+      hasIgniter: !!lighter(), hasBoat: have(/_boat$/) > 0, pickSwings: sit.pickLeft })
+    if (choice.reason === 'surface_cheaper') {
+      log(`${why}: с остатком кирок ${sit.pickLeft} штрек ≈ ${choice.netherS} с, выход здесь и ход по поверхности ≈ ${choice.walkS} с`)
+      if (await buildLocalExitPortal() || died || strategyInterrupted) return false
+    }
+  }
   const enteredFromOw = dim() === 'overworld'
   const prevBest = shNetherBestDist
   let succeeded = false

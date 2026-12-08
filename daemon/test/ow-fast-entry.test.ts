@@ -48,10 +48,10 @@ test('O after cast prep does not hunt, cook, make bed, shield or refresh wood', 
   assert.equal(f.wood.needed(), false)
 })
 
-test('O fast enter goes through portal before optional cooking and equipment', async () => {
+test('O fast enter checks nearby prey with one meal and enters before cooking or equipment', async () => {
   const f = fixture({portal:true})
   await f.enterNether()
-  assert.deepEqual(f.calls, ['portal'])
+  assert.deepEqual(f.calls, ['observe', 'portal'])
 })
 
 test('O flag OFF retains optional cooking/equipment', async () => {

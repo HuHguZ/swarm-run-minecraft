@@ -118,6 +118,16 @@ async function shaftDown (session, ctl, { length = 16, timeoutSeconds = 180, nig
     if (below.name === 'bedrock') { stopped = `бедрок на ${at(below.position)} — ниже мира нет`; break }
     if (isLava(below)) { stopped = `лава на ${at(below.position)} (снизу) — не копаю`; break }
     if (isWater(below)) { stopped = `вода на ${at(below.position)} (снизу) — не копаю`; break }
+    if (below.name === 'dripstone_block') {
+      // We stand on the visible top of this support. Removing it also drops
+      // an attached stalactite into the same column as the miner.
+      const underside = feet.offset(0, -2, 0)
+      const seen = (require('../perception/eyes') as typeof import('../perception/eyes')).seesNow(bot, underside)
+      if (!seen || bot.blockAt(underside)?.name === 'pointed_dripstone') {
+        stopped = `под ногами возможна пещера с капельником — не снимаю его опору на ${at(below.position)}; обхожу колодцем сбоку`
+        break
+      }
+    }
     // Чутьё: клетка под ногами и та, что под ней, и их стороны.
     let hazard = null
     for (const dy of [-1, -2]) {

@@ -2,6 +2,7 @@ import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { bastionMetrics, explicitBarterMetrics, deliveredBarterReceipts } from '../../src/campaign/nether-progress'
+import { barterReport } from '../../src/barter-marks'
 import { requireInheritedResumeBody } from '../lib/scene-nether-resume'
 import { REPO_ROOT } from '../../src/paths'
 
@@ -24,7 +25,8 @@ if (!process.env.ND_SERVER_LOG) throw new Error('resume requires the existing fa
 const minutes = Math.max(1, Math.min(240, Number(process.env.MINUTES) || 120))
 const eyes = Math.max(1, Math.min(14, Number(process.env.EYES) || 12))
 const until = process.env.UNTIL ?? 'end'
-if (!['end', 'pearls', 'rods', 'barter'].includes(until)) throw new Error('UNTIL must be end, pearls, rods, or barter')
+const requestedTickRate = Number(process.env.ND_TICK_RATE || process.env.TICK_RATE || 750)
+if (!['end', 'dragon', 'pearls', 'rods', 'barter'].includes(until)) throw new Error('UNTIL must be end, dragon, pearls, rods, or barter')
 const minimumTrades = Math.max(1, Math.min(144, Number(process.env.MIN_TRADES) || 4))
 const output = resolve(process.env.LAB_OUT ?? join(REPO_ROOT, 'daemon/lab-ne-resume.jsonl'))
 const campaignLog = output.replace(/\.jsonl$/, '') + '-' + new Date().toISOString().slice(11, 19).replace(/:/g, '') + '.campaign.log'
@@ -53,10 +55,14 @@ async function main(): Promise<void> {
     await call('stop')
     const initial = await status()
     const recalled = initial.dimension === 'overworld' ? await call('recall', { lines: 1 }) : null
-    requireInheritedResumeBody(initial, recalled?.detail?.state?.places?.['портал'])
-    if (initial.clock?.tickRate !== 750) throw new Error('resume requires verified requested 750 TPS on this connection')
+    requireInheritedResumeBody(initial, recalled?.detail?.state?.places?.['портал'], until === 'dragon')
+    if (initial.clock?.tickRate !== requestedTickRate) throw new Error(`resume requires verified requested ${requestedTickRate} TPS on this connection`)
     const seed = JSON.parse(readFileSync(join(REPO_ROOT, 'farm/slots.json'), 'utf8')).slots[slot].seed as string
-    const deathLines: () => string[] = (require('../lib/try-lab-ne-util') as typeof import('../lib/try-lab-ne-util')).deaths(process.env.ND_SERVER_LOG, player, statSync(process.env.ND_SERVER_LOG!).size)
+    const from = statSync(process.env.ND_SERVER_LOG!).size
+    const deathLines: () => string[] = (require('../lib/try-lab-ne-util') as typeof import('../lib/try-lab-ne-util')).deaths(process.env.ND_SERVER_LOG, player, from)
+    const native = until === 'dragon' ? (require('../lib/scene-kit') as typeof import('../lib/scene-kit')).createServerLog(process.env.ND_SERVER_LOG, player) : null
+    const dragonKill = native?.followDragonKill(from)
+    let advancement: string | null = null
     let extra: Record<string, string> = {}
     if (process.env.CENV) extra = JSON.parse(process.env.CENV)
     writeFileSync(campaignLog, '')
@@ -68,11 +74,14 @@ async function main(): Promise<void> {
     let exited = false; let childError: string | undefined
     child.on('exit', () => { exited = true })
     child.on('error', error => { childError = error.message; exited = true })
-    console.log(JSON.stringify({ resume: true, worldState: 'reused', seed, initial, until, eyes, requestedTickRate: 750 }))
+    console.log(JSON.stringify({ resume: true, worldState: 'reused', seed, initial, until, eyes, requestedTickRate }))
     let reached = false; let stoppedBy = 'game time budget'
     let best = { pearls: 0, rodUnits: 0, fireResistancePotions: 0 }
-    while (clock.now() - started < minutes * 60000 && clock.wall.now() - wallStarted < 15 * 60000) {
+    let lastGame = started, lastAdvance = wallStarted
+    while (clock.now() - started < minutes * 60000) {
       await Promise.race([clock.sleep(5000), clock.wall.sleep(1000)])
+      if (clock.now() > lastGame) { lastGame = clock.now(); lastAdvance = clock.wall.now() }
+      if (clock.wall.now() - lastAdvance > 90000) { stoppedBy = 'game clock stalled'; break }
       const state = await status(); const inventory = state.inventory
       const pearls = count(inventory, /^(ender_pearl|ender_eye)$/)
       const rodUnits = count(inventory, /^blaze_rod$/) * 2 + count(inventory, /^(blaze_powder|ender_eye)$/)
@@ -80,7 +89,8 @@ async function main(): Promise<void> {
       best = { pearls: Math.max(best.pearls, pearls), rodUnits: Math.max(best.rodUnits, rodUnits),
         fireResistancePotions: Math.max(best.fireResistancePotions, fireResistancePotions) }
       if (deathLines().length || state.health <= 0) { stoppedBy = 'death'; break }
-      reached = until === 'end' ? state.dimension === 'the_end'
+      if (dragonKill) advancement = dragonKill()
+      reached = until === 'dragon' ? advancement !== null : until === 'end' ? state.dimension === 'the_end'
         : until === 'pearls' ? pearls >= eyes && (fireResistancePotions > 0 || state.fireResistance === true)
           : until === 'barter' ? deliveredBarterReceipts(skillRows()) >= minimumTrades : rodUnits >= eyes
       if (reached) { stoppedBy = until; break }
@@ -91,12 +101,14 @@ async function main(): Promise<void> {
     await call('stop')
     const final = await status(); const deaths = deathLines()
     const text = readFileSync(campaignLog, 'utf8')
-    const barters = [...bastionMetrics(text), ...explicitBarterMetrics(skillRows())]
+    const explicitBarters = explicitBarterMetrics(skillRows())
+    const barters = [...bastionMetrics(text), ...explicitBarters]
     const result = { at: new Date().toISOString(), resume: true, worldState: 'reused', seed,
       ok: reached && deaths.length === 0 && final.health > 0, until, stoppedBy, minutes: (clock.now() - started) / 60000,
       wallSeconds: (clock.wall.now() - wallStarted) / 1000, deathCount: deaths.length, deaths, initial, final, best,
-      ingotsTraded: barters.reduce((total, row) => total + row.ingots, 0), barters, requestedTickRate: 750,
+      ingotsTraded: barterReport(text, explicitBarters.reduce((total, row) => total + row.ingots, 0)).ingotsTraded, barters, requestedTickRate,
       campaignLog: basename(campaignLog), skillsLog: basename(skillsLog) }
+    if (until === 'dragon') Object.assign(result, { advancement })
     if (until === 'barter') Object.assign(result, { scope: 'carried gold barter proof', minimumTrades, deliveredBarterReceipts: deliveredBarterReceipts(skillRows()) })
     appendFileSync(output, JSON.stringify(result) + '\n')
     console.log(JSON.stringify(result))

@@ -105,9 +105,9 @@ test('W78-1b: loopNight tries one physical unstuck on repeated 0-move nightWorkS
 
   // 3rd stall at same cell must NOT spam unstuck again
   calls.length = 0
-  await ctx.module.exports.loopNight(loop)
+  assert.equal(await ctx.module.exports.loopNight(loop), undefined)
   assert.equal(calls.filter(c => c.m === 'unstuck').length, 0, 'must NOT repeat unstuck on same stalled cell')
-  assert.equal(calls.some(c => c.m === 'wait' && c.p?.seconds === 15), true)
+  assert.equal(calls.some(c => c.m === 'wait'), false)
 })
 
 // ============================================================================

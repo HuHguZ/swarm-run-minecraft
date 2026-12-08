@@ -4,6 +4,22 @@ import test = require('node:test')
 import assert = require('node:assert/strict')
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { windowCandidates, planCast, geom } from '../src/cast'
+import { clearanceDig } from '../src/cast/base'
+import { missingHarvestTool } from '../src/items'
+
+test('W84: каменная кирка расчищает глубинный редстоун под раму с учётом времени без дропа', () => {
+  const mc = require('minecraft-data')('1.21.11')
+  const Block = require('prismarine-block')('1.21.11')
+  const stone = { name: 'stone_pickaxe', type: mc.itemsByName.stone_pickaxe.id }
+  const bot = { entity: { onGround: true }, inventory: { items: () => [stone] } }
+  const ore = Block.fromStateId(mc.blocksByName.deepslate_redstone_ore.defaultState)
+  assert.ok(missingHarvestTool(bot, ore, mc))
+  const action = clearanceDig(bot, ore, mc)
+  assert.equal(action.problem, null)
+  assert.ok(action.timeout >= ore.digTime(stone.type, false, false, false))
+  const obsidian = Block.fromStateId(mc.blocksByName.obsidian.defaultState)
+  assert.ok(clearanceDig(bot, obsidian, mc).problem)
+})
 
 // Штрек на y −54 (ноги) вдоль x 0..10 при z 0, вокруг глубинный сланец; озеро лавы на y −55 при x 11..20, z −3..3,
 // над ним сланец (лава за блоком: штрек встал «лава на 11,-55,0 (в 1 впереди)»).

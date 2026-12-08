@@ -112,7 +112,7 @@ function nearKnownPlace (session, pos) {
 
 // Что видно сейчас: сундуки и вагонетки с сундуком в radius, которых ещё не
 // брали. Каждому — догадка, что это за место, и вердикт lootable.
-function seen (session, { radius = 20 }: any = {}) {
+function seen (session, { radius = 20, visibleOnly = false }: any = {}) {
   const bot = session.bot
   const me = bot.entity.position
   const eye = me.offset(0, 1.62, 0)
@@ -123,11 +123,11 @@ function seen (session, { radius = 20 }: any = {}) {
   for (const p of blocks) {
     if (done.has(keyOf(p))) continue
     const center = p.offset(0.5, 0.5, 0.5)
-    if (center.distanceTo(eye) > 5 && !raySees(bot, eye, center)) continue
+    if (visibleOnly ? !pick.blockSeen(bot, p, { range: radius + 1 }) : center.distanceTo(eye) > 5 && !raySees(bot, eye, center)) continue
     const block = bot.blockAt(p)
     // Постройка, опознанная глазами (structures.js), — главнее догадки по соседям.
     const rec = structures.recordedAt(session, p)
-    const guess = (rec && structures.KINDS[rec.kind].ru) || guessStructure(bot, p)
+    const guess = (rec && structures.KINDS[rec.kind].ru) || guessStructure(bot, p, { visibleOnly })
     const mine = nearKnownPlace(session, p)
     const marks = structures.playerMarks(bot, p, rec ? rec.kind : null)
     const owned = !guess && lookOwned(bot, p)
@@ -144,6 +144,7 @@ function seen (session, { radius = 20 }: any = {}) {
   for (const e of ((Object.values(bot.entities) as any[]) as any)) {
     if (!e || e.name !== 'chest_minecart' || !e.position) continue
     if (e.position.distanceTo(me) > radius) continue
+    if (visibleOnly && !pick.aim(bot, e, { range: radius + 1 })?.point) continue
     const k = `cart:${e.id}`
     if (done.has(k)) continue
     out.push({ at: xyz(e.position), kind: 'chest_minecart', entityId: e.id, guess: 'заброшенная шахта', lootable: true, why: 'вагонетка с сундуком — шахта', dist: Math.round(e.position.distanceTo(me)) })
@@ -165,7 +166,7 @@ async function loot (session, ctl, { x, y, z, entityId, force = false, visibleOn
   const bot = session.bot
   let target = null
   if (entityId !== undefined || (x === undefined && z === undefined)) {
-    const all = seen(session, { radius: 24 })
+    const all = seen(session, { radius: 24, visibleOnly })
     target = entityId !== undefined ? all.find(s => s.entityId === entityId) : (force ? all[0] : all.find(s => s.lootable))
     if (!target) return { stopped: 'лутать нечего: сундуков с постройками игры рядом не вижу', seen: all.slice(0, 5) }
   } else {

@@ -28,6 +28,39 @@ function loadModuleWithMocks (relPath: string, overrides: Record<string, any> = 
   return mod.exports
 }
 
+test('W106: a shell missing visible walls can be completed for a nearby trader, with a way out and no exposed brute', async () => {
+  const booth = process.env.ND_BARTER_WALL_BOOTH, memory = process.env.ND_BARTER_TRADER_MEMORY
+  process.env.ND_BARTER_WALL_BOOTH = '1'; process.env.ND_BARTER_TRADER_MEMORY = '0'
+  try {
+    for (const problem of ['', 'brute', 'no trader', 'no tool', 'lost body']) {
+      const floor = new Vec3(5, 48, 20)
+      const gaps = new Set([floor.offset(0, 2, 0).toString(), floor.offset(-1, 0, 0).toString()])
+      const entity = { id: 2, name: problem === 'brute' ? 'piglin_brute' : 'piglin', position: floor.offset(4, 0, 0) }
+      const bot: any = { entity: { position: floor.offset(.5, 0, .5), onGround: true }, health: 20, world: {},
+        inventory: { items: () => [{ name: 'blackstone', count: 48 }] }, entities: { 2: entity },
+        blockAt: (p: any) => gaps.has(p.toString()) ? { name: 'air', boundingBox: 'empty' }
+          : { name: 'blackstone', boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] } }
+      let builds = 0, opens = 0
+      const mod = loadModuleWithMocks('daemon/src/bastion/tower-scan.ts', {
+        './take-gold-block': { gameClock: { now: () => 1 }, isBaby: () => false, aggressive: () => false, log() {}, sleep: async () => {},
+          fullCover: b => b?.boundingBox === 'block', countOf: (_bot, n) => n === 'blackstone' ? 48 : 0, xyz: p => p, Vec3 },
+        '../perception/eyes': { seesNow: () => true, entities: () => problem === 'no trader' ? [] : [{ id: 2, seen: true }] },
+        '../pick': { faceAim: () => true },
+        '../sealed': { ...require('../src/sealed'), digCell: async (_bot, p) => { opens++; gaps.add(p.toString()); return 'ok' } },
+        '../fortify': { canBreakOut: () => problem !== 'no tool', boxCheck: () => ({ ok: true, blocks: 3, ms: 1000 }),
+          boxIn: async () => { builds++; gaps.clear(); if (problem === 'lost body') bot.entity.position = floor.offset(2, 0, 0); return { placed: 3 } } }
+      })
+      const result = await mod.digBooth({ bot }, { aborted: false }, { sealedState: { own: new Set() } }, 120000)
+      assert.equal(builds, problem === '' || problem === 'lost body' ? 1 : 0)
+      assert.equal(opens, problem === '' ? 1 : 0)
+      assert.equal(!!result?.wall, problem === '')
+    }
+  } finally {
+    if (booth === undefined) delete process.env.ND_BARTER_WALL_BOOTH; else process.env.ND_BARTER_WALL_BOOTH = booth
+    if (memory === undefined) delete process.env.ND_BARTER_TRADER_MEMORY; else process.env.ND_BARTER_TRADER_MEMORY = memory
+  }
+})
+
 // ---------------------------------------------------------------------------
 // 1. W17B-1a: run-trade.ts barterAtSite cascade: digPit -> digBooth -> pearls/seek
 // ---------------------------------------------------------------------------

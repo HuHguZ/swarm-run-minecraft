@@ -64,8 +64,8 @@ test('W35-1: fallGuard never clicks out of 4.5-block reach (above > 2.86) and op
 
 test('W35-2: ensureEndPickaxe harvests stronghold oak_planks when pickaxe=0 & planks<2, and dragon stage crafts pocket pickaxe in End (w34 s1)', () => {
   const endSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/end.ts'), 'utf8')
-  assert.match(endSrc, /await act\('mine', \{ block: 'oak_planks,oak_fence'/,
-    'ensureEndPickaxe must mine stronghold oak_planks/oak_fence when 0 pickaxes and <2 planks before entering End')
+  assert.match(endSrc, /await act\('mine', \{ block: 'any_planks'/,
+    'ensureEndPickaxe needs boards that can actually be crafted into sticks')
   assert.match(endSrc, /have\(\/_pickaxe\$\/\) === 0 && \(lastCrystalsLeft === null \|\| lastCrystalsLeft > 0\)/,
     'dragon stage must craft a stone_pickaxe in The End if pocket materials exist and caged crystals remain')
 })

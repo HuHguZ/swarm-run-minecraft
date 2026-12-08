@@ -160,7 +160,7 @@ export async function rodsEngage (fr: RodsFarm) {
   // (abS1-s17-1 21.10: в 4 бл. под троном, 377 с, FR не выпит, шары — смерть).
   if (!fr.bail && !p.legacy && (fr.spawner || process.env.ND_BLAZE_STANCE !== '0') && !fr.camp && process.env.ND_BLAZE_MELEE !== '0') {
     fr.phase = 'бой мечом у спавнера'
-    fr.held = await (require('../../blaze-melee') as typeof import('../../blaze-melee')).meleeCamp(session, ctl, { spawner: fr.spawner, want: fr.want, deadline: fr.deadline, dead: fr.dead, setPhase: s => { fr.phase = s } })
+    fr.held = await (require('../../blaze-melee') as typeof import('../../blaze-melee')).meleeCamp(session, ctl, { spawner: fr.spawner, want: fr.want, deadline: fr.deadline, dead: fr.dead, allowRanged: p.allowRanged, setPhase: s => { fr.phase = s } })
     log('бой мечом', fr.held)
     fr.stopped = fr.held.stopped === 'набрал' ? null : fr.held.stopped
     fr.bail = !!fr.held.bail
@@ -231,8 +231,10 @@ export async function rodsLeave (fr: RodsFarm) {
   }
   // ND_BLZ_FR_RESERVE: бой брошен за 25 с до конца последнего FR (frExit) — та же яма и штрек, но под FR, пока шары не жгут.
   const frExit = !!fr.held?.frExit
+  // Встречный ифрит мог выполнить цель одного боя, когда для выхода нужно ещё несколько стержней.
+  const readyForHome = () => (require('../../items') as typeof import('../../items')).countOf(bot, 'blaze_rod') >= Math.max(fr.want, Number(fr.p?.homeRods) || 0)
   if (process.env.ND_BLZ_EXIT_UNDER === '1' && !ctl.aborted && !fr.dugIn && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
-      (!hasEffect(bot, 'fire_resistance') || frExit || process.env.ND_BLZ_EXIT_BORE === '1' && (require('../../items') as typeof import('../../items')).countOf(bot, 'blaze_rod') >= fr.want) &&
+      (!hasEffect(bot, 'fire_resistance') || frExit || process.env.ND_BLZ_EXIT_BORE === '1' && readyForHome()) &&
       liveBlazes(bot, fr.dead, 24).some(e => seesMe(bot, e) || (frExit || process.env.ND_BLZ_EXIT_BORE === '1') && e.position.distanceTo(bot.entity.position) < 12)) {
     fr.phase = 'под землю от трона'
     await shieldBeforeExitDig()
@@ -244,7 +246,7 @@ export async function rodsLeave (fr: RodsFarm) {
     let away: any = null
     // Яма не встала (помост тонкий: «лава/пусто у ямы» — nS11-s19-1, hC11-s18-1), а FR ещё есть — сразу закрытым штреком: он сам
     // начинает «в толщу пола» с открытого места (nether-cover.closedBore), глубже на 4 — в опору трона.
-    if ((fr.dugIn?.ok || frExit) && portal && worlds.worldOfRecord(portal) === 'the_nether' && !ctl.aborted) {
+    if ((fr.dugIn?.ok && readyForHome() || frExit) && portal && worlds.worldOfRecord(portal) === 'the_nether' && !ctl.aborted) {
       away = await (require('../../nether-cover') as typeof import('../../nether-cover')).closedBore(session, ctl, { x: portal.x, z: portal.z },
         // ND_BLZ_EXIT_BORE=1 (blz 21.10): закрытым штреком до самого портала (в 96 бл.), а не 24 шага: с середины пути тело шло поверху
         // без FR под шарами ифритов крепости и добивал иссушитель (qS13-s19-1: 5 стержней, 20 огня + 20 шаров на «портал/goto»).
@@ -274,7 +276,7 @@ export async function rodsLeave (fr: RodsFarm) {
   // ND_BLZ_RETRACE: набрал — домой по своему следу (fortress/legs.retraceHome), пока не в 20 бл. от портала или срок навыка.
   // ND_BLZ_FR_RESERVE: ушёл от трона под последним FR (яма не встала или штрек короток) — тоже домой по следу, при любом числе стержней.
   if (process.env.ND_BLZ_RETRACE === '1' && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
-      ((require('../../items') as typeof import('../../items')).countOf(bot, 'blaze_rod') >= fr.want || frExit && !(fr.dugIn?.ok && fr.dugIn?.sealed))) {
+      (readyForHome() || frExit && !(fr.dugIn?.ok && fr.dugIn?.sealed))) {
     fr.phase = 'домой по следу'
     try { fr.retrace = await (require('../../fortress/legs') as typeof import('../../fortress/legs')).retraceHome(session, ctl, { deadline: Math.max(gameClock.now() + 30000, fr.deadline) }) } catch (e) { fr.retrace = { ok: false, why: e.message } }
   }

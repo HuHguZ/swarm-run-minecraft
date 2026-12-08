@@ -124,7 +124,7 @@ async function stepRuin (s) {
   if (!(await ctx.routeGo(s.at, 16))) return false
   const r = await ctx.act('structure', { mode: 'explore', kind: 'ruined_portal', x: s.at.x, z: s.at.z, ...(Number.isFinite(s.at.y) ? { y: s.at.y } : {}), fromMap: true, maxDistance: 80, gold: false, timeoutSeconds: 120 })
   const took = (r.detail && r.detail.took) || {}
-  if (!Object.keys(took).length) {
+  if (!Object.keys(took).length && !r.detail?.done && r.status !== 'interrupted') {
     await ctx.act('goto', { x: s.at.x, z: s.at.z, range: 4, timeoutSeconds: 40 })
     await ctx.act('structure', { mode: 'explore', kind: 'ruined_portal', maxDistance: 40, gold: false, timeoutSeconds: 90 })
   }

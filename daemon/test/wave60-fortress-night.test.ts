@@ -220,7 +220,7 @@ test('W60-3: tour() triggers early far-brick leap after 1 frontier step when >=6
 //        with a clean 15s wait instead of spinning 900x/min!
 // ============================================================================
 
-test('W60-4: loopNight throttles repeated 0-ms zero-progress nightWorkStep spin with 15s wait', async () => {
+test('W60-4: idle night work yields to speedrun planning in safety and throttles under threat', async () => {
   const source = campaignTs()
   const code = declarationsOf(source, 'tryNightSurface', 'loopNight')
   const waits: number[] = []
@@ -278,10 +278,9 @@ test('W60-4: loopNight throttles repeated 0-ms zero-progress nightWorkStep spin 
   // 1st 0-ms noop: streak=1, no wait yet
   await ctx.loopNight(loop)
   assert.equal(waits.length, 0)
-  // 2nd 0-ms noop: streak=2 -> throttles with 15s wait!
+  assert.equal(await ctx.loopNight(loop), undefined)
+  assert.deepEqual(waits, [])
+  ctx.sit.foes = 1
   await ctx.loopNight(loop)
-  assert.deepEqual(waits, [15], '2nd consecutive 0-ms zero-progress nightWorkStep must throttle with wait 15s')
-  // 3rd 0-ms noop: throttles with another 15s wait!
-  await ctx.loopNight(loop)
-  assert.deepEqual(waits, [15, 15])
+  assert.deepEqual(waits, [15])
 })

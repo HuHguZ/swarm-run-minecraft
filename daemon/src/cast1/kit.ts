@@ -3,7 +3,8 @@
 import * as gameClock from '../game-clock'
 import { goals } from 'mineflayer-pathfinder'
 import { sleep } from '../movement'
-import { missingHarvestTool, equipBestTool } from '../items'
+import { equipBestTool } from '../items'
+import { clearanceDig } from '../cast/base'
 import { placeBlockAt, towerUp } from '../build'
 import { C, DOWN, FILLER, PLACE1, SIDES4, UP, cells, fluid, isAirB, keyOf, solid, useAt } from './geometry'
 
@@ -79,9 +80,9 @@ export async function digOne (ox: OneCast, q) {
   }
   const risk = C().digRisk(x => bot.blockAt(x), q)
   if (risk && !/жидкость сбоку/.test(risk)) return risk
-  const problem = b.boundingBox === 'empty' ? null : missingHarvestTool(bot, b, session.mcData)
+  const { problem, timeout } = clearanceDig(bot, b, session.mcData)
   if (problem) return problem
-  try { await equipBestTool(bot, b); await C().digVisible(bot, b, 8000); report.dug++ } catch {}
+  try { await equipBestTool(bot, b); await C().digVisible(bot, b, timeout); report.dug++ } catch {}
   return isAirB(bot.blockAt(q)) ? null : 'не выкопано'
 }
 

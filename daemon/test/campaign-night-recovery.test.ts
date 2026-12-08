@@ -41,6 +41,14 @@ test('W23 night health-refused stairs yield the MineIron step to existing food r
   assert.deepEqual(f.calls, ['dig_down'], 'the caller yields after its first actual no-progress receipt')
 })
 
+test('a starving player at the discovered portal can finish the chosen entry with nine health', async () => {
+  const f = fixture({ night: false, hp: 9, food: 14 })
+  f.context.stage = 'dragon'
+  f.context.known.endPortal = { x: -350, y: 35, z: -635 }
+  assert.equal((await f.context.act('kit', { for: 'end' })).status, 'done')
+  assert.deepEqual(f.calls, ['kit'])
+})
+
 test('daytime recovery keeps the same handoff, while ordinary night policy remains unchanged', async () => {
   const day = fixture({ night: false })
   await assert.rejects(day.context.act('dig_down', {}), /сначала еда/)

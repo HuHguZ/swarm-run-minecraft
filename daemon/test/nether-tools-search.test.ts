@@ -125,6 +125,11 @@ function carriedRecipeFixture({ planks = 4, interruptedAfterTable = false, table
         interrupted = interruptedAfterTable
         return true
       }
+      if (item === 'stick') {
+        if (state.inventory.oak_planks < 2) return false
+        state.inventory.oak_planks -= 2; state.inventory.stick += 4
+        return true
+      }
       if (item === 'stone_pickaxe') {
         if (!state.inventory.crafting_table || state.inventory.cobblestone < 3 || state.inventory.stick < 2) return false
         if (pickAck) {
@@ -157,6 +162,16 @@ test('an actually missing table plank cannot be replaced by the carried recipe s
   assert.equal((await replenishNetherTools(f.port)).ready,false)
   assert.equal(f.calls.some(c => c.method === 'craft'),false)
   assert.equal(f.state.pickSwings,242)
+})
+
+test('a worn iron pick and eight planks pay for both a table and sticks without walking for stems', async () => {
+  const f = carriedRecipeFixture({ planks: 8 })
+  Object.assign(f.state.inventory, { stick: 1, iron_pickaxe: 1, stone_pickaxe: 0 })
+  f.state.pickSwings = 176
+  assert.equal((await replenishNetherTools(f.port)).ready, true)
+  assert.deepEqual(f.calls.map(c => c.params.item || c.params.block), ['crafting_table', 'crafting_table', 'stick', 'stone_pickaxe'])
+  assert.equal(f.state.inventory.oak_planks, 2)
+  assert.equal(f.state.pickSwings, 307)
 })
 
 test('the carried recipe respects Tactical cancellation and actual table and pick receipts', async () => {

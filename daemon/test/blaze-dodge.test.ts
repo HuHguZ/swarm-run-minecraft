@@ -25,6 +25,17 @@ test('одна сторона закрыта (лава) — уход в друг
   assert.ok(p && p.uz < 0, JSON.stringify(p))
 })
 
+test('при двух свободных сторонах рефлекс уходит от шара с противоположной от второго ифрита стороны', () => {
+  const body = { x: 0.5, y: 64, z: 0.5, vx: 0, vz: 0 }
+  const ball = { p0: { x: 8.5, y: 65, z: 0.5 }, dir: { x: -1, y: 0, z: 0 }, age: 2 }
+  for (const side of [-1, 1]) {
+    const nearby = [{ x: 0.5, y: 64, z: 0.5 + side * 2.4 }]
+    const plan = planDodge(body, [ball], (_x, z) => Math.abs(z) > 0.99, 1.2, null, nearby)
+    assert.ok(plan.clear > 0)
+    assert.equal(plan.uz, -side)
+  }
+})
+
 test('клавиши относительно взгляда: смотрит на +x — вперёд к +x, вбок к +z', () => {
   // prismarine-physics: Y = π − yaw, вперёд (−sinY, cosY); yaw = −π/2 → вперёд (+1, 0)
   assert.deepEqual(keysFor(-Math.PI / 2, 1, 0), { forward: true, back: false, right: false, left: false })
@@ -91,6 +102,27 @@ test('рефлекс: ифрит вплотную (1.5 бл. к +x), шаров 
   bot.emit('physicsTick')
   assert.equal(rx.active(), false)
   assert.equal(keys.back, false)
+  rx.stop()
+})
+
+test('огнестойкость отдаёт ноги бою с иссушителем, но не защищает от ближнего удара ифрита', () => {
+  const { EventEmitter } = require('node:events')
+  const { Vec3 } = require('vec3')
+  const { attachReflex } = require('../src/blaze/dodge')
+  const bot: any = Object.assign(new EventEmitter(), { entity: { position: new Vec3(.5, 64, .5), velocity: new Vec3(0, 0, 0), yaw: 0 }, setControlState() {} })
+  let protectedNow = true, radarChecks = 0, near = []
+  const rx = attachReflex(bot, { flying: () => { radarChecks++; return [] } }, () => true,
+    { fireImmune: () => protectedNow, preempt: () => new Vec3(.5, 64, 10.5), near: () => near })
+  bot.emit('physicsTick')
+  assert.equal(rx.active(), false)
+  assert.equal(radarChecks, 0)
+  near = [new Vec3(2, 64, .5)]
+  bot.emit('physicsTick')
+  assert.equal(rx.active(), true)
+  near = []; protectedNow = false
+  bot.emit('physicsTick')
+  assert.equal(radarChecks, 1)
+  assert.equal(rx.active(), true, 'the charged blaze volley takes over immediately after the effect ends')
   rx.stop()
 })
 

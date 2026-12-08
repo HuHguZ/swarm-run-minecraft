@@ -55,6 +55,17 @@ test('колодец: снег под ногами без лопаты — ко�
   assert.equal(bot.entity.position.y, 64)
 })
 
+test('a miner above an unseen dripstone attachment keeps the support intact and reports the cave bypass', async () => {
+  const { session, ctl, bot } = rig({ '0,69,0': 'dripstone_block', '0,68,0': 'pointed_dripstone' })
+  const original=bot.blockAt
+  let hiddenReads=0
+  bot.blockAt=p=>{ if(p.y===68)hiddenReads++; return original(p) }
+  const result=await shaftDown(session,ctl,{length:4,timeoutSeconds:20})
+  assert.match(result.stopped,/пещера с капельником/)
+  assert.equal(result.dug,0)
+  assert.equal(hiddenReads,0)
+})
+
 test('колодец: скелет сверху, тело уже в колодце — крышка над головой и вниз дальше', async () => {
   const { session, ctl, bot, placed } = rig()
   const orig = build.placeBlockAt

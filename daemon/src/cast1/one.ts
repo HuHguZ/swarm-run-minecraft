@@ -5,7 +5,7 @@ import { placeBlockAt } from '../build'
 import * as gameClock from '../game-clock'
 import { sleep, xyz } from '../movement'
 import {
-  OneCast, climb, cnt, digOne, dropPlan, dumpLava, fill, goG, hazard, late, placeOne, regainWater, strayWater, syncH, tr
+  OneCast, climb, cnt, digOne, dropPlan, dumpLava, fill, goG, hazard, late, placeOne, regainWater, strayWater, syncH, topLeft, tr
 } from './kit'
 import { C, PLACE1, cells, fluid, geomOf1, isAirB, keyOf, solid, sourceState1 } from './geometry'
 import { lavaBodyOpen, materialNeed1, plan1, pourInto, shoreFirst } from './plan'
@@ -73,7 +73,10 @@ async function oneShore (ox: OneCast) {
   if (!(await goG(ox, 0))) {
     const near = plan.dig.map(q => new Vec3(q.x, q.y, q.z)).filter(q => C().eyes(bot).distanceTo(q.offset(0.5, 0.5, 0.5)) <= 4.3).sort((a, b) => b.y - a.y)
     for (const q of near.slice(0, 12)) { if (late(ox)) break; await digOne(ox, q) }
-    if (!(await goG(ox, 0))) return { ...report, built: false, stopped: `не встал на берег ${g.G(0, 0).x},${g.G(0, 0).y},${g.G(0, 0).z}` }
+    if (!(await goG(ox, 0))) {
+      const shore = xyz(g.G(0, 0))
+      return { ...report, built: false, shore, seconds: (gameClock.now() - ox.t0) / 1000, stopped: `не встал на берег ${shore.x},${shore.y},${shore.z}` }
+    }
   }
   await C().centreOn(bot, ctl, g.G(0, 0))
   tr(ox, 'на берегу')
@@ -223,6 +226,13 @@ async function oneCells (ox: OneCast) {
     // Лавы со столба нет — столб на соседнюю клетку берега (S8b 07.10: рамы 8/10–9/10 «лавы со столба не достать» — треть
     // таймаутов литья; верх рамы достаётся и из G(±1), а лава под ним — новые клетки озера). ND_CAST1_SHIFT=0 — выкл.
     while (!r.ok && r.fatal && /со столба|в досягаемости нет/.test(r.why) && !late(ox) && await shiftPillar(ox, t.h)) r = await castCell(ox, t)
+    // У последней перекладины есть боковая грань готового обсидиана. На блок ниже черпак достаёт дальше по озеру.
+    if (!r.ok && r.fatal && /со столба/.test(r.why) && t.top && topLeft(ox) === 1 && !late(ox)) {
+      if (ox.h > 1) await C().descend(bot, ctl, ox.pc.y + 1, report)
+      syncH(ox)
+      if (ox.h === 1) r = await castCell(ox, t)
+      while (!r.ok && (!r.fatal || /со столба/.test(r.why)) && !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, 1)) r = await castCell(ox, t)
+    }
     tr(ox, `${t.c.x},${t.c.y},${t.c.z}: ${r.ok ? `obsidian${r.dbg ? ` (${r.dbg})` : ''}` : r.why}`)
     if (!wet) { const sw = strayWater(ox); if (sw.length) { wet = true; tr(ox, `вода вне жёлоба: ${sw.slice(0, 6).join(' ')}${sw.length > 6 ? ` …всего ${sw.length}` : ''}`) } }
     if (!r.ok) { stopped = `клетка ${t.c.x},${t.c.y},${t.c.z}: ${r.why}`; break }

@@ -1,6 +1,7 @@
 // Опыт C, выключен: цена только относительно опор, действительно увиденных телом.
 import { Vec3 as SurfaceVec3 } from 'vec3'
 import { surface as sightSurface, seesNow } from '../perception/eyes'
+import { toolBudget } from '../items'
 
 type Sample = { x: number; y: number; z: number }
 type Surface = { samples: Sample[]; ticks: number; waterSeen: Map<string, boolean> }
@@ -11,7 +12,9 @@ export const surfaceWalkOn = bot => env('ND_OW_SURFACE_WALK') === '1' &&
 
 export function startSurfaceWalk(bot) {
   if (!surfaceWalkOn(bot)) return null
-  const context: Surface = { samples: [], ticks: 0, waterSeen: new Map() }
+  const priorRim = bot._ndOwSurfaceRim
+  const samples = priorRim && priorRim.world === bot.world ? [priorRim.cell] : []
+  const context: Surface = { samples, ticks: 0, waterSeen: new Map() }
   const scope = { previous: bot._ndOwSurfaceWalk, context, observe: () => {
     if (bot._ndOwSurfaceWalk === context && ++context.ticks % 10 === 0) observeSurface(bot)
   } }
@@ -24,7 +27,15 @@ export function startSurfaceWalk(bot) {
 export function stopSurfaceWalk(bot, scope) {
   if (!scope) return
   bot.removeListener?.('physicsTick', scope.observe)
-  if (bot._ndOwSurfaceWalk === scope.context) bot._ndOwSurfaceWalk = scope.previous
+  if (bot._ndOwSurfaceWalk === scope.context) {
+    if (!scope.previous) {
+      const cell = recoveryTarget(bot)
+      // An interrupted scout may call explore again from the bottom. Keep the
+      // actual observed rim until we climb out or travel beyond its vicinity.
+      bot._ndOwSurfaceRim = cell ? { world: bot.world, cell } : null
+    }
+    bot._ndOwSurfaceWalk = scope.previous
+  }
 }
 
 export function observeSurface(bot) {
@@ -129,12 +140,11 @@ export async function recoverSurface(session, ctl, deadline) {
   const left = Math.min(30, Math.max(0, deadline - clock.now()) / 1000)
   // surface имеет минимальный бюджет 10 с; не продлеваем срок исходного хода.
   if (left < 10) return false
-  const fromY = bot.entity.position.y
   const previous = bot._ndOwSurfaceRecovering
   bot._ndOwSurfaceRecovering = true
   try {
     await (require('../survival') as typeof import('../survival')).surface(session, ctl,
-      { targetY: target.y, timeoutSeconds: left, preferPillar: true, hand: false, recover: true })
+      { targetY: target.y, timeoutSeconds: left, preferPillar: true, hand: toolBudget(bot, 'pickaxe') <= 0, recover: true })
   } finally { bot._ndOwSurfaceRecovering = previous }
-  return bot.entity.position.y >= fromY + 1
+  return !ctl.aborted && (bot.entity.position.y >= target.y || !recoveryTarget(bot))
 }

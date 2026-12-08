@@ -28,6 +28,12 @@ test('W17B-N2: shRouteChoice picks Nether 8:1 when 10 obsidian + igniter + far s
   const c1 = shRouteChoice(base)
   assert.equal(c1.route, 'nether')
   assert.equal(c1.reason, 'cheaper_8to1')
+  const w106 = { ...base, pos: { x: 106, z: 95 }, portal: { x: 76, z: 65 }, stronghold: { x: 320, z: 1344 }, obsidian: 14 }
+  assert.equal(shRouteChoice({ ...w106, pickSwings: 65 }).route, 'walk')
+  assert.equal(shRouteChoice({ ...w106, pickSwings: 400 }).route, 'nether')
+  const stranded = { ...w106, pos: { x: 52, z: 97 }, dimension: 'the_nether', pickSwings: 0 }
+  assert.equal(shRouteChoice(stranded).reason, 'surface_cheaper')
+  assert.equal(shRouteChoice({ ...stranded, pickSwings: 200 }).reason, 'in_nether')
   assert.ok(c1.netherS < c1.walkS * 0.85, `expected netherS (${c1.netherS}) < 0.85 * walkS (${c1.walkS})`)
 
   // Close stronghold (<= 500 blocks): walk directly

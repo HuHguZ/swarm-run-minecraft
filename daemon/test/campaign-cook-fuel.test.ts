@@ -1,4 +1,5 @@
 import { campaignTs } from './campaign-source'
+import { campaign } from './campaign-fixture'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -48,6 +49,30 @@ function fixture(extra: Record<string, number> = {}, { food = 10, hp = 20 } = {}
   vm.runInNewContext(transformSync(declaration('cook') + '\n' + declaration('smeltAll') + '\nthis.cook=cook;this.smeltAll=smeltAll', { loader: 'ts' }).code, cjsContext(ctx))
   return { ctx, inventory, calls }
 }
+
+test('W106: a safe Nether stop bakes the six carried potatoes with local furnace stone and coal', async () => {
+  for (const foes of [0, 1]) {
+    const inventory = { potato: 6, baked_potato: 0, coal: 2, cobbled_deepslate: 70, blackstone: 128,
+      stone_pickaxe: 3, crafting_table: 2, warped_planks: 2, ender_pearl: 5, suspicious_stew: 2 }
+    const state = { inventory, dimension: 'the_nether', pos: { x: -12, y: 52, z: 29 }, health: 20, food: 15 }
+    const calls = []
+    const c = campaign(state, { foes, free: 8, work: { sealed: true } }, (method, p) => {
+      if (method === 'smelt') {
+        assert.equal(p.item, 'baked_potato')
+        assert.equal(p.count, 6)
+        calls.push(method)
+        inventory.potato -= p.count
+        inventory.baked_potato += p.count
+        inventory.coal--
+      }
+      return {}
+    })
+    await c.chores()
+    assert.equal(calls.length, foes ? 0 : 1)
+    assert.equal(inventory.baked_potato, foes ? 0 : 6)
+    assert.equal(inventory.ender_pearl, 5)
+  }
+})
 
 test('Y22 cooking uses its one log and two planks instead of refusing future depth reserve', async () => {
   const f = fixture()

@@ -5,6 +5,7 @@ import path = require('node:path')
 import * as vm from 'node:vm'
 import { createRequire } from 'node:module'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
+const mcData = require('minecraft-data')('1.21.11')
 
 import { runDeepLava } from '../src/campaign/deep-lava'
 import { cjsContext } from './cjs-context'
@@ -75,6 +76,7 @@ test('W14-3a: shiftPillar(ox, 0) shifts under Y=-54 deepslate ceiling [j=2,3] wi
   // Underground deepslate ceiling at j=2,3 above G(±1) (Slot 4 L431 exact geometry!)
   for (const col of [-1, 1]) for (const j of [2, 3]) blocks.set(k(g.G(col, j)), 'deepslate')
   // Lava source reachable from G(1, 0)
+  for (const cell of t.cells(g).filter((c: any) => c.h > 0)) blocks.set(k(cell.c), 'obsidian')
   blocks.set(k(g.H(1, -1)), 'lava')
 
   const botPos = g.G(0, 0).offset(0.5, 0, 0.5)
@@ -103,7 +105,7 @@ test('W14-3a: shiftPillar(ox, 0) shifts under Y=-54 deepslate ceiling [j=2,3] wi
     pathfinder: { setGoal () {} }
   }
   const ox: any = {
-    session: { mcData: null },
+    session: { mcData },
     ctl: { aborted: false, onAbort: [] },
     p: {},
     bot,
@@ -167,7 +169,7 @@ test('W14-3a: shiftPillar(ox, 2) digs safe deepslate ceiling in G(±1,2..3) and 
     pathfinder: { setGoal () {} }
   }
   const ox: any = {
-    session: { mcData: null },
+    session: { mcData },
     ctl: { aborted: false, onAbort: [] },
     p: {},
     bot,
@@ -232,7 +234,7 @@ test('W14-3b: castCell clears overhanging deepslate blocking lava ray at ground 
     pathfinder: { setGoal () {} }
   }
   const ox: any = {
-    session: { mcData: null },
+    session: { mcData },
     ctl: { aborted: false, onAbort: [] },
     p: {},
     bot,
@@ -394,7 +396,7 @@ test('W14-3d: oneCells steps back onto G(ox.col,0) when slipped to y=-55 trough 
     pathfinder: { setGoal () {} }
   }
   const ox: any = {
-    session: { mcData: null },
+    session: { mcData },
     ctl: { aborted: false, onAbort: [] },
     p: {},
     bot,

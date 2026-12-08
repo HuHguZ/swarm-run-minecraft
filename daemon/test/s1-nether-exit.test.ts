@@ -31,3 +31,46 @@ test('leaving the Nether without a recorded arrival portal routes to the overwor
   const portal = requests.findIndex(r => r.method === 'portal')
   assert.ok(portal === -1 || requests.findIndex(r => r.method === 'ne_route') < portal, 'portal enter only after the route')
 })
+
+test('a later campaign turn retraces the recorded portal route with eyes after an interrupted blaze fight', async () => {
+  const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 74, y: 80, z: -190 },
+    armor: {}, inventory: { ender_eye: 11, ender_pearl: 2, blaze_powder: 1, blaze_rod: 4 } }
+  const methods: string[] = []
+  const socket = campaignSocket((method, params) => {
+    methods.push(method)
+    if (method === 'craft') {
+      assert.equal(params.item, 'ender_eye')
+      assert.equal(params.count, 1)
+      state.inventory.ender_eye++
+      state.inventory.ender_pearl--
+      state.inventory.blaze_powder--
+      return rpcDone({ crafted: 1 }, state)
+    }
+    if (method === 'fortress') {
+      assert.equal(params.mode, 'retrace')
+      if (methods.filter(m => m === 'fortress').length === 1) {
+        state.pos = { x: 95, y: 80, z: -195 }
+        return rpcDone({ ok: false, far0: 203, far: 216, legs: 3, followed: 28, remaining: 180 }, state)
+      }
+      state.pos = { x: 2, y: 84, z: 1 }
+      return rpcDone({ ok: true, far0: 203, far: 1, legs: 22 }, state)
+    }
+    if (method === 'flee') { assert.equal(params.portalTrail, true); assert.equal(params.frameEyes, 12) }
+    if (method === 'portal') state.dimension = 'overworld'
+    return rpcDone(method === 'situation' ? { surface: false, foes: 2, fight: { order: [{ name: 'blaze' }] } } : {}, state)
+  })
+  const c = campaignVm(`
+    state = fixtureState; sit = { surface: false, foes: 2, fight: { order: [{ name: 'blaze' }] } };
+    known.netherPortal = { x: 2, y: 84, z: 0, dimension: 'the_nether' };
+    module.exports = { leave: returnFromNether };
+  `, { socket, env: { ND_BLZ_RETRACE: '1' }, wrap: withClockFixture, globals: { AbortController, fixtureState: state } })
+  assert.equal(await c.module.exports.leave(), true)
+  assert.equal(methods.filter(m => m === 'fortress').length, 2, 'the second slice follows a proven trail even when the bend first led farther away')
+  assert.ok(methods.indexOf('fortress') >= 0 && methods.indexOf('fortress') < methods.indexOf('portal'))
+  assert.equal(methods.includes('nether_tunnel'), false)
+  assert.equal(state.dimension, 'overworld')
+  assert.equal(state.inventory.ender_eye, 12)
+  assert.equal(state.inventory.ender_pearl, 1)
+  assert.ok(methods.indexOf('flee') >= 0 && methods.indexOf('flee') < methods.indexOf('craft'), 'leave the line of fire before crafting')
+  assert.ok(methods.indexOf('craft') < methods.indexOf('fortress'))
+})

@@ -12,6 +12,8 @@ test('living inherited Overworld kit resumes only with the actual recalled porta
 })
 
 test('death and unsupported dimensions never become an inherited resume', () => {
+  assert.doesNotThrow(() => requireInheritedResumeBody({ dimension: 'the_end', health: 20 }, undefined, true))
+  assert.throws(() => requireInheritedResumeBody({ dimension: 'the_end', health: 0 }, undefined, true), /living inherited/)
   const portal = { x: -6, y: 67, z: 6 }
   for (const body of [{ dimension: 'overworld', health: 0 }, { dimension: 'the_nether', health: 0 }, { dimension: 'the_end', health: 20 }]) {
     assert.throws(() => requireInheritedResumeBody(body, portal), /living inherited/)

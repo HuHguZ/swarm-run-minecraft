@@ -12,7 +12,7 @@ describe('Wave 53 Nether: 72-ingot s1 low-pick escape & barter iron, 63-ingot Vi
     assert.match(netherSrc, /if \(!hasLowPickEscape\) \{\s*await goToward\(\{ x: tx, y: state\.pos\.y, z: tz \}, 8, 1, null\)/)
 
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
-    assert.match(seekSrc, /const noLowPickSeek = !\(bot\.inventory\?\.items\?\.\(\) \|\| \[\]\)\.some/)
+    assert.match(seekSrc, /openTradingPocketWall\(bot, ctl, dx, dz, !!pickToUse, E\.seesNow\)/)
 
     const { watchDamage, closeRun } = require('../src/bastion/run')
     const fullIron = { name: 'iron_pickaxe', type: 1, maxDurability: 250, durabilityUsed: 0 }

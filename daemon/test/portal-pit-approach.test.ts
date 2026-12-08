@@ -12,6 +12,88 @@ const sourceFile = process.env.PORTAL_APPROACH_SOURCE || path.join(__dirname, '.
 const realRequire = createRequire(sourceFile)
 const sourceCode = text => transformSync(text, { loader: 'ts' }).code
 
+test('stronghold exploration remembers visible floor and retries failed paths only after moving', () => {
+  const { roomFrontier } = require('../src/endportal/room-steps')
+  const { roomMark } = require('../src/endportal/room-state')
+  const position = new Vec3(0.5, 1, 0.5)
+  const bot = {
+    entity: { position, height: 1.8 },
+    blockAt: p => ({ position: p, name: p.y <= 0 ? 'stone_bricks' : 'air', boundingBox: p.y <= 0 ? 'block' : 'empty' }),
+    world: { raycast: (from, direction, distance) => from.plus(direction.scaled(distance)).x > 3 ? {} : null }
+  }
+  const rx: any = { bot, known: new Map(), visited: [], failed: new Set(), holdCells: new Set(), frontier: new Map(),
+    session: { _roomExplore: {} }, last: position.clone(), walked: 0, picks: new Map() }
+  const tick: any = {}
+  roomFrontier(rx, tick)
+  assert.ok(rx.known.has('2,1,0'))
+  assert.ok(!rx.known.has('4,1,0'))
+  assert.ok(tick.nodes.every(n => n.pos.x < 3))
+  rx.failed.add('4,1,0')
+  rx.session._roomExplore.failedFrom = position.floored()
+  roomMark(rx)
+  assert.equal(rx.failed.size, 1)
+  position.x += 6
+  roomMark(rx)
+  assert.equal(rx.failed.size, 0)
+})
+
+test('a resolved stronghold path only succeeds when the body is inside the native GoalNear radius', async () => {
+  const { walkTo } = require('../src/endportal/common')
+  const bot = { entity: { position: new Vec3(284.5, -6, 1349.5) },
+    pathfinder: { goto: async () => {}, setGoal: () => {} }, blockAt: () => null }
+  const ctl = { aborted: false, onAbort: [] }
+  const target = new Vec3(350, -28, 1332)
+  assert.equal((await walkTo(bot, ctl, target, 1, 1500)).ok, false)
+  bot.entity.position = target.offset(0.5, 1, 0.5)
+  assert.equal((await walkTo(bot, ctl, target, 1, 1500)).ok, true)
+})
+
+test('a moving A* detour releases the portal approach when its own budget expires', async () => {
+  const { declSource } = require('./source-fixture')
+  let cancelled = false, guardStopped = false, jumped = false
+  const path = Object.assign(new Promise(() => {}), { cancel: () => { cancelled = true } })
+  const context: any = { goals: { GoalNear: class {} }, gotoPath: () => path,
+    stuckGuard: () => ({ promise: new Promise(() => {}), stop: () => { guardStopped = true } }),
+    unstick: async () => { jumped = true }, withTimeout: async (_p, ms, reason) => { assert.equal(ms, 12000); throw new Error(reason) } }
+  vm.runInNewContext(sourceCode(declSource(sourceFile, 'walkNear') + ';this.run = walkNear'), cjsContext(context))
+  const bot = { entity: { position: new Vec3(27.5, 37, 17.5) }, pathfinder: { setGoal() {} } }
+  const result = await context.run({ bot }, { aborted: false }, new Vec3(24, 31, 15), 0, 12000)
+  assert.equal(result.ok, false)
+  assert.equal(cancelled && guardStopped, true)
+  assert.equal(jumped, false)
+})
+
+test('a supported frame block hidden from the builder is completed from a visible adjacent stand', async () => {
+  const { declSource } = require('./source-fixture')
+  const target = new Vec3(133, 52, 49), ref = target.offset(0, -1, 0)
+  const start = new Vec3(130.5, 49, 51.5), stand = new Vec3(135, 51, 49)
+  const hidden = new Vec3(131, 50, 49)
+  let placed = false
+  const bot = { entity: { position: start }, blockAt: (p: any) => ({
+    name: p.equals(ref) || placed && p.equals(target) ? 'obsidian' : 'air'
+  }) }
+  const positions: any[] = []
+  const ctx: any = {
+    gameClock: { now: () => 0 }, FRAME_BLOCK: 'obsidian', REACH: 4.2,
+    neighbours: () => [ref], isSolid: b => b.name === 'obsidian', isFluid: () => false,
+    reader: b => b.blockAt, standable: () => true, standSpots: () => [{ pos: hidden }, { pos: stand }],
+    inReach: async () => true, sleep: async () => {}, walkNear: async (_s, _c, p) => { bot.entity.position = p.offset(0.5, 0, 0.5) },
+    require: name => name.endsWith('/pick')
+      ? { faceAim: (_b, _r, _f, { eye }) => eye.x > target.x, eyeHeight: () => 1.62 }
+      : { canSeePoint: (_b, p) => p.x > target.x },
+    putFrameBlock: async () => {
+      positions.push(bot.entity.position.x)
+      placed = bot.entity.position.x > target.x
+      return placed ? { ok: true } : { ok: false, noFace: true, why: 'грань постановки не видна' }
+    }
+  }
+  vm.runInNewContext(sourceCode(declSource(sourceFile, 'buildFrame') + ';this.run = buildFrame'), cjsContext(ctx))
+  const r = await ctx.run({ bot }, {}, { origin: target, axis: 'z', frame: [target], inner: [] }, 2000)
+  assert.deepEqual(positions, [start.x, stand.x + 0.5])
+  assert.equal(r.standing, 1)
+  assert.equal(r.placed, 1)
+})
+
 test('проход без кирки использует видимую расчистку, не требование выпадения ресурса', async () => {
   const ctl = { aborted: false, onAbort: [] }
   const cell = new Vec3(0, 66, 0)

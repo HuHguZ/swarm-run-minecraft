@@ -5,13 +5,13 @@ import { state, sit, memorySnapshot, died, known, fightGearWanted, homeForGearSt
   setHomeForGearState, setStage } from '../state'
 import { log } from '../log'
 import { refresh, sense } from '../observe'
-import { have, y, dim, pearlsNow, foodUnits, goldOn, lighter, FOOD, fireResReady } from '../queries'
+import { have, y, dim, pearlsNow, foodUnits, goldOn, lighter, FOOD, fireResNow, fireResReady } from '../queries'
 import { STAGES, OTHER_WORLD, weakAndHungry, READY, netherLack, fightReady, fightLack, stageRun } from '../stages/table'
 import { eyesWant, bastionPearlsPending, rodsWanted, netherRetryState } from '../nether-plan'
 import { act } from '../act'
 import { leaveWater, boxAndDown, markSealedBurrow, inSealedBurrow } from '../danger'
-import { returnFromNether, walkAway } from '../travel'
-import { craft, ensurePick } from '../kit'
+import { returnFromNether, walkAway, carriedExitEyes, leaveBlazeFire } from '../travel'
+import { ensurePick } from '../kit'
 import { deepCast } from '../deep-cast'
 import { continueFortressChoice, replenishNetherSupply, goldUp, ensureNearGoldBoots, shouldBurrowInNether, tryNetherPickRecovery } from '../nether-trip'
 import { intelligence } from '../strategy-bridge'
@@ -22,7 +22,8 @@ let homeWaits = 0
 let goldUpAt = -Infinity
 async function loopSelect (loop: CampaignTurn): Promise<TurnFlow | { need: any[], s: any }> {
   const { fails, failureKey, cooling } = loop
-  if ((sit.inLava || sit.onFire) && !died) {
+  const fireproof = state.fireResistance || state.tactics?.state?.fireResistance
+  if ((sit.inLava || sit.onFire && !(dim() === 'the_nether' && fireproof)) && !died) {
     setStage('-')
     const nowMs = gameClock.now()
     const recentFireEsc = (loopSelect as any)._fireEscAt || 0
@@ -32,6 +33,13 @@ async function loopSelect (loop: CampaignTurn): Promise<TurnFlow | { need: any[]
     const netherBurnCover = dim() === 'the_nether' && !sit.inLava && sit.onFire &&
       ((sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1 || (nowMs - recentFireEsc < 12000))
     if (netherBurnCover) {
+      // W111: горя под обстрелом с тремя зельями, строил коробку, затем возвращался на 53 блока домой лечиться.
+      if (fireResNow() > 0 && !state.tactics?.state?.contact && ((sit.foes ?? 0) > 0 || (state.health ?? 20) < 16)) {
+        await act('drink_buffs', { kinds: ['fire_resistance'] })
+        await sense()
+        if (died || state.fireResistance || state.tactics?.state?.fireResistance || !sit.onFire) return 'continue'
+      }
+      if (process.env.ND_BLZ_RETRACE === '1' && await leaveBlazeFire()) return 'continue'
       log('в Аду в огне под огнём/повторно — закрываюсь коробкой и лечусь вместо бега escape_fire по обрыву')
       await act('shelter', { mode: 'box' })
       if (!died) await act('refuge', { minHp: 16, maxSeconds: 30, stayIn: true, why: 'в Аду в огне — коробка и отхил' })
@@ -298,15 +306,18 @@ async function loopNetherThreat (loop: CampaignTurn): Promise<void> {
     // «прервано у портала», 7 мин ожидания тактики у рамы — смерть).
     log('у портала домой, всё собрано — ухожу через портал, не жду тактику')
     await act('portal', { mode: 'enter', timeoutSeconds: 60 })
+  } else if (process.env.ND_BLZ_RETRACE === '1' && nearSpawner && known.netherPortal && !rodsWanted() && (state.health ?? 20) >= 10 &&
+      carriedExitEyes() >= Math.min(eyesWant(), EYES_NEED)) {
+    log('у спавнера всё собрано — отхожу к своему порталу')
+    await returnFromNether()
   } else if (dim() === 'the_nether' && gameClock.now() - blazeDugInAt < 300000 && !rodsWanted()) {
     // В яме у спавнера после «набрал» граф молчит из-за угрозы (ифриты видны в открытый верх), а ожидание кончалось шарами
     // после конца FR (s1-LL-6 06.10: 5 стержней, яма без крышки, «жду её конца» — смерть). Очи — крафт в рюкзаке прямо в
     // яме; готово — домой ходом (у спавнера план идёт штреком, expoMul).
-    if (have('ender_eye') < eyesWant() && have('ender_pearl') > 0 && have('blaze_rod') + have('blaze_powder') > 0) {
+    const eyes = STAGES.find(s => s.name === 'eyes')
+    if (eyes?.needed()) {
       log('в яме у спавнера: крафт очей, не жду тактику')
-      const want = Math.min(eyesWant() - have('ender_eye'), have('ender_pearl'))
-      if (have('blaze_powder') < want) await craft('blaze_powder', Math.min(2 * have('blaze_rod'), want - have('blaze_powder') + 1))
-      await craft('ender_eye', Math.min(want, have('blaze_powder')))
+      await eyes.run()
     } else {
       log('в яме у спавнера, всё собрано — домой, не жду тактику')
       setBlazeDugInAt(-Infinity)
@@ -318,7 +329,8 @@ async function loopNetherThreat (loop: CampaignTurn): Promise<void> {
     const burrow = shouldBurrowInNether({ why: 'стержни набраны — ухожу от ифритов', requireThreat: false })
     if (burrow.allow) {
       log('стержни набраны, у спавнера ифриты — закапываюсь')
-      await act('ne_burrow', { why: 'стержни набраны — ухожу от ифритов', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
+      const cover = await act('ne_burrow', { why: 'стержни набраны — ухожу от ифритов', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
+      if (cover.detail?.sealed) { setBlazeDugInAt(gameClock.now()); markSealedBurrow() }
     }
   } else {
     if (sit.inLava) {

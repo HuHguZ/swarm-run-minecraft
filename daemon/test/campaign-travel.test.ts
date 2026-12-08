@@ -27,6 +27,44 @@ test('structure scout loots a freshly observed chest before walking another sear
   assert.equal(state.inventory.iron_ingot, 4)
 })
 
+test('W103: walking the last visible stretch to the bastion retains the tunnel pick reserve', async () => {
+  const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 90, y: 55, z: 32 }, inventory: { iron_pickaxe: 1 } }
+  const site = { key: 'бастион (ад)', x: 99, y: 55, z: 32 }
+  const legs = []
+  const c = campaign(state, {}, (method, params) => {
+    if (method === 'goto') { legs.push(params); state.pos = { x: 98, y: 55, z: 32 } }
+    return {}
+  })
+  c.known.bastions = [site]
+  assert.equal(await c.goToward(site, 2), true)
+  assert.equal(legs.length, 1)
+  assert.equal(legs[0].ironOk, false)
+})
+
+test('W106: a nearby return portal may retry a terrain stall, but a brute holding the same pocket needs a new route', async () => {
+  for (const code of ['BRUTE_MEMORY_REPLAN', 'NO_PATH']) {
+    const state = { health: 20, food: 6, dimension: 'the_nether', pos: { x: 3, y: 46, z: 27 },
+      inventory: { ender_pearl: 2, cobblestone: 58, obsidian: 7 }, tactics: { threatLevel: 1 } }
+    const moves: string[] = []
+    const c = campaign(state, { free: 20 }, (method, params) => {
+      if (method === 'goto') {
+        moves.push('goto')
+        return { rpcResult: { status: 'failed', code, state, events: [] } }
+      }
+      if (method === 'portal') {
+        moves.push(params.mode)
+        state.dimension = 'overworld'
+      }
+      return {}
+    })
+    c.known.netherPortal = { x: -23, y: 33, z: 26 }
+    c.hooks({ ensurePick: async () => false })
+    assert.equal(await c.returnFromNether(), code === 'NO_PATH')
+    assert.ok(moves.includes('goto'))
+    assert.equal(moves.includes('enter'), code === 'NO_PATH')
+  }
+})
+
 test('portal-room retries eat carried food and replace an exhausted pick before resuming the search', async () => {
   const state: any = { health: 20, food: 6, dimension: 'overworld', pos: { x: 1118, y: -27, z: 890 },
     inventory: { cooked_beef: 8, crafting_table: 1, stick: 2, cobblestone: 30 } }

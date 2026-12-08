@@ -35,6 +35,8 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
   let shieldRaised = 0
   let lookedAt: any = null
   const placedCells: any[] = []
+  const wall = new Set<string>()
+  let declined = false
   let nowMs = 1000
 
   const enterMod = loadModuleWithMocks('daemon/src/nether/enter.ts', {
@@ -89,7 +91,8 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
     },
     blockAt: (p: any) => {
       const f = p.floored ? p.floored() : p
-      if (f.x === 0 && f.z === 0 && (f.y === 64 || f.y === 65)) return { name: 'nether_portal', boundingBox: 'empty', position: f }
+      if (wall.has(f.toString())) return { name: 'cobblestone', boundingBox: 'block', position: f }
+      if ((f.x === 0 || f.x === 1) && f.z === 0 && f.y >= 64 && f.y <= 66) return { name: 'nether_portal', boundingBox: 'empty', position: f }
       if (f.y < 64) return { name: 'netherrack', boundingBox: 'block', position: f }
       return { name: 'air', boundingBox: 'empty', position: f }
     },
@@ -121,8 +124,13 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
     '../perception': { canSeePoint: () => true },
     '../pick': { canSeePoint: () => true, blockSeen: () => true },
     '../build': {
-      placeBlockAt: async (_bot: any, pos: any) => {
+      placeBlockAt: async (_bot: any, pos: any, options: any) => {
+        assert.equal(options.exactAim, true)
+        assert.equal(worldState.dim, 'the_nether')
+        if (!declined) { declined = true; return { ok: false } }
         placedCells.push(pos.clone())
+        wall.add(pos.toString())
+        delete bot.entities[7]
         return { ok: true }
       },
       pickFiller: () => ({ name: 'cobblestone', count: 16 })
@@ -166,10 +174,12 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
     worldChange: seq,
     journal: { patch () {}, append () {}, state: { places: {} } }
   }
-  const r = await enterMod2.enter(session, { aborted: false, onAbort: [] }, { timeoutSeconds: 15 })
+  const ctl: any = { aborted: false, onAbort: [] }
+  const r = await enterMod2.enter(session, ctl, { timeoutSeconds: 15 })
+  assert.equal(ctl.portalDeparture, 'the_nether')
   assert.equal(r.went, true, `enter must succeed (stopped=${r.stopped})`)
-  assert.equal(placedCells.some((c: any) => c.z === 1 && (c.y === 64 || c.y === 65)), true, 'must plug threat-side doorway (+z) when piglin is at +z')
-  assert.equal(placedCells.some((c: any) => c.x === 0 && c.z === 0), false, 'must NEVER block portal cell itself')
+  assert.deepEqual([...wall].sort(), [new Vec3(0,64,1), new Vec3(1,64,1), new Vec3(0,65,1), new Vec3(1,65,1)].map(p=>p.toString()).sort(),
+    'seal both lanes on the observed face even after a refused placement and lost sight; preserve the portal and its opposite exit')
 
   // Test WITH offhand shield -> must face Piglin and raise offhand shield during 4s hold!
   worldState.dim = 'the_nether'
@@ -177,6 +187,7 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
   shieldRaised = 0
   lookedAt = null
   bot.entity.position = new Vec3(0.5, 64, 0.5)
+  bot.entities[7] = piglin
   bot.inventory.slots = []
   bot.inventory.slots[45] = { name: 'shield', count: 1 }
   bot.inventory.items = () => [{ name: 'shield', count: 1 }]
@@ -192,6 +203,7 @@ test('W17-2a: portalThreatList detects visible Piglin, enHold raises shield / pl
 test('W17-2b: travel.ts skips nether_tunnel with 0 picks, breaks after 3 zero-progress legs, and builds local return portal with shift retry', async () => {
   const calls: Array<{ name: string, params: any }> = []
   let portalAttempt = 0
+  let partial = false
   let curDim = 'the_nether'
   const travelMod = loadModuleWithMocks('daemon/campaign/travel.ts', {
     './flags': { only: null },
@@ -215,7 +227,7 @@ test('W17-2b: travel.ts skips nether_tunnel with 0 picks, breaks after 3 zero-pr
       fireResNow: () => 0
     },
     './observe': { refresh: async () => {} },
-    './nether-plan': { EXIT_KIT: true, exitKitNow: () => ({ ready: true }), rodsWanted: () => false },
+    './nether-plan': { EXIT_KIT: true, exitKitNow: () => ({ ready: true }), rodsWanted: () => false, nextBastion: () => null },
     './act': {
       act: async (name: string, params: any) => {
         calls.push({ name, params })
@@ -225,7 +237,9 @@ test('W17-2b: travel.ts skips nether_tunnel with 0 picks, breaks after 3 zero-pr
         }
         if (name === 'portal') {
           portalAttempt++
-          if (portalAttempt === 1) return { detail: { built: false, stopped: 'Места под раму нет' } }
+          if (portalAttempt === 1) return { detail: partial
+            ? { built: false, frame: { standing: 7 }, stopped: 'рама неполная' }
+            : { built: false, stopped: 'Места под раму нет' } }
           return { detail: { built: true, lit: true, frame: { x: 108, y: 64, z: 100 } } }
         }
         return { detail: { arrived: false } }
@@ -253,6 +267,10 @@ test('W17-2b: travel.ts skips nether_tunnel with 0 picks, breaks after 3 zero-pr
   const buildCalls = calls.filter(c => c.name === 'portal' && c.params.mode !== 'enter')
   assert.equal(buildCalls.length, 2, 'must retry with lateral shift after first build failure')
   assert.equal(buildCalls[1].params.radius, 8, 'second attempt should pass expanded radius: 8')
+  assert.ok(calls.some(c => c.name === 'goto'))
+  curDim = 'the_nether'; partial = true; portalAttempt = 0; calls.length = 0
+  assert.equal(await travelMod.buildLocalExitPortal(), true)
+  assert.equal(calls.some(c => c.name === 'goto'), false, 'seven standing blocks are worth finishing in place')
 })
 
 test('W17-2b: nether/frame.ts falls back to radius=8 when radius=4 finds no pad', async () => {

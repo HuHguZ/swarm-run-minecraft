@@ -31,7 +31,7 @@ function isDoorway (b) {
 }
 
 // Узлы заливки: [{pos, d}] — d в шагах от старта. Первый — сам старт.
-function walkable (bot, start, { radius = 24, maxNodes = 4000, doors = false }: any = {}) {
+function walkable (bot, start, { radius = 24, maxNodes = 4000, doors = false, onReach, canSee }: any = {}) {
   const s = start.floored ? start.floored() : new Vec3(Math.floor(start.x), Math.floor(start.y), Math.floor(start.z))
   const key = p => `${p.x},${p.y},${p.z}`
   const seen = new Set([key(s)])
@@ -58,7 +58,9 @@ function walkable (bot, start, { radius = 24, maxNodes = 4000, doors = false }: 
             (isDoorway(f) || isDoorway(h))
         }
         if (!ok) continue
+        if (canSee && !canSee(n)) { seen.add(k); continue }
         seen.add(k)
+        if (onReach) onReach(n, pos)
         out.push({ pos: n, d: d + 1 })
         break
       }

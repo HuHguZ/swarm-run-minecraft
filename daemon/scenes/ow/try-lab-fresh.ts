@@ -56,7 +56,7 @@ const kit = createKit({ call, heard: conn.heard, logFile: LOG, player: PLAYER })
 const logSize = () => { try { return fs.statSync(LOG).size } catch { return 0 } }
 function deathLines (from) {
   try {
-    const buf = fs.readFileSync(LOG, 'utf8').slice(from)
+    const buf = fs.readFileSync(LOG).subarray(from).toString('utf8')
     return buf.split('\n').filter(l => l.includes(`]: ${PLAYER} `) && !/issued server command|joined|left|lost connection|logged in|advancement/.test(l) &&
       /was |died|drowned|burned|tried to swim|fell|blew up|hit the ground|went up|withered|suffocated|starved|froze|walked into|experienced/.test(l))
       .map(l => l.replace(/^.*\]: /, '').trim())
@@ -79,7 +79,7 @@ function seedOf () {
 const ROUTE_IN = /МАРШРУТ маршрут кончился: в Аду, ([0-9]+) с/
 // Минута входа: по журналу маршрута (секунды от старта маршрута ≈ от старта кампании), иначе — время опроса.
 const enteredAt = (text, fallback) => { const m = UNTIL === 'nether' ? ROUTE_IN.exec(text) : null; return m ? Math.round(Number(m[1]) / 6) / 10 : fallback }
-function reached (s, text) {
+function reached (s, text, dragonKill?: string | null) {
   const inv = s.inventory || {} as Record<string, any>
   const rods = cnt(inv, /^blaze_rod$/) + Math.floor(cnt(inv, /^blaze_powder$/) / 2) + Math.floor(cnt(inv, /^ender_eye$/) / 2)
   switch (UNTIL) {
@@ -94,7 +94,7 @@ function reached (s, text) {
     case 'eyes': return cnt(inv, /^ender_eye$/) >= EYES
     case 'endportal': return /ВЕХА stronghold/.test(text)
     case 'end': return s.dimension === 'the_end'
-    case 'dragon': return /ДРАКОН УБИТ/.test(text)
+    case 'dragon': return !!dragonKill
   }
   return false
 }
@@ -188,8 +188,9 @@ async function main () {
   for (let k = 0; ; k++) {
     try { await farmBootstrap(call, WS, PLAYER); await call('stop'); break } catch (e) {
       // sr27 full r0: шесть сцен разом под нагрузкой фермы — демон не ответил на peek за 12 с (бутстрап сам отключился).
-      if (k >= 3 || !/Timeout waiting for|chunks|readiness RPC timed out|collision columns/.test(String(e.message))) throw e
-      await sleep(8000)
+      if (k >= 3 || !/Timeout waiting for|chunks|(?:readiness|connect) RPC timed out|collision columns/.test(String(e.message))) throw e
+      // Failed bootstrap disconnects the client, so its lockstep clock cannot advance the retry.
+      await gameClock.wall.sleep(1000)
     }
   }
   const t0 = gameClock.now()
@@ -201,6 +202,7 @@ async function main () {
   }
   await sleep(1000)
   const size = logSize()
+  const dragonKill = UNTIL === 'dragon' ? kit.serverLog.followDragonKill(size) : () => null
   const clog = OUT.replace(/\.jsonl$/, '') + '-' + new Date().toISOString().slice(11, 19).replace(/:/g, '') + '.campaign.log'
   try { fs.writeFileSync(clog, '') } catch {}
   const tc = gameClock.now()
@@ -223,15 +225,19 @@ async function main () {
   let ok = false
   let reachedAt = null
   let lastCheck = 0
+  let lastGame = tc
+  let lastAdvance = gameClock.wall.now()
   const until = tc + MINUTES * 60000
   while (gameClock.now() < until) {
     await gameClock.wall.sleep(50)
+    if (gameClock.now() > lastGame) { lastGame = gameClock.now(); lastAdvance = gameClock.wall.now() }
+    if (gameClock.wall.now() - lastAdvance > 90000) { stoppedBy = 'game clock stalled'; break }
     let text = ''
     try { text = fs.readFileSync(clog, 'utf8') } catch {}
     if (gameClock.now() - lastCheck > 30000 || exited !== null) {
       lastCheck = gameClock.now()
       const s = await status()
-      if (reached(s, text)) { ok = true; reachedAt = enteredAt(text, Math.round((gameClock.now() - tc) / 6000) / 10); stoppedBy = `ступень ${UNTIL} пройдена`; break }
+      if (reached(s, text, dragonKill())) { ok = true; reachedAt = enteredAt(text, Math.round((gameClock.now() - tc) / 6000) / 10); stoppedBy = `ступень ${UNTIL} пройдена`; break }
     } else if (UNTIL === 'nether' && ROUTE_IN.test(text)) { ok = true; reachedAt = enteredAt(text, null); stoppedBy = `ступень ${UNTIL} пройдена`; break }
     if (exited !== null) { stoppedBy = `кампания вышла (${exited})`; break }
     const deaths = deathLines(size)
@@ -245,7 +251,8 @@ async function main () {
   let text = ''
   try { text = fs.readFileSync(clog, 'utf8') } catch {}
   // Кампания с фильтром этапов выходит сама сразу после ВЕХИ — проверка в цикле могла прочесть журнал до неё.
-  if (!ok && reached(s, text)) {
+  const advancement = dragonKill()
+  if (!ok && reached(s, text, advancement)) {
     ok = true
     const m = /ВЕХА (?:cast|portal): готово в \S+, (\d+) мин/.exec(text)
     reachedAt = m && UNTIL === 'portal' ? Number(m[1]) : enteredAt(text, Math.round((gameClock.now() - tc) / 6000) / 10)
@@ -254,6 +261,11 @@ async function main () {
   const facts = campaignFacts(text)
   const inv = s.inventory || {} as Record<string, any>
   const deaths = deathLines(size)
+  if (deaths.length >= DEATHS_MAX) {
+    ok = false
+    reachedAt = null
+    stoppedBy = `смертей ${deaths.length}`
+  }
   const rec: Record<string, any> = {
     at: new Date().toISOString(),
     seed: seedOf(),
@@ -271,6 +283,7 @@ async function main () {
     stoppedBy,
     exitCode: exited,
     deathCount: deaths.length,
+    ...(advancement ? { advancement } : {}),
     deaths,
     miles: facts.miles,
     lastStage: facts.lastStage,

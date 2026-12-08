@@ -13,6 +13,23 @@ const LOOP_STEPS = ['mineLoop', 'MINE_STEPS', 'stepSafe', 'stepEntry', 'stepBart
   'stepYard', 'stepTower', 'stepPredicted', 'stepDeferred', 'stepVantage']
 const TRADE_STEPS = ['stepTunnelBarter', 'barterAtSite', 'chooseSite', 'tradeAtSite', 'noSite', 'pickStrayPearls']
 
+test('a blind survey returns for supplies as soon as its last digging pick runs out mid-probe', async () => {
+  const src = declSource(require.resolve('../src/bastion/run-loop'), 'sealedSurvey')
+  const st = { supplyNeeded: false, bricks: new Map(), pred: new Map(), gold: new Map(), chestSeen: new Map(), looted: new Set() }
+  let bores = 0
+  const bx = { st, bot: { entity: { position: { x: 0, y: 88, z: 0 } } }, center: { x: 4, y: 77, z: 6 }, ctl: {}, session: {}, deadline: 150_000 }
+  const cover = { blind: () => true, closedBore: async () => {
+    bores++
+    st.supplyNeeded = true
+    return { moved: 5, dug: 10, down: 0, why: 'BASTION_SEARCH_SUPPLY: preserve iron_pickaxe reserve' }
+  } }
+  const ctx = cjsContext({ bx, gameClock: { now: () => 1000 }, goldWorn: () => false, bruteDefense: async () => false,
+    survey() {}, log() {}, probeTarget: () => ({ x: 8, z: 8 }), require: (p: string) => p.endsWith('nether-cover') ? cover : { lowPicks: () => 1 } })
+  const turn = await runInNewContext(src + '\nsealedSurvey(bx)', ctx)
+  assert.equal(bores, 1)
+  assert.equal(turn, 'stop')
+})
+
 async function runMiningLoop(firstProgress: boolean, mode = 'auto') {
   const filename = require.resolve('../src/bastion/bastion')
   const source = declSource(require.resolve('../src/bastion/run-trade'), ...TRADE_STEPS) + '\n' +

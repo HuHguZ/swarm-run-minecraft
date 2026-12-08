@@ -76,7 +76,7 @@ test('W22-2: wood records woodBlockedTargets on thrown STRATEGY_INTERRUPTED and 
   const source = campaignTs()
   const woodStage = statementOf(source, "defStage('wood',")
   const sprintFn = declarationsOf(source, 'WOOD_CARDINALS', 'scoreInlandWoodDirection', 'sprintInlandForWood')
-  const gotoTargets: Array<{ x: number; z: number }> = []
+  const gotoTargets: Array<{ x: number; y?: number; z: number }> = []
   const inventory: Record<string, number> = {}
   const ctx: any = {
     process: { env: {} },
@@ -122,7 +122,7 @@ test('W22-2: wood records woodBlockedTargets on thrown STRATEGY_INTERRUPTED and 
       if (method === 'perceive') return { status: 'done', detail: { surface: { name: 'grass_block', pos: { y: 70 } } } }
       if (method === 'explore') return { status: 'done', detail: { found: true, at: { x: -77, y: 65, z: 40 } } }
       if (method === 'goto') {
-        gotoTargets.push({ x: params.x, z: params.z })
+        gotoTargets.push({ x: params.x, y: params.y, z: params.z })
         if (params.x === -77 && params.z === 40) {
           ctx.strategyInterrupted = true
           throw Object.assign(new Error('STRATEGY_INTERRUPTED'), { strategyInterrupted: true })
@@ -140,7 +140,7 @@ test('W22-2: wood records woodBlockedTargets on thrown STRATEGY_INTERRUPTED and 
   // Turn 1: act('goto', {-77, 40}) throws STRATEGY_INTERRUPTED (exact real act.ts:206 behavior)
   await assert.rejects(() => ctx.wood(5), /STRATEGY_INTERRUPTED/)
   assert.equal(gotoTargets.length, 1)
-  assert.deepEqual(gotoTargets[0], { x: -77, z: 40 })
+  assert.deepEqual(gotoTargets[0], { x: -77, y: 65, z: 40 })
   assert.ok(ctx.woodBlockedTargets.size >= 1, 'must record blocked target BEFORE rethrowing STRATEGY_INTERRUPTED')
 
   // Turn 2: strategy resets after refuge(shore); explore STILL returns (-77, 40) — must skip it and sprint inland!
@@ -156,11 +156,49 @@ test('W22-2: wood records woodBlockedTargets on thrown STRATEGY_INTERRUPTED and 
 //        toward distant unconfirmed deep cave lava (w21-l2-ow slot-2 L504..515)
 // ============================================================================
 
-test('W22-3: cast pivots to deepCast when surface kit is ready and known.lava is distant unconfirmed cave lava (y=10)', async () => {
+test('high wood in the badlands builds the approach from locally mined red sand, while level wood needs no scaffold', async () => {
+  const code = declarationsOf(campaignTs(), 'harvestHighWood')
+  const bag: Record<string, number> = {}
+  const calls: string[] = []
+  const ctx: any = cjsContext({
+    state: { pos: { x: 7, y: 64, z: -6 } }, sit: { surface: true }, died: false, strategyInterrupted: false,
+    gameClock: { now: () => 0 },
+    have: (item: string | RegExp) => typeof item === 'string' ? bag[item] || 0 : 0,
+    fillerCount: () => bag.red_sandstone || 0,
+    act: async (method: string, p: any) => {
+      calls.push(p.item || p.block || method)
+      if (method === 'goto') {
+        assert.deepEqual({ ...p }, { x: -45, y: 102, z: -25, range: 4, surface: true, timeoutSeconds: 90 })
+        assert.ok(bag.red_sandstone > 0)
+      }
+      if (p.block === 'sand,red_sand') bag.red_sand = (bag.red_sand || 0) + Math.min(p.count, 90)
+      if (method === 'craft') {
+        assert.ok(bag.red_sand >= 4 * p.count)
+        bag.red_sand -= 4 * p.count
+        bag.red_sandstone = p.count
+      }
+      if (p.block === 'any_log') {
+        assert.ok(bag.red_sandstone > 0)
+        assert.ok(p.radius >= 65)
+        return { detail: { dug: 3 } }
+      }
+      return { detail: {} }
+    }
+  })
+  vm.createContext(ctx)
+  vm.runInContext(transformSync(code, { loader: 'ts' }).code, ctx)
+  assert.equal(await ctx.harvestHighWood({ x: -45, y: 65, z: -25 }, 3), false)
+  assert.equal(calls.length, 0)
+  assert.equal(await ctx.harvestHighWood({ x: -45, y: 102, z: -25 }, 3), true)
+  assert.deepEqual(calls, ['dirt,coarse_dirt', 'sand,red_sand', 'sand,red_sand', 'red_sandstone', 'goto', 'any_log'])
+})
+
+function surfaceCastFixture() {
   const source = campaignTs()
   const castStage = statementOf(source, "defStage('cast',")
   let deepCastCalls = 0
-  let goTowardCalls = 0
+  const walks: any[] = []
+  const depths: number[] = []
   const inventory: Record<string, number> = { water_bucket: 1, flint_and_steel: 1, stone_pickaxe: 2 }
   const ctx: any = {
     process: { env: { ND_OW_DEEP_LAVA: '1' } },
@@ -196,7 +234,8 @@ test('W22-3: cast pivots to deepCast when surface kit is ready and known.lava is
     setSkyLookAt: () => {},
     setLavaSourceKnown: (v: boolean) => { ctx.lavaSourceKnown = v },
     setSkyLavaSeen: (v: any) => { ctx.skyLavaSeen = v },
-    goToward: async () => { goTowardCalls++ },
+    goToward: async (target: any) => { walks.push({ ...target }); return true },
+    descend: async (toY: number) => { depths.push(toY); ctx.strategyInterrupted = true },
     deepCast: async () => { deepCastCalls++ },
     act: async () => ({ status: 'done', detail: {} }),
     log: () => {},
@@ -204,11 +243,25 @@ test('W22-3: cast pivots to deepCast when surface kit is ready and known.lava is
   }
   vm.createContext(cjsContext(withSetters(ctx)))
   vm.runInContext(transformSync(castStage, { loader: 'ts' }).code, ctx)
+  return { ctx, walks, depths, deepCalls: () => deepCastCalls }
+}
 
+test('W22-3: cast pivots to deepCast when surface kit is ready and known.lava is distant unconfirmed cave lava (y=10)', async () => {
+  const { ctx, walks, deepCalls } = surfaceCastFixture()
   await ctx.cast()
-  assert.equal(deepCastCalls, 1, 'must pivot directly to deepCast instead of walking 142 bl. across surface to y=10 cave lava')
-  assert.equal(goTowardCalls, 0, 'must NOT call goToward toward distant unconfirmed cave lava')
+  assert.equal(deepCalls(), 1, 'must pivot directly to deepCast instead of walking 142 bl. across surface to y=10 cave lava')
+  assert.equal(walks.length, 0, 'must NOT call goToward toward distant unconfirmed cave lava')
   assert.equal(ctx.known.lava, null, 'must clear stale distant cave lava memory')
+})
+
+test('W87: return to remembered deep lava on foot before descending through observed terrain', async () => {
+  const { ctx, walks, depths } = surfaceCastFixture()
+  ctx.state.pos = { x: 235, y: 65, z: -291 }
+  ctx.known.lava = { x: 253, y: -55, z: -311 }
+  await ctx.cast()
+  assert.deepEqual(walks, [{ x: 253, z: -311 }])
+  assert.deepEqual(depths, [-53])
+  assert.equal(ctx.known.lava.y, -55)
 })
 
 // ============================================================================

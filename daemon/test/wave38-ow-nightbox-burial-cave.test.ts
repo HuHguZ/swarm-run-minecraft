@@ -57,6 +57,14 @@ test('W38-1: enterNether refuses to march >24 bl. across night surface (y>=50) f
   const res = await ctx.enterNether()
   assert.equal(res.detail?.nightFarPortal, true, 'must block far night surface march to portal')
   assert.deepEqual(calls, [], 'must NOT call goToward or portal enter across dark night ocean')
+  ctx.sit.surface = true
+  ctx.known.portal = { x: 398, y: 64, z: -140 }
+  ctx.state.playPolicy = { mode: 'speedrun' }
+  inv.cooked_mutton = 1
+  ctx.routeHunt = async (radius, seconds) => { assert.equal(radius, 12); assert.equal(seconds, 25); calls.push('hunt') }
+  ctx.goToward = async p => { calls.push('goToward'); ctx.state.pos = { ...p, y: 64 }; return true }
+  await ctx.enterNether()
+  assert.ok(calls.includes('hunt') && calls.includes('goToward') && calls.includes('portal'), 'calm exposed ground permits local food and a short night return')
 })
 
 // ============================================================================

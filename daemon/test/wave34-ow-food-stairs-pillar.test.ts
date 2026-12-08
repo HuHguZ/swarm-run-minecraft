@@ -296,6 +296,7 @@ test('W34-4: goToward in Nether descends safely when directly above portal (hori
     state: { get pos () { return pos }, health: 16, inventory: { stone_pickaxe: 2 } },
     sit: { inLava: false, onFire: false, surface: false, night: false },
     known: { netherPortal: { x: 8, y: 40, z: 8 } },
+    nextBastion: () => null,
     dim: () => 'the_nether',
     goldOn: () => true,
     have: (q: any) => typeof q === 'string'

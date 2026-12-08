@@ -5,6 +5,7 @@ import { itemNamed, countOf, countItems, diffItems } from '../items'
 import * as worlds from '../worlds'
 import * as BF from '../barter-flow'
 import { clamp, meta, seesMob, walkTo, pickUp, log, barterFreeSlots, dropBarterJunk } from './common'
+import { watchBarterLoot } from './receipts'
 
 const GOLD_ARMOR = ['golden_helmet', 'golden_chestplate', 'golden_leggings', 'golden_boots']
 const ARMOR_SLOT = { golden_helmet: 5, golden_chestplate: 6, golden_leggings: 7, golden_boots: 8 }
@@ -140,6 +141,20 @@ async function barterBody (session, ctl, p: any = {}) {
   // не берёт, и подбор добычи возвращает его нам (первый прогон: брошено 6,
   // в рюкзаке снова 2). Такой слиток бросается ещё раз.
   const spent = () => ingots0 - countOf(bot, 'gold_ingot')
+  const pending = new Set<number>()
+  const acceptedAt = new Map<number, number>()
+  let accepted = 0
+  const canOffer = pg => !pending.has(pg.id) && pg.equipment?.[1]?.name !== 'gold_ingot'
+  const onEquip = pg => {
+    if (pending.has(pg.id) && pg.equipment?.[1]?.name === 'gold_ingot' && seesMob(bot, pg)) {
+      pending.delete(pg.id)
+      acceptedAt.set(pg.id, gameClock.now())
+      accepted++
+    }
+  }
+  const receipts = watchBarterLoot(bot, acceptedAt, pg => seesMob(bot, pg))
+  bot.on?.('entityEquip', onEquip)
+  try {
   while (!ctl.aborted && !stopped && gameClock.now() < deadline && spent() < toTrade && thrown < toTrade * 3) {
     const me = bot.entity.position
     if (BF.enabled()) {
@@ -163,16 +178,17 @@ async function barterBody (session, ctl, p: any = {}) {
     // 20 бросков, 3 сделки). И не «рукой через стену»: пиглин в загоне за
     // стеной взял 17 слитков, а добыча легла у его ног в загоне (прогон 9).
     if (p.stop?.()) { noteDrops(); stopped = "открытое место: угроза"; break }
+    if (spent() <= accepted) pending.clear() // every unaccepted offer was recovered
     const reach = p.adults ? null : reachCells(bot)
     const piglins = (p.adults ? p.adults().map(e=>bot.entities[e.id]).filter(Boolean) : Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'piglin' && e.position && e.isValid !== false &&
-      !meta(bot, e, 'baby') && e.position.distanceTo(me) <= 16 && seesMob(bot, e) && (busy.get(e.id) || 0) < gameClock.now() &&
+      !meta(bot, e, 'baby') && canOffer(e) && e.position.distanceTo(me) <= 16 && seesMob(bot, e) && (busy.get(e.id) || 0) < gameClock.now() &&
       (p.adults || reachable(reach, e.position)) && (!BF.enabled() || BF.ready(bot, e, busy)))
       .sort((a: any, b: any) => a.position.distanceTo(me) - b.position.distanceTo(me))
     // W18-1: если ногами не дойти (уступ/разрыв пола 1 бл. в бастионе), но взрослый не злой пиглин виден в <= 7 бл.
     // и брутов рядом нет — бросить слиток к нему (PiglinAi.GoToWantedItem 9 бл.), а не вставать на 10с с 0 сделок.
     const tossFallback = !piglins.length && !p.adults && !bastionThreats(bot).length
       ? (Object.values(bot.entities) as any[]).filter((e: any) => e && e.name === 'piglin' && e.position && e.isValid !== false &&
-          !meta(bot, e, 'baby') && e.position.distanceTo(me) <= 7 && seesMob(bot, e) && (busy.get(e.id) || 0) < gameClock.now() &&
+          !meta(bot, e, 'baby') && canOffer(e) && e.position.distanceTo(me) <= 7 && seesMob(bot, e) && (busy.get(e.id) || 0) < gameClock.now() &&
           (!BF.enabled() || BF.ready(bot, e, busy)))
           .sort((a: any, b: any) => a.position.distanceTo(me) - b.position.distanceTo(me))[0] || null
       : null
@@ -219,9 +235,11 @@ async function barterBody (session, ctl, p: any = {}) {
           if ((BF.enabled() || p.openSite) && (!aim || !aim.point)) { busy.set(pg.id, gameClock.now() + 1000); continue }
           await bot.lookAt(aim ? aim.point : pg.position.offset(0, 1.2, 0), true)
           if (ctl.aborted || p.stop?.()) { stopped = 'открытое место: угроза'; break }
+          pending.add(pg.id)
           await bot.activateEntity(pg)
         } catch (e) { stopped = `слиток не вручил: ${e.message}`; break }
         await sleep(350)
+        onEquip(pg)
         if (countOf(bot, 'gold_ingot') < had) {
           thrown++
           handed++
@@ -229,6 +247,7 @@ async function barterBody (session, ctl, p: any = {}) {
           busy.set(pg.id, gameClock.now() + ADMIRE_MS + (BF.enabled() ? 150 : 1500))
         } else {
           // Не взял: уже держит золото или злой — к следующему.
+          pending.delete(pg.id)
           busy.set(pg.id, gameClock.now() + 4000)
         }
         if (BF.enabled() || piglins.length > 1) continue
@@ -248,6 +267,7 @@ async function barterBody (session, ctl, p: any = {}) {
     if (ctl.aborted || p.stop?.()) { stopped = "открытое место: угроза"; break }
     try {
       await bot.lookAt(pg.position.offset(0, 0.2, 0), true)
+      pending.add(pg.id)
       await bot.toss(ingot.type, null, 1)
       thrown++
       tosses.push({ piglin: pg.id, dist: Math.round(pg.position.distanceTo(bot.entity.position) * 10) / 10 })
@@ -257,6 +277,7 @@ async function barterBody (session, ctl, p: any = {}) {
       break
     }
     await sleep(700)
+    onEquip(pg)
     // Пиглинов несколько — следующему можно бросать, пока этот разглядывает.
     if (piglins.length > 1) continue
     // Один — ждать его сделки и подобрать то, что он бросил к нам.
@@ -277,6 +298,10 @@ async function barterBody (session, ctl, p: any = {}) {
       noteDrops()
     }
   }
+  } finally {
+    bot.removeListener?.('entityEquip', onEquip)
+    receipts.close()
+  }
   const got = diffItems(before, countItems(bot))
   const gained: any = {}
   for (const [k, v] of ((Object.entries(got) as [string, any][]) as any)) if (v > 0) gained[k] = v
@@ -286,6 +311,9 @@ async function barterBody (session, ctl, p: any = {}) {
     wearing: gold,
     thrown,
     handed,
+    accepted,
+    ...receipts.result,
+    unconfirmed: Math.max(0, spent() - accepted),
     picked,
     spent: spent(),
     ingotsLeft: countOf(bot, 'gold_ingot'),
@@ -296,6 +324,8 @@ async function barterBody (session, ctl, p: any = {}) {
     ...(rememberedDrops.length ? { strayDrops: rememberedDrops } : {}),
     seconds: Math.round((gameClock.now() - t0) / 1000)
   }
+  if (thrown) log('бартер: учёт вручения и бросков', { offered: thrown, handed, accepted, ...receipts.result,
+    unconfirmed: detail.unconfirmed, bagSpent: detail.spent })
   if (stopped) detail.stopped = stopped
   detail.note = `Отдал ${detail.spent} слитк(ов) (бросков ${thrown}), выменял: ${(Object.entries(gained) as [string, any][]).map(([k, v]) => `${k}×${v}`).join(', ') || 'ничего не подобрал'}. ` +
     `Жемчуга ${pearls} (бартер пиглинов ~2.1% на 2–4 шт.; добор эндерменами — только по цене).`

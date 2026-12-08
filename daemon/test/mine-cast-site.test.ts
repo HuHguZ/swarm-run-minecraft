@@ -23,7 +23,7 @@ function fixture(options: any = {}) {
       GROUPS: {}, resolveBlockIds: () => [1, 2], equipBestTool: async () => {}, missingHarvestTool: () => null,
       countItems: items, diffItems: (before, after) => Object.fromEntries(Object.keys(after).map(n => [n, after[n] - (before[n] || 0)]))
     },
-    './build': {}, 'vec3': Vec3, 'mineflayer-pathfinder': { goals: {} },
+    './build': {}, './cast/base': {}, 'vec3': Vec3, 'mineflayer-pathfinder': { goals: {} },
     './cast': { _in: { countOf: (_bot, name) => inventory[name] || 0 } },
     './fauna': { castHazard: () => ++hazardReads === 1 ? null : { name: 'zombie' } },
     './sight': { visibleOf: (_bot, ids, radius, { skip, max }) => blocks.filter(b => b.name !== 'air' && ids.includes(b.type) &&

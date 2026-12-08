@@ -63,7 +63,7 @@ function ghastThreat (bot) {
   bot._ndGhastFiller = { at: now, v }
   return v
 }
-// ND_GRAPH2_KEEP_STONE=1 (поток graph2 sr27, выкл.): булыжник и чернокамень в Аду — головы каменных кирок (3 на кирку), а кладка шла ими
+// ND_GRAPH2_KEEP_STONE=1: булыжник и чернокамень в Аду — головы каменных кирок (3 на кирку), а кладка шла ими
 // первой при каждом слышном гасте (BLAST_NETHER): sr27-graph2-A1 — 107 булыжника → 0 к 20-й мин при 651 незераке, кирки стёрты, скрафтить
 // нечем. Базальт и камень держат шар так же (стойкость 4.2 и 6 при силе 1, jar 1.21.11) — они первыми; последние 6 (две кирки) — не в кладку.
 const PICK_STONE = /^(cobblestone|cobbled_deepslate|blackstone)$/
@@ -139,7 +139,7 @@ async function waitForBlock (bot, pos, ms = 900) {
 // seconds failing to build a wall and died holding the blocks.
 // area_effect_cloud: облако (дыхание дракона, зелья) blocksBuilding не ставит
 // (байткод AreaEffectCloud, paper-1.21.11) — ставить блок в его клетку можно.
-const IGNORED_ENTITIES = new Set(['item', 'experience_orb', 'arrow', 'spectral_arrow', 'item_frame', 'painting', 'area_effect_cloud'])
+const IGNORED_ENTITIES = new Set(['item', 'experience_orb', 'arrow', 'spectral_arrow', 'trident', 'item_frame', 'painting', 'area_effect_cloud'])
 
 function occupiedByEntity (bot, pos, { entities = Object.values(bot.entities || {}) as any[], visibleOnly = false } = {}) {
   for (const e of entities) {
@@ -242,7 +242,7 @@ const isNeighbour = (a, b) => Math.abs(a.x - b.x) + Math.abs(a.y - b.y) + Math.a
 //
 // `steady` keeps sand and gravel out of the hand: a block meant to hang over
 // air must not be one that falls.
-async function placeBlockAt (bot, pos, { item = null, timeoutMs = 5000, steady = false, prop = null, honest = false, exactAim = false, visibleOccupantsOnly = false, ctl = null, onClick = null }: any = {}) {
+async function placeBlockAt (bot, pos, { item = null, timeoutMs = 5000, steady = false, prop = null, honest = false, exactAim = false, wallMounted = false, visibleOccupantsOnly = false, ctl = null, onClick = null }: any = {}) {
   if (ctl?.aborted) return { ok: false, reason: 'прервано' }
   const target = bot.blockAt(pos)
   if (!target) return { ok: false, reason: 'блок вне прогруженного мира' }
@@ -265,7 +265,7 @@ async function placeBlockAt (bot, pos, { item = null, timeoutMs = 5000, steady =
   const trapped = alliedExitBlocked(bot, pos)
   if (trapped) return { ok: false, exitBlocked: trapped, reason: `перекрою последний выход своему ${trapped}` }
 
-  const first = await againstFaces(bot, pos, timeoutMs, { honest, exactAim, ctl, onClick })
+  const first = await againstFaces(bot, pos, timeoutMs, { honest, exactAim, wallMounted, ctl, onClick })
   if (first.ok || first.selfOccupied) return first
   if (first.refs) return { ok: false, refused: first.refused, reason: first.reason }
   // Open air on all six sides. Nothing about the bag, the tool or the server:
@@ -287,7 +287,7 @@ async function placeBlockAt (bot, pos, { item = null, timeoutMs = 5000, steady =
   const propped = { at, placed: under.placed || under.already, face: under.face }
   const again = await holdFiller(bot, item, steady)
   if (again) return { ok: false, prop: propped, reason: `подпорку поставил, а на сам блок: ${again}` }
-  const second = await againstFaces(bot, pos, timeoutMs, { honest, exactAim, ctl, onClick })
+  const second = await againstFaces(bot, pos, timeoutMs, { honest, exactAim, wallMounted, ctl, onClick })
   if (second.ok) return { ...second, prop: propped }
   return { ok: false, prop: propped, refused: second.refused, reason: second.reason }
 }
@@ -301,7 +301,7 @@ const faceKind = f => (f.y < 0 ? 'bottom' : f.y > 0 ? 'top' : 'side')
 // honest — только грани, которые видно из глаз (pick.faceAim): блок у
 // противника (ловушка, опора наковальни) не ставится сквозь стенку, за которой
 // грани не видно, — клиент игры так не может (2026-09-26, «чит WH»).
-async function againstFaces (bot, pos, timeoutMs, { honest = false, exactAim = false, ctl = null, onClick = null }: any = {}) {
+async function againstFaces (bot, pos, timeoutMs, { honest = false, exactAim = false, wallMounted = false, ctl = null, onClick = null }: any = {}) {
   const until = exactAim ? gameClock.now() + timeoutMs : Infinity
   const torch = bot.heldItem?.name === 'torch'
   const expected = bot.heldItem?.name
@@ -318,6 +318,7 @@ async function againstFaces (bot, pos, timeoutMs, { honest = false, exactAim = f
   // face» and «that face never came up» read the same.
   const refused = []
   for (const face of FACES) {
+    if (wallMounted && face.y !== 0) continue
     if (exactAim && gameClock.now() >= until) return { ok: false, refs, reason: 'время на видимые грани вышло' }
     if (ctl?.aborted) return { ok: false, refs, reason: 'прервано' }
     if (torch && face.y < 0) continue // обычный факел не крепится снизу к потолку
@@ -578,7 +579,9 @@ async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard
     const above = bot.blockAt(bot.entity.position.floored().offset(0, offset, 0))
     if (!above) { if (required) stopped = 'потолок ещё не загружен — не копаю'; return false }
     if (/lava|water|bubble_column/.test(above.name)) { if (required) stopped = `сверху ${above.name} — не копаю`; return false }
-    if (above.boundingBox === 'empty') return true
+    const settle = typeof process !== 'undefined' && process.env.ND_OW_GRAVEL_SETTLE === '1'
+    const fallingHere = () => settle && bot.entities && (require('./endportal-descent') as typeof import('./endportal-descent')).fallingBlockNear(bot, above.position, true)
+    if (above.boundingBox === 'empty' && !fallingHere()) return true
     // A solid ceiling can be the only plug holding back a lava pocket.
     // This probe can only refuse a dig; it never reveals ore to the planner.
     for (const d of [new Vec3(0, 1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
@@ -594,18 +597,20 @@ async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard
       if (problem && !(handSandstone && /^(sandstone|red_sandstone)$/.test(above.name))) { if (required) stopped = problem; return false }
     }
     try {
-      await equipBestTool(bot, above)
-      await bot.dig(above)
-      dug++
-      await sleep(150)
+      if (above.boundingBox !== 'empty') {
+        await equipBestTool(bot, above)
+        await bot.dig(above)
+        dug++
+        await sleep(150)
+      }
       // ND_OW_GRAVEL_SETTLE=1: над вскрытой клеткой сыпучее — колонна падает в неё (2 тика задержки FallingBlock + полёт, 1.21.11);
       // прыжок столба раньше кладёт голову в гравий (owN0/N1/N2-owC12-04: камень 33, гравий 34–38 — удушье во всех плечах).
       // Ждать и перекапывать, пока клетка пуста и над ней не сыпучее; 8 раз не хватило — подъём здесь не веду.
-      if (typeof process !== 'undefined' && process.env.ND_OW_GRAVEL_SETTLE === '1') {
+      if (settle) {
         for (let k = 0; ; k++) {
           const over = bot.blockAt(above.position.offset(0, 1, 0))
-          if (!(over && FALLING.has(over.name)) && bot.blockAt(above.position)?.boundingBox === 'empty') break
-          if (k >= 8 || (ctl && ctl.aborted)) { if (required) stopped = `сверху сыплется ${over?.name || 'гравий'} — столб здесь не веду`; return false }
+          if (!(over && FALLING.has(over.name)) && bot.blockAt(above.position)?.boundingBox === 'empty' && !fallingHere()) break
+          if (k >= 8 || (ctl && ctl.aborted)) { stopped = 'сверху сыплется блок — столб здесь не веду'; return false }
           await sleep(600)
           const cell = bot.blockAt(above.position)
           if (cell && cell.boundingBox === 'block' && FALLING.has(cell.name)) { await equipBestTool(bot, cell); await bot.dig(cell); dug++; await sleep(150) }
@@ -627,7 +632,7 @@ async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard
     // can still make.
     if (!(await clear(2, true))) break
     await clear(3, false)
-    if (!tower || threatened()) break
+    if (stopped || !tower || threatened()) break
 
     const up = await towerUp(bot, ctl, 1, { sneak: false })
     if (!up.placed) { stopped = (up.reason || 'столб не встал') + (up.why ? `: ${up.why[0]}` : ''); break }

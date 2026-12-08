@@ -224,7 +224,11 @@ test('wave2 W2-2b: portal enter descends safely from (34,39,10) to portal at (33
   session.bot = bot
 
   // Pathfinder fails (reproducing Slot 3's 105× walkNear failure!)
-  digMod.walkNear = async () => ({ ok: false, walked: true, error: 'pathfinder не дошёл к цели' })
+  const walks = []
+  digMod.walkNear = async (_s, _c, _goal, _r, budget) => {
+    walks.push({ y: bot.entity.position.y, budget })
+    return { ok: false, walked: true, error: 'pathfinder не дошёл к цели' }
+  }
   tools.bestFor = (_bot: any, b: any) => ({ item: null, ms: b.name === 'cobbled_deepslate' ? 18500 : 1200, harvest: false })
   tools.equipFastest = async () => null
 
@@ -233,6 +237,7 @@ test('wave2 W2-2b: portal enter descends safely from (34,39,10) to portal at (33
     assert.equal(res.went, true, `expected controlled descent to portal to succeed, got: ${JSON.stringify(res)}`)
     assert.equal(res.to.world, 'overworld')
     assert.ok(dugBlocks.length >= 2, 'should clear the 1x2 doorway wall on the way down')
+    assert.ok(walks.every(w => w.y < 39 && w.budget <= 20000), 'start down the nearby staircase before budgeting a pathfinder detour')
   } finally {
     digMod.walkNear = origWalkNear
     tools.bestFor = origBestFor
@@ -370,6 +375,34 @@ test('wave2 W2-2c: recoverNether at Slot 3 (34,39,10) above portal (33,35,11) ch
       const hardB = (resB.candidates || []).find((c: any) => c.kind === 'dig' && c.block === 'cobbled_deepslate')
       const softB = (resB.candidates || []).find((c: any) => c.kind === 'dig' && c.block === 'netherrack')
       assert.ok(hardB && softB && hardB.cost > softB.cost + 200, `hard stone hand-dig (${hardB?.cost}) must be heavily penalized vs soft dig (${softB?.cost})`)
+      const readOriginal = botB.blockAt
+      let overhang = true
+      botB.blockAt = (p: Vec3) => {
+        if (p.x === 11 && p.z === 10 && (p.y === 49 || p.y === 50 || (!overhang && p.y === 51))) return { name: 'air', boundingBox: 'empty', shapes: [] }
+        if (p.x === 11 && p.z === 10 && p.y === 51) return readOriginal(new Vec3(12, 51, 10))
+        return readOriginal(p)
+      }
+      const descentOffered = async () => {
+        const r = await noGiveup.recoverNether({ bot: botB, mcData: { blocksByName: {} } }, { aborted: false, onAbort: [] }, { planOnly: true })
+        return r.candidates.some(c => c.kind === 'walk' && c.target.x === 11 && c.target.y === 49 && c.target.z === 10)
+      }
+      assert.equal(await descentOffered(), false, 'W87: навес не даёт сойти с края')
+      overhang = false
+      assert.equal(await descentOffered(), true)
+      // W89: после возврата в исходный коридор очередной шаг в ту же клетку проигрывает новому выходу.
+      const sealed = require('../src/sealed')
+      const step = sealed.stepMove
+      botB.blockAt = readOriginal
+      try {
+        sealed.stepMove = (b, _ctl, move) => { b.entity.position = new Vec3(move.to.x + .5, move.to.y, move.to.z + .5) }
+        const run = (planOnly: boolean) => noGiveup.recoverNether({ bot: botB, mcData: { blocksByName: {} } }, { aborted: false, onAbort: [] }, { planOnly })
+        assert.equal((await run(false)).progressed, true)
+        botB.entity.position = new Vec3(10.5, 50, 10.5)
+        botB.blockAt = (p: Vec3) => (p.x === 10 && p.z === 11 && (p.y === 50 || p.y === 51)) ? readOriginal(new Vec3(10, 50, 10)) : readOriginal(p)
+        const fresh = await run(true)
+        assert.equal(fresh.chosen.target.z, 11)
+        assert.ok(fresh.candidates.find(c => c.kind === 'walk' && c.target.x === 11).retrySeconds > 0)
+      } finally { sealed.stepMove = step }
     } finally {
       sight.seesBlock = origSees
       pick.blockSeen = origBlockSeen

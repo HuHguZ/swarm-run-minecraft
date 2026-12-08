@@ -16,22 +16,24 @@ function sleep (ms, ctl?: any) {
   })
 }
 
-async function walkNear (session, ctl, target, range = 1) {
+async function walkNear (session, ctl, target, range = 1, budgetMs?: number) {
   const bot = session.bot
   if (bot.entity.position.distanceTo(target.offset(0.5, 0, 0.5)) <= range + 0.5) return { ok: true, walked: false }
   const guard = stuckGuard(bot, ctl)
   const path = gotoPath(bot, new goals.GoalNear(target.x, target.y, target.z, range))
   try {
-    await Promise.race([
+    const walking = Promise.race([
       path,
       guard.promise
     ])
+    if (budgetMs === undefined) await walking
+    else await withTimeout(walking, Math.max(1, budgetMs), 'исчерпан бюджет подхода к порогу')
     if (bot.entity.position.distanceTo(target.offset(0.5, 0, 0.5)) > range + 0.5) return { ok: false, walked: true, error: 'pathfinder не дошёл к цели' }
     return { ok: true, walked: true }
   } catch (e) {
     path.cancel?.()
     try { bot.pathfinder.setGoal(null) } catch {}
-    await unstick(bot)
+    if (!ctl.aborted && e.message !== 'исчерпан бюджет подхода к порогу') await unstick(bot)
     return { ok: false, walked: true, error: e.message }
   } finally {
     path.cancel?.()

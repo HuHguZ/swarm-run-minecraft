@@ -11,6 +11,7 @@ import { closedShelter } from './guards'
 import { walkAway, awayFrom } from './travel'
 import { eatTo, ensurePick } from './kit'
 import { toSurface } from './underground'
+import { goldUp } from './nether-trip'
 import * as gameClock from '../src/game-clock'
 const refugeRunning = () => state.busy === 'refuge' || refugeSeenAt > 0
 async function awaitRefuge (why = '') {
@@ -296,7 +297,7 @@ async function answerThreat (cause = 'unknown', source = null) {
     finally { setFighting(was) }
     return
   }
-  if (process.env.ND_OW_DEATH_WATER === '1' && dim() === 'overworld' && sit.inWater && (cause === 'drown' || sit.buried)) { await leaveWater(); return }
+  if (process.env.ND_OW_DEATH_WATER === '1' && dim() === 'overworld' && sit.inWater && cause === 'drown') { await leaveWater(); return }
   if (sit.buried || cause === 'in_wall' && process.env.ND_OW_BURIAL_STEP === '1' && dim() === 'overworld') { await waitDugOut(); return }
   if (sit.inLava || sit.onFire) {
     await act('escape_fire')
@@ -434,8 +435,12 @@ async function answerThreat (cause = 'unknown', source = null) {
   if (unarmoredNetherPiglin && !died) {
     log(`пиглины в Аду без золотой брони (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes}) — не дерусь, ухожу в толщу`)
     const b = await act('ne_burrow', { why: 'пиглин без золотой брони: в толщу' })
-    if (!died && (!b || b.status === 'failed' || b.status === 'interrupted')) {
+    if (died) return
+    if (!b || b.status !== 'done' || b.detail?.sealed === false) {
       await refugeRun('пиглин без золотой брони', { minHp: 16, maxSeconds: 60, stayIn: true })
+    } else if (b.detail?.sealed === true) {
+      markSealedBurrow()
+      if (have('gold_nugget') + 9 * have('gold_ingot') + 81 * have('gold_block') >= 36) await goldUp()
     }
     return
   }
@@ -633,6 +638,7 @@ async function leaveWater () {
       if (!sit.inWater && (sit.surface || y() >= 62)) undergroundShoreFail = null
       return !sit.inWater
     }
+    if (shoreRes?.detail?.shoreProgress && shoreRes.detail.target) return false
     for (let k = 0; k < 2 && sit.inWater && !died && state.pos && (process.env.ND_OW_WATER_UP !== '1' || sit.surface); k++) {
       const w = await walkAway(12, k ? 1.2 : 0)
       await sense()
@@ -649,7 +655,6 @@ async function waterNear (r = 6) {
 }
 
 async function waitDugOut () {
-  if (process.env.ND_OW_DEATH_WATER === '1' && dim() === 'overworld' && sit.inWater && !died) { await leaveWater(); return }
   if (process.env.ND_OW_BURIAL_STEP === '1' && dim() === 'overworld') {
     log('in_wall — сразу освобождаюсь: видимая копка или физический шаг')
     const was = fighting
@@ -657,6 +662,7 @@ async function waitDugOut () {
     try { await act('unstuck', { cause: 'in_wall' }); await sense() } finally { setFighting(was) }
     return
   }
+  if (process.env.ND_OW_DEATH_WATER === '1' && dim() === 'overworld' && sit.inWater && !died) { await leaveWater(); return }
   log('завалило — не копаю, жду, пока автопилот откопает')
   const was = fighting
   setFighting(true)

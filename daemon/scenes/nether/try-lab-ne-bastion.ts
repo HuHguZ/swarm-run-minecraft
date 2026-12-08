@@ -25,7 +25,8 @@ const LOG = process.env.ND_SERVER_LOG || ''
 const OUT = process.env.LAB_OUT || path.join(REPO_ROOT, 'daemon/lab-ne-bastion.jsonl')
 const MINUTES = Number(process.env.MINUTES || 40)
 const METRICS = process.env.ND_BARTER_METRICS === '1'
-import { markPearls } from '../../src/barter-marks'
+import { markPearls, barterReport } from '../../src/barter-marks'
+const pearlTarget = process.env.UNTIL === 'pearls' ? Number(process.env.PEARLS || 12) : 0
 const DEATHS_MAX = Number(process.env.DEATHS_MAX || (KEEPINV === 'false' ? 1 : 3))
 const CAMPAIGN = process.env.CAMPAIGN || 'campaign.js'
 const STAGES = process.env.STAGES || 'bastion,eyes'
@@ -275,6 +276,7 @@ async function main () {
     if (exited !== null) { stoppedBy = `кампания вышла (${exited})`; break }
     const deaths = deathLines(size)
     if (deaths.length >= DEATHS_MAX) { stoppedBy = `смертей ${deaths.length}`; break }
+    if (pearlTarget > 0 && best.pearls >= pearlTarget) { stoppedBy = 'жемчуг набран'; break }
     if (/БЛОКЕР/.test(text)) { stoppedBy = (text.match(/БЛОКЕР[^\n]{0,160}/) || ['БЛОКЕР'])[0]; break }
   }
   if (exited === null) { try { child.kill() } catch {} }
@@ -287,7 +289,7 @@ async function main () {
   const facts = campaignFacts(text)
   const inv = s.inventory || {} as Record<string, any>
   const deaths = deathLines(size)
-  const bastions = [...text.matchAll(/(бастион[^:\n]*\(ад\)): золотых блоков (\S+), слитков пиглинам (\S+)/g)].map(m => ({ key: m[1], blocks: m[2], ingots: m[3] }))
+  const { bastions, ingotsTraded, goldBlocks } = barterReport(text)
   const rec: Record<string, any> = {
     at: new Date().toISOString(),
     seed: seedOf(),
@@ -303,8 +305,9 @@ async function main () {
     pearls: cnt(inv, /^ender_pearl$/) + cnt(inv, /^ender_eye$/),
     best,
     ...(METRICS ? { marks, ok: deaths.length === 0 && marks.pearls10 !== undefined && marks.pearls10 <= 12 } : {} as Record<string, any>),
-    ingotsTraded: bastions.reduce((n, b) => n + (Number(b.ingots) || 0), 0),
-    goldBlocks: bastions.reduce((n, b) => n + (Number(b.blocks) || 0), 0),
+    ...(pearlTarget > 0 ? { ok: deaths.length === 0 && best.pearls >= pearlTarget } : {}),
+    ingotsTraded,
+    goldBlocks,
     goldLeft: cnt(inv, /^gold_ingot$/) + 9 * cnt(inv, /^gold_block$/),
     obsidian: cnt(inv, /^obsidian$/),
     crying: cnt(inv, /^crying_obsidian$/),

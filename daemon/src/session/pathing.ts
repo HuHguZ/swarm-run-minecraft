@@ -23,7 +23,7 @@ function updateMovements (this: Session, force = false): void {
     const canDig = items.some(i => /_(pickaxe|shovel|axe)$/.test(i.name))
     // Арена (ND_SCAFFOLD_ANY=1): столбы и мосты pathfinder ставит и блоками постройки (build.ARENA_FILLER).
     const arenaScaffold = process.env.ND_SCAFFOLD_ANY === '1'
-    const STEADY_SCAFFOLD = /^(dirt|cobblestone|cobbled_deepslate|netherrack|stone|oak_planks|spruce_planks|birch_planks|sandstone|smooth_sandstone|cut_sandstone|stone_bricks|smooth_stone|polished_blackstone|nether_bricks|end_stone)$/
+    const STEADY_SCAFFOLD = /^(dirt|coarse_dirt|cobblestone|cobbled_deepslate|netherrack|stone|oak_planks|spruce_planks|birch_planks|sandstone|red_sandstone|smooth_sandstone|cut_sandstone|stone_bricks|smooth_stone|polished_blackstone|nether_bricks|end_stone)$/
     const scaffold = items
       .filter(i => STEADY_SCAFFOLD.test(i.name) || (arenaScaffold && (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)))
       .reduce((n, i) => n + i.count, 0)

@@ -2,22 +2,70 @@
 // Набор на портал: литьё для набора, вода рядом, кремень.
 import { OW_HEAR } from './flags'
 import { strategyInterrupted, state, sit, died, known, stairEntrance, waterSearchFailedView, waterSearchView,
-  surfaceShaft, knownWater, lavaSourceKnown, setKnownWater, setWaterSearchView } from './state'
+  surfaceShaft, knownWater, lavaSourceKnown, setKnownWater, setStage, setWaterSearchView } from './state'
 import { log } from './log'
-import { have, y, dim, portalFar, portalBuckets, lighter } from './queries'
+import { have, y, dim, portalFar, portalBuckets, lighter, todNow } from './queries'
 import { refresh, sense } from './observe'
-import { act } from './act'
+import { act, duringNightTrip } from './act'
 import { craft, smeltAll } from './kit'
 import { structureValue } from './scout'
 import { graphFact, intelligence } from './strategy-bridge'
 import * as gameClock from '../src/game-clock'
 let castKitSupplyFailure = ''
 let castSourceRecoveryFailure = ''
+let failedSurfaceWaterLeg = ''
+
+// Воду действительно видели с поверхности. Ценим выход к ней против такого же перехода на рассвете.
+// Повторная оценка каждые 32 блока позволяет отдать управление тактике при встрече с мобом.
+export async function nightWaterLeg () {
+  const q = known.water, from = state.pos
+  if (process.env.ND_OW_NIGHT_TRIP !== '1' || !q || !from || !sit.surface || (!sit.night && !sit.dusk) ||
+      dim() !== 'overworld' || died || known.portal || !have('bucket') || have('water_bucket')) return false
+  const t = todNow()
+  if (t == null || t >= 23460 || t < 11840) return false
+  const dx = q.x - from.x, dz = q.z - from.z, flat = Math.hypot(dx, dz)
+  const walk = Math.max(0, flat - 4) / 2.5 + Math.abs(q.y - from.y) * 2 + 12
+  const dawn = (23460 - t) / 20
+  const danger = (1 + (sit.foes || 0)) * 20 / Math.max(1, state.health ?? 20) * Math.max(1, 14 / Math.max(1, state.food ?? 20))
+  const exposure = Math.min(walk, dawn) * structureValue.NIGHT_SECONDS * danger * (sit.inWater ? 2 : 1)
+  if (exposure >= dawn) return false
+  const cause = [q.x, q.y, q.z, Math.floor(from.x / 4), Math.floor(from.z / 4)].join(',')
+  if (failedSurfaceWaterLeg === cause) return false
+  setStage('water')
+  log(`ночной путь к виденной воде ${q.x},${q.y},${q.z}: путь и риск ≈ ${Math.round(walk + exposure)} с, на рассвете ≈ ${Math.round(walk + dawn)} с`)
+  if (flat > 5) {
+    const fraction = Math.min(1, 32 / flat)
+    const r = await duringNightTrip(() => act('goto', { x: Math.round(from.x + dx * fraction), z: Math.round(from.z + dz * fraction),
+      range: 3, surface: 'strict', timeoutSeconds: 45 }))
+    if (r.status === 'interrupted' || died || strategyInterrupted) return true
+  }
+  const remaining = state.pos ? Math.hypot(q.x - state.pos.x, q.z - state.pos.z) : Infinity
+  if (remaining <= 8) {
+    const r = await act('bucket', { fluid: 'water', radius: 12 })
+    if (r.status === 'interrupted' || died || strategyInterrupted || have('water_bucket')) return true
+  }
+  if (remaining <= 8 || remaining >= flat - 1) failedSurfaceWaterLeg = cause
+  return true
+}
 // A carried second bucket costs no extra iron; it can rescue a shore the one-bucket geometry cannot use.
 async function castForKit (params) {
   const one = portalBuckets() === 1
   const args = { ...params, ...(one ? { one: true, hint: undefined } : {}) }
   let r = await act('portal', args)
+  // The casting walk cannot bridge or dig below its feet. The campaign can route to the planned bank.
+  const shore = r.detail?.shore
+  if (shore && r.status === 'done' && !died && !strategyInterrupted && state.pos) {
+    const deadline = gameClock.now() + ((params.timeoutSeconds ?? 420) - r.detail.seconds) * 1000
+    const left = () => Math.floor((deadline - gameClock.now()) / 1000)
+    if (left() < 5) return r
+    const move = await act('goto', { ...shore, range: 1, surface: false, descent: false, pearl: false,
+      pathWait: true, timeoutSeconds: Math.min(45, left()) })
+    if (move.status === 'interrupted' || died || strategyInterrupted) return move
+    const at = state.pos
+    if (at && Math.hypot(Math.floor(at.x) - shore.x, Math.floor(at.y) - shore.y, Math.floor(at.z) - shore.z) <= 1 && left() > 0) {
+      r = await act('portal', { ...args, timeoutSeconds: left() })
+    }
+  }
   // Nearby remembered lava can be a flow or hidden from this view; distance alone cannot admit another cast.
   if (process.env.ND_CAST_SOURCE_RECOVER === '1' && known.lava && r.status !== 'interrupted' && !died && !strategyInterrupted &&
       /^не вижу лавы-источника/.test(String(r.detail?.stopped || ''))) {
@@ -73,6 +121,7 @@ async function kitWaterHere () {
   const first = await act('bucket', { fluid: 'water', radius: 48 })
   if (interrupted(first)) return null
   if (have('water_bucket')) return true
+  if ((sit.night || sit.dusk) && sit.surface && known.water && await nightWaterLeg()) return have('water_bucket') > 0 || null
   const top = stairEntrance?.y ?? surfaceShaft?.top ?? Math.max(64, y())
   // shortcut: 40 s is GetWater's graph price, 2 s/block is the measured shaft ascent ETA.
   const outside = 40 + (sit.surface ? 0 : Math.max(0, top - y()) * 2)

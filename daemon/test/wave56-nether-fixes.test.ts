@@ -17,7 +17,7 @@ describe('Wave 56 Nether: behind-screen blaze heal & no-fire-bail, seek pickaxe 
   it('W56-2: pearls/seek.ts equips stone/iron (>36) pickaxe in doPlugBreak and punches out of 2-block pockets, and stages/nether.ts skips nether_tunnel when seek is stuck', () => {
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
     assert.match(seekSrc, /const pickToUse = inv\.find\(\(i: any\) => \/\^\(stone\|wooden\|golden\)_pickaxe\$\/\.test\(i\.name\)\)/)
-    assert.match(seekSrc, /log\('seek: пробил стену из кармана киркой'/)
+    assert.match(seekSrc, /log\('seek: вскрыл видимую стенку кармана'/)
 
     const netherSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/nether.ts'), 'utf8')
     assert.match(netherSrc, /const stuckSeekNoTunnel = \/не сдвинуться\/\.test\(seekWhy\)/)

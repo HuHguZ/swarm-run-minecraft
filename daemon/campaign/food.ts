@@ -213,15 +213,16 @@ async function makeBed () {
 async function cook ({ reserveHunger = Infinity } = {}) {
   await refresh()
   const raw = () => Object.keys(state.inventory || {}).filter(k => RAW.test(k) && have(k) > 0)
+  const cooked = r => r === 'potato' ? 'baked_potato' : `cooked_${r}`
   const needed = r => r === 'chicken' || !Number.isFinite(reserveHunger) ? have(r) :
-    Math.min(have(r), Math.max(0, Math.ceil((reserveHunger - routeCookedHunger()) / ROUTE_COOKED_HUNGER[`cooked_${r}`])))
+    Math.min(have(r), Math.max(0, Math.ceil((reserveHunger - routeCookedHunger()) / ROUTE_COOKED_HUNGER[cooked(r)])))
   const complete = () => raw().every(r => needed(r) === 0)
   const batch = async () => {
     for (const r of raw()) {
       const max = needed(r)
       if (max > 0) {
         const beforeRaw = have(r)
-        await smeltAll(r, `cooked_${r}`, { max })
+        await smeltAll(r, cooked(r), { max })
         await refresh()
         // W18 (w17c-l2-ow slot-3): if smelting made no progress and we have neither furnace nor 8 cobble,
         // stop repeating doomed smelt calls for every remaining raw meat type before mining 8 stone.

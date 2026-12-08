@@ -310,12 +310,33 @@ async function digWallBooth (session, ctl, st, until, { peekOnly = false }: any 
   const enclosed = v => firm(v) || v.y>=F.y && v.y<=F.y+1 && trustedOwn.has(SL.keyV(v)) && SL.classOf(read(v))===SL.AIR
   const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
   const shell = [F.offset(0, -1, 0), F.offset(0, 2, 0), ...dirs.flatMap(([x,z]) => [F.offset(x,0,z), F.offset(x,1,z)])]
+  const TM: typeof import('./trader-memory') | null = process.env.ND_BARTER_TRADER_MEMORY === '1' ? require('./trader-memory') : null
+  const hints = TM ? TM.hints(bot) : []
+  const threat = () => seen().find(e => /^(piglin_brute|hoglin|zoglin)$/.test(e.name) ||
+    e.name === 'piglin' && (aggressive(bot,e) || isBaby(bot,e)) && e.position.distanceTo(bot.entity.position) < 4)
+  if (!peekOnly && home() && !shell.every(enclosed) && firm(shell[0]) && !threat()) {
+    const trader = seen().find(e => e.name === 'piglin' && !isBaby(bot,e))
+    const toward = trader?.position || hints.find(h => h.source === 'seen' && h.position.distanceTo(F) <= 16)?.position
+    // At a reachable trader, completing an existing wall costs less than evacuating with all our gold.
+    // Verify every missing cell by sight, the ability to reopen the material, and one spare to close the window.
+    if (toward && shell.every(v => enclosed(v) || SL.classOf(read(v)) === SL.AIR)) {
+      const box: typeof import('../fortify') = require('../fortify')
+      const gaps = shell.filter(v => !firm(v)).length
+      const material = SL.FILL_NAMES.find(name => countOf(bot, name) > gaps && box.canBreakOut(bot, { name }))
+      if (material) {
+        const plan = box.boxCheck(bot, { cell: F, toward, material })
+        if (plan.ok && countOf(bot, material) > plan.blocks && gameClock.now() + plan.ms < until - 12000) {
+          const result = await box.boxIn(bot, { toward, material, ctl, abortIf: () =>
+            !sameBody() || threat() || gameClock.now() > until - 12000 ? 'подготовка окна прервана' : null })
+          log('окно стены: стройка кожуха у торговца', { at: xyz(F), placed: result.placed, reason: result.why })
+        }
+      }
+    }
+  }
   if (!home() || !shell.every(enclosed)) { log('окно стены: кожух не замкнут', { at: xyz(F) }); return null }
   if (!bot._ndWallBoothTried || bot._ndWallBoothTried.world !== world) bot._ndWallBoothTried = { world, cells: new Map() }
   const tried = bot._ndWallBoothTried.cells
   for (const [k,t] of tried) if (gameClock.now()<t || gameClock.now()-t>=30000) tried.delete(k)
-  const TM: typeof import('./trader-memory') | null = process.env.ND_BARTER_TRADER_MEMORY === '1' ? require('./trader-memory') : null
-  const hints = TM ? TM.hints(bot) : []
   const candidates = dirs.map(([x,z]) => ({ d: [x,z], W: F.offset(x,1,z) }))
     .sort((a,b) => (TM ? TM.score(F,b.d,hints)-TM.score(F,a.d,hints) : 0) || Number(/blackstone|basalt/.test(read(b.W)?.name || '')) - Number(/blackstone|basalt/.test(read(a.W)?.name || '')))
   for (const { d, W } of candidates) {
@@ -345,8 +366,6 @@ async function digWallBooth (session, ctl, st, until, { peekOnly = false }: any 
       S.exposed = true
       if (S.filled) S.filled.delete(SL.keyV(W))
       await sleep(150)
-      const threat = () => seen().find(e => /^(piglin_brute|hoglin|zoglin)$/.test(e.name) ||
-        e.name === 'piglin' && (aggressive(bot,e) || isBaby(bot,e)) && e.position.distanceTo(bot.entity.position) < 4)
       if (threat()) { log('окно стены: угроза', {}); return null }
       if (ctl.aborted || !home() || !seen().some(e => e.name === 'piglin' && !isBaby(bot,e))) continue
       const eyeSees = pg => {

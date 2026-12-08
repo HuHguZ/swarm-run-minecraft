@@ -52,15 +52,22 @@ export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promi
       } catch { return best.ms }
     })()
     if (!Number.isFinite(best.ms) || (best.ms > 12000 && !(Number.isFinite(dryMs) && dryMs <= 2000))) return false
-    if (best.item && bot.heldItem !== best.item) {
-      try { await bot.equip(best.item, 'hand') } catch {}
-      if (ctl.aborted) return false
-    }
+    const feet = bot.entity.position.floored()
+    const overhead = !bot.entity.onGround && pos.x === feet.x && pos.z === feet.z && pos.y >= feet.y + 2
     try {
+      // A floating miner sinks away from the ceiling during the underwater dig.
+      // Keep the swim stroke until the break. A miner standing on the bottom keeps the faster grounded dig.
+      if (overhead) bot.setControlState('jump', true)
+      if (best.item && bot.heldItem !== best.item) {
+        try { await bot.equip(best.item, 'hand') } catch {}
+        if (ctl.aborted) return false
+      }
       await bot.lookAt(aim, true)
       if (ctl.aborted) return false
       await bot.dig(block, false, null, ctl)
-    } catch { return false }
+    } catch { return false } finally {
+      if (overhead) bot.setControlState('jump', false)
+    }
     if (bot.blockAt(pos)?.boundingBox !== 'block') { dug++; return true }
     return false
   }

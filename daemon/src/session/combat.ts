@@ -28,10 +28,35 @@ function fight (this: any, p: any = {}) {
   }
 
 function fleeIntent (this: any, p: any = {}) {
-    return this.runIntent('flee', ctl => {
+    return this.runIntent('flee', async ctl => {
       this.require()
       // from — игроки, от кого бежать (арена: бот слабее гонящегося — бег по ходу, без долгого поиска пути).
       const foes = (Array.isArray(p.from) ? p.from : []).map(n => this.bot.players?.[n]?.entity?.id).filter(id => id != null)
+      let goals = Array.isArray(p.toward) ? p.toward.filter(g => Number.isFinite(g?.x) && Number.isFinite(g?.z)) : []
+      const trailExit = p.portalTrail && this.bot.game?.dimension === 'the_nether'
+      if (trailExit) {
+        const route = require('../nether-no-giveup') as typeof import('../nether-no-giveup')
+        const trail = route.returnTrailSteps(this.bot)
+        if (trail.length) goals = trail
+        const { countOf } = require('../items') as typeof import('../items')
+        const spare = countOf(this.bot, 'ender_pearl') - Math.max(0, (p.frameEyes ?? 12) - countOf(this.bot, 'ender_eye'))
+        if (spare > 0 && this.bot.health >= 12) {
+          const pearlTo = async (targets, mode) => {
+            for (const to of targets) {
+              if (ctl.aborted) break
+              const before = countOf(this.bot, 'ender_pearl')
+              const hop = await require('../swarm-position').pearlToPosition(this, ctl, { to })
+              if (hop.ok || countOf(this.bot, 'ender_pearl') < before) return { ...hop, mode, to }
+            }
+          }
+          const onTrail = await pearlTo(trail.slice(0, 2), 'отход на свой видимый след')
+          if (onTrail) return onTrail
+          if (!ctl.aborted && goals.length) {
+            const across = await pearlTo(route.visibleRetreatLandings(this.bot, goals[0]), 'отход на видимый пол по пути домой')
+            if (across) return across
+          }
+        }
+      }
       return flee.smartFlee(this, ctl, {
         timeoutMs: Math.min(60, p.timeoutSeconds ?? 15) * 1000,
         safeDist: p.safeDist ?? 14,
@@ -39,7 +64,7 @@ function fleeIntent (this: any, p: any = {}) {
         reason: p.reason || null,
         foes,
         // toward — куда бежать выгоднее (свои, неоткрытые сундуки): {x,y,z}[].
-        goals: Array.isArray(p.toward) ? p.toward.filter(g => Number.isFinite(g?.x) && Number.isFinite(g?.z)) : []
+        goals, walkOnly: trailExit
       })
     }, {
       params: p,

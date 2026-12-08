@@ -37,6 +37,26 @@ function makeBastionSearchToolFilter (bot, mcData, filter0?: any) {
   return (item, block) => (!filter0 || filter0(item, block)) && (baseFilter(item, block) || allowHighSpare(item))
 }
 
+export function protectBastionTravelPick(bot, mcData, ctl) {
+  const previous = bot._ndToolFilter
+  const reserve = bot._ndBastionSearchReserve
+  const filter = makeBastionSearchToolFilter(bot, mcData, previous)
+  bot._ndToolFilter = filter
+  bot._ndBastionSearchReserve = true
+  const release = () => {
+    if (bot._ndToolFilter === filter) {
+      bot._ndToolFilter = previous
+      bot._ndBastionSearchReserve = reserve
+    }
+  }
+  ctl.onAbort?.push(release)
+  return () => {
+    release()
+    const index = ctl.onAbort?.indexOf(release) ?? -1
+    if (index >= 0) ctl.onAbort.splice(index, 1)
+  }
+}
+
 async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = null, cover = false, strictCover = false, preserveIron = true }: any = {}) {
   const nether: typeof import('../nether') = require('../nether')
   // Без золотой вещи — закрытым штреком (nether-cover, план координатора 14.10): в толще не видят пиглины, гасты и скелеты,
@@ -67,7 +87,7 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
         bruteHeard || ghastHeardNear(bot)
     } catch { return false }
   }
-  const onLavaCliff = bot?.entity?.position && bot.entity.position.y <= 48 && lavaCliffEdge(bot)
+  const onLavaCliff = bot?.entity?.position && lavaCliffEdge(bot, { x: tx, z: tz })
   const coverNeeded = () => cover || onLavaCliff || (!goldOn && (!canOpen || piglinsAround(bot) || fortressNear(session) || (!lowPick && !openTerrain && piglinLand(bot)))) || bastionNear(session, bot.entity.position, 48) || seenMobThreat()
   const runCoveredLeg = async () => {
     const here = (() => { const p = bot.entity.position; return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}` })()
@@ -231,17 +251,20 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
 interface LegResult { ok: boolean; up?: number; down?: number; error?: string; [key: string]: any }
 // W24 (w23-l3-fullrun s1@87.9м: падение с (149,44,28) в лавовое море (150,31,31) на 1-й секунде walkLeg!):
 // честная проверка обрыва прямо над лавой (видимый воздух вниз до видимой лавы в радиусе 2 бл. от ног).
-function lavaCliffEdge (bot): boolean {
+function lavaCliffEdge (bot, toward?: { x: number; z: number }): boolean {
   if (typeof bot?.blockAt !== 'function' || !bot?.entity?.position) return false
   const f = bot.entity.position.floored()
   const eyes: typeof import('../perception/eyes') | null = (() => { try { return require('../perception/eyes') } catch { return null } })()
   const see = (p: any) => !eyes || typeof eyes.seesNow !== 'function' || eyes.seesNow(bot, p)
   for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) {
     if (dx === 0 && dz === 0) continue
+    // С моста можно уйти от кромки по твёрдой стороне. Открытый ход через
+    // видимое море опасен и с высоты крепости, где до лавы больше 16 блоков.
+    if (f.y > 48 && toward && dx * (toward.x - f.x) + dz * (toward.z - f.z) <= 0) continue
     const col = f.offset(dx, 0, dz)
     const b0 = bot.blockAt(col)
     if (!b0 || b0.boundingBox !== 'empty') continue
-    for (let dy = -1; dy >= -16; dy--) {
+    for (let dy = -1; dy >= -64; dy--) {
       const q = col.offset(0, dy, 0)
       const b = bot.blockAt(q)
       if (!b) break
@@ -279,7 +302,7 @@ function narrowCliffRidge (bot, minDrop = 14): boolean {
 }
 async function walkLeg (bot, ctl, tx, tz, deadline): Promise<LegResult> {
   const y = bot.entity.position.floored().y
-  if (y <= 48 && lavaCliffEdge(bot)) {
+  if (lavaCliffEdge(bot, { x: tx, z: tz })) {
     return { ok: false, error: 'обрыв над лавой — иду штреком' }
   }
   if (narrowCliffRidge(bot, 14)) {
@@ -504,33 +527,63 @@ async function stoneOnTheWay (session, ctl) {
 // ND_BLZ_RETRACE=1 (blz 21.10): домой от трона — по своему следу (nether-no-giveup.netherTrail: клетки ног, петли сняты), как игрок
 // идёт назад той же дорогой, а не закрытым штреком наугад (bzQ2-s18-1, 5730: 7 стержней на 7-й мин, 126 бл. до портала закрытым штреком —
 // 30 игр. мин, «время вышло» ×3, кирки кончились на обратном пути). Точки — каждые 10 клеток следа назад от ближней к телу, ход обычным
-// путём (guarded climbWalk: ударили — бой), до stopNear от портала; три промаха подряд — конец, дальше выход кампании.
+// путём (guarded climbWalk: ударили — бой); на повороте пробуем более короткий отрезок того же следа.
 async function retraceHome (session, ctl, { deadline = gameClock.now() + 180000, stopNear = 20 }: any = {}) {
   const bot = session.bot
   if (process.env.ND_BLZ_RETRACE !== '1' || worlds.worldOf(bot) !== 'the_nether' || ctl.aborted) return null
   const portal = ((session.journal?.state && session.journal.state.places) || {})[worlds.portalKey('the_nether')]
   if (!portal || worlds.worldOfRecord(portal) !== 'the_nether') return { ok: false, why: 'портала в памяти нет' }
-  const trail = (require('../nether-no-giveup') as typeof import('../nether-no-giveup')).netherTrail(bot)
-  if (trail.length < 8) return { ok: false, why: 'следа нет' }
-  const far = () => Math.hypot(portal.x - bot.entity.position.x, portal.z - bot.entity.position.z)
+  const body = require('../nether-no-giveup') as typeof import('../nether-no-giveup')
+  const route = body.returnRoute(bot)
+  if (!route) return { ok: false, why: 'следа нет' }
+  const trail = route.steps
+  const portalDistance = p => Math.hypot(portal.x - p.x, Number.isFinite(portal.y) ? portal.y - p.y : 0, portal.z - p.z)
+  const far = () => portalDistance(bot.entity.position)
   const me = bot.entity.position
+  const distanceToFeet = (c, p) => Math.hypot(c.x + .5 - p.x, c.y - p.y, c.z + .5 - p.z)
   let k = 0
-  for (let i = 1; i < trail.length; i++) if (Math.hypot(trail[i].x - me.x, trail[i].y - me.y, trail[i].z - me.z) < Math.hypot(trail[k].x - me.x, trail[k].y - me.y, trail[k].z - me.z)) k = i
+  for (let i = 1; i <= route.cursor; i++) if (distanceToFeet(trail[i], me) < distanceToFeet(trail[k], me)) k = i
+  if (distanceToFeet(trail[k], me) <= 1) route.cursor = k
   const out: any = { from: k, of: trail.length, legs: 0, fails: 0, far0: Math.round(far()) }
-  for (let i = k - 10; !ctl.aborted && gameClock.now() < deadline && far() > stopNear; i -= 10) {
-    const c = trail[Math.max(0, i)]
-    // Только ближе к порталу, чем тело сейчас: след после трона (яма, штрек от трона) назад к трону не ведёт.
-    if (Math.hypot(portal.x - c.x, portal.z - c.z) >= far() - 4) { if (i <= 0) break; continue }
+  // Петли уже сняты при записи. Хронологический путь может сначала отходить
+  // от портала вокруг стены или возвращаться с крыши к лестнице.
+  let homeIndex = 0
+  for (let i = 1; i < k; i++) if (portalDistance(trail[i]) < portalDistance(trail[homeIndex])) homeIndex = i
+  let stride = 10
+  while (k > homeIndex && !ctl.aborted && worlds.worldOf(bot) === 'the_nether' && gameClock.now() < deadline && far() > stopNear) {
+    let i = Math.max(homeIndex, k - stride)
+    // Между двумя записями бывают прыжок жемчугом, лестница и перерыв связи. Десять точек
+    // не всегда означают десять блоков. Доступную ближнюю ступень нельзя перескакивать дальним A*.
+    const here = bot.entity.position
+    while (i + 1 < k && (distanceToFeet(trail[i], here) > 14 || Math.abs(trail[i].y - here.y) > 5)) i++
+    const c = trail[i]
+    // Pathfinder прорубает выход из заведомо закрытой коробки и тут же попадает под залп.
+    // В коробке уже есть безопасный забой: продолжить его к своему следу, пока хватает стены.
+    if (bot.entity.onGround && Math.hypot(c.x + .5 - here.x, c.z + .5 - here.z) > 4 &&
+        Math.abs(c.y - here.y) <= 4 && bot.inventory?.items?.().some(it => /_pickaxe$/.test(it.name))) {
+      const cell = here.floored()
+      const seen = (require('../endportal-descent') as typeof import('../endportal-descent')).seen
+      const wall = (dx, dy, dz) => seen(bot, cell.offset(dx, dy, dz))?.boundingBox === 'block'
+      if (wall(0, 2, 0) && [[1, 0], [-1, 0], [0, 1], [0, -1]].filter(([dx, dz]) => wall(dx, 1, dz)).length >= 3) {
+        const cover = require('../nether-cover') as typeof import('../nether-cover')
+        const bore = await cover.closedBore(session, ctl, c, { deadline: Math.min(deadline, gameClock.now() + 30000), maxSteps: 12, arrivalRadius: 2 })
+        if (bore.moved) out.covered = (out.covered || 0) + bore.moved
+        if (ctl.aborted) { out.why = 'закрытый отход прерван'; break }
+        if (distanceToFeet(c, bot.entity.position) <= 3) { k = i; route.cursor = k; out.legs++; stride = 10; continue }
+      }
+    }
     const w = await climbWalk(session, ctl, new Vec3(c.x, c.y - 1, c.z), deadline)
     out.legs++
-    if (w.ok) out.fails = 0
-    // Промах (застрял у клетки следа) — дальше по следу через 10 клеток; пять подряд — конец (bB2-s18-2: три промаха у первой точки,
-    // «застрял на air у blackstone», потом штрек кампании под тактикой у лавы — смерть).
-    else if (++out.fails >= 5) { out.why = w.error; break } else i -= 10
-    if (i <= 0) break
+    if (w.ok) { k = i; route.cursor = k; stride = 10; out.fails = 0; continue }
+    out.fails++
+    if (ctl.aborted || w.fought || k - i === 1) { out.why = w.error || 'ход прерван'; break }
+    stride = Math.max(1, Math.floor((k - i) / 2))
   }
   out.far = Math.round(far())
   out.ok = out.far <= stopNear + 4
+  if (out.ok) body.clearReturnRoute(bot)
+  out.remaining = k - homeIndex
+  out.followed = out.from - k
   log('домой по следу', out)
   return out
 }

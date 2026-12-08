@@ -11,7 +11,7 @@ function directorMethods ({ session, director }: RpcContext) {
     // Только чтение: тело не двигается, текущее намерение не рвётся.
     situation: async () => session.immediate(async () => {
       const bot = session.require()
-      if (process.env.ND_NE_NO_GIVEUP === '1') (require('../nether-no-giveup') as typeof import('../nether-no-giveup')).trackNetherBody(bot)
+      if (process.env.ND_NE_NO_GIVEUP === '1') (require('../nether-no-giveup') as typeof import('../nether-no-giveup')).trackNetherBody(bot, session.journal)
       const s = require('../director').situation(director)
       const f = s.fight
       // Удары кирок: шапка состояния даёт штуки, а две стёртые кирки — это не
@@ -69,9 +69,10 @@ function directorMethods ({ session, director }: RpcContext) {
     // Вон из лавы и огня (director.escapeFire): вода из ведра под ноги или прыжок
     // к ближайшему твёрдому полу без лавы. Мозгу-автомату: на урон от огня не
     // «зарываться» — нора в лаве это смерть («tried to swim in lava», 2026-09-26).
-    escape_fire: async () => session.runIntent('escape_fire', async () => {
+    escape_fire: async () => session.runIntent('escape_fire', async ctl => {
       session.require()
-      const r = await director.escapeFire()
+      const r = await director.escapeFire(ctl)
+      if (r?.status === 'failed') throw new Error(String(r.detail?.why || r.detail?.how || 'не удалось выйти из огня'))
       return (r && r.detail) || r
     }, { timeoutMs: 8000, interruptOn: ['death', 'kicked', 'disconnected'] }),
     director: async (p: any = {}) => session.immediate(async () => {

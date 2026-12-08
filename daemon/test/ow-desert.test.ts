@@ -231,6 +231,7 @@ test('structure scouting calls the shore action and keeps the temple eligible af
     './flags': {}, './rpc': {}, './state': { state, sit, known: {}, died: false }, './log': { log() {} },
     './queries': { dim: () => 'overworld', have: () => 0, foodUnits: () => 0, goldOn: () => false, shieldOn: () => false, lighter: () => false },
     './observe': { sense: async () => {} }, './stages/table': {}, './travel': {}, './kit': {}, './strategy-bridge': {},
+    './nether-plan': { eyesWant: () => 12, rodsShort: () => 7 },
     '../src/game-clock': { now: () => 0 },
     '../src/campaign/structure-value': { PRIOR: { desert_pyramid: 1 }, structureWorth: () => ({}), withNight: () => ({ net: 10, distance: 70 }), describeWorth: () => 'test' },
     './act': { act: async (_name: string, p: any) => p.mode === 'list' ? { detail: { known: [temple] } } : {} },

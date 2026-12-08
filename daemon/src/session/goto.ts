@@ -106,7 +106,7 @@ function supportedNearGoal(bot, x: number, y: number, z: number, range: number, 
 }
 
 // runIntent's clock ran out, and on an abort it throws — so the report was
-function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface, bridge, pathWait, pearl, sprint, sprintJump, descent, unstuck: unstuckWanted, arena, climb, exactY, walkOnly = false, arenaFloor = false }: any): Promise<any> {
+function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface, bridge, pathWait, pearl, sprint, sprintJump, descent, unstuck: unstuckWanted, arena, climb, exactY, walkOnly = false, arenaFloor = false, ironOk }: any): Promise<any> {
   // Validate before runIntent can cancel another action or change its movement settings.
   if (arenaFloor && (!Number.isInteger(y) || y !== arena?.y)) throw Object.assign(new Error('arena floor height required'), { code: 'ARENA_BOUNDARY' })
   let boundedArena
@@ -153,6 +153,9 @@ function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface
     // Тактика ставит причину до abort(). Сохранить мокрую трассу синхронно,
     // пока остальные onAbort/finally ещё не сняли текущие настройки пути.
     ctl.onAbort.unshift(abortWater)
+    const restorePick = ironOk === false && /^(minecraft:)?the_nether$/.test(bot.game?.dimension)
+      ? (require('../fortress/legs') as typeof import('../fortress/legs')).protectBastionTravelPick(bot, this.mcData, ctl)
+      : null
     try {
       bounds.check()
       if (bounds.error) throw bounds.error
@@ -166,6 +169,7 @@ function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface
     } finally {
       if (!stoppedWaterRoute) rememberWaterFailure()
       stopWater()
+      restorePick?.()
       const waterOff = ctl.onAbort.indexOf(abortWater); if (waterOff >= 0) ctl.onAbort.splice(waterOff, 1)
       stopSurface()
       const off = ctl.onAbort.indexOf(stopSurface); if (off >= 0) ctl.onAbort.splice(off, 1)

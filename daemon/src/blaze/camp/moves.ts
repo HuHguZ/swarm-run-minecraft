@@ -49,7 +49,7 @@ export async function campClimb (cs: CampState) {
 }
 
 // Лук по цели (блейз или иссушитель): точка — середина рамки с упреждением.
-export async function campShoot (cs: CampState, e, frac = 0.55) {
+export async function campShoot (cs: Pick<CampState, 'bot' | 'dead' | 'equipSword' | 'ctl'>, e, frac = 0.55) {
   const { bot, dead } = cs
   const track = makeTrack(e)
   track.update()
@@ -58,7 +58,7 @@ export async function campShoot (cs: CampState, e, frac = 0.55) {
     point: t => { track.update(); const v = track.vel(); return e.position.offset(v.x * t, (e.height || 1.8) * frac + v.y * t, v.z * t) },
     follow: false,
     mode: 'settle',
-    shouldStop: () => !e.isValid || liveBlazes(bot, dead, 6).some(b => reachTo(bot, b) <= 2.6)
+    shouldStop: () => cs.ctl.aborted || !e.isValid || liveBlazes(bot, dead, 6).some(b => reachTo(bot, b) <= 2.6)
   }).catch(err => ({ shot: false, why: err.message }))
   await cs.equipSword()
   return r || { shot: false }

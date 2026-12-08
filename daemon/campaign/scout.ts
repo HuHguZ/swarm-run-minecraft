@@ -5,7 +5,8 @@ import { call } from './rpc'
 import { strategyInterrupted, state, sit, died, known, stairEntrance, skyLavaSeen, naturalTried, skyLookAt,
   lavaSourceKnown, surfaceShaft, setLavaSourceKnown, setNaturalTried, setSkyLavaSeen, setSkyLookAt, setSurfaceShaft } from './state'
 import { log } from './log'
-import { have, y, dim, COBBLE, foodUnits, PICK_IRON, goldOn, shieldOn, lighter } from './queries'
+import { have, y, dim, COBBLE, foodUnits, PICK_IRON, goldOn, shieldOn, lighter, pearlsNow } from './queries'
+import { eyesWant, rodsShort } from './nether-plan'
 import { sense, refresh, readMemory, lavaBad } from './observe'
 import { lavaApproachSeconds } from './stages/table'
 import { act } from './act'
@@ -316,11 +317,15 @@ function dayLeft () {
 const structLootTried = new Set()
 const structLootRetried = new Set()
 function structureNeeds () {
-  const kitIron = (have(/bucket$/) ? 0 : 3) + (lighter() ? 0 : 1) + (shieldOn() ? 0 : 1) + (have(PICK_IRON) ? 0 : 3)
+  const needGoldPick = !have(PICK_IRON) && (!known.portal || pearlsNow() < eyesWant())
+  const netherTrip = !known.portal || pearlsNow() < eyesWant() || rodsShort() > 0
+  const needLighter = netherTrip && !lighter()
+  const kitIron = (!known.portal && !have(/bucket$/) ? 3 : 0) + (needLighter ? 1 : 0) +
+    (netherTrip && !shieldOn() ? 1 : 0) + (needGoldPick ? 3 : 0)
   const iron = have(/^(raw_iron|iron_ingot)$/) + Math.floor(have('iron_nugget') / 9)
   // Золотые ботинки на вход в Ад (набор координатора 14.10): золотая вещь уже есть — нужды нет, иначе слитков до 4.
   const gold = goldOn() || have(/^golden_(helmet|chestplate|leggings|boots)$/) ? 0 : Math.max(0, 4 - have(/^(gold_ingot|raw_gold)$/) - Math.floor(have('gold_nugget') / 9))
-  return { iron: known.portal ? 0 : Math.max(0, kitIron - iron), lighter: !known.portal && !lighter(), food: Math.max(0, 8 - foodUnits()),
+  return { iron: Math.max(0, kitIron - iron), lighter: needLighter, food: Math.max(0, 8 - foodUnits()),
     portal: !!known.portal, diamondPick: !known.portal && !have('diamond_pickaxe'),
     beds: Math.max(0, (known.portal ? BEDS_END : 1) - have(/_bed$/)), gold }
 }
@@ -395,6 +400,11 @@ async function lootSeenStructures (radius = 160) {
   if (!goldOn() && have(/^golden_(helmet|chestplate|leggings|boots)$/)) await act('armor')
   const got = Object.entries(state.inventory || {}).filter(([k, n]) => (Number(n) || 0) > (Number(bag0[k]) || 0)).map(([k, n]) => `${k}+${Number(n) - (Number(bag0[k]) || 0)}`)
   log(`постройка ${best.x.name || best.x.kind}: ${Math.round((gameClock.now() - t0) / 1000)} с (оценка ${Math.round(best.w.cost)} с), взял ${got.join(', ') || 'ничего'}${e.detail?.stopped ? ' — ' + String(e.detail.stopped).slice(0, 80) : ''}`)
+  if (e.status === 'done' && !died && !strategyInterrupted && !sit.foes && foodUnits() < 8 &&
+      (have('hay_block') > (Number(bag0.hay_block) || 0) || have('wheat') > (Number(bag0.wheat) || 0))) {
+    const bread = (require('../src/campaign/bread') as typeof import('../src/campaign/bread')).carriedBread(state.inventory)
+    if (bread) await craft('bread', bread.count)
+  }
   // Шаблон и сундуки по нему (structures.explore): что узнал, сколько открыл, что не вскрыл — для замера.
   const tLines = (e.detail?.lines || []).filter(l => /шаблон|сундук шаблона|колодец|подвал|карта сокровищ|не ныряю|плита/.test(l)).slice(0, 6)
   const planned = (e.detail?.chests || []).filter(c => c.planned)

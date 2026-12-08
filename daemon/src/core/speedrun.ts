@@ -6,7 +6,7 @@ import { carriedBread } from '../campaign/bread'
 import { deepLavaPrice, lavaSearchSeconds } from '../campaign/deep-lava'
 import { endPrepOffers } from '../campaign/end-prep'
 import { foodMeal, foodUnits, foodPoints } from '../play-policy'
-import { pickCraftable, hasWoodForNetherPick } from '../campaign/nether-supply'
+import { pickCraftable, hasWoodForNetherPick, foodReturnMissing, foodReturnNeeded, deepFoodAscentSeconds } from '../campaign/nether-supply'
 
 export interface SpeedrunOptions {
   eyes?: number; beds?: number; iron?: number; structureBudgetMs?: number; costs?: CostModel[]
@@ -65,7 +65,7 @@ function hungerExposureRisk(s: WorldState, id: string): number {
 /** Realistic surface ascent ticks when deep underground (y < 10, e.g. DeepLavaPortal at y=-54) to hunt surface animals. */
 function deepSurfaceAscentTicks(s: WorldState): number {
   if (s.dimension !== 'overworld' || !s.position || s.position.y >= 10) return 0
-  return Math.max(0, 64 - s.position.y) * 2.5 * 20
+  return deepFoodAscentSeconds(s.position.y) * 20
 }
 /** Extra climb/cave/night exposure risk when ascending from deep underground to hunt on the surface. */
 function deepSurfaceAscentRisk(s: WorldState): number {
@@ -390,9 +390,13 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
       estimateRisk: (s: WorldState) => Math.min(1, 0.01 + ((enterHungry || directPortalEntry(s)) && amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0)) })
   add('EnterNether', 'enterNether', s => ow(s) && knows(s, 'portal') && (knows(s, 'nether_ready') || (enterHungry && amount(s, 'stone_tool') >= 1) || directPortalEntry(s)) &&
     (pearlsNeeded(s) || amount(s, 'rods') * 2 + amount(s, 'powder') + amount(s, 'eyes') < eyes),
-    { dimension: 'the_nether', facts: { entered_nether: true } }, 30, (_b, a) => a.dimension === 'the_nether', 0.01,
+    { dimension: 'the_nether', facts: { entered_nether: true, food_return_seconds: 0 } }, 30, (_b, a) => a.dimension === 'the_nether', 0.01,
     { extraRisk: (s: WorldState) => (enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0,
       estimateRisk: (s: WorldState) => Math.min(1, 0.01 * ctx.healthExposure(s) + ((enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0)) })
+  const missing = (s: WorldState) => numberFact(s, 'food_return_seconds', 0) > 0 ? foodReturnMissing(amount(s, 'food')) : 0
+  // An empty repeat trip also postpones the same exposed climb to the subsequent supply visit.
+  surcharge(registry, 'EnterNether', s => numberFact(s, 'food_return_seconds', 0) * missing(s) * 20,
+    s => deepSurfaceAscentRisk(s) * missing(s))
 }
 /** Pearls in the Nether: bastions, barter (with the gold economy when enabled) and the endermen hunt. */
 function addPearlStrategies(ctx: SpeedrunContext): void {
@@ -425,7 +429,7 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
   // Economy decomposes the monolithic bastion skill into AcquireGold + PiglinBarter (+ MoveToNextBastion/SearchNextBastion).
   if (!economy) add('BastionBarter', 'bastion', s => nether(s) && pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
     // Золотой блок ломается только железной киркой — это физика; запас взмахов — цена (как этап при ND_BASTION_TOOLS_PRICE: ≥ 40).
-    (amount(s, 'gold') >= 8 || !toolsUnavailable(s) || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
+    (amount(s, 'gold') >= 8 || !toolsUnavailable(s) || knows(s, 'bastion_chest_tools_ready') || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
     // ND_GRAPH_BARTER_FR: жемчуг недостачи берётся ~недостача / 0.054 слитков, FR выпадает 16/469 за слиток (таблица 1.21.11, barter-model):
     // при P(хоть одно зелье) ≥ 0.5 бартер в плане приносит FR — граф видит, что бастион до ифритов снижает их риск, как у спидраннеров.
     process.env.ND_GRAPH_BARTER_FR === '1' ? (s: WorldState) => {
@@ -512,15 +516,18 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
   // Priced retreat home when stuck/low in Nether (W16-2 + W37: don't yank a healthy hp>=16, hunger>=14 bot home
   // solely for food=1, and price ReturnHomeForSupply with realistic round-trip overhead when healthy & non-starving).
   const lowSupplyHome = (s: WorldState) =>
-    amount(s, 'food') <= 0 ||
-    (amount(s, 'food') < 2 && (s.health < 16 || s.hunger < 14)) ||
-    (amount(s, 'food') <= 0 && s.hunger <= 10) ||
+    foodReturnNeeded(amount(s, 'food'), s.health, s.hunger) ||
     toolsUnavailable(s) ||
     (ctx.swings(s) <= 60 && !pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: ctx.swings(s) })) ||
     s.health < 12
   add('ReturnHomeForSupply', 'leaveNether', s => nether(s) && knows(s, 'nether_portal') &&
     lowSupplyHome(s) && (pearlsNeeded(s) || rodsNeeded(s)),
-    { dimension: 'overworld', facts: { portal: true } }, 90, (_b, a) => a.dimension === 'overworld', 0.03,
+    s => {
+      const portal = s.facts.portal_position
+      return { dimension: 'overworld', position: portal?.status === 'known' && typeof portal.value === 'object' ? portal.value : null,
+        facts: { portal: true, food_return_seconds: foodReturnNeeded(amount(s, 'food'), s.health, s.hunger)
+          ? 2 * (90 + travelTicks(s, 'ReturnHomeForSupply') / 20) : 0 } }
+    }, 90, (_b, a) => a.dimension === 'overworld', 0.03,
     { estimateCost: s => (90 + (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 180 : 0)) * 20 + travelTicks(s, 'ReturnHomeForSupply') + doubtTicks(s, 'ReturnHomeForSupply'),
       extraRisk: s => (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 0.04 : 0) })
 }
@@ -587,6 +594,10 @@ function surcharge(registry: StrategyRegistry, id: string, ticks: (s: WorldState
 /** Graph prices instead of gates (stream graph, sr27); every part is behind its ND_GRAPH_* flag. */
 function addGraphPrices(ctx: SpeedrunContext): void {
   const { registry, toolsPrice, toolsUnavailable, swings, pearlsNeeded, rodsNeeded } = ctx
+  const chestRoute = (s: WorldState) => pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
+    knows(s, 'bastion_chest_tools_ready')
+  // Поиск материала уводит от уже замеченных сундуков. Обратный путь входит в цену этого порядка действий.
+  surcharge(registry, 'AcquireNetherTools', s => chestRoute(s) ? 45 * 20 : 0)
   if (toolsPrice) {
     // Worn tools: the stage may still try one resupply (≤ 240 s, AcquireNetherTools prior 180 s) and digs cover with fewer swings —
     // in proportion to the shortfall below the 260-swing reserve. The real entry kit arrives with ~210–250 swings (sr27 logs:
@@ -595,7 +606,8 @@ function addGraphPrices(ctx: SpeedrunContext): void {
     const short = (s: WorldState) => toolsUnavailable(s) ? Math.max(0, Math.min(1, (260 - swings(s)) / 260)) : 0
     const debt = (s: WorldState) => short(s) * 180 * 20
     const debtRisk = (s: WorldState) => short(s) * 0.04
-    for (const id of ['FindFortress', 'GetBlazeRods', 'BastionBarter', 'FindBastions']) surcharge(registry, id, debt, debtRisk)
+    for (const id of ['FindFortress', 'GetBlazeRods', 'FindBastions']) surcharge(registry, id, debt, debtRisk)
+    surcharge(registry, 'BastionBarter', s => chestRoute(s) ? 0 : debt(s), s => chestRoute(s) ? 0 : debtRisk(s))
     // The resupply itself costs what it must fetch (sr27-graph-B slot 22: 190/260, one stick, no stems in sight — five blind stem
     // hunts in a second; AcquireNetherTools telemetry 2 of 31 succeeded, its 6 s median is fast failures): a carried recipe —
     // a craft; stems seen within 200 blocks (fact nether_wood_seen) — a walk; otherwise a blind search that rarely pays.

@@ -5,6 +5,7 @@ import { transformSync } from 'esbuild'
 import { CAMPAIGN, withSetters } from './campaign-source'
 import { functionSource } from './source-fixture'
 import { cjsContext } from './cjs-context'
+import { campaign } from './campaign-fixture'
 
 // Real act(): the regression is retaining the nearest water while discarding
 // an observed source with a cheaper complete route to the portal lake.
@@ -79,6 +80,38 @@ test('R lookout: a survey can remember water beyond the ordinary 48-block view',
   f.ctx.detail={waterSources:[{x:255,y:62,z:-152}]}
   await f.ctx.act('portal_natural',{mode:'survey'})
   assert.deepEqual(f.ctx.knownWater,{x:255,y:62,z:-152})
+})
+
+test('W100-22: a fed surface miner reaches the lake seen at spawn over successive night legs', async () => {
+  const lake = { x: -231, y: 62, z: -273 }
+  const state: any = { dimension: 'overworld', pos: { x: -241, y: 65, z: -379 }, health: 20, food: 20,
+    inventory: { iron_pickaxe: 1, stone_pickaxe: 1, bucket: 1, cooked_mutton: 3, flint_and_steel: 1 },
+    armor: {}, playPolicy: { mode: 'speedrun' } }
+  const sit = { surface: true, night: false, foes: 0, tod: 1047 }
+  const legs = []
+  const c = campaign(state, sit, (method, p) => {
+    if (method === 'portal_natural') return { waterSources: [lake] }
+    if (method === 'goto') {
+      assert.equal(p.surface, 'strict')
+      assert.ok(Math.hypot(p.x - state.pos.x, p.z - state.pos.z) <= 33)
+      legs.push(p.z)
+      state.pos = { x: p.x, y: 67, z: p.z }
+    }
+    if (method === 'bucket' && Math.hypot(lake.x - state.pos.x, lake.z - state.pos.z) <= 6) {
+      delete state.inventory.bucket
+      state.inventory.water_bucket = 1
+    }
+    assert.notEqual(method, 'dig_down')
+    return {}
+  }, { env: { ND_OW_LAKE_WATER_LOOK: '1', ND_OW_NIGHT_TRIP: '1' } })
+  await c.act('portal_natural', { mode: 'survey' })
+  state.pos = { x: -218, y: 67, z: -415 }; sit.night = true; sit.tod = 12682
+  c.stage('water')
+  c.hooks({ recoverGuard: async () => {} })
+  for (let i = 0; i < 7 && !state.inventory.water_bucket; i++) await c.runStage('water')
+  assert.ok(legs.length >= 4)
+  assert.equal(state.inventory.water_bucket, 1)
+  await assert.rejects(c.act('goto', { x: 0, z: 0 }), /ночь/, 'the priced trip releases the regular night guard')
 })
 
 test('R lookout: ignore survey water when disabled, malformed, in another dimension or from another skill',async()=>{

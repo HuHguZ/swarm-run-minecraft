@@ -5,10 +5,10 @@ import * as gameClock from '../game-clock'
 import { sleep, xyz } from '../movement'
 import { Vec3 } from 'vec3'
 import { faceAim } from '../pick'
-import { missingHarvestTool, equipBestTool } from '../items'
+import { equipBestTool } from '../items'
 import { goals } from 'mineflayer-pathfinder'
 import {
-  FALLING, PLACE, PROTECTED, REACH, SIDES4, UP, centre, countOf, digRisk, digVisible, eyes, feetCell, geomOf, hasFluid,
+  FALLING, PLACE, PROTECTED, REACH, SIDES4, UP, centre, clearanceDig, countOf, digRisk, digVisible, eyes, feetCell, geomOf, hasFluid,
   isAir, isSolid, levelOf
 } from './base'
 import { aimFor, hold, scoop, scoopAim, scoopableSources, standNear, standSpots } from './bucket'
@@ -111,13 +111,13 @@ export async function openWindow (session, ctl, hint, report, { max = 1, fluid =
     const c = windowCandidates(bot, hint, { fluid })[0]
     if (!c) break
     const b = bot.blockAt(c.w)
-    const problem = missingHarvestTool(bot, b, session.mcData)
+    const { problem, timeout } = clearanceDig(bot, b, session.mcData)
     if (problem) break
     try {
       await equipBestTool(bot, b)
       // Keep the sampled visible point: dig(true, face) would aim at its centre.
       await bot.lookAt(c.aim, true)
-      await withTimeout(bot.dig(b, 'ignore'), 8000, 'не копается')
+      await withTimeout(bot.dig(b, 'ignore'), timeout, 'не копается')
       if (isSolid(bot.blockAt(c.w))) break
       if (!bot._ndCastHoles) bot._ndCastHoles = new Set()
       for (const p of [c.w, c.s]) bot._ndCastHoles.add(`${p.x},${p.y},${p.z}`)

@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Vec3 } from 'vec3'
 import { digUp } from '../src/build'
+import { breakAt } from '../src/survival/surface-body'
+import { fallingBlockNear } from '../src/endportal-descent'
 
 // ND_OW_GRAVEL_SETTLE=1: digUp не встаёт столбом под сыплющуюся колонну — перекапывает гравий, пока клетка не пуста.
 test('ND_OW_GRAVEL_SETTLE: digUp re-digs a falling gravel column before reporting the headroom clear', async () => {
@@ -29,3 +31,31 @@ test('ND_OW_GRAVEL_SETTLE: digUp re-digs a falling gravel column before reportin
     assert.equal(r.dug, 4)
   } finally { delete process.env.ND_OW_GRAVEL_SETTLE }
 })
+
+for (const mode of ['pillar', 'stairs']) {
+  test(`${mode} clears a visible falling block that is still an entity between block updates`, async t => {
+    const previous = process.env.ND_OW_GRAVEL_SETTLE
+    process.env.ND_OW_GRAVEL_SETTLE = '1'
+    t.after(() => { if (previous === undefined) delete process.env.ND_OW_GRAVEL_SETTLE; else process.env.ND_OW_GRAVEL_SETTLE = previous })
+    const pos = new Vec3(0, 32, 0)
+    const faller = { name: 'falling_block', width: .98, height: .98, position: pos.offset(.5, .5, .5) }
+    let refilled = false
+    const bot: any = {
+      entity: { position: new Vec3(.5, 30, .5) }, entities: { 3: faller },
+      inventory: { items: () => [], slots: [] }, equip: async () => {},
+      blockAt(p) {
+        const name = p.floored().equals(pos) && refilled ? 'gravel' : 'air'
+        return { name, position: p.floored(), boundingBox: name === 'air' ? 'empty' : 'block' }
+      },
+      dig: async b => { assert.equal(b.name, 'gravel'); refilled = false }
+    }
+    assert.equal(fallingBlockNear(bot, pos, true), true)
+    const land = setTimeout(() => { delete bot.entities[3]; refilled = true }, 50)
+    t.after(() => clearTimeout(land))
+    const result = mode === 'pillar'
+      ? await digUp(bot, { aborted: false }, { blocks: 1, tower: false })
+      : await breakAt(bot, { blocks: {} }, { aborted: false }, pos, Infinity)
+    assert.equal(result.dug, 1)
+    assert.equal(refilled, false)
+  })
+}

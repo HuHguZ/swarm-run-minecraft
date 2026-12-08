@@ -1,9 +1,42 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Vec3 } from 'vec3'
-import { worldOf, native } from './parkour-fixture'
+import { worldOf, native, drive } from './parkour-fixture'
 import { pickDirection, smartFlee } from '../src/flee'
 import * as clock from '../src/game-clock'
+
+test('guided fortress retreat covers visible ground toward the portal when a corner has already hidden the shooter', async () => {
+  const cells: Array<[number, number, number, string]> = []
+  for (let x = -12; x < 22; x++) for (let z = -12; z <= 12; z++) cells.push([x, 0, z, 'nether_bricks'])
+  const { bot, world } = worldOf(cells)
+  drive(bot, world)
+  bot.entities = {}
+  Object.assign(bot.entity, { id: 1, type: 'player', height: 1.8, eyeHeight: 1.62, metadata: [] })
+  const ctl = { aborted: false, onAbort: [] }
+  const game = clock.activate(new clock.GameClock({ manual: true }))
+  const x0 = bot.entity.position.x
+  let result
+  const done = smartFlee({ bot }, ctl, { walkOnly: true, goals: [{ x: x0 + 14, z: .5 }], timeoutMs: 5500 })
+    .then(r => { result = r })
+  try {
+    for (let t = 0; t < 115 && !result; t++) {
+      await new Promise<void>(resolve => setImmediate(resolve))
+      const state = new native.PlayerState(bot, bot.controlState)
+      bot.physics.simulatePlayer(state, world); state.apply(bot)
+      game.advanceTicks(1); bot.emit('physicsTick')
+    }
+    assert.ok(bot.entity.position.x - x0 >= 5, JSON.stringify({ result, at: bot.entity.position }))
+    assert.ok(result)
+    const normal = await smartFlee({ bot }, ctl, { goals: [{ x: x0 + 14, z: .5 }], timeoutMs: 100 })
+    assert.equal(normal.mode, 'оторвался')
+  } finally {
+    ctl.aborted = true
+    for (const abort of [...ctl.onAbort]) abort()
+    game.advanceTicks(200)
+    await done
+    game.dispose(); clock.activate(null)
+  }
+})
 
 test('уход с яруса сравнивается с пробегом под ударом, а не с бесплатной конечной клеткой', () => {
   const cells: Array<[number, number, number, string]> = []

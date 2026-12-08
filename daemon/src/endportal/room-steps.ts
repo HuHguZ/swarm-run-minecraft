@@ -5,7 +5,8 @@
 import * as gameClock from '../game-clock'
 import { Vec3 } from 'vec3'
 import { sleep, xyz } from '../movement'
-import { raySees, eyePos } from '../perception'
+import { eyePos } from '../perception'
+import { seesPoint } from '../navigation/parkour/model'
 import { walkable } from '../walkable'
 import { BRICKS, honestDescent, log, walkTo, visibleOf, visibleLavaAt } from './common'
 import { FLOOR, breakIn } from './break-in'
@@ -160,7 +161,8 @@ export function roomFrontier (rx: RoomRun, t: RoomTick): void {
   const { bot, visited, frontier, known, failed } = rx
   // --- граница: связанные клетки, видимые отсюда, далеко от посещённого
   const eye = eyePos(bot)
-  const nodes = t.nodes = walkable(bot, bot.entity.position, { radius: 32, maxNodes: 8000, doors: true })
+  const canSee = p => !!bot.world && seesPoint(bot, eye, p.offset(0.5, 1.2, 0.5))
+  const nodes = t.nodes = walkable(bot, bot.entity.position, { radius: 32, maxNodes: 8000, doors: true, canSee })
   // Всё нащупанное — в общую карту: из неё возвращаются к непройденному.
   // Прореженно (каждая четвёртая по сетке 2x2), чтобы карта не пухла.
   for (const n of nodes) {
@@ -176,14 +178,12 @@ export function roomFrontier (rx: RoomRun, t: RoomTick): void {
     if (visited.some(v => v.distanceTo(n.pos) < 5)) continue
     if (visibleLavaAt(bot, n.pos) || visibleLavaAt(bot, n.pos.offset(0, -1, 0))) continue
     if (sampled++ > 1200) break
-    if (raySees(bot, eye, n.pos.offset(0.5, 1.2, 0.5))) {
-      frontier.set(k, n.pos)
-      if (rx.holdCells) {
-        const fl = bot.blockAt(n.pos.offset(0, -1, 0))
-        if (fl && FLOOR.test(fl.name)) rx.holdCells.add(k)
-      }
-      fresh.push(n)
+    frontier.set(k, n.pos)
+    if (rx.holdCells) {
+      const fl = bot.blockAt(n.pos.offset(0, -1, 0))
+      if (fl && FLOOR.test(fl.name) && seesPoint(bot, eye, n.pos.offset(0.5, 0.01, 0.5))) rx.holdCells.add(k)
     }
+    fresh.push(n)
   }
   for (const [k, v] of frontier) if (visited.some(x => x.distanceTo(v) < 5)) { frontier.delete(k); rx.holdCells?.delete(k) }
 }
@@ -364,7 +364,7 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
   // Честный спуск — винтовая лестница: её клетки (пол — камень, не кирпич) связаны с коридором и видны; обход шёл бы по ней
   // назад к поверхности. Клетки без пола крепости — дороже на 20 (не запрет: проходы бывают и по камню пещер).
   const hold = honestDescent()
-  const offHold = v => { if (!hold) return 0; const fl = bot.blockAt(v.offset(0, -1, 0)); return fl && FLOOR.test(fl.name) ? 0 : 20 }
+  const offHold = v => hold && !rx.holdCells?.has(roomKey(v)) ? 20 : 0
   // По видимым клеткам коридора без приманки шагаем полным прогоном (до 18 бл.), а не по 3–5 бл. (w19-l2-sh-dragon s1:
   // 233 бл. за 32 перехода = 7.2 бл./переход), сохраняя приоритет ветвей ближе к лестнице старта (origin).
   const liveScore = rx.lure
@@ -376,7 +376,7 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
   const strongLure = rx.lure && (rx.lureKind === 'silverfish' || rx.lureKind === 'pie')
   const liveHold = hold && !strongLure ? live.filter(n => offHold(n.pos) === 0) : live
   const frontierHold = hold && !strongLure && !liveHold.length
-    ? [...frontier.entries()].filter(([k, v]) => (rx.holdCells && rx.holdCells.has(k)) || offHold(v) === 0).map(([, v]) => v).sort((a, b) => backScore(a) - backScore(b))
+    ? [...frontier.values()].filter(v => offHold(v) === 0).sort((a, b) => backScore(a) - backScore(b))
     : []
   const next = t.next = liveHold.length
     ? liveHold[0].pos
@@ -386,13 +386,12 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
         ? live[0].pos
         : [...frontier.values()].sort((a, b) => backScore(a) - backScore(b))[0]
   if (!next) {
-    // Видимой границы нет: коридор кончился дверью или завалом. Ощупью —
-    // любая связанная клетка, где не был.
-    const blind = nodes.filter(n => n.d >= 4 && !failed.has(roomKey(n.pos)) && !visited.some(v => v.distanceTo(n.pos) < 5))
+    // У поворота следующий проход открывается только с самой ближней видимой клетки.
+    const corner = nodes.filter(n => n.d >= 2 && !failed.has(roomKey(n.pos)) && !visited.some(v => v.distanceTo(n.pos) < 2))
       .sort((a, b) => a.d - b.d)[0]
-    if (blind) {
-      frontier.set(roomKey(blind.pos), blind.pos)
-      return 'next'
+    if (corner) {
+      t.next = corner.pos
+      return
     }
     // И здесь всё пройдено — назад, к ближайшей из когда-либо нащупанных
     // клеток, где ещё не был (тупиковая библиотека на западе, а комната —
@@ -535,6 +534,9 @@ export async function roomWalk (rx: RoomRun, t: RoomTick): Promise<Turn> {
   picks.set(tk, (picks.get(tk) || 0) + 1)
   if (picks.get(tk) >= 3) failed.add(tk)
   log('переход', { to: xyz(next), ok: w.ok, frontier: frontier.size, visited: visited.length, t: Math.round((gameClock.now() - t0) / 1000) })
-  if (!w.ok) failed.add(roomKey(next))
+  if (!w.ok) {
+    failed.add(tk)
+    session._roomExplore.failedFrom ??= bot.entity.position.floored()
+  }
   if (legs.length > 200) return 'stop'
 }

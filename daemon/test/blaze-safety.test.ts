@@ -96,6 +96,34 @@ test('закрытая коробка без восстановленного з
   assert.equal(opened, false)
 })
 
+test('после лечения у спавнера бот берёт меч и отдаёт управление бою при открытой линии на ифрита', async () => {
+  const file = path.join(__dirname, '../src/blaze.js')
+  const req = createRequire(file)
+  const cell = new Vec3(0, 64, 0), outside = cell.offset(2, 0, 0)
+  const blaze = { name: 'blaze', position: outside }
+  const sword = { name: 'stone_sword', count: 1 }
+  let openedAway = null, collected = false, equipped = null
+  const bot = { health: 20, food: 20, entity: { position: cell }, targets: [blaze], heldItem: { name: 'stone_pickaxe' },
+    inventory: { items: () => [sword, { name: 'cobblestone', count: 32 }] },
+    pathfinder: { setGoal () {} }, clearControlStates () {}, equip: async it => { equipped = it.name } }
+  const mocks = {
+    './perception/eyes': { knownEntities: () => bot.targets }, './pick': { canHit: () => true },
+    './items': { bestWeapon: () => sword }, './build': { pickFiller: () => ({ name: 'cobblestone' }) },
+    './fortify': { boxIn: async () => ({ sealed: true, cell, placed: 9 }), enclosure: () => ({ sealed: true }),
+      breakOut: async (_bot, _cell, args) => { openedAway = args.away; return { ok: true, outside } } },
+    './actions': { collectNearbyDrops: async () => { collected = true } }
+  }
+  const context = { module: { exports: {} as Record<string, any> }, console, setTimeout, clearTimeout, Date,
+    require: name => mocks[name] || req(name) }
+  vm.runInNewContext(bodySource(file), cjsContext(context))
+  const result = await context.module.exports.boxRest({ bot }, { aborted: false }, { toward: cell, until: 18 })
+  assert.equal(result.rested, true)
+  assert.equal(result.exited, false)
+  assert.equal(openedAway, outside)
+  assert.equal(equipped, 'stone_sword')
+  assert.equal(collected, false)
+})
+
 test('s1c: огнестойкость кончилась посреди боя — бой дальше без неё, а не стоп «без защиты от огня»', async () => {
   const { result, calls } = await hold({ frForMs: 150, hp: 20 })
   assert.ok(calls.includes('бой без огнестойкости'), calls.join(','))

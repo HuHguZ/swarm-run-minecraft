@@ -25,13 +25,18 @@ function handBreaks (bot, b) {
 async function breakAt (bot, mcData, ctl, pos, deadline) {
   let dug = 0
   let last = null
+  const fallingHere = () => bot.entities && (require('../endportal-descent') as typeof import('../endportal-descent')).fallingBlockNear(bot, pos, true)
   for (let tries = 0; tries < 6; tries++) {
     if (ctl.aborted) return { dug, reason: 'прервано' }
     if (gameClock.now() >= deadline) return { dug, reason: 'время вышло в забое' }
 
     const b = bot.blockAt(pos)
     if (!b) return { dug, reason: `мир на ${spot(pos)} не прогружен` }
-    if (b.boundingBox === 'empty' && !/water|lava/.test(b.name)) return { dug }
+    if (b.boundingBox === 'empty' && !/water|lava/.test(b.name)) {
+      if (!fallingHere()) return { dug }
+      await sleep(150)
+      continue
+    }
     if (/lava/.test(b.name)) return { dug, reason: `лава на ${spot(pos)}` }
     if (/water|bubble_column/.test(b.name)) return { dug, reason: `вода на ${spot(pos)}` }
     if (b.name === 'bedrock') return { dug, reason: `бедрок на ${spot(pos)}` }
@@ -53,7 +58,9 @@ async function breakAt (bot, mcData, ctl, pos, deadline) {
   }
   // The sixth swing lands after the last re-read, so the loop can fall out of
   const left = bot.blockAt(pos)
-  if (left && left.boundingBox === 'empty' && !/water|lava/.test(left.name)) return { dug }
+  if (left && left.boundingBox === 'empty' && !/water|lava/.test(left.name)) {
+    return fallingHere() ? { dug, reason: `над ${spot(pos)} ещё сыплется блок` } : { dug }
+  }
   return { dug, reason: `${left ? left.name : 'блок'} на ${spot(pos)} не поддаётся${last ? ': ' + last.message : ''}` }
 }
 
@@ -990,10 +997,19 @@ function holePlan (bot, mcData, feet) {
 }
 
 function pocketOf (bot, foes) {
+  const sealed: typeof import('../sealed') = require('../sealed')
   let air = null
-  try { air = (require('.././sealed') as typeof import('.././sealed')).localAir(bot) } catch { return null }
-  if (!air || air.size < 2 || (require('.././sealed') as typeof import('.././sealed')).exposure(bot, new Set(air)).length) return null
+  try { air = sealed.localAir(bot) } catch { return null }
+  if (!air || air.size < 2 || sealed.exposure(bot, new Set(air)).length) return null
+  let closedBox: boolean | undefined
   for (const h of foes) {
+    // A close zombie can be on the other side of a full block. Its distance
+    // only matters for this one-cell shelter if its hitbox reaches inside.
+    if (air.size === 2 && h.d <= 3 && /^(zombie|zombie_villager|husk|drowned|phantom|spider|cave_spider)$/.test(h.e.name)) {
+      const body = sealed.bodyCells(bot)
+      closedBox ??= (require('.././fortify') as typeof import('.././fortify')).refugeNeed(bot, body[0])?.blocks === 0
+      if (closedBox && !body.some(p => occupiedByEntity(bot, p, { entities: [h.e] }))) continue
+    }
     // Клетка, занятая мобом, для localAir — не воздух (liveCls), и карман «замыкался» у самого зомби: trap0 02.10,
     // лесенка в пещере — «карман без врагов» при зомби в 0.7 бл., смерть. Моб в кармане или у его края — не карман.
     if (h.d <= 3) return null

@@ -522,3 +522,70 @@ test('p7-b-101/102: failed foxhole preparation is one refused approach, not proo
   state.pos.x=10;await c.refresh()
   assert.equal(c.forestToHunt().x,10,'F3 underfoot and actual displacement provide a different approach without a seed map')
 })
+
+test('a selected pearl hunt uses a nearby visible enderman, and follows a forest on a different floor when it only hears one', async () => {
+  for (const seen of [true, false]) {
+    const state: any = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 340, y: 82, z: 480 },
+      inventory: { iron_pickaxe: 1, iron_sword: 1, cooked_mutton: 8, netherrack: 64 } }
+    const forest = { x: 340, y: 60, z: 480, dimension: 'the_nether' }
+    const actions = []
+    const c = campaign(state, { foes: 0, pickLeft: 400 }, (method, p) => {
+      if (method === 'recall') return { state: { places: { 'искажённый лес (ад)': forest } } }
+      if (method === 'perceive') return { entities: [{ name: 'enderman', seen,
+        ...(seen ? { pos: { x: 346, y: 82, z: 480 } } : { heard: { dir: 'n' } }) }] }
+      if (method === 'goto') { actions.push(['goto', p.y]); if (p.y === forest.y) state.pos.y = forest.y }
+      if (method === 'pearls') { actions.push(['hunt', state.pos.y]); state.inventory.ender_pearl = 14; return { seenEndermen: 1 } }
+      return {}
+    })
+    await c.readMemory()
+    c.hooks({ spares: async () => {}, recoverGuard: async () => {} })
+    await c.runStage('pearls')
+    if (seen) assert.deepEqual(actions, [['hunt', 82]])
+    else {
+      assert.ok(actions.some(([name, y]) => name === 'goto' && y === 60))
+      assert.deepEqual(actions.at(-1), ['hunt', 60])
+    }
+  }
+})
+
+test('W106: a 16-block approach under a forest hands its observed floor to an exact final climb', async () => {
+  const forest = { x: 75, y: 62, z: 16, dimension: 'the_nether' }
+  const state: any = { health: 20, food: 18, dimension: 'the_nether', pos: { x: 70, y: 48, z: 16 },
+    inventory: { ender_pearl: 2, cobblestone: 58, blackstone: 127, cobbled_deepslate: 128 } }
+  const walks = []
+  const c = campaign(state, { foes: 0 }, (method, p) => {
+    if (method === 'recall') return { state: { places: { 'искажённый лес (ад)': forest } } }
+    if (method === 'goto') {
+      walks.push(p)
+      if (p.exactY && p.climb && p.range === 2) state.pos = { x: 75, y: 62, z: 16 }
+    }
+    if (method === 'pearls') {
+      assert.equal(state.pos.y, forest.y, 'a hunt 14 blocks below the observed floor cannot reach these endermen')
+      state.inventory.ender_pearl = 14
+    }
+    return {}
+  }, { env: { ND_BASTION_WALK_RECEIPT: '1' } })
+  c.hooks({ ensurePick: async () => false, spares: async () => {}, recoverGuard: async () => {} })
+  await c.readMemory()
+  await c.runStage('pearls')
+  assert.equal(walks.length, 1)
+})
+
+test('visible endermen beyond several tried foxholes do not trigger another full hunt from the same ledge', async () => {
+  const state: any = { health: 20, food: 20, dimension: 'the_nether', biome: 'warped_forest', pos: { x: 344, y: 82, z: 486 },
+    inventory: { iron_pickaxe: 1, iron_sword: 1, cooked_mutton: 8, netherrack: 64 } }
+  let hunts = 0
+  const c = campaign(state, { foes: 0, pickLeft: 400 }, method => {
+    if (method === 'pearls') {
+      hunts++
+      state.pos = { x: 341, y: 78, z: 483 }
+      return { prepared: true, style: 'окоп', seenEndermen: 9, moves: 6, stares: 0, pokes: 0, hits: 0, kills: 0, stopped: 'время вышло' }
+    }
+    return {}
+  }, { env: { ND_NE_RECOVER: '1' } })
+  c.hooks({ spares: async () => {}, recoverGuard: async () => {} })
+  await assert.rejects(c.runStage('pearls'), /другой подход/)
+  assert.equal(hunts, 1)
+  assert.equal(c.forestToHunt(), null)
+  assert.equal(c.emptyForests().length, 0)
+})

@@ -36,8 +36,8 @@ export function cells (g) {
     { c: g.at(2, 1), w: g.F(2, 1), water: [[g.F(3, 1), mu]], lava: [[g.at(2, 0), UP]], h: 0 },
     { c: g.at(-1, 2), w: g.F(-1, 2), water: [[g.F(-2, 2), u]], lava: [[g.at(-1, 1), UP]], h: 2 },
     { c: g.at(2, 2), w: g.F(2, 2), water: [[g.F(3, 2), mu]], lava: [[g.at(2, 1), UP]], h: 2 },
-    { c: g.at(0, 3), w: g.F(0, 3), water: [[g.F(-1, 3), u]], lava: [[g.at(0, 2), UP]], h: 2, top: true },
-    { c: g.at(1, 3), w: g.F(1, 3), water: [[g.F(2, 3), mu]], lava: [[g.at(1, 2), UP]], h: 2, top: true }
+    { c: g.at(0, 3), w: g.F(0, 3), water: [[g.F(-1, 3), u]], lava: [[g.at(0, 2), UP], [g.at(1, 3), mu]], h: 2, top: true },
+    { c: g.at(1, 3), w: g.F(1, 3), water: [[g.F(2, 3), mu]], lava: [[g.at(1, 2), UP], [g.at(0, 3), u]], h: 2, top: true }
   ]
 }
 

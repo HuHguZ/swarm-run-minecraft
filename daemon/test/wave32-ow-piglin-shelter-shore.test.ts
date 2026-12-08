@@ -90,6 +90,19 @@ test('W32-1a: answerThreat and afterRefuge never open-fight Piglins in Nether wi
   await ctx.afterRefuge(false, false)
   assert.equal(calls.some(c => c.method === 'fightOrLeave' || c.method === 'fight'), false, 'afterRefuge must NOT fight unarmored Nether Piglin')
 
+  ctx.state.inventory.gold_nugget = 38
+  let sealed = false
+  ctx.act = async method => { calls.push({ method, params: {} }); return { status: 'done', detail: { sealed } } }
+  ctx.goldUp = async () => { calls.push({ method: 'goldUp', params: {} }); return true }
+  calls.length = 0
+  await ctx.answerThreat('mob', 'piglin')
+  assert.ok(calls.some(c => c.method === 'refuge'), 'an open burrow needs a second shelter')
+  assert.ok(!calls.some(c => c.method === 'goldUp'))
+  sealed = true
+  calls.length = 0
+  await ctx.answerThreat('mob', 'piglin')
+  assert.ok(calls.some(c => c.method === 'goldUp'), 'craft the carried nuggets behind confirmed walls')
+
   // With gold armor equipped, normal combat evaluation still works
   calls.length = 0
   hasGold = true

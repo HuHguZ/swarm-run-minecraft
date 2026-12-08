@@ -6,6 +6,8 @@ import { Vec3 } from 'vec3'
 import * as flee from '../src/flee'
 import { dangerousNow } from '../src/survival/out-of-water'
 import * as hold from '../src/survival/hold-out'
+import { hostilesWithin } from '../src/mining/seal'
+import * as gameClock from '../src/game-clock'
 import { boxBuildCost, threatLevel, type TacticalState } from '../src/tactics/state'
 import { observeTactics } from '../src/tactics/minecraft/observe'
 
@@ -223,6 +225,46 @@ test('W11-3 (Slot 4): observeTactics & state treat witch as armor- and shield-by
 })
 
 // ---------- SLOT 2: SURFACE SKELETON CORNERED ×4 FIX ----------
+
+test('mining keeps the drift open beside a calm enderman and reacts to a scream or a confirmed hit', () => {
+  const { bot } = makeScene({ mobs: [['enderman', 4.5, 64, 0.5], ['zombie', 5.5, 64, 0.5]] })
+  const enderman = bot.entities[10], zombie = bot.entities[11]
+  assert.deepEqual(hostilesWithin(bot, 6), [zombie])
+  const creepy = registry.entitiesByName.enderman.metadataKeys.indexOf('creepy')
+  enderman.metadata[creepy] = true
+  assert.deepEqual(hostilesWithin(bot, 6), [enderman, zombie])
+  enderman.metadata[creepy] = false
+  bot._ndGuard = { session: { bot, lastAttacker: { id: enderman.id, at: gameClock.now() } } }
+  assert.deepEqual(hostilesWithin(bot, 6), [enderman, zombie])
+})
+
+test('a miner retreats along the cave floor when a zombie reaches the ledge before the box closes', () => {
+  const scene = makeScene({
+    hp: 17, items: [['cobblestone', 406], ['stone_pickaxe', 1]],
+    mobs: [['zombie', 4.7, 64, 0.5]],
+    blockName: (x, y, z) => y <= 63 && z === 0 ? 'stone' : 'air'
+  })
+  const a = hold.refugeLook(scene, { stayIn: true })
+  assert.equal(a.cell.ledge, true)
+  assert.equal(a.cell.footings.length, 2)
+  assert.equal(hold.chooseRefuge(a).how, 'box')
+  assert.equal(hold.outrun(a, 'box'), true)
+})
+
+test('a miner in a roofed niche can close its only doorway before running towards the skeleton', () => {
+  const scene = makeScene({
+    hp: 20, shield: true, items: [['oak_planks', 8], ['stone_pickaxe', 1]],
+    mobs: [['skeleton', 3.1, 64, .5], ['zombie', 4.5, 64, .5]],
+    blockName: (x, y, z) => y < 64 || y >= 66 || x < 0 || z !== 0 ? 'stone' : 'air'
+  })
+  const a = hold.refugeLook(scene, { stayIn: true })
+  assert.equal(a.sealDoor, true)
+  assert.equal(a.cell.blocks, 2)
+  assert.equal(hold.chooseRefuge(a).how, 'box')
+  assert.equal(hold.outrun(a, 'box'), false)
+  scene.bot.entities[11].position.x = 1.5
+  assert.equal(hold.refugeLook(scene, { stayIn: true }).sealDoor, false, 'the doorway is already occupied')
+})
 
 test('W11-4 (Slot 2): 1x1 sky-pillar top with 215 cobblestone + skeleton chooses ledge box (NOT NO_BLOCKS/flee/pillar)', () => {
   // Exact Slot 2 geometry: bot on a 1x1 cobblestone pillar at (89, 62, -43), air all around down to y=41,

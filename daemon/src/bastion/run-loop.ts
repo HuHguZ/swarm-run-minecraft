@@ -409,6 +409,7 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
     // на y=64..78 (уже на уровне валов бастиона) 1-й зонд сначала идёт горизонтально в стену без спуска вниз.
     const effectiveDescendNow = st.probes <= 1 && bot.entity.position.y >= 72 && bot.entity.position.y <= 78 ? 0 : probeDescendNow
     let r: any = await NC.closedBore(session, ctl, { x: aim.x, z: aim.z }, {
+      approachWall: true,
       deadline: Math.min(deadline - 20000, gameClock.now() + 50000), maxSteps: effectiveProbeSteps,
       minY: deepFloorDescend > 0 ? 38 : 36,
       ...(effectiveDescendNow > 0 ? { descendFirst: effectiveDescendNow } : {}),
@@ -419,10 +420,12 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
       }, stop: v => !!(v && (v.seen > 0 || v.brute))
     })
     st.surveyDug = (st.surveyDug || 0) + (r?.dug || 0)
+    if (st.supplyNeeded) return 'stop'
     // W30 (w29-l25-ne-run s2: на Y=81 digDownInPlace встал на lavaBelow/под полом air с down=0, moved=0 → «не узнан»):
     // если спуск не прошёл без опасности, сразу пробить горизонтальный зонд в стену без descendFirst!
     if (probeDescend > 0 && !r.moved && !r.down && !r.danger && !ctl.aborted && !targets() && !st.pred.size && gameClock.now() < deadline - 25000) {
       r = await NC.closedBore(session, ctl, { x: aim.x, z: aim.z }, {
+        approachWall: true,
         deadline: Math.min(deadline - 20000, gameClock.now() + 40000), maxSteps: 12, minY: 38,
         onOpen: async () => {
           if (mobs(bot, 'piglin_brute', 14).some(e => seesMob(bot, e))) return { seen: 0, brute: true }
@@ -430,9 +433,10 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
         }, stop: v => !!(v && (v.seen > 0 || v.brute))
       })
       st.surveyDug = (st.surveyDug || 0) + (r?.dug || 0)
+      if (st.supplyNeeded) return 'stop'
     }
     // W49 (w48-l25-ne-run s3@y68..70): если спуск на y>=62 не прошёл прямо к aim (down===0), пробуем спуск в перпендикулярную сторону.
-    if (deepFloorDescend > 0 && !r.down && !r.danger && !ctl.aborted && !targets() && !st.pred.size && bot.entity.position.y >= 62 && gameClock.now() < deadline - 25000) {
+    if (deepFloorDescend > 0 && !r.down && !r.danger && !ctl.aborted && !targets() && !st.pred.size && bot.entity.position.y >= 62 && !r.shelfSteps && gameClock.now() < deadline - 25000) {
       const dxA = aim.x - bot.entity.position.x, dzA = aim.z - bot.entity.position.z
       const perpAim = { x: Math.round(bot.entity.position.x - dzA), z: Math.round(bot.entity.position.z + dxA) }
       const rPerp: any = await NC.closedBore(session, ctl, perpAim, {
@@ -443,6 +447,7 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
         }, stop: v => !!(v && (v.seen > 0 || v.brute))
       })
       st.surveyDug = (st.surveyDug || 0) + (rPerp?.dug || 0)
+      if (st.supplyNeeded) return 'stop'
       if ((rPerp?.down || 0) > 0 || (rPerp?.moved || 0) > (r?.moved || 0)) r = rPerp
     }
     survey(bot, st, 56)

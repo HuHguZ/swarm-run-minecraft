@@ -86,7 +86,7 @@ test('W40-2: sealed-gold/route.ts blacklists pre-dig liquid ("жидкость �
   assert.match(routeSrc, /for \(const \[dx, dy, dz\] of \[\[1, 0, 0\], \[-1, 0, 0\], \[0, 1, 0\], \[0, -1, 0\], \[0, 0, 1\], \[0, 0, -1\]\]\)/)
   // Preserve W8-1b / W37-1 / W38-1 contracts
   assert.match(routeSrc, /maxNodes: inTunnel \? 4000 : 8000, maxMs: 250/)
-  assert.match(routeSrc, /const hazardCell = \/\(\?:жидкость\|новый проём\) после вскрытия у/)
+  assert.match(routeSrc, /const hazardCell = \/жидкость после вскрытия у/)
   assert.match(routeSrc, /;\(S\.badFloors \|\|= new Set\(\)\)\.add\(foreignAirCell\[1\]\)/)
 })
 

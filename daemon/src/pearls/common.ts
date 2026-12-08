@@ -2,7 +2,7 @@
 import * as gameClock from '../game-clock'
 import { goals } from 'mineflayer-pathfinder'
 import { sleep, stuckGuard } from '../movement'
-import { equipBestTool, missingHarvestTool } from '../items'
+import { countOf, equipBestTool, missingHarvestTool } from '../items'
 import { canSeePoint } from '../perception'
 
 const SWING_MS = 650
@@ -136,8 +136,12 @@ function barterFreeSlots (bot): number {
   return Math.max(0, 36 - items.length)
 }
 
-function isBarterJunkItem (name: string, hasLighter: boolean): boolean {
+function isBarterJunkItem (name: string, hasLighter: boolean, bot?: any, removing = 0): boolean {
   if (!name || BARTER_KEEP_RE.test(name)) return false
+  if (name === 'iron_nugget' && bot) {
+    const ingots = countOf(bot, 'iron_ingot') + 9 * countOf(bot, 'iron_block')
+    return countOf(bot, 'iron_nugget') - removing >= Math.max(0, 3 - ingots) * 9
+  }
   if (BARTER_JUNK_TIER1_RE.test(name)) return true
   if (name === 'gravel' && hasLighter) return true
   return false
@@ -182,7 +186,7 @@ async function dropBarterJunk (bot, minFree = 6, opts: { awayFrom?: any, maxDrop
   // Tier 1: pure barter/nether junk stacks first (never drops pearls, FR potions, obsidian, string, fire_charge, gold, tools, food, armor).
   for (const it of items0().slice()) {
     if (barterFreeSlots(bot) >= minFree || dropped.length >= maxDrops) break
-    if (!isBarterJunkItem(it.name, hasLighter())) continue
+    if (!isBarterJunkItem(it.name, hasLighter(), bot, it.count)) continue
     await tossOne(it)
   }
   // Tier 2: excess spectral_arrow (> 32 kept) and excess filler blocks (> 64 total filler kept).

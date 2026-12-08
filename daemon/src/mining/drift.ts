@@ -37,7 +37,7 @@ async function placeTorch (bot, pos) {
 // driftStep — один блок штрека (ответ 'stop' — прежний break), driftReport — итог.
 interface DriftCtx {
   session: any; ctl: any; bot: any; mcData: any; dir: any; len: any; tall: any; every: any; deadline: any;
-  useFair: any; nightWork: any; from: any; mouth: any; onLine: any; before: any; oreIds: any; oreSet: any;
+  useFair: any; nightWork: any; hand: boolean; from: any; mouth: any; onLine: any; before: any; oreIds: any; oreSet: any;
   seen: any; groups: any; why: any; abandoned: any; scenery: any;
   cursor: any; dug: any; walked: any; torches: any; offAxis: any; lastTorch: any; stopped: any; need: any;
   threat: any; note: any; nightRefusal?: any; plugs: ReturnType<typeof plugBudget>;
@@ -52,19 +52,20 @@ async function tunnel (session, ctl, {
   timeoutSeconds = 180,
   toY = null,
   nightWork = false,
-  allowLowHp = false
+  allowLowHp = false,
+  hand = false
 }: any = {}) {
   // Вниз — колодец со своим чутьём (см. shaftDown); вверх — своим колодцем столбом (shaftUp).
   if (direction === 'down' || direction === 'вниз') return shaftDown(session, ctl, { length, timeoutSeconds, nightWork })
   if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork, allowLowHp })
-  const ctx = startDrift(session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork })
+  const ctx = startDrift(session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork, hand })
   for (let step = 1; step <= ctx.len; step++) {
     if (await driftStep(ctx, step) === 'stop') break
   }
   return driftReport(ctx)
 }
 
-function startDrift (session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork }): DriftCtx {
+function startDrift (session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork, hand }): DriftCtx {
   const bot = session.bot
   const mcData = session.mcData
   const dir = resolveDirection(bot, direction)
@@ -83,7 +84,7 @@ function startDrift (session, ctl, { direction, length, height, torchEvery, time
   let cursor = bot.entity.position.floored()
   const rock = firstSolidAhead(bot, cursor, dir, tall, len, useFair)
   if (rock) {
-    const problem = quickBreak(bot, rock) ? null : missingHarvestTool(bot, rock, mcData)
+    const problem = quickBreak(bot, rock, hand ? Math.min(20000, deadline - gameClock.now()) : undefined) ? null : missingHarvestTool(bot, rock, mcData)
     if (problem) throw new Error(problem)
   }
 
@@ -139,7 +140,7 @@ function startDrift (session, ctl, { direction, length, height, torchEvery, time
   const scenery = new Map()
 
   const ctx: DriftCtx = {
-    session, ctl, bot, mcData, dir, len, tall, every, deadline, useFair, nightWork, from, mouth, onLine, before,
+    session, ctl, bot, mcData, dir, len, tall, every, deadline, useFair, nightWork, hand, from, mouth, onLine, before,
     oreIds, oreSet, seen, groups, why, abandoned, scenery,
     cursor, dug, walked, torches, offAxis, lastTorch, stopped, need, threat, note, plugs: plugBudget(),
     holdAxis: () => holdDriftAxis(ctx),
@@ -307,7 +308,7 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
   // of them per block. Stopping here with forty swings left is what pays for
   // the walk back to the mouth; stopping when the pickaxe is already gone
   // pays for nothing — that is the y=-58 shape exactly.
-  const worn = pickaxeShortfall(bot, mcData, { need: tall * SWINGS_PER_CELL })
+  const worn = !ctx.hand && pickaxeShortfall(bot, mcData, { need: tall * SWINGS_PER_CELL })
   if (worn) {
     ctx.stopped = worn
     ctx.need = { what: 'кирка', count: 1, have: 0, swingsLeft: pickaxeBudget(bot) }
@@ -325,7 +326,7 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
   const risk = danger(bot, ctx.cursor, cell, tall, dir, process.env.ND_OW_TUNNEL_BRIDGE === '1')
   if (risk) { ctx.stopped = risk; return 'stop' }
 
-  const cut = await digColumn(bot, mcData, ctl, cell, tall, deadline, watch, ctx.plugs)
+  const cut = await digColumn(bot, mcData, ctl, cell, tall, deadline, watch, ctx.plugs, ctx.hand)
   ctx.dug += cut.dug
   // Before the break, not after it: a column that only opened halfway still
   // opened, and the wall it uncovered is the reason we came down here.

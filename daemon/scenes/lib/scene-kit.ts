@@ -178,6 +178,21 @@ function createServerLog (file = DEFAULT_LOG, player = 'NeuroDown') {
   // Byte offset: everything the server writes from here on is «after the mark».
   const mark = () => size()
 
+  function followDragonKill (cursor = mark()) {
+    let confirmed: string | null = null
+    return () => {
+      if (confirmed) return confirmed
+      const batch = linesFrom(cursor)
+      if (batch.rotated) throw new Error('server log rotated during dragon measurement')
+      const message = `[Server thread/INFO]: ${player} has made the advancement [Free the End]`
+      for (const line of batch.lines) {
+        cursor = line.end
+        if (/^\[\d\d:\d\d:\d\d\] /.test(line.text) && line.text.slice(11) === message) confirmed = line.text
+      }
+      return confirmed
+    }
+  }
+
   // Near end: the echo of exactly `cmdText` after `from`. Far end: the next echo
   // of the same player, or `ms` on the clock. `re` null means «the echo is
   // enough» — the command reached the server as this text, nothing more.
@@ -212,7 +227,7 @@ function createServerLog (file = DEFAULT_LOG, player = 'NeuroDown') {
     }
   }
 
-  return { file, player, mark, expectReply, linesFrom }
+  return { file, player, mark, expectReply, linesFrom, followDragonKill }
 }
 
 // One human line per result: what the server said, or which silence it was.

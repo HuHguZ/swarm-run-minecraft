@@ -5,6 +5,7 @@ import { BEDS, CONTAINER_NAMES, DOOR_NAMES, KINDS } from './kinds'
 import { lootedSet } from './memory'
 import { walk, canReach, digAt, pickUp, clearMobs, piglinsNear, seenNear, containersNear } from './site'
 import { digToSee, digDown, ladderDown } from './dig'
+import { SECONDS } from '../campaign/structure-value'
 
 // ------------------------------------------------------------------ обработчики
 
@@ -277,13 +278,27 @@ async function extras (session, ctl, rec, out, p) {
       }
       if (got) out.disarmed.push(`кроватей из домов: ${got} (стало ${count(bot, /_bed$/)}) — ночь и взрывы у дракона`)
     }
-    const edible = count(bot, /^(bread|cooked_[a-z_]+|baked_potato|golden_carrot|apple|carrot)$/)
-    if (edible < 16 && p.food !== false) {
-      const hay = seenNear(bot, ['hay_block'], rec, KINDS.village.lootR, 3)
-      let n = 0
-      for (const h of hay.slice(0, 2)) { if (ctl.aborted) break; const r = await digAt(session, ctl, h, { maxMs: 3000 }); if (r.ok) n++ }
+    const portions = () => count(bot, /^(bread|cooked_[a-z_]+|baked_potato|golden_carrot|apple|carrot)$/) +
+      count(bot, 'hay_block') * 3 + Math.floor(count(bot, 'wheat') / 3)
+    if (portions() < 16 && p.food !== false) {
+      const want = Math.ceil((16 - portions()) / 3)
+      const tried = new Set<string>()
+      const hayBefore = count(bot, 'hay_block')
+      while (tried.size < want && !ctl.aborted && portions() < 16) {
+        const h = seenNear(bot, ['hay_block'], rec, KINDS.village.lootR, want)
+          .filter(q => !tried.has(keyOf(q))).sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))[0]
+        if (!h) break
+        const walk = Math.max(0, h.distanceTo(bot.entity.position) - 4) / 2.5
+        const worth = Math.min(3, 16 - portions()) * SECONDS.food
+        if (walk + 3 >= worth) break
+        tried.add(keyOf(h))
+        const r = await digAt(session, ctl, h, { maxMs: 3000, walkMs: Math.min(25000, (worth - 3) * 500) })
+        if (r.ok && r.name === 'hay_block' && !ctl.aborted) await pickUp(bot, ctl, 6, 3000)
+      }
+      const n = Math.max(0, count(bot, 'hay_block') - hayBefore)
       const crops = []
       for (const [name, ripe] of [['wheat', 7], ['carrots', 7], ['potatoes', 7], ['beetroots', 3]]) {
+        if (ctl.aborted || portions() >= 16) break
         if (!R[name]) continue
         for (const q of seenNear(bot, [name], rec, 48, 24)) {
           const b = bot.blockAt(q)

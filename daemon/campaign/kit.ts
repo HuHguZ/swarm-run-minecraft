@@ -55,11 +55,13 @@ async function ensureTable () {
   return have('crafting_table') > 0
 }
 
-async function craft (item, count = 1) {
+async function craft (item, count = 1, { localOnly = false } = {}) {
   await unclutter()
   const handIgniter = item === 'flint_and_steel' && process.env.ND_OW_IRON_HAND_IGNITER !== '0'
   if (TABLE_ITEMS.test(item) && item !== 'crafting_table' && !handIgniter) { await refresh(); if (!(await ensureTable())) return false }
-  let r = await act('craft', { item, count })
+  let r = await act('craft', { item, count, ...(localOnly ? { timeoutSeconds: 20 } : {}) })
+  if (localOnly && r.status !== 'done') return false
+  if (r.status === 'interrupted' && /_pickaxe$/.test(item) && dim() === 'the_nether') return false
   if (r.status !== 'done' && /автопилот сейчас/.test(String(r.error || ''))) {
     // W13-2c: at high TPS, a single 1500ms game-clock retry is <100ms wall time; retry cleanly until autopilot releases lock.
     for (let attempt = 0; attempt < 4 && r.status !== 'done' && /автопилот сейчас/.test(String(r.error || '')); attempt++) {
@@ -123,9 +125,29 @@ async function sticksReserve () {
   if (have(COBBLE) < 24 && known.portal && portalFar() < 48) await act('chest_take', { item: 'cobblestone', count: 32 })
 }
 
-async function spares (wantSwings = 200) {
+async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
   await refresh()
   await sense()
+  const stoneFromBag = async (target: number) => {
+    if (!have(/^(iron|diamond|netherite)_pickaxe$/) || died || strategyInterrupted || dim() !== 'overworld' || have(COBBLE) < 3 || !have('crafting_table')) return
+    // Keep an iron pick for bastion gold. A diamond pick can cover the same reserve and still mine ordinary rock.
+    const picks = sit.picks
+    const reserve = Array.isArray(picks) ? Math.min(250, Math.max(0, ...picks.filter(p => PICK_IRON.test(p.name)).map(p => p.left))) : 0
+    const swings = Array.isArray(picks) && picks.length ? picks.reduce((n, p) => n + (carriedStoneOnly || p.name !== 'wooden_pickaxe' ? p.left : 0), 0) - reserve :
+      (have(/^(stone|diamond|netherite)_pickaxe$/) ? target : 0)
+    const stone = carriedStoneOnly ? Math.min(have(COBBLE), Math.max(0, fillersNow() - 8)) : have(COBBLE)
+    const handles = have('stick') + 4 * Math.floor((have(/_planks$/) + 4 * have(LOGS)) / 2)
+    const count = Math.min(Math.ceil((target - swings) / 131), Math.floor(stone / 3), Math.floor(handles / 2))
+    if (count < 1) return
+    if (have('stick') < 2 * count) await sticks(2 * count)
+    const affordable = Math.min(count, Math.floor(have('stick') / 2))
+    const before = have('stone_pickaxe')
+    if (!died && !strategyInterrupted && affordable && await craft('stone_pickaxe', affordable, { localOnly: carriedStoneOnly })) {
+      await refresh(); await sense()
+      if (carriedStoneOnly) log(`запас проходки: было ${swings}/${target} ударов без резерва для золота, каменных кирок +${have('stone_pickaxe') - before}`)
+    }
+  }
+  if (carriedStoneOnly) { await stoneFromBag(wantSwings); return }
   // W7: если уже нашли >= 3 алмаза и нет алмазной кирки — куём diamond_pickaxe (1561 удар, ломает обсидиан и глубинный сланец)
   // сразу, если верстак/палки уже в кармане, не тратя время на лишнюю рубку леса ради каменных кирок.
   if (!died && !(typeof strategyInterrupted !== 'undefined' && strategyInterrupted) &&
@@ -185,7 +207,21 @@ async function spares (wantSwings = 200) {
       }
     }
   }
+  await stoneFromBag(Math.min(131, wantSwings))
   if ((sit.pickLeft ?? 0) >= wantSwings) return
+  const netherSpare = typeof dim === 'function' && dim() === 'the_nether'
+  const expendablePick = /^(wooden|golden|stone)_pickaxe$/
+  if (netherSpare && have(expendablePick) && have(COBBLE) < 3 && have('iron_ingot') < 3 && have('diamond') < 3) {
+    const missingHead = 3 - have(COBBLE)
+    if (!died && !strategyInterrupted && (sit.foes ?? 0) === 0 && (sit.pickLeft ?? 0) > 0) {
+      const mined = await act('mine', { block: 'blackstone,cobblestone,cobbled_deepslate', count: missingHead, radius: 6, fair: true, dry: true, timeoutSeconds: 12 })
+      await refresh()
+      if (mined?.status === 'interrupted' || died || strategyInterrupted) return
+    }
+    // The existing pick can expose the missing stone. Unspent planks can buy
+    // two stone handles per plank or replace a lost table along the route.
+    if (have(COBBLE) < 3 && (sit.pickLeft ?? 0) >= 3 - have(COBBLE)) return
+  }
   if (have('stick') < 2 && have(/_planks$/) < 2 && !have(LOGS) && typeof dim === 'function' && dim() === 'overworld' && !sit.night && !died && (sit.surface || (typeof y === 'function' && y() >= 50))) {
     log(`кирки на исходе (${sit.pickLeft ?? 0}), дерева нет — добываю брёвна на палки`)
     await lumber(4)
@@ -215,6 +251,7 @@ async function spares (wantSwings = 200) {
     } else if (have('iron_ingot') >= 3 && have('stick') >= 2) {
       if (!(await craft('iron_pickaxe'))) break
     } else {
+      if (netherSpare && have(expendablePick) && (sit.pickLeft ?? 0) >= 3 - have(COBBLE)) break
       if (have(/_planks$/) < 3) { const p = planksFor(); if (p) await craft(p, 4) }
       if (have(/_planks$/) < 3 || !(await craft('wooden_pickaxe'))) break
     }

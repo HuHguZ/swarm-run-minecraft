@@ -125,7 +125,7 @@ function observationMethods ({ session, cfg, bus, vision, gameClock, state }: Rp
     },
     loot_seen: async (p) => session.immediate(async () => {
       session.require()
-      return { chests: require('../loot').seen(session, { radius: (p && p.radius) || 24 }) }
+      return { chests: require('../loot').seen(session, { radius: p?.radius || 24, visibleOnly: p?.visibleOnly === true }) }
     }),
     // Разбор врагов вокруг — без боя и без движения тела.
     assess: async (p) => session.immediate(async () => {

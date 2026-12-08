@@ -9,6 +9,7 @@ import * as gameClock from '../../src/game-clock'
 //
 //   ND_WS=… MC_USERNAME=NeuroFarmN ND_SERVER_LOG=… LAB_OUT=… FARM_SLOT=N node try-lab-ne-blaze.js   KIT=std TRIES=3
 //   APPROACH=1 — не ставить на пол зала, а с поверхности у старта крепости: сперва fortress mode=spawner (подход).
+//   SETUP_X, SETUP_Z — центр поиска при постановке следующей сцены в нетронутой крепости этого мира.
 import * as fs from 'fs'
 // keep_inventory: по умолчанию false (решение пользователя 02.10 — смерть в спидране = потеря вещей = провал прогона).
 const KEEPINV = process.env.KEEPINV === 'true' ? 'true' : 'false'
@@ -150,7 +151,9 @@ async function main () {
   await kit.gamerule('send_command_feedback', 'true')
   await kit.cmd('/clear @s')
   await kit.cmd('/effect clear @s')
-  const F = locateNear('fortress', { x: 0, z: 0 })
+  const origin = { x: Number(process.env.SETUP_X ?? 0), z: Number(process.env.SETUP_Z ?? 0) }
+  if (!Number.isSafeInteger(origin.x) || !Number.isSafeInteger(origin.z)) throw new Error('SETUP_X/SETUP_Z должны быть целыми координатами')
+  const F = locateNear('fortress', origin)
   if (!F) { fail('крепости /locate не нашёл'); process.exit(0) }
   await kit.cmd(`/execute in minecraft:the_nether run spreadplayers ${F.x} ${F.z} 0 16 under 90 false @s`, { reply: /Spread|Could not/, ms: 30000 })
   await kit.ensureWorld('the_nether').catch(() => null)
@@ -256,7 +259,7 @@ async function main () {
     spawner: sp,
     under: process.env.UNDER === '1',
     place,
-    ok: cnt(s.inventory, /^blaze_rod$/) >= 6 && deaths.length === 0,
+    ok: cnt(s.inventory, /^blaze_rod$/) >= 7 && deaths.length === 0,
     rods: cnt(s.inventory, /^blaze_rod$/),
     seconds: Math.round((gameClock.now() - tc) / 1000),
     deathCount: deaths.length,

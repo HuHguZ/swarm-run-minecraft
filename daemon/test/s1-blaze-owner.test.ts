@@ -63,10 +63,31 @@ test('a protected blaze skill takes the hands back from a level-2 tactical episo
 test('entering a portal is a protected escape: tactics below level 3 does not interrupt it (s1-LG-10)', () => {
   const enter: any = session('portal'); enter.current.params = { mode: 'enter' }
   assert.equal(observeTactics(enter).protectedEncounter, true)
+  enter.current.ctl.portalDeparture = 'the_nether'
+  assert.equal(observeTactics(enter).protectedEncounter, true)
+  enter.bot.game.dimension = 'overworld'
+  assert.equal(observeTactics(enter).protectedEncounter, false, 'once across, defence can take the hands from the doorway walk')
   // Casting/building a portal at lava with mobs around stays ordinary work the tactics may interrupt.
   const cast: any = session('portal'); cast.current.params = { mode: 'cast' }
   assert.equal(observeTactics(cast).protectedEncounter, false)
   assert.equal(observeTactics(session('portal')).protectedEncounter, false)
+})
+
+test('W106: a brute in plain sight can interrupt the Nether approach up to the portal field', () => {
+  const s: any = session('portal')
+  s.current.params = { mode: 'enter' }
+  s.current.ctl.portalDeparture = 'the_nether'
+  s.bot.entities[2] = { id: 2, name: 'piglin_brute', position: new Vec3(3.5, 64, .5), height: 1.95, width: .6, isValid: true, metadata: [] }
+  const exposed = observeTactics(s)
+  assert.ok(exposed.enemies.some(e => e.kind === 'piglin_brute' && !e.unseen))
+  assert.equal(exposed.protectedEncounter, false)
+  const blockAt = s.bot.blockAt
+  s.bot.blockAt = (p: Vec3) => {
+    const b = blockAt(p)
+    if (b.position.equals(s.bot.entity.position.floored())) b.name = 'nether_portal'
+    return b
+  }
+  assert.equal(observeTactics(s).protectedEncounter, true, 'the body in the portal can complete the dimension change')
 })
 
 test('the bastion skill owns its encounters below level 3 (s1c: 96 tactical interrupts in 27 std runs)', () => {

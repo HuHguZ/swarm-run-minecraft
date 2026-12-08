@@ -1,6 +1,7 @@
 export interface ResumeBody { dimension: string; health: number }
 
-export function requireInheritedResumeBody(state: ResumeBody, recalledPortal: unknown): void {
+export function requireInheritedResumeBody(state: ResumeBody, recalledPortal: unknown, dragon = false): void {
+  if (dragon && state.dimension === 'the_end' && state.health > 0) return
   if (!(state.health > 0) || !['overworld', 'the_nether'].includes(state.dimension)) {
     throw new Error('resume requires a living inherited Overworld or Nether body')
   }

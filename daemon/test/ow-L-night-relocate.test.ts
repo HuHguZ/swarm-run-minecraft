@@ -15,7 +15,7 @@ function fixture({ enabled = true, night = true, cost = 0, move = true } = {}) {
     known: {}, dim: () => 'overworld', died: false, strategyInterrupted: false, nightWorkEnabled: true, nightWorkSafe: true,
     intelligence: { environment: { observe: async () => ({}) } }, READY: { nether: () => false },
     have: r => r instanceof RegExp || typeof r?.test === 'function' ? Number(r.test('stone_pickaxe')) : 0,
-    portalFar: () => Infinity, portalBuckets: () => 1, near3: () => false,
+    y: () => c.state.pos.y, portalFar: () => Infinity, portalBuckets: () => 1, near3: () => false,
     nightWorkBlocked: () => false, nightWorkFailures: new Map(), nightRelocated: new Set(),
     nightWorkDependency: () => '', nightKitRoute: () => false, nightKitPoint: () => false, nightKitCastHere: () => true,
     setStage: () => {}, log: () => {}, refresh: async () => {}, sense: async () => {},

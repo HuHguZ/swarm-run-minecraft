@@ -81,7 +81,7 @@ async function refuge (session, ctl, p: any = {}) {
               r = await toShore(session, ctl, { step, timeoutMs: shoreCapMs })
             }
           }
-          if (!r.ok && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
+          if (!r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
             const land = typeof findNearestLand === 'function' ? findNearestLand(bot, 24) : null
             // W19 (w18-l2-ow slot-1): под потолком затопленной пещеры "ближайшая суша" часто на поверхности выше на 8+ бл.
             // Плыть горизонтально в стену к недостижимой суше над сводом бессмысленно — сразу копаем воздушный карман.
@@ -91,7 +91,7 @@ async function refuge (session, ctl, p: any = {}) {
             }
           }
           // Затопленная пещера/водоносный слой без сухого берега рядом: копаем воздушный карман 1×2 в стену/потолок (W5-1b).
-          if (!r.ok && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
+          if (!r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
             const sysMod = require('../tactics/minecraft/system') as Partial<typeof import('../tactics/minecraft/system')>
             if (typeof sysMod?.digAirPocket === 'function') {
               const pocket = await sysMod.digAirPocket(bot, ctl)
@@ -103,6 +103,7 @@ async function refuge (session, ctl, p: any = {}) {
           }
           out.code = r.ok ? 'OK' : 'IN_WATER'
           out.target = r.target || undefined
+          if (r.shoreProgress) out.shoreProgress = true
         }
       } finally {
         if (session._ndShoreEscape === ctl) delete session._ndShoreEscape
@@ -156,12 +157,14 @@ async function refugeBody (session, ctl, { t0, minHp, deadline, out, step, hurts
   try {
     await lookAround(rf)
     rf.pick = chooseRefuge(rf.a)
-    await spiderFirst(rf)
-    await closeArcherFirst(rf)
-    await tunnelPlugFirst(rf)
-    await hoglinFirst(rf)
-    await planksFirst(rf)
-    await breakAway(rf)
+    if (rf.pick.how !== 'pocket' && !(rf.a.sealDoor && rf.pick.how === 'box')) {
+      await spiderFirst(rf)
+      await closeArcherFirst(rf)
+      await tunnelPlugFirst(rf)
+      await hoglinFirst(rf)
+      await planksFirst(rf)
+      await breakAway(rf)
+    }
   } finally {
     if (session._refugeActive === ctl) delete session._refugeActive
   }
@@ -610,7 +613,13 @@ async function pillarRefuge (rf: RefugeRun): Promise<RefugeTurn> {
   if (!pl) { rf.a = refugeLook(session); return 'next' }
   out.how = 'pillar'
   out.height = pl.height
-  rf.hold = await holdOut(session, ctl, { kind: 'pillar', minHp, deadline, note: step, topY: Math.floor(bot.entity.position.y) })
+  rf.hold = await holdOut(session, ctl, { kind: 'pillar', minHp, deadline, note: step, topY: Math.floor(bot.entity.position.y), stayIn: out.stayIn })
+  if (ctl.aborted || (bot.health ?? 0) <= 0) return 'stop'
+  if (out.stayIn && rf.hold.safeTop) {
+    out.stayed = true
+    step('остаюсь на столбе')
+    return 'stop'
+  }
   rf.exitRes = await leavePillar(session, ctl, step)
   return 'stop'
 }
@@ -1064,7 +1073,8 @@ function runRefuge (session, p: any = {}) {
 // Прямой заплыв к ближайшей сухой клетке с удержанием jump (плавучесть + выход на уступ берега), если toShore не нашёл путь (W4-3).
 async function emergencySwimToLand (bot, ctl, timeoutMs = 8000, step: (s: string) => void = () => {}) {
   const t0 = gameClock.now()
-  const land = typeof findNearestLand === 'function' ? findNearestLand(bot, 32) : null
+  const land = (typeof findNearestLand === 'function' ? findNearestLand(bot, 32) : null) ||
+    (bot._ndLastDryGround && (require('../movement/water') as typeof import('../movement/water')).rememberedSurfaceLand(bot))
   const fleeMod = require('.././flee') as typeof import('.././flee')
   const dry = () => !inWater(bot) && !!bot.entity?.onGround
   const set = (k: string, v: boolean) => { try { bot.setControlState(k, v) } catch {} }

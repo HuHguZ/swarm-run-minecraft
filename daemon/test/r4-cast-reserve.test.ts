@@ -13,7 +13,7 @@ test('failed scoop is not counted in the high-source reserve', () => {
   // cast1 — фасад + части (src/cast1/**) одной областью видимости: подмены C/lakeReach доходят до lavaInReach.
   vm.runInNewContext(bodySource(file) + `
     C = () => ({ eyes: b => b.entity.position, levelOf: b => b.level, scoopAim: (b, p) => p });
-    lakeReach = () => ({ top: new Set(['0,-1,3','1,-1,3','2,-1,3','3,-1,3']) });
+    lakeReach = (_read, _g, opts) => ({ top: new Set(['0,-1,3','1,-1,3','2,-1,3', ...(opts.cols?.includes(1) ? ['3,-1,3'] : [])]) });
     module.exports.check = lavaInReach;
   `, cjsContext(context))
   const lava = new Set(['0,-1,3','1,-1,3','2,-1,3','3,-1,3'])

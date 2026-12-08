@@ -1,11 +1,19 @@
 'use strict'
 // Таблица этапов: STAGES, defStage, готовность READY/DEFER/DONE и пороги, которые они читают.
 import { NIGHT_DOWN2, OW_DEEP, EYES_NEED } from '../flags'
+import { chestApproachReady } from '../nether-plan'
 import { stage, state, sit, known, netherExplored, netherViewRevision, foodHuntEmpty, foodSpentMs, nightHeld,
   castSurfaceFailed, lavaSourceKnown, waterDeepFailAt, wantBeds, ironChestTried } from '../state'
 import { have, y, dim, LOGS, COBBLE, RAW, FOOD, foodUnits, netherFoodHave, PICK_STONE, PICK_IRON, PICK_DIAMOND,
   portalFar, portalBuckets, armorPointsNow, rodsNow } from '../queries'
 import * as gameClock from '../../src/game-clock'
+import { deepFoodAscentSeconds, foodReturnMissing } from '../../src/campaign/nether-supply'
+
+export function foodReturnOffer () {
+  const yNow = state.pos?.y ?? 64
+  const repeat = (known.foodReturnSeconds || 0) * foodReturnMissing(foodUnits())
+  return { repeat, forage: 90 + (sit.surface ? 0 : deepFoodAscentSeconds(yNow)) }
+}
 const canWorkAtNight = () => sit.foes === 0 && !sit.inWater && !sit.buried &&
   (state.health ?? 0) >= 16 && (state.food ?? 0) >= 14 &&
   (!sit.surface || (NIGHT_DOWN2() ? stage === 'wood' || !sit.night : have(/_(sword|axe)$/) > 0 || stage === 'wood' || stage === 'stone'))
@@ -69,7 +77,7 @@ const READY = {
   // W13-1a: in the Nether with stone pickaxes and !ironChestTried, bastion runs in chestsOnly mode (run-setup.ts:86-87)
   // to loot Bastion chests for iron/iron_pickaxe/gold (and sets ironChestTried=true if chests lack iron); >=18 gold can barter directly.
   bastion: () => (have(PICK_IRON) > 0 || have('gold_ingot') + 9 * have('gold_block') >= 18 ||
-    (!ironChestTried && dim() === 'the_nether' && (have(PICK_STONE) > 0 || have('iron_ingot') + have('raw_iron') + have('iron_nugget') / 9 >= 1))) &&
+    (!ironChestTried && dim() === 'the_nether' && (have(PICK_STONE) > 0 || have('iron_ingot') + have('raw_iron') + have('iron_nugget') / 9 >= 1 || chestApproachReady()))) &&
     (foodUnits() >= 6 || (state.food ?? 0) >= 18)
 }
 function netherFoodNeed () {

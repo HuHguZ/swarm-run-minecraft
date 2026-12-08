@@ -3,6 +3,25 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { campaignVm } from './campaign-source'
 
+test('night shelter after returning home no longer belongs to the completed supply trip', async () => {
+  const stages: string[] = []
+  const ctx = campaignVm(`
+    detached = true
+    ws.close = () => {}
+    state = { dimension: 'overworld', inventory: {}, health: 20, playPolicy: { mode: 'speedrun' } }
+    sit = { night: true }
+    act = refresh = readMemory = sense = loopChores = async () => {}
+    seamSnapshot = log = () => {}
+    let turns = 0
+    loopNight = async () => recordStage(stage)
+    loopSelect = async () => ++turns === 1 ? { s: {} } : 'break'
+    loopStage = async () => { setStage('ReturnHomeForSupply'); state.health = 5 }
+    module.exports = { runCampaign }
+  `, { globals: { recordStage: (stage: string) => { stages.push(stage) } } })
+  await ctx.module.exports.runCampaign()
+  assert.deepEqual(stages, ['-', '-'])
+})
+
 // ============================================================================
 // W64-1 (P0 CRASH — w63-l3-fullrun slot-3@26.9m exit=1):
 //       Error: не вышел наверх — отход поверху не запускаю

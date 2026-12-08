@@ -16,6 +16,7 @@ function fixture ({ known = [], bag = {} as Record<string, number>, portal = nul
   const facts: Record<string, any> = {}
   const context: any = { module: { exports: {} }, require: campaignRequire, path, __dirname: path.join(__dirname, '..'), process: { env: {} },
     state: { pos: { x: 0, y: 64, z: 0 }, inventory: { ...bag } }, known: { portal }, died: false, BEDS_END: 5, PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
+    strategyInterrupted: false, pearlsNow: () => 0, eyesWant: () => 12, rodsShort: () => 7,
     gameClock: { now: () => 0 }, dim: () => 'overworld', goldOn: () => false, shieldOn: () => false, lighter: () => !!(bag.flint_and_steel || bag.fire_charge),
     foodUnits: () => bag.bread || 0, have: re => Object.entries(context.state.inventory).filter(([k]) => typeof re === 'string' ? re === k : re.test(k)).reduce((n, [, v]: any) => n + v, 0),
     refresh: async () => {}, craft: async () => {}, log: (s: string) => lines.push(s), graphFact: (k, v) => { facts[k] = v },

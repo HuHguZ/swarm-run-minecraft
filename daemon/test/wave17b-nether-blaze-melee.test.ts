@@ -30,14 +30,24 @@ function loadModuleWithMocks (relPath: string, overrides: Record<string, any> = 
 
 function makeBlazeHarness (opts: {
   blazes?: any[],
+  others?: any[],
   charged?: boolean,
-  seesMe?: boolean,
+  seesMe?: boolean | ((e: any) => boolean),
   hp?: number,
+  burning?: boolean,
+  food?: number,
+  blocks?: number,
+  eat?: (bot: any) => void,
+  boxRest?: (bot: any) => any,
+  backMove?: number,
   pos?: any,
   spawner?: any,
   heardBlaze?: any,
   stepMs?: number,
   maxTicks?: number,
+  allowRanged?: boolean,
+  fireproof?: boolean,
+  onRanged?: (target: any) => void,
   onTower?: () => void,
   onSteer?: (phase: string) => void
 }) {
@@ -65,6 +75,7 @@ function makeBlazeHarness (opts: {
     },
     './items': { countOf: () => 0, bestWeapon: () => ({ name: 'iron_sword' }) },
     './blaze/targets': { OTHER_FOES: new Set() },
+    './blaze/camp/moves': { campShoot: async (_state: any, target: any) => { opts.onRanged?.(target); return { shot: true } } },
     './perception/eyes': { knownEntities: () => [] },
     './perception/senses': {
       heard: () => opts.heardBlaze ? [opts.heardBlaze] : [],
@@ -73,7 +84,7 @@ function makeBlazeHarness (opts: {
     './pvp': { cooldownMs: () => 625 },
     './walkable': { standable: () => true },
     './combat': { makeShield: () => ({ stats: { worn: false }, raise: async () => {}, report: () => ({}), watch () {} }) },
-    './actions': { eat: async () => {} },
+    './actions': { eat: async () => { opts.eat?.(bot) } },
     './pick': { canHit: () => true, aim: () => ({ point: new Vec3(119, 63, 150) }), eyeOf: (b: any) => b.entity.position.offset(0, 1.62, 0) },
     './build': {
       towerUp: async () => { opts.onTower?.(); return { ok: true, placed: 2 } },
@@ -85,6 +96,7 @@ function makeBlazeHarness (opts: {
     },
     './blaze/radar': { floorBelow: () => true },
     './blaze': {
+      boxRest: async () => opts.boxRest?.(bot) || { rested: false },
       makeRadar: () => ({
         charged: () => !!opts.charged,
         quietFor: () => opts.charged ? 800 : 9000,
@@ -93,9 +105,9 @@ function makeBlazeHarness (opts: {
         stats: { balls: 0, offMax: 0, offN: 0, offSum: 0, lagN: 0, lagSum: 0 }
       }),
       fightMoves: () => ({ maxDropDown: 2, canDig: false, digCost: 1, allow1by1towers: false, scafoldingBlocks: [], blocksCantBreak: new Set() }),
-      hasEffect: () => false,
+      hasEffect: () => !!opts.fireproof,
       liveBlazes: () => opts.blazes || [],
-      seesMe: () => !!opts.seesMe,
+      seesMe: (_bot: any, e: any) => typeof opts.seesMe === 'function' ? opts.seesMe(e) : !!opts.seesMe,
       reachTo: (b: any, e: any) => e.position.distanceTo(b.entity.position),
       blazeEye: (e: any) => e.position.offset(0, 1.4, 0),
       droppedRods: () => 0,
@@ -109,12 +121,13 @@ function makeBlazeHarness (opts: {
 
   const bot: any = {
     health: opts.hp ?? 18,
-    food: 20,
+    food: opts.food ?? 20,
     heldItem: { name: 'iron_sword' },
-    entity: { position: pos.clone(), onGround: true, velocity: new Vec3(0, 0, 0), isInWater: false },
-    entities: {},
+    entity: { position: pos.clone(), onGround: true, velocity: new Vec3(0, 0, 0), isInWater: false, isOnFire: !!opts.burning },
+    entities: Object.fromEntries((opts.others || []).map(e => [e.id, e])),
     registry: { blocksByName: { spawner: { id: 52 } } },
-    inventory: { items: () => [{ name: 'iron_sword', count: 1 }, { name: 'cobblestone', count: 32 }, { name: 'cooked_mutton', count: 6 }] },
+    inventory: { items: () => [{ name: 'iron_sword', count: 1 }, { name: 'cobblestone', count: opts.blocks ?? 32 }, { name: 'cooked_mutton', count: 6 },
+      ...(opts.allowRanged ? [{ name: 'bow', count: 1 }, { name: 'spectral_arrow', count: 64 }] : [])] },
     blockAt: (p: any) => {
       const f = p.floored ? p.floored() : p
       return f.y < Math.floor(pos.y)
@@ -126,7 +139,7 @@ function makeBlazeHarness (opts: {
     attack: () => {},
     equip: async () => {},
     setControlState (ctrl: string, on: boolean) {
-      if (ctrl === 'back' && on) backsteps++
+      if (ctrl === 'back' && on) { backsteps++; bot.entity.position.x -= opts.backMove || 0 }
     },
     clearControlStates () {},
     on () {},
@@ -143,6 +156,7 @@ function makeBlazeHarness (opts: {
     run: () => mod.meleeCamp({ bot }, ctl, {
       spawner,
       want: 7,
+      allowRanged: opts.allowRanged,
       deadline: 900_000,
       dead: new Set(),
       setPhase: (ph: string) => phases.push(ph)
@@ -151,6 +165,27 @@ function makeBlazeHarness (opts: {
     getBacksteps: () => backsteps
   }
 }
+
+test('a visible blaze outside sword reach is shot after an unsuccessful physical approach', async () => {
+  const prev = process.env.ND_BLZ_CHASE_CAP
+  process.env.ND_BLZ_CHASE_CAP = '1'
+  try {
+    const blaze = { id: 21, name: 'blaze', position: new Vec3(124.5, 62, 150.5) }
+    for (const allowRanged of [true, false]) {
+      const shots: number[] = []
+      const h = makeBlazeHarness({ blazes: [blaze], allowRanged, fireproof: true, seesMe: true,
+        maxTicks: 24, onRanged: e => shots.push(e.id) })
+      const outcome = await h.run()
+      assert.ok(outcome.approaches > 0)
+      assert.equal(shots.length > 0, allowRanged)
+      assert.ok(shots.every(id => id === blaze.id))
+      assert.equal(outcome.arrows, shots.length)
+    }
+  } finally {
+    if (prev === undefined) delete process.env.ND_BLZ_CHASE_CAP
+    else process.env.ND_BLZ_CHASE_CAP = prev
+  }
+})
 
 // ---------------------------------------------------------------------------
 // 1. W17B-3a: Anti-freeze in "в укрытии" at full HP with 0 visible blazes
@@ -233,4 +268,78 @@ test('W17B-3c: meleeCamp without FR backsteps from blaze at 2.2 bl. during sword
   })
   const res = await h.run()
   assert.equal(h.getBacksteps() >= 1 || (res.backsteps || 0) >= 1, true, 'must backstep from blaze within 2.4 bl. without FR during cooldown')
+})
+
+test('a pinned melee fighter keeps fighting the exposed blaze when another is already behind cover', async () => {
+  const h = makeBlazeHarness({
+    blazes: [
+      { id: 1, name: 'blaze', position: new Vec3(120.2, 62, 150.5) },
+      { id: 2, name: 'blaze', position: new Vec3(123, 62, 150.5) }
+    ],
+    seesMe: e => e.id === 1,
+    hp: 12,
+    stepMs: 200,
+    maxTicks: 14
+  })
+  const res = await h.run()
+  assert.ok(h.getBacksteps() > 0)
+  assert.ok(res.melee > 0, 'the uncovered blaze in reach can still be hit if the retreat made no progress')
+})
+
+test('a fighter recovered during the fire response does not retreat using its pre-heal health', async () => {
+  const h = makeBlazeHarness({
+    blazes: [
+      { id: 1, name: 'blaze', position: new Vec3(121, 62, 150.5) },
+      { id: 2, name: 'blaze', position: new Vec3(124, 62, 150.5) }
+    ],
+    seesMe: true, burning: true, hp: 8, food: 18, blocks: 0,
+    eat: bot => { bot.health = 15; bot.food = 20; bot.entity.isOnFire = false },
+    maxTicks: 5
+  })
+  const res = await h.run()
+  assert.ok(res.eats > 0)
+  assert.notEqual(res.bail, true, res.stopped)
+})
+
+test('a ready sword hits a blaze before stepping away from a nearby pair', async () => {
+  const h = makeBlazeHarness({
+    blazes: [
+      { id: 1, name: 'blaze', position: new Vec3(119.2, 62, 150.5) },
+      { id: 2, name: 'blaze', position: new Vec3(119.3, 62, 150.5) }
+    ],
+    seesMe: true, hp: 18, backMove: 0.2, maxTicks: 2
+  })
+  const result = await h.run()
+  assert.ok(result.melee > 0, JSON.stringify({ phases: h.phases, stopped: result.stopped, backsteps: h.getBacksteps() }))
+})
+
+test('a healed fighter lands a sword hit on the blaze at the open door', async () => {
+  const enemy = { id: 1, name: 'blaze', position: new Vec3(123, 62, 150.5) }
+  let healed = false
+  const h = makeBlazeHarness({
+    blazes: [enemy], hp: 8, burning: true, seesMe: true,
+    boxRest: bot => {
+      healed = true
+      bot.health = 18
+      bot.entity.isOnFire = false
+      enemy.position.x = 120
+      return { rested: true }
+    }
+  })
+  const result = await h.run()
+  assert.ok(healed)
+  assert.ok(result.melee > 0)
+  assert.ok(h.phases.indexOf('меч') > h.phases.indexOf('коробка от огня'))
+})
+
+test('a wounded unshielded fighter keeps the sword when a wither skeleton can already strike', async () => {
+  let eats = 0
+  const h = makeBlazeHarness({
+    others: [{ id: 2, name: 'wither_skeleton', position: new Vec3(119, 60, 150.5) }],
+    hp: 11, food: 16, seesMe: true, eat: () => { eats++ }, maxTicks: 7
+  })
+  const result = await h.run()
+  assert.equal(eats, 0)
+  assert.ok(result.melee > 0)
+  assert.ok(h.getBacksteps() > 0)
 })

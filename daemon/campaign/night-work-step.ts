@@ -7,7 +7,7 @@ import { manualControl, strategyInterrupted, state, sit, died, known, lavaSource
 import { log } from './log'
 import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_IRON, portalFar, portalBuckets, shieldOn, lighter } from './queries'
 import { sense, refresh, readMemory } from './observe'
-import { READY, netherFoodNeed, near3, lavaApproachSeconds, stageRun } from './stages/table'
+import { READY, netherFoodNeed, near3, lavaApproachSeconds, stageRun, foodReturnOffer } from './stages/table'
 import { act } from './act'
 import { leaveWater, awayFromWater, waitDugOut, MOB_BLOCKED, CAVE_FOES } from './danger'
 import { spares, smeltAll, torches, ensurePreNetherKit, lumber } from './kit'
@@ -234,24 +234,35 @@ async function nightWorkStepInner () {
   const stationaryPrice = process.env.ND_OW_NIGHT_STATIONARY_PRICE === '1' && nightWorkSafe
   const stationary = /^(torches|eat|pick|craft|cook|smelt|flint)$/
   const observed = await intelligence.environment.observe()
-  const add = (id, seconds, strategy, cause, run) => {
+  const add = (id, seconds, strategy, cause, run, later = 0) => {
     const risk = strategy ? intelligence.registry.get(strategy).estimateRisk(observed) : 0
     const guarded = /^(down:|tunnel:|sound$|lava-path$|water$)/.test(id)
     const extra = nightWorkSafe && !guarded &&
       (!/^(cover|light|torches|eat|pick|craft|cook|smelt|flint)$/.test(id) || stationaryPrice && stationary.test(id))
       ? nightWorkSafety.price({ ...sit.work, hp: state.health, night: sit.night, fight: sit.fight }, seconds) : 0
-    jobs.push({ id, seconds, extra, price: seconds + (nightWorkSafe ? extra : risk * (Number(process.env.ND_DEATH_COST_MIN) || 60) * 60), cause, run })
+    jobs.push({ id, seconds, extra, price: seconds + later + (nightWorkSafe ? extra : risk * (Number(process.env.ND_DEATH_COST_MIN) || 60) * 60), cause, run })
   }
   // Ад ещё что-то должен (как EnterNether графа): жемчуг или стержни на очи. Иначе ночной вход — пинг-понг с LeaveNether графа
   // (поток end sr27, sn-A слот 18: ×6 за минуту, смерть у портала).
   const eyesNeed = Math.max(1, Math.min(12, Number(process.env.ND_EYES_NEED) || 12))
   const netherOwes = have('ender_pearl') + have('ender_eye') < eyesNeed || 2 * have('blaze_rod') + have('blaze_powder') + have('ender_eye') < eyesNeed
-  if (known.portal && netherOwes && READY.nether() && portalFar() < 96) add('enter', portalFar() / 2.5 + 10, null,
+  const foodOffer = known.foodReturnSeconds && netherOwes ? foodReturnOffer() : null
+  if (foodOffer?.repeat > 0) add('food-supply', foodOffer.forage, 'FindFood',
+    () => JSON.stringify([state.pos, known.foodReturnSeconds, state.food]), () => stageRun('food')())
+  if (known.portal && netherOwes && READY.nether() && portalFar() < 96) add('enter',
+    portalFar() / 2.5 + Math.abs((known.portal.y ?? y()) - y()) * 2.5 + 10, null,
     () => JSON.stringify([known.portal, state.dimension]), async () => {
       if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit()
       if (died || strategyInterrupted) return { status: 'interrupted' }
-      return enterNether()
-    })
+      const entry = await enterNether(true)
+      if (entry?.detail?.nightFarPortal && !died && !strategyInterrupted) {
+        return { detail: { stopped: 'NIGHT_RISK: ночной подход к порталу' } }
+      }
+      if (entry?.detail?.pingPongBlocked && !died && !strategyInterrupted) {
+        return { detail: have(FOOD) || have(RAW) ? {} : { stopped: 'NO_FOOD: после возврата нужен провиант' } }
+      }
+      return entry
+    }, foodOffer?.repeat || 0)
   const castJob = () => add('cast', 120, 'LavaPoolPortal',
     nightWorkCastCause, async () => {
       // The caster opens visible windows, resumes its own frame and validates reachable sources.

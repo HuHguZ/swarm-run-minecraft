@@ -274,6 +274,30 @@ function affordableCrafts (bot, recipe) {
   return Number.isFinite(n) ? n : 1
 }
 
+// Vanilla accepts any #stone_tool_materials in each head cell. minecraft-data only enumerates uniform heads.
+export function tableRecipes (bot, mcData, name, table) {
+  const id = mcData.itemsByName[name].id
+  const recipes = bot.recipesFor(id, null, 1, table)
+  if (recipes.length || bot.version !== '1.21.11' || name !== 'stone_pickaxe') return recipes
+  if (countOf(bot, 'stick') < 2) return []
+  const materials = (require('../conversions/registry') as typeof import('../conversions/registry')).ingredientItems('#minecraft:stone_tool_materials')
+  const head = []
+  const used = []
+  for (const material of materials) {
+    const count = Math.min(3 - head.length, countOf(bot, material))
+    if (!count) continue
+    const item = mcData.itemsByName[material].id
+    used.push({ id: item, count: -count, metadata: null })
+    for (let i = 0; i < count; i++) head.push({ id: item, count: 1, metadata: null })
+    if (head.length === 3) break
+  }
+  if (head.length < 3) return []
+  const template = bot.recipesAll(id, null, table)[0]
+  if (!template) return []
+  return [{ ...template, inShape: [head, ...template.inShape.slice(1)],
+    delta: [...used, ...template.delta.filter(cell => cell.count > 0 || cell.id === mcData.itemsByName.stick.id)] }]
+}
+
 function craftWithNudge (bot, recipe, times, table, ctl = null) {
   if (table) { try { bot.setControlState?.('sneak', false) } catch {} }
   if (bot.version === '1.21.11') return (require('../craft-confirmed') as typeof import('../craft-confirmed')).craftConfirmed(bot, recipe, times, table, () => !!ctl?.aborted)
@@ -436,7 +460,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
         placed.push(table)
         const aimPt = tableAimPoint(bot, table) || table.position.offset(0.5, 0.5, 0.5)
         await bot.lookAt(aimPt, true)
-        recipes = bot.recipesFor(itemData.id, null, 1, table)
+        recipes = tableRecipes(bot, mcData, name, table)
       }
     }
 
@@ -525,7 +549,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       placed.push(fresh)
       const freshAim = tableAimPoint(bot, fresh) || fresh.position.offset(0.5, 0.5, 0.5)
       await bot.lookAt(freshAim, true)
-      const retry = bot.recipesFor(itemData.id, null, 1, fresh)
+      const retry = tableRecipes(bot, mcData, name, fresh)
       if (!retry.length) throw new Error(`после переустановки верстака рецепт ${name} не собрался`)
       await outputRoom()
       await craftWithNudge(bot, retry[0], times, fresh, ctl)
@@ -550,7 +574,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       if (fresh) {
         placed.push(fresh)
         await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true)
-        const again = bot.recipesFor(itemData.id, null, 1, fresh)
+        const again = tableRecipes(bot, mcData, name, fresh)
         if (again.length) {
           await outputRoom()
           try { await craftWithNudge(bot, again[0], times, fresh, ctl) } catch {}

@@ -22,7 +22,7 @@ async function digDownTo (session, ctl, sp, deadline) {
   const SL: typeof import('../sealed') = require('../sealed')
   const D: typeof import('../endportal-descent') = require('../endportal-descent')
   const lavaNav: typeof import('../lava-nav') = require('../lava-nav')
-  const fireproof = () => !!(bot.entity.effects && (Object.values(bot.entity.effects) as any[]).some((e : any) => e && (e.id === 12 || /fire_resistance/.test(String(e.name || '')))))
+  const fireproof = () => (require('../blaze/potions') as typeof import('../blaze/potions')).hasEffect(bot, 'fire_resistance')
   // Честное восприятие (AGENTS.md): без рентгена скрытых слоёв под ногами — только видимые блоки, слух лавы и спуск честной ступенью.
   const lavaHeardBelow = () => { try { return (require('../cast') as typeof import('../cast')).hearLava(bot, { radius: 12 }).some(h => h.below && h.flat <= 6) } catch { return false } }
   let dug = 0

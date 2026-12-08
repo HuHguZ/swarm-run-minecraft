@@ -70,3 +70,23 @@ test('W24-1b (w23-l2-bastion s1 tunnel progress & supplyNeeded guard): nether.ts
   assert.match(netherSrc, /bs\.noGain = tunnelProgress \? 0 : \(bs\.noGain \|\| 0\) \+ 1/)
   assert.match(netherSrc, /if \(ns\.pickSwings < 260 && \(canCraftNetherPick \|\| !hasGoldPickNow\)\)/)
 })
+
+test('a fortress-height approach respects a visible 34-block drop into lava only on the crossing side', async () => {
+  let visible = true
+  const restore = stubModule('../src/perception/eyes', { seesNow: () => visible })
+  const fresh = reloadFresh('../src/fortress/legs')
+  try {
+    const bot = {
+      entity: { position: new Vec3(-12.15, 65, 38.5) },
+      blockAt: p => p.z > 38 && p.y >= 31
+        ? { name: p.y === 31 ? 'lava' : 'air', boundingBox: 'empty' }
+        : { name: p.y < 65 ? 'nether_bricks' : 'air', boundingBox: p.y < 65 ? 'block' : 'empty' }
+    }
+    const crossing = { x: -13, z: 44 }
+    const blocked = await fresh.mod.walkLeg(bot, { aborted: false }, crossing.x, crossing.z, Infinity)
+    assert.match(blocked.error, /обрыв над лавой/)
+    assert.equal(fresh.mod.lavaCliffEdge(bot, { x: -13, z: 30 }), false)
+    visible = false
+    assert.equal(fresh.mod.lavaCliffEdge(bot, crossing), false, 'a hidden lava block contributes no information')
+  } finally { fresh.restore(); restore() }
+})

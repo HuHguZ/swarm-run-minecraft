@@ -144,6 +144,73 @@ test('a coarse blaze sound ranks a visible supported view in its direction witho
   assert.equal(r.hops[0].by, 'слух')
 })
 
+test('a F3 hop reported as done without closing the distance uses a visible detour on the next call', async () => {
+  const f = scene()
+  vm.runInNewContext(`
+    spawnerHint = () => ({ x: 20, z: 0, by: 'пирог', yaw: 90 });
+    climbTo = legTo = async () => ({ ok: true });
+  `, cjsContext(f.context))
+  const tour = () => f.context.module.exports.tour(f.session, { aborted: false }, { deadline: Infinity, hops: 1, pie: true })
+  const first = await tour()
+  assert.equal(first.hops[0].ok, false)
+  assert.equal(first.hops[0].gain, 0)
+  const next = await tour()
+  assert.ok(next.hops[0].frontier)
+  assert.ok(f.bot.entity.position.distanceTo(new Vec3(.5, 64, .5)) > 3)
+})
+
+test('a distant visible deck remains a detour when the nearby solid-block search contains only a wall', () => {
+  const f = scene()
+  f.bot.findBlocks = () => [new Vec3(0, 62, 0)]
+  const bridge = new Vec3(21, 63, 5)
+  f.cells.set('21,63,5', 'nether_bricks')
+  const views = [f.bot.entity.position.clone()]
+  const view = () => f.context.module.exports.testViewLeg(f.bot, views, { toward: bridge, seenBricks: [bridge] })
+  assert.ok(view()?.equals(bridge))
+  for (let y = 63; y < 72; y++) for (let z = -6; z <= 6; z++) f.cells.set(`7,${y},${z}`, 'netherrack')
+  assert.equal(view(), null, 'the same deck behind a closed wall is unavailable')
+})
+
+test('a gap in the return trail can be crossed only toward a visible upper face with room to land', () => {
+  const { visibleRetreatLandings } = require('../src/nether-no-giveup') as typeof import('../src/nether-no-giveup')
+  const f = scene()
+  f.cells.delete('13,64,0')
+  const goal = { x: 30, z: 0 }
+  const pads = visibleRetreatLandings(f.bot, goal)
+  assert.ok(pads.length > 0)
+  assert.ok(pads.every(p => p.x >= 8 && p.y === 64))
+  for (let z = -5; z <= 5; z++) for (let y = 63; y < 70; y++) f.cells.set(`3,${y},${z}`, 'netherrack')
+  assert.equal(visibleRetreatLandings(f.bot, goal).length, 0)
+})
+
+test('an F3 approach uses an actual visible deck, and dropping beneath it cannot count as progress', async () => {
+  const f = scene()
+  vm.runInNewContext(`
+    spawnerHint = () => ({ x: 20, z: 0, by: 'пирог', yaw: -90 });
+    climbTo = async (_s, _c, top) => {
+      globalThis.aim = [top.x, top.y, top.z];
+      fixtureBot.entity.position = top.offset(.5, -8, .5);
+      return { ok: true };
+    };
+    legTo = async () => { throw Error('blind horizontal fallback below visible deck'); };
+  `, cjsContext(f.context))
+  const r = await f.context.module.exports.tour(f.session, { aborted: false }, { deadline: Infinity, hops: 1, pie: true })
+  assert.deepEqual(Array.from(f.context.aim), [13, 64, 0])
+  assert.ok(r.hops[0].gain >= 10)
+  assert.equal(r.hops[0].ok, false)
+  assert.ok(f.session._ndFortressFrontier.failedBearing)
+})
+
+test('fire resistance lets exploration continue past a lone ranged blaze, but not through melee contact', async () => {
+  for (const [nearest, shouldStop] of [[15, false], [3, true]] as const) {
+    const f = scene()
+    f.bot._ndFrUntil = Infinity
+    vm.runInNewContext(`look = () => ({ seen: 1, seenList: [fixtureBrick], blazes: { seen: 1, nearest: ${nearest} } });`, cjsContext(f.context))
+    const r = await f.context.module.exports.tour(f.session, { aborted: false }, { deadline: Infinity, hops: 1, pie: true })
+    assert.equal(!!r.hops[0]?.handover, shouldStop)
+  }
+})
+
 test('a flipped F3 bearing retains the existing vertical ascent before another ground frontier', async () => {
   const f = scene(), rises: number[] = [], native = f.context.require
   f.context.require = name => name === './build' ? {

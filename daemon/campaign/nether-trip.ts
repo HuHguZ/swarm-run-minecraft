@@ -6,12 +6,13 @@ import { strategyInterrupted, state, sit, died, known, fightGearWanted, netherSe
 import { log } from './log'
 import { have, dim, FOOD, RAW, LOGS, planksFor, goldOn, shieldOn, lighter, fireResReady } from './queries'
 import { sense, refresh, readMemory } from './observe'
-import { READY, fightReady, owFastTrack } from './stages/table'
+import { READY, fightReady, owFastTrack, foodReturnOffer, stageRun } from './stages/table'
 import { noteNetherRecovery, rodsWanted, netherRetryState, netherFailureState, netherSupply, netherSupplyState } from './nether-plan'
 import { act } from './act'
 import { goToward, returnFromNether, walkAway } from './travel'
 import { eatTo, craft, sticks, smeltAll } from './kit'
 import { cook } from './food'
+import { routeFood, routeHunt } from './route-wiring'
 import { intelligence } from './strategy-bridge'
 import * as gameClock from '../src/game-clock'
 // W25 (w24-l3-fullrun slot-4@136.3m): огнестойкие мягкие блоки → огнестойкий камень (при кирке >=15) →
@@ -150,10 +151,25 @@ async function tryNetherPickRecovery (opts: { wantIron?: boolean } = {}): Promis
   return { recovered: false, tried: true }
 }
 
-async function enterNether () {
+async function enterNether (foodAlreadyPriced = false) {
   if (!lighter()) log('огнива нет и сделать не из чего — вхожу без него (погасший портал = возврат через кровать)')
   await refresh()
+  if (!foodAlreadyPriced && known.foodReturnSeconds && dim() === 'overworld') {
+    const offer = foodReturnOffer()
+    if (offer.forage < offer.repeat) {
+      log(`возврат за едой: поиск ≈ ${Math.round(offer.forage)} с, повторный путь без пайков ≈ ${Math.round(offer.repeat)} с — за едой`)
+      await stageRun('food')()
+      return { status: 'done', detail: { went: false, supplyWork: true } }
+    }
+  }
   const fastEntry = owFastTrack() && !!known.portal && lighter()
+  if (state.playPolicy?.mode === 'speedrun' && known.portal && dim() === 'overworld' && sit.surface && !sit.foes && !sit.inWater &&
+      have(FOOD) + have(RAW) <= 1 && !died && !strategyInterrupted) {
+    if (have('hay_block') || have('wheat') >= 3) await routeFood({ cookRaw: false })
+    else await routeHunt(12, 25)
+    await refresh()
+    if (died || strategyInterrupted) return { status: 'interrupted', detail: { went: false } }
+  }
   if (!fastEntry && process.env.ND_NETHER_COOK === '1' && dim() === 'overworld' && !died && !sit.foes && have(RAW)) {
     await cook()
     await refresh()
@@ -176,8 +192,9 @@ async function enterNether () {
     const horizDist = () => state.pos && known.portal ? Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) : 0
     // W38-1 (w37-l3-fullrun slot-3@93..99m drowned): never break out of a night surface box (y>=50, sit.night)
     // to march >24 bl. horizontally across dark night terrain/oceans to a distant portal!
-    if (typeof sit !== 'undefined' && sit.night && (sit.surface || state.pos.y >= 50) && horizDist() > 24) {
-      log(`в Ад: ночь на поверхности (y ${Math.round(state.pos.y)}), до портала ${Math.round(horizDist())} бл. — ночью по поверхности не бегу, жду рассвета`)
+    if (sit.night && (sit.surface || state.pos.y >= 50) && horizDist() > 24 &&
+        (!sit.surface || sit.foes > 0 || sit.inWater || (state.health ?? 20) < 12)) {
+      log(`в Ад: ночной подход к порталу (${Math.round(horizDist())} бл.) рискован с текущей позиции — выбираю другую работу`)
       return { status: 'interrupted', detail: { went: false, nightFarPortal: true } }
     }
     if (horizDist() > 24 && typeof goToward === 'function') {
@@ -226,7 +243,10 @@ async function enterNether () {
     const hungryEmpty = foodCountNow() === 0 && ((state.health ?? 20) <= 16 || (state.food ?? 20) <= 15)
     if (prevEntry && nowMs > 0 && nowMs - prevEntry.at < 180000 && prevEntry.food === 0 && hungryEmpty) {
       log('в Ад: защита от пинг-понга портала — только что вернулся с 0 еды, не прыгаю обратно с пустыми руками')
-      if (typeof sit !== 'undefined' && sit.surface && !sit.night && !sit.dusk && !sit.foes && typeof walkAway === 'function') {
+      if (sit.surface && !sit.foes && (sit.night || sit.dusk)) {
+        if (have('hay_block') || have('wheat') >= 3) await routeFood({ cookRaw: false })
+        else await routeHunt(12, 25)
+      } else if (typeof sit !== 'undefined' && sit.surface && !sit.night && !sit.dusk && !sit.foes && typeof walkAway === 'function') {
         const angle = ((enterNether as any)._ppAngle || 0)
         ;(enterNether as any)._ppAngle = angle + Math.PI / 2
         await walkAway(64, angle)
@@ -377,6 +397,7 @@ async function enterNether () {
   }
   const res = await act('portal', { mode: 'enter', timeoutSeconds: 120, ...(lighter() ? {} : { noIgniter: true }) })
   if (dim() === 'the_nether') {
+    delete known.foodReturnSeconds
     ;(enterNether as any)._timeouts = 0
     ;(enterNether as any)._key = ''
     const nowMs = typeof gameClock !== 'undefined' ? gameClock.now() : 0

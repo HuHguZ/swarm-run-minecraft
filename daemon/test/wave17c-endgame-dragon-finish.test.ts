@@ -54,8 +54,14 @@ test('W17C-1A: scanPortalBlocks finds all 12 frames across chunk corner even whe
   // Verify the simulated mineflayer bug actually drops >=1 frame
   assert.ok(bot.findBlocks().length < 12, 'fixture should reproduce diagonal chunk omission (<12)')
   const anchor = new Vec3(-79, 45, 1441)
-  const found = framesMod.scanPortalBlocks(bot, 120, 'end_portal_frame', anchor, 12)
-  assert.equal(found.length, 12, `expected all 12 frames across chunk corner, got ${found.length}`)
+  const sight = require('../src/sight')
+  const original = sight.seesBlock
+  try {
+    sight.seesBlock = () => true
+    assert.equal(framesMod.scanPortalBlocks(bot, 120, 'end_portal_frame', anchor, 12).length, 12)
+    sight.seesBlock = (_bot, block) => !block.position.equals(ring[0].pos)
+    assert.equal(framesMod.scanPortalBlocks(bot, 120, 'end_portal_frame', anchor, 12).length, 11)
+  } finally { sight.seesBlock = original }
 
   // estimateRingCenter must recover exact center from 11 frames and from 3 frames on one edge
   const partial11 = ring.slice(0, 11)

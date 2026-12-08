@@ -19,8 +19,9 @@ export async function escapeFire (session, ctl: any = null): Promise<FireEscape>
       if (result.ok && !rescue.inLava(bot)) return { status: 'done', detail: { how: kind, ...result } }
     }
     const kit: typeof import('../fightkit') = require('../fightkit')
-    if (!kit.hasEffect(bot, 'fire_resistance') && rescue.lavaCapabilities(session).potion) await rescue.drinkFireResistance(session, ctl)
-    if (kit.hasEffect(bot, 'fire_resistance')) {
+    const options = rescue.lavaCapabilities(session)
+    if (!kit.hasEffect(bot, 'fire_resistance') && options.potion) await rescue.drinkFireResistance(session, ctl)
+    if (kit.hasEffect(bot, 'fire_resistance') || options.climb) {
       const result = await rescue.climbFromLava(session, ctl)
       return { status: result.ok ? 'done' : ctl.aborted ? 'interrupted' : 'failed', detail: result }
     }

@@ -25,6 +25,11 @@ const NO_REPEAT = new Set(['wait', 'flee', 'fight', 'refuge', 'shelter', 'sleep'
 // общий ночной запрет наземных ходов не отменяет (f1 27.10, −2642: заход отклонён трижды, литьё на рассвете — Ад на 25.7 мин).
 let nightTrip = false
 function setNightTrip (v: boolean) { nightTrip = v }
+export async function duringNightTrip<T> (work: () => Promise<T>): Promise<T> {
+  const previous = nightTrip
+  nightTrip = true
+  try { return await work() } finally { nightTrip = previous }
+}
 
 async function act (method, params: any = {}, again = 0) {
   const wallEmergency = method === 'unstuck' && params.cause === 'in_wall' && process.env.ND_OW_BURIAL_STEP === '1' && dim() === 'overworld'
@@ -166,6 +171,10 @@ async function act (method, params: any = {}, again = 0) {
       ...(r.detail?.barterRetry ? { barterRetry: String(r.detail.barterRetry).slice(0, 300) } : {}),
       ...(Array.isArray(r.detail?.sealed?.fails) ? { sealedFails: r.detail.sealed.fails.slice(-6).map(failure => String(failure).slice(0, 300)) } : {}),
       ...(r.detail?.barterCover ? { barterCover: r.detail.barterCover } : {})
+    } : method === 'pearls' && r.detail?.lures ? {
+      lureTossed: r.detail.lureTossed, lureTaken: r.detail.lureTaken, lurePayouts: r.detail.lurePayouts,
+      lureDelivered: r.detail.lureDelivered, lureLoot: r.detail.lureLoot, lureMissing: r.detail.lureMissing,
+      unconfirmedGold: r.detail.unconfirmedGold
     } : {}
     telemetry.record({ level: 'act', skill: method, stage, step: routeStepNow, again, params: telParams(params), sec: Math.round((gameClock.now() - tel.t0) / 100) / 10, wallSec: (gameClock.wall.now() - tel.wallT0) / 1000, ...telemetry.outcome(r), before: tel.before, after, gained: telemetry.delta(tel.before, after), ...barter, ...(eatFailure ? { eatFailure } : {}) })
   }
@@ -265,6 +274,10 @@ async function act (method, params: any = {}, again = 0) {
       const lookout = process.env.ND_OW_LAKE_WATER_LOOK === '1'
       const surveyWater = lookout && method === 'portal_natural' && params.mode === 'survey' && Array.isArray(r.detail.waterSources)
         ? r.detail.waterSources : []
+      if (sit.surface && state.pos && surveyWater.length) {
+        const shore = surveyWater.filter(p => p && ['x', 'y', 'z'].every(k => Number.isFinite(p[k]))).sort((a, b) => waterPrice(a) - waterPrice(b))[0]
+        if (shore && (!known.water || waterPrice(shore) < waterPrice(known.water))) known.water = { ...shore }
+      }
       const candidates = [seenW?.nearest, ...surveyWater].filter(p => p && ['x', 'y', 'z'].every(k => Number.isFinite(p[k])))
       const q = roundtrip || lookout ? state.pos && candidates.sort((a, b) => waterPrice(a) - waterPrice(b))[0]
         : process.env.ND_NIGHT_KIT_ROUTE === '1' ? seenW?.nearest
@@ -288,9 +301,10 @@ async function act (method, params: any = {}, again = 0) {
     setFighting(true)
     try { await answerThreat(hurtCause(r), hurtSource(r)) } finally { setFighting(false) }
   }
-  if (!safeNight && !resting && !fighting && method !== 'wait' && (state.health ?? 20) < 10 && !died &&
+  const endTransit = (stage === 'dragon' || stage === 'stronghold') && (dim() === 'the_end' || !!known.endPortal)
+  if (!endTransit && !safeNight && !resting && !fighting && method !== 'wait' && (state.health ?? 20) < 10 && !died &&
     (gameClock.now() > restIdleUntil || have(FOOD) || have(RAW))) await rest()
-  if (!safeNight && !died && !resting && !fighting && !hunting && stage !== '-' && stage !== 'food' && weakAndHungry()) {
+  if (!endTransit && !safeNight && !died && !resting && !fighting && !hunting && stage !== '-' && stage !== 'food' && weakAndHungry()) {
     throw new Error(`хп ${Math.round(state.health ?? 0)} и еды нет — бросаю «${stage}», сначала еда`)
   }
   return r

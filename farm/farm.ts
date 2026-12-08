@@ -371,14 +371,13 @@ async function startDaemon (s, rate = readState().slots?.[s.i]?.tickRate ?? tick
 // Поэтому up целиком — под общим замком фермы, второй up ждёт. Замок мёртвого процесса снимается.
 const UP_LOCK = path.join(FARM, 'up.lock')
 async function withUpLock (fn) {
-  const until = Date.now() + 15 * 60000
   for (;;) {
     try { fs.mkdirSync(UP_LOCK); break } catch {}
     let pid = 0; try { pid = Number(fs.readFileSync(path.join(UP_LOCK, 'pid'), 'utf8')) } catch {}
     let alive = false; try { if (pid) { process.kill(pid, 0); alive = true } } catch {}
-    let young = true; try { young = Date.now() - fs.statSync(UP_LOCK).mtimeMs < 60000 } catch {}
-    if (!alive && (pid || !young)) { fs.rmSync(UP_LOCK, { recursive: true, force: true }); continue }
-    if (Date.now() > until) throw new Error(`up: замок ${UP_LOCK} занят 15 мин (pid ${pid}) — другой up завис?`)
+    let age = 0; try { age = Date.now() - fs.statSync(UP_LOCK).mtimeMs } catch {}
+    if (!alive && (pid || age >= 60000)) { fs.rmSync(UP_LOCK, { recursive: true, force: true }); continue }
+    if (age > 15 * 60000) throw new Error(`up: замок ${UP_LOCK} занят 15 мин (pid ${pid}) — другой up завис?`)
     await sleep(2000)
   }
   fs.writeFileSync(path.join(UP_LOCK, 'pid'), String(process.pid))
@@ -430,9 +429,10 @@ async function cmdUp (args) {
   for (const i of ids) { await startServer(slot(i)); await sleep(4000) }
   for (const i of ids) {
     const s = slot(i)
-    const ok = await waitPort(s.mc, true, 300000)
+    const bootDeadline = Date.now() + 300000
+    const ok = await waitPort(s.mc, true, bootDeadline - Date.now())
     if (!ok) { log(`слот ${s.i}: сервер НЕ поднялся — смотри ${path.join(s.dir, 'console.out.log')}`); continue }
-    if (!(await waitPort(s.rcon, true, 30000))) throw new Error(`слот ${s.i}: RCON ${s.rcon} не поднялся`)
+    if (!(await waitPort(s.rcon, true, bootDeadline - Date.now()))) throw new Error(`слот ${s.i}: RCON ${s.rcon} не поднялся`)
     if (reloadPackets.has(i)) await reloadPaper(s, reloadPackets.get(i))
     // level.dat сохраняет tick rate и freeze: явное 20 тоже надо применить.
     const ticks = await configureTick(command => slotRcon(s, command), rate)

@@ -7,6 +7,7 @@ import vm from 'node:vm'
 import { transformSync } from 'esbuild'
 import { functionSource, transpiledSource } from './source-fixture'
 import { cjsContext } from './cjs-context'
+import { campaign as campaignFixture } from './campaign-fixture'
 
 const campaign = path.join(__dirname, '../campaign.js')
 function fixture() {
@@ -49,4 +50,32 @@ test('the standalone legacy wood actor retains its original reserve', async () =
 test('in speedrun the legacy wood actor starts with six logs, the rest comes from reserve on the way (cl-u 14.10)', async () => {
   const f = fixture(); f.context.state.playPolicy = { mode: 'speedrun' }; await f.wood()
   assert.equal(f.calls.find(c => c.method === 'mine').params.count, 6)
+})
+
+test('W106: in the stronghold library make the missing handle from visible planks before climbing', async () => {
+  const inventory: Record<string, number> = { stick: 1, crafting_table: 2, cobbled_deepslate: 127, ender_eye: 12, iron_sword: 4 }
+  const state = { dimension: 'overworld', pos: { x: 287, y: -16, z: 1349 }, health: 20, food: 16,
+    inventory, armor: {}, playPolicy: { mode: 'speedrun' } }
+  const made: string[] = []
+  const c = campaignFixture(state, { surface: false, night: false, foes: 0 }, (method, p) => {
+    if (method === 'mine') {
+      assert.equal(p.block, 'any_planks'); assert.equal(p.count, 2); assert.equal(p.fair, true)
+      inventory.oak_planks = 2
+      return { dug: 2, gained: { oak_planks: 2 } }
+    }
+    if (method === 'craft') {
+      made.push(p.item)
+      if (p.item === 'stick') { assert.equal(inventory.oak_planks, 2); inventory.oak_planks -= 2; inventory.stick += 4 }
+      if (p.item === 'stone_pickaxe') { inventory.cobbled_deepslate -= 3; inventory.stick -= 2; inventory.stone_pickaxe = 1 }
+    }
+    assert.ok(!['surface', 'dig_down', 'explore'].includes(method))
+    return {}
+  })
+  c.known.stronghold = { entered: { x: 325, y: -1, z: 1348 } }
+  c.known.portal = { x: 373, y: 80, z: 760 }
+  const result = await c.executeStrategy({ skill: 'wood', strategy: 'AcquireWood', params: {} }, new AbortController().signal)
+  assert.equal(result.outcome, 'SUCCESS')
+  assert.deepEqual(made, ['stick', 'stone_pickaxe'])
+  assert.equal(inventory.stone_pickaxe, 1)
+  assert.equal(inventory.stick, 3)
 })

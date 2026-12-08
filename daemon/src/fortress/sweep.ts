@@ -53,7 +53,20 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
     const inDelta0 = bot._ndAvoidDeltas ? /basalt_deltas/.test(biomeHere()) : false
     const w = await legTo(session, ctl, tx, tz, deadline, { onOpen: glance, stop: stopWhen || (x => !!(x && (x.seen || x.bastion))) })
     legs.push({ to: { x: tx, z: tz }, ...(open ? { open: { clear: open.clear, off: open.off, pitch: open.pitch } } : {}), ok: w.ok, down: w.down, bored: w.bored, covered: w.covered, fought: w.fought, error: w.ok ? undefined : w.error, from: xyz(me) })
-    if (ctl.aborted) { stopped = 'прервано'; break }
+    if (ctl.aborted) {
+      // Прерывание могло прийти уже на подходе к цели. Сохраняем реальное
+      // продвижение вдоль прямой, не засчитывая попытку обхода как неудачную.
+      const at = bot.entity.position
+      const projected = Math.floor((at.x - start.x) * dx + (at.z - start.z) * dz)
+      const lateral = dx ? Math.abs(at.z - tz) : Math.abs(at.x - tx)
+      if (resume && projected > along && lateral <= 8) {
+        along = Math.min(along + step, projected)
+        resume.along = along
+        onProgress?.()
+      }
+      stopped = 'прервано'
+      break
+    }
     // Поиск бастиона: базальтовые дельты (биом под ногами, F3) — бастионов там не бывает (bastion_remnant: все биомы Ада, кроме
     // дельт), а магмовые кубы и гасты в базальте убивали (b0-7-1 14.10: хп 20 → 1 за 2 с) — направление закрыто. Только вход в
     // дельты: из дельт, где уже стоим, отрезки выводят (b6-6-1 14.10: стоял в дельтах — каждый вызов «не иду» за 0 с).
@@ -587,6 +600,20 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     const sliceTimedOut = !ctl.aborted && gameClock.now() >= wpDeadline
     const callTimedOut = !ctl.aborted && gameClock.now() >= deadline
     if (ctl.aborted || sliceTimedOut) {
+      if (ctl.aborted && !forBastion) {
+        // Тактика возвращает управление между отрезками. Считаем только время
+        // самого поиска и обнуляем его при продвижении на полтора отрезка.
+        to.cancelDist ??= dist0
+        to.cancelMs = (to.cancelMs || 0) + elapsed
+        if (to.cancelDist - dist1 >= 24) { to.cancelDist = dist1; to.cancelMs = 0 }
+        if (to.cancelMs >= 180000) {
+          log('точка кольца: после прерываний нет продвижения', { to, at: xyz(bot.entity.position) })
+          plan.rings.i++
+          delete plan.walk
+        }
+        save()
+        break
+      }
       // W13-1b: не застревать на одной и той же точке между вызовами (wave12-goal слот 1: 45 мин на {-95,-25} и 20 мин на {97,7}).
       const stalled = gained < 24 || to.spentMs >= 180000 || (to.timeouts || 0) >= 1
       if (!ctl.aborted && stalled) {
@@ -595,6 +622,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
           const k = to.tries === 1 ? 1 : -2
           to.x += Math.abs(to.az) * 32 * k; to.z += Math.abs(to.ax) * 32 * k
           to.spentMs = 0; to.timeouts = 0
+          delete to.cancelDist; delete to.cancelMs
           log('оси: точка по времени не пройдена — сдвиг вбок', { to, gained: Math.round(gained), totalMs: to.totalMs })
           delete plan.walk
           save()
@@ -636,6 +664,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
         const k = to.tries === 1 ? 1 : -2
         to.x += Math.abs(to.az) * 32 * k; to.z += Math.abs(to.ax) * 32 * k
         to.spentMs = 0; to.timeouts = 0
+        delete to.cancelDist; delete to.cancelMs
         log('оси: прямая закрыта — сдвиг вбок', { to, along: Math.round(along), stopped: r.stopped })
         delete plan.walk
         save()
@@ -681,7 +710,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     const to = plan.wps[plan.i]
     const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
     const tStart = gameClock.now()
-    const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: forBastion ? hit : null, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
+    const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: forBastion ? hit : x => hit(x) || bastionHere(x), resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
     v = r.v
     stopped = r.stopped
     if (hit(v)) { stopped = null; break }

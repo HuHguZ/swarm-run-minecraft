@@ -11,6 +11,19 @@ import { campaignVm } from './campaign-source'
 //       or 1st calm fire-block burn (W55-1b).
 // ============================================================================
 
+test('a burning runner under ranged fire uses a carried fire resistance potion before choosing a refuge', async () => {
+  const calls: string[] = []
+  const ctx = campaignVm(`
+    state = { dimension: 'the_nether', health: 15, potions: { fire_resistance: 3 }, tactics: { threatLevel: 2, state: { contact: false } } };
+    sit = { onFire: true, inLava: false, foes: 1 }; died = false; log = () => {};
+    act = async (m,p) => { testCalls.push(m+':'+p.kinds.join(',')); return {status:'done'} };
+    sense = async () => { state.fireResistance = true };
+    module.exports = { loopSelect };
+  `, { globals: { testCalls: calls } })
+  assert.equal(await ctx.module.exports.loopSelect({ fails: new Map() }), 'continue')
+  assert.deepEqual(calls, ['drink_buffs:fire_resistance'])
+})
+
 test('W61-1: loopSelect boxes & refuges on Nether fireball burn under threat or repeat instead of 8x escape_fire', async () => {
   const calls: Array<{ m: string; p: any }> = []
   let nowMs = 500_000

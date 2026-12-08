@@ -8,6 +8,25 @@ import { REPO_ROOT } from '../src/paths'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
 describe('Wave 32 Nether: live barter junk cleanup (36/36 full bag fix) & s1/s3 tails', () => {
+  it('W95: collects and retains enough bartered iron nuggets to replace the harvesting pick', async () => {
+    const { dropBarterJunk, isBarterJunkItem }: typeof import('../src/pearls/common') = require('../src/pearls/common')
+    const bag = [{ name: 'iron_ingot', count: 2 }, { name: 'iron_nugget', count: 8 }, { name: 'quartz', count: 3 }]
+    const bot = {
+      inventory: { items: () => [...bag], emptySlotCount: () => 3 - bag.length },
+      tossStack: async item => { bag.splice(bag.indexOf(item), 1) }
+    }
+    assert.equal(isBarterJunkItem('iron_nugget', true, bot), false)
+    await dropBarterJunk(bot, 1)
+    assert.deepEqual(bag.map(item => item.name), ['iron_ingot', 'iron_nugget'])
+    bag[1].count += 16
+    assert.equal(isBarterJunkItem('iron_nugget', true, bot), true)
+    await dropBarterJunk(bot, 2)
+    assert.equal(bag[1].count, 24)
+    bag[0].count = 3
+    await dropBarterJunk(bot, 2)
+    assert.deepEqual(bag.map(item => item.name), ['iron_ingot'])
+  })
+
   it('W32-1a: dropBarterJunk frees >=6 slots from a 36/36 slot-4 barter bag, turns away from piglin, preserves all valuables, and lets pearls + FR potion be picked up', async () => {
     const { dropBarterJunk, barterFreeSlots }: typeof import('../src/pearls/common') = require('../src/pearls/common')
     // Exact 36-slot full inventory modeled after w31-l3-fullrun slot-4 after mining 13 gold blocks + bartering
@@ -131,7 +150,7 @@ describe('Wave 32 Nether: live barter junk cleanup (36/36 full bag fix) & s1/s3 
     const blazeSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/blaze-melee.ts'), 'utf8')
     assert.match(barterSrc, /dropBarterJunk\(bot, 6/)
     assert.match(lureSrc, /dropBarterJunk\(bot, 6, \{ awayFrom: drop \}\)/)
-    assert.match(lureSrc, /!isBarterJunkItem\(st\.name, hasLighter\(\)\)/)
+    assert.match(lureSrc, /!isBarterJunkItem\(st\.name, hasLighter\(\), bot\)/)
     assert.match(seekSrc, /dropBarterJunk\(bot, 6/)
     assert.match(runTradeSrc, /PC\.dropBarterJunk\(bot, 6\)/)
     assert.match(boothSrc, /PC\.dropBarterJunk\(bot, 6\)/)

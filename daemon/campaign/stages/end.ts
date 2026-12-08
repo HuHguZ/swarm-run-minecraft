@@ -8,7 +8,8 @@ import { have, dim, LOGS, COBBLE, FOOD, foodUnits, planksFor, fillersNow, nearBa
 import { sense, refresh, readMemory } from '../observe'
 import { READY, DONE, defStage, FOOD_STOCK, entrySupplies, stageRun } from './table'
 import { EXIT_KIT, obsShort, eyesWant, notePortalEyes, nextBastion, rodsWanted, PEARL_STYLE, pearlTrips, emptyForests,
-  failedHuntSites, forestEmpty, forestToHunt, endermenSecondsPerPearl } from '../nether-plan'
+  failedHuntSites, failedHuntSite, forestEmpty, forestToHunt, endermenSecondsPerPearl } from '../nether-plan'
+import { call } from '../rpc'
 import { act } from '../act'
 import { nightGuard, recoverGuard } from '../guards'
 import { goToward, returnFromNether } from '../travel'
@@ -34,6 +35,14 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
   // ногами, решение пользователя 09:19/09:24), не по /locate biome (S1d: «лес» по locate на y 70 — 0 нилия в 24 бл., 34 окопа без
   // единого эндермена). Не видел леса — разведка обзором (глаза пишут лес сами), а не охота где попало.
   let warped = forestToHunt()
+  const forestDistance = () => !warped || !state.pos ? Infinity :
+    Math.hypot(warped.x - state.pos.x, (warped.y ?? state.pos.y) - state.pos.y, warped.z - state.pos.z)
+  if (!died && dim() === 'the_nether' && state.pos && !failedHuntSite(state.pos) && forestDistance() > 4) {
+    const view: any = await call('perceive', { mode: 'entities', radius: 16 }).catch(() => null)
+    if (view?.detail?.entities?.some(e => e.name === 'enderman' && e.seen && e.pos && Math.abs(e.pos.y - state.pos.y) <= 2)) {
+      warped = { ...state.pos, note: 'вижу эндермена рядом на своём уровне' }
+    }
+  }
   if (!warped && dim() === 'the_nether' && !died) {
     log('эндермены: искажённого леса глазами не видел (или видел пустым) — разведка обзором до видимого нилия')
     const ex = await act('explore', { block: 'warped_nylium', radius: 96, stepDistance: 64, timeoutSeconds: 240 })
@@ -45,13 +54,17 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
     // HuntEndermen выбран 17 раз подряд, 45 игр. мин разведки нилия без леса, крепость известна, к спавнеру не вернулся. ND_EM_FAIL=0 — прежнее.
     if (!warped) { pearlTrips.zero = 2; log('эндермены: леса не нашёл — охоту не начинаю'); if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: искажённого леса не нашёл'); return }
   }
-  if (warped && dim() === 'the_nether' && state.pos && Math.hypot(warped.x - state.pos.x, warped.z - state.pos.z) > 4) {
-    log(`эндермены: к искажённому лесу ${warped.x},${warped.y},${warped.z} (${Math.round(Math.hypot(warped.x - state.pos.x, warped.z - state.pos.z))} бл., ${warped.note || ''})`)
+  if (warped && dim() === 'the_nether' && state.pos && forestDistance() > 4) {
+    log(`эндермены: к искажённому лесу ${warped.x},${warped.y},${warped.z} (${Math.round(forestDistance())} бл., ${warped.note || ''})`)
     await goToward({ x: warped.x, y: warped.y, z: warped.z }, 16)
     await refresh()
     // Штрек кончается в толще у леса — окопу нужен открытый пол леса (s1c-E-1 06.10: «эндерменов не вижу», 5 заходов по 400 с
     // из штрека, 0 убийств): на сам увиденный нилий (запись — видимый блок + 1).
-    if (!died && dim() === 'the_nether') { await act('goto', { x: warped.x, y: warped.y, z: warped.z, range: 2, timeoutSeconds: 60 }); await refresh() }
+    if (!died && dim() === 'the_nether') {
+      await act('goto', { x: warped.x, y: warped.y, z: warped.z, range: 2,
+        ...(Number.isFinite(warped.y) ? { exactY: true, climb: true } : {}), timeoutSeconds: 60 })
+      await refresh()
+    }
   }
   for (let i = 0; i < 8 && have('ender_pearl') + have('ender_eye') < eyesWant(); i++) {
     await recoverGuard()
@@ -64,6 +77,7 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
     }
     if (fillersNow() < 6) { log(`блоков на окоп нет (${fillersNow()}) — охоту не начинаю`); break }
     const p0 = have('ender_pearl')
+    const startSite = state.pos && { ...state.pos }
     const tHunt = gameClock.now()
     const h = await act('pearls', { ...(process.env.ND_BASTION_PRICE === '1' ? { mode: 'hunt' } : {}), count: eyesWant() - have('ender_eye') - have('ender_pearl'), timeoutSeconds: 400, style: PEARL_STYLE })
     await refresh()
@@ -73,8 +87,12 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
       pearlTrips.pearls += Math.max(0, have('ender_pearl') - p0)
       if (process.env.ND_NE_RECOVER !== '1' || hd.prepared !== false) pearlTrips.zero = (Number(hd.seenEndermen) || 0) > 0 ? 0 : pearlTrips.zero + 1
     }
-    if (process.env.ND_NE_RECOVER === '1' && hd.prepared === false) {
+    const outOfReach = hd.prepared && hd.style === 'окоп' && hd.seenEndermen > 0 && hd.moves > 0 &&
+      hd.kills === 0 && !hd.stares && !hd.pokes && !hd.hits && !hd.openFights && /время вышло/.test(hd.stopped || '')
+    if (process.env.ND_NE_RECOVER === '1' && (hd.prepared === false || outOfReach)) {
+      if (outOfReach && startSite) failedHuntSites.push(startSite)
       if (state.pos) failedHuntSites.push({ ...state.pos })
+      if (outOfReach) throw new Error('эндермены видны, но из проверенных укрытий их не достать — другой подход')
       throw new Error('эндермены: окоп не подготовлен — другой наблюдаемый участок, лес не объявляю пустым')
     }
     log(`жемчуг: ${have('ender_pearl')} (+очей ${have('ender_eye')}); эндерменов в виду за заход ${hd.seenEndermen ?? '?'}; цена ${Math.round(endermenSecondsPerPearl())} с/жемчуг`)
@@ -90,8 +108,11 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
 
 // Резерв 1–2 жемчужин на Энд (pearlApproach / pearl clutch) поверх обязательных очей (SPEEDRUN.md S1/E6).
 function eyesCraftTarget () {
-  const want = eyesWant()
-  if (known.endPortal) return want
+  const searchTarget = eyesWant()
+  if (known.endPortal) return searchTarget
+  // Цена ещё одного бартера может оправдать уход с 11, но ингредиенты в рюкзаке уже добыты.
+  const available = have('ender_eye') + Math.min(have('ender_pearl'), have('blaze_powder') + 2 * have('blaze_rod'))
+  const want = Math.max(searchTarget, Math.min(EYES_NEED, available))
   const reserve = Math.max(0, Number(process.env.ND_END_PEARL_RESERVE ?? 2))
   const minEyes = Math.min(want, EYES_NEED)
   const capByReserve = have('ender_eye') + Math.max(0, have('ender_pearl') - reserve)
@@ -297,6 +318,9 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
     syncStrongholdRouteState()
   }
   if (SH_NETHER && known.stronghold && strongholdReliable(known.stronghold) && state.pos && dim() === 'overworld' && !died && canLink()) {
+    await sense()
+    const sticks = have('stick') + 4 * Math.floor((have(/_planks$/) + 4 * have(LOGS)) / 2)
+    const spares = have('crafting_table') ? Math.min(3, Math.floor(have(COBBLE) / 3), Math.floor(sticks / 2)) : 0
     const choice = shRouteChoice({
       pos: state.pos,
       stronghold: known.stronghold,
@@ -306,6 +330,7 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
       hasDiamondPick: have(/^(diamond|netherite)_pickaxe$/) > 0,
       hasIgniter: !!lighter(),
       hasBoat: have(/_boat$/) > 0,
+      pickSwings: (sit.pickLeft ?? 0) + spares * 131,
       shNether: SH_NETHER,
       canLinkNow: canLink()
     })
@@ -354,6 +379,7 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
     if (dim() === 'overworld') {
       await sense()
       if (sit.surface) await nightGuard()
+      else if (!have(/_pickaxe$/) && have(COBBLE) >= 3) await ensureEndPickaxe(1)
       else if (have('torch') < 4 && have(/^(coal|charcoal)$/) >= 1 && have('stick') >= 1) await act('craft', { item: 'torch', count: 4 })
     }
     const r = await act('stronghold', { mode: 'room', timeoutSeconds: 500 })
@@ -495,10 +521,10 @@ async function ensureEndPickaxe (minSwings = 100) {
   if (!pickItem) return false
   let canStick = have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1
   // Если в крепости сломали все кирки, а досок только 0–1 (w34 s1: oak_planks×1, 8/10 кристаллов и ступор на 2 клетках без кирки!) —
-  // быстро срубить 2 oak_planks / oak_fence прямо в коридоре/библиотеке крепости на палки (и верстак, если потерян).
+  // Доски пола или стеллажа дают палки; из заборов палки не крафтятся.
   const needPlanks = (have('crafting_table') ? 0 : 4) + (have('stick') >= 2 ? 0 : 2)
   if ((!canStick || !have('crafting_table')) && have(/_planks$/) < needPlanks && have(LOGS) < 1) {
-    await act('mine', { block: 'oak_planks,oak_fence', count: Math.max(2, needPlanks - have(/_planks$/)), radius: 24, timeoutSeconds: 25, dry: true })
+    await act('mine', { block: 'any_planks', count: needPlanks - have(/_planks$/), radius: 16, timeoutSeconds: 25, fair: true, dry: true })
     await refresh()
     if (!have('crafting_table') && have(/_planks$/) >= 4) {
       await act('craft', { item: 'crafting_table', count: 1 })
@@ -547,8 +573,15 @@ defStage('dragon', () => !known.dragonWon && (dim() === 'the_end' || !!known.end
     }
     for (let k = 0; k < 8 && E && state.pos && !died && portalDist() > 12; k++) {
       await nightGuard()
-      if (E.y != null && Math.abs(E.y - state.pos.y) > 12 && Math.hypot(E.x - state.pos.x, E.z - state.pos.z) <= 24) {
-        await act('goto', { x: E.x, y: E.y, z: E.z, range: 4, timeoutSeconds: 120 })
+      if (Number.isFinite(E.y) && Math.hypot(E.x - state.pos.x, E.z - state.pos.z) <= 128) {
+        const startDist = portalDist()
+        await act('goto', { x: E.x, y: E.y, z: E.z, range: 3, exactY: true, timeoutSeconds: 90 })
+        await refresh()
+        if (died) return
+        if (portalDist() >= startDist - 1) {
+          notePortalEyes(await act('stronghold', { mode: 'room', timeoutSeconds: 120 }))
+          break
+        }
       } else {
         await goToward(E, 4)
       }

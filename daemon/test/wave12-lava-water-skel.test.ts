@@ -187,6 +187,25 @@ test('W12-3a (Slot 2): Overworld inLava with water_bucket finds adjacent solid f
   assert.equal(inLava(scene.bot), false, 'bot must be out of lava after quench')
 })
 
+test('W92: a submerged bot starts swimming up even when the shore is out of range; the RPC preserves a failed rescue', async () => {
+  const { directorMethods } = require('../src/rpc/director')
+  const { RUNGS } = require('../src/unstuck')
+  const s = makeScene({ feet: [-12.5, 24, 40.5], hp: 16, inLava: true,
+    blockName: (_x, y) => y <= 31 ? 'lava' : 'air' })
+  s.bot.game.dimension = 'the_nether'
+  const ctl = { aborted: false, onAbort: [] }
+  const controls = []
+  s.bot.setControlState = (key, enabled) => { if (key === 'jump') controls.push(enabled) }
+  const result = await RUNGS.swimOutLava({ bot: s.bot, ctl, sleep: async () => { ctl.aborted = true } })
+  assert.equal(result.applied, false)
+  assert.deepEqual(controls, [true, false])
+  const rpc = directorMethods({
+    session: { require() {}, runIntent: (_name, run) => run(ctl) },
+    director: { escapeFire: async c => { assert.equal(c, ctl); return { status: 'failed', detail: { why: 'берега рядом нет' } } } }
+  })
+  await assert.rejects(() => rpc.escape_fire(), /берега рядом нет/)
+})
+
 test('W12-3a (Slot 2): Director.escapeFire, climbFromLava, and TacticalSystem UseWater/Flee quench Overworld inLava with water_bucket', async () => {
   const buildLavaBot = () => {
     const s = makeScene({

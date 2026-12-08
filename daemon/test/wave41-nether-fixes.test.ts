@@ -99,6 +99,7 @@ test('W41-2: finalReport reports supplyNeeded instead of false "золото к�
   }
   const bx = openRun({ bot, journal: { state: {} } }, { aborted: false }, { x: 46, y: 53, z: 4, sealed: true })
   bx.st.supplyNeeded = true
+  bx.st.notRecognized = true
   const rep = finalReport(bx)
   assert.equal(rep.supplyNeeded, true)
   assert.doesNotMatch(String(rep.stopped || ''), /золото кончилось/, 'supplyNeeded must NOT report gold exhausted and close a treasure bastion')
@@ -117,6 +118,8 @@ test('W41-3: fortress/tour.ts yields activeFrontier to F3-pie spawner bearing, v
   assert.match(tourSrc, /const blazeLead = \(v\.blazeList \|\| \[\]\)\.some\(b => b\.distanceTo\(me\) > 12\)/)
   assert.match(tourSrc, /const pieLead = !advance && hint\?\.by === 'пирог'/)
   assert.match(tourSrc, /const farBrickLead = !advance && frontierTried >= 3 && \(v\.seenList \|\| \[\]\)\.some\(/)
-  assert.match(tourSrc, /if \(activeFrontier && !overhead && !pieLead && !blazeLead && !farBrickLead\)/)
+  // Only a bearing with a recorded failed approach may yield back to a visible detour.
+  // fortress-frontier.test exercises the actual first and second moves.
+  assert.match(tourSrc, /if \(activeFrontier && !overhead && \(reroute \|\| \(!pieLead && !blazeLead && !farBrickLead\)\)\)/)
   assert.match(tourSrc, /legTo\(session, ctl, hint\.x, hint\.z, deadline, \{ preserveIron: false \}\)/)
 })

@@ -19,6 +19,8 @@ function room ({ wall = false, glass = false, spawners = [], hidden = new Set(),
     inventory: { items: () => eyes ? [{ name: 'ender_eye', type: md.itemsByName.ender_eye.id, count: eyes }] : [] },
     blockAt (pos) {
       const p = pos.floored()
+      if (p.y === 64 && Math.abs(p.x) <= 1 && Math.abs(p.z) <= 1 && filled.size === 12)
+        return { name: 'end_portal', type: md.blocksByName.end_portal.id, position: p, shapes: [], boundingBox: 'empty' }
       if (p.y === 65 && p.z === -3 && (wall || glass)) return solid(glass ? 'glass' : 'stone', p)
       if (p.y < 64) return solid('stone', p)
       if (frames.some(f => f.equals(p))) return { ...solid('end_portal_frame', p, [[0, 0, 0, 1, .8125, 1]]), getProperties: () => ({ eye: filled.has(String(p)), facing: 'south' }) }

@@ -5,7 +5,7 @@
 import * as gameClock from '../../game-clock'
 import { sleep, xyz } from '../../movement'
 import { countOf, bestWeapon } from '../../items'
-import { POKE_R, FOX_AVOID, clamp, log, meta, ents, pickUp, solidAt } from '../common'
+import { POKE_R, FOX_AVOID, clamp, log, meta, ents, pickUp, solidAt, walkTo } from '../common'
 import { clearRay, eyesSeen, openFight } from '../aim'
 import { trappedEm, endermanReach } from '../shelter'
 import { foxSite, foxBuild } from './site'
@@ -157,6 +157,14 @@ export function closeFoxHunt (fh: FoxHunt) {
   bot.removeListener('physicsTick', fh.capPitch)
 }
 
+export async function holdHuntWeapon (fh: FoxHunt) {
+  const { bot } = fh
+  if (fh.weapon && bot.heldItem?.name === fh.weapon.name) return
+  // Стройка и подбор меняют слоты. Mineflayer экипирует item.slot из переданного объекта.
+  fh.weapon = bestWeapon(bot)
+  if (fh.weapon) { try { await bot.equip(fh.weapon, 'hand') } catch {} }
+}
+
 export async function foxStare (fh: FoxHunt, target, ms) {
   const { bot, ctl } = fh
   fh.stares++
@@ -185,6 +193,30 @@ export function foxStarePool (fh: FoxHunt, maxD = 24) {
     .filter((e : any) => { const d = e.position.distanceTo(me); return d >= 5 && d <= maxD })
     .filter(e => fh.canCome(e) && eyesSeen(bot, e))
     .sort((a: any, b: any) => a.position.distanceTo(me) - b.position.distanceTo(me))
+}
+
+// Если с доступной площадки не достать ни одного моба, сначала подойти к тому, кого видим.
+// Заливка места окопа ходит на ±1 по высоте. Обычный путь может обойти уступ или спуститься с гриба.
+async function approachVisibleEnderman (fh: FoxHunt) {
+  const { bot, ctl } = fh
+  const start = bot.entity.position.clone()
+  const eye = start.offset(0, 1.62, 0)
+  const seen = fh.endermen().filter(e => !fh.hot(e) && !fh.skipped(e) &&
+    e.position.distanceTo(start) > 5 && clearRay(bot, eye, e.position.offset(0, (e.height || 2.9) * 0.55, 0)))
+  seen.sort((a, b) => start.distanceTo(a.position) - start.distanceTo(b.position))
+  const target = seen[0]
+  if (!target || fh.pending().length || fh.inHole()) return false
+  const at = target.position.floored()
+  let reached = false
+  for (let leg = 0; leg < 3 && !ctl.aborted && !fh.pending().length; leg++) {
+    const before = bot.entity.position.distanceTo(at)
+    const result = await walkTo(bot, ctl, at, 4, 15000, () => fh.pending().length > 0)
+    reached = result.ok
+    if (reached || before - bot.entity.position.distanceTo(at) < 1) break
+  }
+  if (!reached) fh.skip.set(target.id, gameClock.now() + 30000)
+  log('окоп: подхожу к видимому эндермену', { at: xyz(at), from: xyz(start.floored()), reached })
+  return bot.entity.position.distanceTo(start) >= 2
 }
 
 // opts.near — окоп вплотную к этому месту (подкрасться к спокойному: из ямы
@@ -220,10 +252,12 @@ export async function foxNewSite (fh: FoxHunt, opts: any = {}) {
     let seen = 0
     let around = 0
     let near = 0
+    let sameLevel = false
     for (const e of (ems as any)) {
       const d = e.position.distanceTo(eye)
       if (d > 5 && d <= 24) { around++; if (clearRay(bot, eye, e.position.offset(0, 2.55, 0))) seen++ }
       if (d <= POKE_R) near++
+      if (d <= 24 && Math.abs(e.position.y - n.pos.y) <= 2) sameLevel = true
     }
     // Рядом (до POKE_R) — под удар-вызов: глаз в лесу почти не видно. Близкое
     // к телу место дороже дальнего: дальние pathfinder в лесу часто не находил.
@@ -231,7 +265,10 @@ export async function foxNewSite (fh: FoxHunt, opts: any = {}) {
     // холмах заливка короткая, и запрет 8 блоков оставлял «мест нет» (слот 1).
     const stale = fh.used.some(s => s.distanceTo(n.pos) < 8) ? 8 : 0
     const score = seen * 6 + near * 3 + around - n.d * 0.8 - (site.needProp ? 1 : 0) - site.fills.length * 0.7 - stale
-    cands.push({ site, score, seen, around, near, steps: n.d })
+    cands.push({ site, score, seen, around, near, sameLevel, steps: n.d })
+  }
+  if (!opts.near && !opts.approached && !ctl.aborted && !cands.some(c => c.sameLevel && (c.near || c.seen)) && await approachVisibleEnderman(fh)) {
+    return foxNewSite(fh, { ...opts, approached: true })
   }
   if (!cands.length) { log('окоп: мест нет', { nodes, rej, at: xyz(bot.entity.position.floored()) }); return { ok: false, why: 'ровного места под окоп (яма 1x1, пол вокруг на уровне, без лавы) рядом нет', checked, nodes } }
   cands.sort((a, c) => c.score - a.score)

@@ -127,13 +127,14 @@ function cutsOnlySupport (bot, block) {
   return !geometry.supportAt(remaining, p, .04)
 }
 
-function fallingBlockNear (bot, cell) {
+function fallingBlockNear (bot, cell, visibleOnly = false) {
   const ents = bot && bot.entities ? Object.values(bot.entities) as any[] : []
   for (const e of ents) {
     if (!e || e.isValid === false || !e.position) continue
     if (e.name !== 'falling_block' && e.type !== 'falling_block') continue
     if (Math.abs(e.position.x - (cell.x + 0.5)) < 0.85 && Math.abs(e.position.z - (cell.z + 0.5)) < 0.85 &&
-        e.position.y >= cell.y - 0.25 && e.position.y <= cell.y + 8) return true
+        e.position.y >= cell.y - 0.25 && e.position.y <= cell.y + 8 &&
+        (!visibleOnly || (require('./pick') as typeof import('./pick')).aim(bot, e, { range: 12 })?.point)) return true
   }
   return false
 }

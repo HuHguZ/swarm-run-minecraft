@@ -76,7 +76,7 @@ test('W5-1b: walkAway and guards.rest never call goto surface:strict while under
   assert.equal(calls[1]?.params?.direction, 'up')
 })
 
-test('W5-3c: loopNight shelters critical HP (<=4) at night without food (Slot 2 hp=1), while preserving healthy night & daytime', async () => {
+test('a starving speedrunner can work at night and responds to a visible attacker at one HP', async () => {
   const calls: Array<{ method: string; params: any }> = []
   const ctx = campaignVm(`
     state = { dimension: 'overworld', health: 1, food: 9, pos: { x: 42, y: 63, z: -12 },
@@ -84,6 +84,7 @@ test('W5-3c: loopNight shelters critical HP (<=4) at night without food (Slot 2 
     sit = { surface: true, night: true, foes: 0, inWater: false, buried: false };
     sense = refresh = async () => {};
     log = () => {};
+    answerThreat = async cause => testCalls.push({ method: 'threat', params: cause });
     act = async (method, params) => {
       testCalls.push({ method, params });
       if (method === 'shelter') { sit.surface = false; return { status: 'done', detail: { sealed: true, depth: 3 } } }
@@ -95,16 +96,20 @@ test('W5-3c: loopNight shelters critical HP (<=4) at night without food (Slot 2 
         if (patch.health !== undefined) state.health = patch.health;
         if (patch.night !== undefined) sit.night = patch.night;
         if (patch.surface !== undefined) sit.surface = patch.surface;
+        if (patch.foes !== undefined) sit.foes = patch.foes;
         if (patch.food !== undefined) state.food = patch.food;
       }
     };
   `, { globals: { testCalls: calls } })
 
-  // Slot 2 case: hp=1, night, surface, 0 food, no pickaxe -> shelters & waits instead of returning undefined to launch FindFood.
+  ctx.module.exports.setCase({ foes: 1 })
   const res = await ctx.module.exports.loopNight({} as any)
   assert.equal(res, 'continue')
-  assert.ok(calls.some(c => c.method === 'shelter'), `expected shelter enter, got ${JSON.stringify(calls)}`)
-  assert.ok(calls.some(c => c.method === 'wait'), `expected wait inside shelter, got ${JSON.stringify(calls)}`)
+  assert.deepEqual(calls.map(c => c.method), ['threat'])
+  calls.length = 0
+  ctx.module.exports.setCase({ foes: 0, surface: false })
+  assert.equal(await ctx.module.exports.loopNight({} as any), undefined)
+  assert.deepEqual(calls, [])
 
   // Healthy speedrun night (hp=14, no pickaxe, foes=0) -> normal speedrun policy preserved (does not shelter).
   calls.length = 0
@@ -121,7 +126,7 @@ test('W5-3c: loopNight shelters critical HP (<=4) at night without food (Slot 2 
   assert.deepEqual(calls, [])
 })
 
-test('W5-3c: guards.rest at night with critical HP (<=4) and 0 food shelters instead of walking out to hunt, while hp>=6 keeps speedrun policy', async () => {
+test('rest yields to the speedrun planner when a hungry player is safe and cannot regenerate', async () => {
   const calls: string[] = []
   const logs: string[] = []
   const ctx = campaignVm(`
@@ -145,7 +150,7 @@ test('W5-3c: guards.rest at night with critical HP (<=4) and 0 food shelters ins
 
   await ctx.module.exports.rest(16)
   assert.equal(logs.some(l => l.includes('лечит только охота')), false, `must not send hp=1 out to hunt at night: ${JSON.stringify(logs)}`)
-  assert.ok(calls.includes('shelter') || calls.includes('refuge'), `expected shelter/refuge at hp=1 night, got ${JSON.stringify(calls)}`)
+  assert.deepEqual(calls, [])
 
   // Normal speedrun night at hp=8 (>6) preserves existing behavior.
   calls.length = 0

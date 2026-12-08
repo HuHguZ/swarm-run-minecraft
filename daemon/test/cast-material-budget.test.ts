@@ -19,7 +19,7 @@ function fixture(carried = 0) {
       if (name === 'mineflayer-pathfinder') return { goals: {} }
       if (name === './game-clock') return { now: () => 0 }
       if (name === './movement') return { xyz: p => ({ x: p.x, y: p.y, z: p.z }) }
-      if (name === './items' || name === './build') return {}
+      if (name === './items' || name === './build' || name === './cast/base') return {}
       if (name === './fauna') return { castHazard: () => null }
       if (name === './cast') return { _in: { isSolid: b => !!b && b.boundingBox === 'block', countOf: (_bot, n) => n === 'water_bucket' ? 1 : n === 'dirt' ? carried : 0 } }
       throw new Error(`unexpected import ${name}`)

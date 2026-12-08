@@ -72,12 +72,8 @@ async function rest (minHp = 16) {
     if (dim() === 'overworld' && !have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 &&
         (!sit.night || state.playPolicy?.mode === 'speedrun')) {
       if (sit.night && (state.health ?? 20) <= 4) {
-        log(`ночь, критическое хп (${Math.max(1, Math.round(state.health ?? 0))}) без еды — на охоту в темноту не иду, в укрытие до рассвета`)
-        await holeTillMorning()
-        await sense()
-        if (!died && sit.night && sit.surface) {
-          await act('refuge', { minHp: 20, maxSeconds: 60, stayIn: true, why: 'ночь, критическое хп без еды — коробка' })
-        }
+        // refugeRun above already handled any visible attacker. Without food, waiting cannot heal.
+        setRestIdleUntil(gameClock.now() + 60000)
         return
       }
       if (!sit.night && process.env.ND_REFUGE_SIT !== '0' && sit.foes > 0 && (state.health ?? 20) < 10 && !died) {

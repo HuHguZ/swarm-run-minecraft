@@ -180,7 +180,7 @@ function walkableCell (bot, cell) {
 // columns, because one block of deepslate is under a second of digging but a
 // column that keeps refusing burns the full 20s dig timeout six times over —
 // and a zombie covers six blocks in three seconds.
-async function digColumn (bot, mcData, ctl, cell, height, deadline, watch = null, plugs = plugBudget()) {
+async function digColumn (bot, mcData, ctl, cell, height, deadline, watch = null, plugs = plugBudget(), hand = false) {
   let dug = 0
   // Top down: the head slot is where falling gravel lands, and clearing it
   // first means the body never stands under a live column.
@@ -205,7 +205,7 @@ async function digColumn (bot, mcData, ctl, cell, height, deadline, watch = null
       if (block.name === 'bedrock') return { dug, stopped: `бедрок на ${at(pos)} — ниже мира нет, штрек надо вести выше` }
       if (block.boundingBox === 'empty') break
 
-      const problem = quickBreak(bot, block) ? null : missingHarvestTool(bot, block, mcData)
+      const problem = quickBreak(bot, block, hand ? Math.min(20000, deadline - gameClock.now()) : undefined) ? null : missingHarvestTool(bot, block, mcData)
       if (problem) return { dug, stopped: problem, need: { what: `кирка под ${block.name}`, count: 1, have: 0 } }
 
       // ND_OW_GRAVEL_SETTLE=1 (owC9-08): over the cell a sand/gravel block — after the dig the column needs 2 ticks of
@@ -369,7 +369,7 @@ async function sweepDrops (bot, ctl, onLine, budgetMs, abandoned) {
 // digTime без годного инструмента — /100 вместо /30): в проходке дроп не нужен. Руда — нет (её не тратим впустую),
 // и только если лучший предмет в рюкзаке ломает за ≤ 1.5 с (ow-E3 02.10: «snow_block голыми руками не ломается» ×33
 // у колодца и лесенки в снегах — пул хороших сидов наполовину заснеженный).
-function quickBreak (bot, block) {
+function quickBreak (bot, block, maxMs = 1500) {
   try {
     // Лёд без шёлка оставляет воду (IceBlock.playerDestroy), рыхлый снег и магма — не проходка (Codex ow-review1).
     if (!block || /_ore$|ancient_debris|obsidian|spawner|^ice$|frosted_ice|powder_snow|magma_block/.test(block.name)) return false
@@ -380,7 +380,7 @@ function quickBreak (bot, block) {
     for (const it of [null, ...((bot.inventory && bot.inventory.items()) || []).filter(i => /_(pickaxe|shovel|axe|hoe|sword)$/.test(i.name))]) {
       try { ms = Math.min(ms, block.digTime(it ? it.type : null, false, false, false, (it && it.enchants) || [], {})) } catch {}
     }
-    return Number.isFinite(ms) && ms <= 1500
+    return Number.isFinite(ms) && ms <= maxMs
   } catch { return false }
 }
 

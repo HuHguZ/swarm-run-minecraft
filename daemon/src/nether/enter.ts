@@ -3,6 +3,7 @@ import * as gameClock from '../game-clock'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { xyz } from '../movement'
 import { placeBlockAt, pickFiller } from '../build'
+import { fullCube } from '../fortify'
 import { itemNamed, countOf } from '../items'
 import * as worlds from '../worlds'
 import { FRAME_BLOCK, IGNITERS, isFluid, PROTECTED, REACH, eyes, centre, reader, neighbours, sameCell } from './shape'
@@ -175,6 +176,7 @@ async function stepTo (bot, ctl, target, { ms = 3000 }: any = {}) {
       const dz = target.z - pos.z
       if (Math.hypot(dx, dz) < 0.15) return true
       await bot.look(Math.atan2(-dx, -dz), 0, true)
+      if (ctl.aborted) return false
       bot.setControlState('forward', true)
       await sleep(50)
     }
@@ -248,6 +250,7 @@ function enOpen (session, ctl, p: any = {}): EnterRun {
   const en = { session, ctl, p, bot, mcData } as EnterRun
   en.read = reader(bot)
   en.from = worlds.worldOf(bot)
+  ctl.portalDeparture = en.from
   en.scan = Math.max(4, Math.min(32, p.scan ?? 16))
   en.deadline = gameClock.now() + Math.max(20, Math.min(600, p.timeoutSeconds ?? 90)) * 1000 - 3000
   en.base = { mode: 'enter', world: en.from }
@@ -362,7 +365,8 @@ async function enFind (en: EnterRun) {
 async function enThreshold (en: EnterRun) {
   const { bot, session, ctl } = en
   // --- 2. На порог.
-  const closeApproach = async (goalPos: any, targetSpots: any[], opts: { stopAtReach?: boolean } = {}) => {
+  const closeApproach = async (goalPos: any, targetSpots: any[], opts: { stopAtReach?: boolean; until?: number } = {}) => {
+    const until = Math.min(en.deadline, opts.until ?? Infinity)
     if (!goalPos || !bot?.entity?.position || typeof bot.blockAt !== 'function') return null
     const floorVec = (p: any) => new Vec3(Math.floor(p.x), Math.floor(p.y + 1e-6), Math.floor(p.z))
     const f0 = floorVec(bot.entity.position)
@@ -378,7 +382,7 @@ async function enThreshold (en: EnterRun) {
       if (!hasWorld) return b
       const cf = floorVec(bot.entity.position)
       if (p.x === cf.x && p.z === cf.z && p.y >= cf.y - 1 && p.y <= cf.y + 1) return b
-      try { return (require('../sight') as typeof import('../sight')).seesBlock(bot, b) ? b : null } catch { return b }
+      try { return (require('../sight') as typeof import('../sight')).seesBlock(bot, b) ? b : null } catch { return null }
     }
     const isEmpty = (b: any) => !!b && b.boundingBox === 'empty' && !/lava|water|bubble_column|fire|soul_fire|portal|gateway/.test(b.name)
     const isSolidSafe = (b: any) => !!b && b.boundingBox === 'block' && !/lava|water|bubble_column|magma_block|campfire|fire|soul_fire/.test(b.name)
@@ -453,12 +457,17 @@ async function enThreshold (en: EnterRun) {
       if (!b || isEmpty(b)) return true
       if (!diggableSafe(c)) return false
       const ms = digTimeMs(b)
-      if (!Number.isFinite(ms) || ms > Math.min(25000, Math.max(0, en.deadline - gameClock.now()))) return false
+      if (!Number.isFinite(ms) || ms > Math.min(25000, Math.max(0, until - gameClock.now()))) return false
       try { await (require('../tools') as typeof import('../tools')).equipFastest(bot, b) } catch {}
       if (ctl.aborted) return false
-      try { if (typeof bot.lookAt === 'function') await bot.lookAt(c.offset(0.5, 0.5, 0.5), true) } catch {}
       try {
-        await Promise.race([Promise.resolve(bot.dig(b, true)), sleep(ms + 2500, ctl)])
+        if (hasWorld) {
+          const aim = (require('../pick') as typeof import('../pick')).blockAim(bot, c, { range: REACH, seeThrough: null })
+          if (!aim) return false
+          await bot.lookAt(aim, true)
+          if (ctl.aborted) return false
+        }
+        await Promise.race([Promise.resolve(bot.dig(b, hasWorld ? 'ignore' : true)), sleep(ms + 2500, ctl)])
       } catch { return false }
       await sleep(60, ctl)
       const after = en.read(c)
@@ -468,7 +477,7 @@ async function enThreshold (en: EnterRun) {
     const visited = new Set<string>()
     const failedCells = new Set<string>()
     const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]]
-    for (let step = 0; step < 64 && !ctl.aborted && gameClock.now() < en.deadline; step++) {
+    for (let step = 0; step < 64 && !ctl.aborted && gameClock.now() < until; step++) {
       const hit = matchedSpot()
       if (hit) return hit
       // W13-1c: в режиме подвода на дистанцию постановки порога останавливаемся сразу в досягаемости,
@@ -625,7 +634,7 @@ async function enThreshold (en: EnterRun) {
       if (hitNow) return hitNow
       // Once close to the portal's Y level, let walkNear finish the final few cells if possible.
       if (Math.abs(fAfter.y - goalPos.y) <= 1 && Math.hypot(fAfter.x - goalPos.x, fAfter.z - goalPos.z) <= 6 && targetSpots.length) {
-        await walkNear(session, ctl, goalPos, 0)
+        await walkNear(session, ctl, goalPos, 0, Math.min(12000, until - gameClock.now()))
         const hitWalk = matchedSpot()
         if (hitWalk) return hitWalk
       }
@@ -677,11 +686,16 @@ async function enThreshold (en: EnterRun) {
         (en.base.access?.stopped || 'Безопасно восстановить порог не удалось.')
     }
   }
-  en.spot = null
+  // Immediately above or below the threshold, the local staircase can reach the
+  // observed floor before a pathfinder detour through a different level.
+  const first = spots[0].pos
+  const feet = bot.entity.position
+  en.spot = Math.abs(first.y - feet.y) >= 2 && Math.hypot(first.x + 0.5 - feet.x, first.z + 0.5 - feet.z) <= 6
+    ? await closeApproach(first, spots, first.y < feet.y ? { until: gameClock.now() + 45000 } : {}) : null
   let climbTried = false
   for (const s of spots.slice(0, 4)) {
-    if (ctl.aborted || gameClock.now() > en.deadline) break
-    const approach = await walkNear(session, ctl, s.pos, 0)
+    if (en.spot || ctl.aborted || gameClock.now() > en.deadline) break
+    const approach = await walkNear(session, ctl, s.pos, 0, Math.min(20000, en.deadline - gameClock.now()))
     if (!approach.ok && !climbTried && s.pos.y - bot.entity.position.y > 3 && !ctl.aborted) {
       climbTried = true
       en.base.approach = await walkToward(session, ctl, s.pos, en.deadline, { range: 0 })
@@ -741,7 +755,10 @@ async function enHold (en: EnterRun) {
   let inAt = null
   let steps = 0
   let shielding = false
+  let cover: InstanceType<typeof Vec3>[] = []
   let pluggedSide = false
+  const coverDeadline = Math.min(en.deadline, t0 + HOLD_LIMIT_MS)
+  const coverCtl = { get aborted () { return ctl.aborted || changed() || gameClock.now() >= coverDeadline } }
   const hasShield = () => bot.inventory?.slots?.[45]?.name === 'shield' && gameClock.now() >= (bot._ndShieldDisabledUntil || 0)
   try {
     while (!changed()) {
@@ -756,29 +773,27 @@ async function enHold (en: EnterRun) {
       if (insidePortal(bot, en.door)) {
         const threats = portalThreatList(bot, 12)
         const foe = threats[0] || null
-        if (foe) {
-          // Если щита нет (или ближний моб уже в <=6 бл.) и мы уходим из Ада — закрыть порог со стороны врага,
-          // чтобы пиглин не добил в портале и не зашёл в портал за нами.
-          if (!pluggedSide && en.from === 'the_nether' && (!hasShield() || foe.dist <= 6) &&
-              /^(piglin|piglin_brute|hoglin|zoglin|wither_skeleton|blaze|magma_cube)$/.test(foe.name)) {
-            const filler = pickFiller(bot, { steady: true })
-            if (filler) {
-              const sideDoors = doorways(en.door).filter(d => {
-                const toFoe = foe.pos.minus(bot.entity.position)
-                const toDoor = d.pos.offset(0.5, 0, 0.5).minus(bot.entity.position)
-                return toFoe.x * toDoor.x + toFoe.z * toDoor.z > 0
-              })
-              const blockCell = sideDoors[0]?.pos || en.spot.pos
-              for (const c of [blockCell, blockCell.offset(0, 1, 0)]) {
-                if (changed() || ctl.aborted) break
-                const b = en.read(c)
-                if (b && b.boundingBox === 'empty' && !en.door.keys.has(cellKey(c))) {
-                  await placeBlockAt(bot, c, { item: filler.name, steady: true, honest: true, timeoutMs: 800, ctl }).catch(() => null)
-                }
-              }
-              pluggedSide = true
+        if (foe && en.from === 'the_nether' && (!hasShield() || foe.dist <= 6) &&
+            /^(piglin|piglin_brute|hoglin|zoglin|wither_skeleton|blaze|magma_cube)$/.test(foe.name)) {
+          const across = en.door.axis === 'x' ? 'z' : 'x'
+          const side = Math.sign(foe.pos[across] - en.door.origin[across] - 0.5)
+          if (side) cover = doorways(en.door).filter(d => d.side === side)
+            .sort((a, b) => a.pos.distanceTo(foe.pos) - b.pos.distanceTo(foe.pos))
+            .flatMap(d => [d.pos, d.pos.offset(0, 1, 0)])
+        }
+        // Keep closing the observed approach if the first column hides the pursuer.
+        if (cover.length) {
+          const filler = pickFiller(bot, { steady: true })
+          for (const c of cover) {
+            if (!filler || coverCtl.aborted) break
+            const b = en.read(c)
+            if (b && /^(air|cave_air|void_air)$/.test(b.name)) {
+              await placeBlockAt(bot, c, { item: filler.name, steady: true, exactAim: true, visibleOccupantsOnly: true, timeoutMs: 800, ctl: coverCtl }).catch(() => null)
             }
           }
+          if (!coverCtl.aborted) pluggedSide = cover.every(c => fullCube(en.read(c)))
+        }
+        if (foe) {
           if (hasShield() && !changed() && !ctl.aborted) {
             try {
               await bot.lookAt(foe.pos.offset(0, (foe.e.height || 1.8) * 0.75, 0), true)
@@ -880,17 +895,18 @@ async function enExit (en: EnterRun) {
         return a.pos.distanceTo(here) - b.pos.distanceTo(here)
       })
     for (const e of exits.slice(0, 4)) {
-      await stepTo(bot, { aborted: false }, e.pos.offset(0.5, 0, 0.5), { ms: 2500 })
+      if (ctl.aborted) break
+      await stepTo(bot, ctl, e.pos.offset(0.5, 0, 0.5), { ms: 2500 })
       if (!insidePortal(bot, en.arrival)) { en.out = bot.entity.position.floored(); break }
     }
     if (!en.out && !insidePortal(bot, en.arrival)) en.out = bot.entity.position.floored()
     // Чистого порога у портала прибытия нет (камень, обрыв без пола): расчистить ближний, как у портала ухода
     // (prepareDoorway: пол заложить, камень выкопать, у жидкости не трогать) — neF-map23-2 02.10: тело осталось в
     // портале прибытия, и штрек, и ноги к бастиону и спавнеру отказали на месте 6 раз подряд.
-    if (!en.out && insidePortal(bot, en.arrival)) {
+    if (!ctl.aborted && !en.out && insidePortal(bot, en.arrival)) {
       const pd: any = await prepareDoorway(session, ctl, en.arrival, gameClock.now() + 15000).catch(e => ({ ok: false, stopped: e.message }))
       if (pd.ok && pd.at) {
-        await stepTo(bot, { aborted: false }, new Vec3(pd.at.x + 0.5, pd.at.y, pd.at.z + 0.5), { ms: 2500 })
+        await stepTo(bot, ctl, new Vec3(pd.at.x + 0.5, pd.at.y, pd.at.z + 0.5), { ms: 2500 })
         if (!insidePortal(bot, en.arrival)) en.out = bot.entity.position.floored()
       }
     }

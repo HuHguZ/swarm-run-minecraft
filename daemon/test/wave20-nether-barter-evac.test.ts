@@ -3,6 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { EventEmitter } from 'node:events'
 import { Vec3 } from 'vec3'
 
 function stubModule (id: string, overrides: Record<string, any>) {
@@ -31,69 +32,98 @@ function reloadFresh (id: string) {
   }
 }
 
-test('W20-1a: lureTrade counts spent gold by bag delta even when piglin picks up tossed ingot before prev snapshot', async () => {
-  let ingots = 10
-  let arrows = 0
-  let tick = 0
-  let simNow = 100000
-  const pigPos = new Vec3(3, 58, 0)
-  const bot: any = {
-    health: 20,
-    entity: { position: new Vec3(0.5, 58, 0.5) },
-    entities: {
-      5: { id: 5, name: 'piglin', position: pigPos, isValid: true }
-    },
-    inventory: {
-      items: () => [
-        ...(ingots > 0 ? [{ name: 'gold_ingot', type: 10, count: ingots }] : []),
-        ...(arrows > 0 ? [{ name: 'spectral_arrow', type: 20, count: arrows }] : [])
-      ]
-    },
-    lookAt: async () => {},
-    toss: async () => {
-      // Simulate piglin picking up the ingot IMMEDIATELY (so D.lying always returns []!)
-      ingots--
-      arrows += 2
-    }
-  }
-  const ctl: any = { aborted: false }
-  const restore = [
-    stubModule('../src/game-clock', {
-      now: () => simNow,
-      setTimeout: (fn: any, ms: number) => {
-        simNow += ms
-        tick++
-        if (tick >= 4) ctl.aborted = true
-        fn()
-        return 1
+test('one visible piglin receives single lures at its admiration rate; a lost ingot does not release another offer', async () => {
+  for (const accepts of [true, false]) {
+    let ingots = 10
+    let arrows = 0
+    let simNow = 100000
+    let heldUntil = 0
+    const times = []
+    const pigPos = new Vec3(3, 58, 0)
+    let rewardId = 40
+    const bot: any = Object.assign(new EventEmitter(), {
+      _client: new EventEmitter(), registry: { entitiesByName: { item: { id: 8 } } },
+      health: 20,
+      entity: { position: new Vec3(0.5, 58, 0.5) },
+      entities: {
+        5: { id: 5, name: 'piglin', position: pigPos, isValid: true,
+          get equipment () { return simNow < heldUntil ? [null, { name: 'gold_ingot' }] : [] } }
       },
-      clearTimeout: () => {}
-    }),
-    stubModule('../src/perception/eyes', {
-      entities: () => [{ id: 5, name: 'piglin', seen: true, dist: 3.0, pos: pigPos }]
-    }),
-    stubModule('../src/bastion/take-gold-block', {
-      isBaby: () => false,
-      aggressive: () => false,
-      unpackGold: async () => 0,
-      walkGoal: async () => ({ ok: true })
-    }),
-    stubModule('../src/drops', {
-      lying: () => [], // piglin grabbed ingot instantly before lyingGold() snapshot
-      collect: async () => 0
-    }),
-    stubModule('../src/sealed', {
-      bodyCells: () => [new Vec3(0, 58, 0)]
+      inventory: {
+        items: () => [
+          ...(ingots > 0 ? [{ name: 'gold_ingot', type: 10, count: ingots }] : []),
+          ...(arrows > 0 ? [{ name: 'spectral_arrow', type: 20, count: arrows }] : [])
+        ]
+      },
+      lookAt: async () => {},
+      toss: async () => {
+        ingots--
+        times.push(simNow)
+        if (accepts) heldUntil = simNow + 5950
+      }
     })
-  ]
-  const fresh = reloadFresh('../src/pearls/lure')
-  try {
-    const out = await fresh.mod.lureTrade({ bot }, ctl, bot, new Vec3(2, 58, 0), new Vec3(0, 58, 0), simNow + 30000, 0, 12, 12000)
-    assert.equal(out.tossed >= 3, true, 'must toss ingots')
-    assert.equal(out.taken >= 3, true, `must count taken ingots via bag delta (startGold - gold - lying), got ${out.taken}`)
-  } finally {
-    fresh.restore()
-    for (const fn of restore) fn()
+    const ctl: any = { aborted: false }
+    const restore = [
+      stubModule('../src/game-clock', {
+        now: () => simNow,
+        setTimeout: (fn: any, ms: number) => {
+          const before = simNow
+          simNow += ms
+          if (before < heldUntil && simNow >= heldUntil) {
+            const entityId = rewardId++
+            bot._client.emit('spawn_entity', { type: 8, x: pigPos.x, y: pigPos.y + 1.49, z: pigPos.z, entityId })
+            // The first payout reached the player. The next stayed on the floor.
+            if (entityId === 40) {
+              arrows += 2
+              bot.emit('playerCollect', bot.entity, { id: entityId, getDroppedItem: () => ({ name: 'spectral_arrow', count: 2 }) })
+            }
+            bot.emit('playerCollect', bot.entity, { id: 200, getDroppedItem: () => ({ name: 'ender_pearl', count: 4 }) })
+          }
+          fn()
+          return 1
+        },
+        clearTimeout: () => {}
+      }),
+      stubModule('../src/perception/eyes', {
+        entities: () => [{ id: 5, name: 'piglin', seen: true, dist: 3.0, pos: pigPos }]
+      }),
+      stubModule('../src/bastion/take-gold-block', {
+        isBaby: () => false,
+        aggressive: () => false,
+        offhand: e => e?.equipment?.[1]?.name,
+        unpackGold: async () => 0,
+        walkGoal: async () => ({ ok: true })
+      }),
+      stubModule('../src/drops', {
+        lying: () => [], // piglin grabbed ingot instantly before lyingGold() snapshot
+        collect: async () => 0
+      }),
+      stubModule('../src/sealed', {
+        bodyCells: () => [new Vec3(0, 58, 0)]
+      })
+    ]
+    const fresh = reloadFresh('../src/pearls/lure')
+    try {
+      const out = await fresh.mod.lureTrade({ bot }, ctl, bot, new Vec3(2, 58, 0), new Vec3(0, 58, 0), simNow + 18000, 0, 12, 12000)
+      if (accepts) {
+        assert.equal(out.taken, 3)
+        assert.ok(out.payouts >= 2 && out.payouts <= 3)
+        assert.equal(out.delivered, 1)
+        assert.deepEqual(out.loot, { spectral_arrow: 2 })
+        assert.ok(times.slice(1).every((t, i) => t - times[i] >= 5950))
+      } else {
+        assert.equal(out.tossed, 1)
+        assert.equal(out.taken, 0)
+        assert.equal(out.unconfirmed, 1)
+        assert.equal(out.missing, 1)
+        assert.equal(out.payouts, 0)
+      }
+      assert.equal(bot._client.listenerCount('spawn_entity'), 0)
+      assert.equal(bot.listenerCount('playerCollect'), 0)
+    } finally {
+      fresh.restore()
+      for (const fn of restore) fn()
+    }
   }
 })
 
@@ -177,6 +207,6 @@ test('W20-1c: run-setup & run-trade propagate sk.spent to st.traded, and stages/
   assert.match(tradeSrc, /st\.traded = \(st\.traded \|\| 0\) \+ sk\.spent/, 'run-trade must add seek sk.spent into st.traded for report().ingotsTraded')
 
   const netherSrc = fs.readFileSync(path.resolve(__dirname, '../campaign/stages/nether.ts'), 'utf8')
-  assert.match(netherSrc, /const bruteOrStuck = \/piglin_brute\|брут\|хоглин\|от врагов\|не сдвинуться\|пиглинов не нашёл\|время вышло\|TIMEOUT\/i\.test\(seekWhy\)/, 'must detect brute/timeout/stuck seek failures')
+  assert.match(netherSrc, /const bruteOrStuck = !!sd\.threat \|\| \/piglin_brute\|брут\|хоглин\|вплотную\|от врагов\|не сдвинуться\|пиглинов не нашёл\|время вышло\|TIMEOUT\/i\.test\(seekWhy\)/, 'must detect brute/timeout/stuck seek failures')
   assert.match(netherSrc, /эвакуируюсь на 32 бл\. от бастиона\/брута/, 'must evacuate 32 blocks toward portal / clean zone and retry seek')
 })

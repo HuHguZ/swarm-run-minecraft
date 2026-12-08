@@ -77,6 +77,12 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
         (FOOD && have(FOOD)) || (RAW && have(RAW))) return 'continue'
     if (sit.inWater) { await leaveWater(); await sense() }
     if (died) return 'continue'
+    if (state.playPolicy?.mode === 'speedrun') {
+      if (sit.inWater || sit.buried) { if (sit.buried) await safeWaitDugOut(); return 'continue' }
+      if ((sit.foes ?? 0) === 0) return
+      await answerThreat('mob_attack')
+      return 'continue'
+    }
     // W76 (w75-l3-fullrun slot-1@130..150m): when hp<=4 with 0 food & 0 building blocks at night,
     // shelter enter ("под ногами пустота") + refuge returns NO_BLOCKS in 0ms every 20s all night!
     // Once NO_BLOCKS happened at this spot with 0 foes, skip repeating shelter/refuge and wait calmly until dawn.
@@ -177,6 +183,8 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
   }
   if (!died && nightHold()) {
     setNightHeld(true)
+    if (known.water && sit.surface && process.env.ND_OW_NIGHT_TRIP === '1' &&
+        await (require('../portal-kit') as typeof import('../portal-kit')).nightWaterLeg()) return 'continue'
     // ND_OW_NIGHT_IRON=1: под землёй ночь не отличается от дня (спавн там от темноты, не от времени суток) — с несобранным набором
     // портала этап iron целиком, как днём; поверху его шаги ночью и так не идут (sit.night). nightWork до вехи iron — 9 игр. мин на
     // прогон (90 прогонов C12/R32/R37/D0), отказы NIGHT_RISK 390 и «нет доступной работы» 1784 (C5–C12). Два пустых захода — прежний nightWork.
@@ -473,7 +481,11 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
                 log(`ночная работа: ${streak} пустых шагов без сдвига на ${nwCellKey} — пробую unstuck`)
                 await act('unstuck', {})
               }
-              log(`ночная работа: ${streak} пустых шагов подряд без сдвига — пауза 15 с до рассвета`)
+              if (!sit.foes && state.playPolicy?.mode === 'speedrun') {
+                log('ночная работа на месте исчерпана — выбираю следующий этап')
+                return
+              }
+              log(`ночная работа: ${streak} пустых шагов подряд без сдвига — повторная оценка через 15 с`)
               await act('wait', { seconds: 15 })
             }
           } else {
@@ -583,6 +595,7 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     setStage('-')
     await sense()
     if (sit.inWater) await leaveWater()
+    else if (state.playPolicy?.mode === 'speedrun' && !sit.foes) return
     else {
       // Ждать — в закрытом: на ступенях своей лестницы скелет из пещеры стрелял, а ожидание шло по 20 с под стрелами (cl-an2
       // 14.10: «wait 20» ×5 между боями со скелетом, смерть на 12-й мин). Замкнутый карман refuge признаёт сразу, коробка — 2–3 с.

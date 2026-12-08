@@ -1,8 +1,24 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { structureWorth, describeWorth, withNight } from '../src/campaign/structure-value'
+import { campaignVm } from './campaign-source'
 
 const needs = (extra: any = {}) => ({ iron: 8, lighter: true, food: 8, portal: false, diamondPick: true, beds: 5, gold: 4, ...extra })
+test('a known portal still prices shipwreck iron for a missing gold-mining pick and discounts carried gear', () => {
+  const ctx = campaignVm(`
+    known.portal = { x: 8, y: 62, z: 8 };
+    module.exports = inv => { state.inventory = inv; return structureNeeds() }
+  `)
+  const price = ctx.module.exports
+  const missing = price({})
+  assert.equal(missing.iron, 5)
+  assert.equal(missing.lighter, true)
+  const supplied = price({ flint_and_steel: 1, shield: 1, iron_nugget: 9 })
+  assert.equal(supplied.iron, 2)
+  assert.ok(structureWorth('shipwreck', 77, missing)!.value > structureWorth('shipwreck', 77, supplied)!.value)
+  assert.equal(price({ ender_eye: 14 }).iron, 0)
+  assert.equal(price({ ender_eye: 14 }).lighter, false)
+})
 function flags(env: Record<string, string>, run: () => void) {
   const saved = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]))
   try { Object.assign(process.env, env); run() } finally { for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value }

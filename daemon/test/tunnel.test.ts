@@ -273,6 +273,29 @@ test('запас кирок: брёвна из pickBudget действитель
   } finally { actions.craft = craft0 }
 })
 
+test('запас кирок: палки на три кирки используются за одно открытие переносного верстака', async () => {
+  const T: typeof import('../src/tunnel') = require('../src/tunnel')
+  const actions: typeof import('../src/actions/craft') = require('../src/actions/craft')
+  const orig = actions.craft
+  const inv = ['crafting_table', 'cobblestone', 'stick'].map((name, i) => ({ name,
+    count: [1, 60, 8][i], type: data.itemsByName[name].id }))
+  const bot = fakeBot(inv)
+  bot.inventory.items = () => inv.filter(i => i.count > 0)
+  const requests = []
+  actions.craft = async (_session, _ctl, p) => {
+    requests.push(p.count)
+    if (!inv[0].count) return
+    for (let i = 0; i < p.count; i++) inv.push({ name: 'stone_pickaxe', count: 1, type: data.itemsByName.stone_pickaxe.id })
+    inv[0].count = 0 // верстак при уборке упал с уступа
+    inv[1].count -= 3 * p.count
+    inv[2].count -= 2 * p.count
+  }
+  try {
+    assert.equal(await T.restockPicks({ bot, mcData: data }, { aborted: false }, 3), 3)
+    assert.deepEqual(requests, [3])
+  } finally { actions.craft = orig }
+})
+
 test('запас кирок: при палках и брёвнах сначала делает недостающий верстак', async () => {
   const T: typeof import('../src/tunnel') = require('../src/tunnel')
   const actions: typeof import('../src/actions/craft') = require('../src/actions/craft') // craft — в части craft (фасад — геттеры)

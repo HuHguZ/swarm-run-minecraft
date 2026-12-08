@@ -186,7 +186,7 @@ function goldExposes (bot, S, pos) {
   return false
 }
 
-async function hunker (session, ctl, st, why, attacker = null) {
+async function hunker (session, ctl, st, why, attacker = null): Promise<boolean> {
   const bot = session.bot
   const SL: typeof import('.././sealed') = require('.././sealed')
   const S = st.sealedState
@@ -239,9 +239,21 @@ async function hunker (session, ctl, st, why, attacker = null) {
   while (!ctl.aborted && gameClock.now() - t0 < 25000) {
     if (!foesNear(bot, 10).length && gameClock.now() - t0 > 4000) break
     const hp = bot.health ?? 20
-    const inside: any = foesNear(bot, 2.2)[0]
+    const inside: any = foesNear(bot, 2.2).find(e => seesMob(bot, e))
     if (inside || hp <= hp0 - 3) {
       log('штрек: бьют в кармане — бой', { foe: inside ? inside.name : null, hp: Math.round(hp), was: Math.round(hp0) })
+      if (inside?.name === 'piglin') {
+        if (!S.exposed && !r.risky.length) {
+          // Hitting from a closed pocket is cheaper than pathfinding to a
+          // moving piglin through our own seal into the rest of the group.
+          const G: typeof import('../ne-guard') = require('../ne-guard')
+          const held = await G.sit(session, ctl, Math.max(0, 25000 - (gameClock.now() - t0)), { swing: true, hitStop: true })
+          log('штрек: отразил нападение из укрытия', { swings: held.swings, hit: !!held.hit, left: held.left })
+          if (ctl.aborted || (bot.health ?? 0) <= 0) return false
+          if (!held.hit && !foesNear(bot, 2.2).some(e => seesMob(bot, e))) return true
+        }
+        return answerAttack(session, ctl, st, inside)
+      }
       return false
     }
     hp0 = Math.max(hp0, hp)
@@ -338,10 +350,10 @@ async function burrow (session, ctl, st, why = '') {
   return { ok: sealed, sealed, at: xyz(bot.entity.position.floored()) }
 }
 
-async function answerAttack (session, ctl, st) {
+async function answerAttack (session, ctl, st, closePiglin = null): Promise<boolean> {
   const bot = session.bot
   const combat: typeof import('.././combat') = require('.././combat')
-  const a = combat.liveAttacker(session)
+  const a = closePiglin || combat.liveAttacker(session)
   if (!a || !a.position || a.position.distanceTo(bot.entity.position) > 8) {
     // Брут ближе 9 бл., а ход вскрыт — заложиться до удара по умолчанию (ND_BRUTE_HUNKER=0 — выкл.).
     const S = st.sealedState

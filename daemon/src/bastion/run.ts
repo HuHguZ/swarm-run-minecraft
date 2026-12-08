@@ -375,11 +375,11 @@ export function finalReport (bx: BastionRun) {
   try { isBlind = !!(require('.././nether-cover') as typeof import('.././nether-cover')).blind() } catch {}
   let stopped = null
   if (ctl.aborted) stopped = 'прервано'
-  else if (st.notRecognized) stopped = 'бастион не узнан — доступных целей после обзора нет'
   else if (done(bx)) stopped = null
   // W41 (w40-l2-bastion s2/s3/s4): при st.supplyNeeded (каменные кирки кончились, железная в резерве) не врать
   // «золото кончилось: видимых блоков больше нет» — иначе кампания помечает 27-золотой бастион выработанным!
   else if (st.supplyNeeded) stopped = 'нужно пополнить каменные кирки (берегу железную под золото)'
+  else if (st.notRecognized) stopped = 'бастион не узнан — доступных целей после обзора нет'
   else if (noTradeGold && leftGold === 0 && memLeft > 0) stopped = `золото по памяти осталось (${memLeft}), пути к нему нет${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`
   // S1f + W44 (w43-l25-ne-run s4: 1 остаточный слиток маскировал tplLeft под «бартер встал: золота на торг мало (1 сл.)» ×7!):
   else if (noTradeGold && leftGold === 0 && tplLeft > 0 && process.env.ND_BATCH_PHASE !== '0') stopped = `золото по шаблону осталось (${tplLeft}), заход кончился${st.lastBarter ? `; бартер: ${st.lastBarter}` : ''}`

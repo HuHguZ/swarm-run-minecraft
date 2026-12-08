@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
-function fixture (rememberAnger, canAim = false, fill = 64) {
+function fixture (rememberAnger, canAim = false, fill = 64, inSight = true) {
   const clock: Record<string, any> = { t: 1000 }; const digs = []
   const bot: any = new EventEmitter()
   const golem = { id: 2, name: 'iron_golem', position: new Vec3(2.5, 64, .5) }
@@ -35,10 +35,16 @@ function fixture (rememberAnger, canAim = false, fill = 64) {
     descend: async () => { digs.push('descend'); bot.entity.position.y = 64 },
     approachFixture: async () => false }
   vm.runInNewContext(bodySource(filename) + `
-    sleep = advance; visible = () => true; descendPillar = descend; approach = approachFixture;
+    sleep = advance; visible = () => ${inSight}; descendPillar = descend; approach = approachFixture;
   `, cjsContext(withClockFixture(ctx)))
   return { session, golem, digs, run: () => ctx.module.exports.golemKill(session, { aborted: false, onAbort: [] }, { timeoutSeconds: 20 }) }
 }
+test('a golem behind a wall cannot start a village iron trip', async () => {
+  const f = fixture(false, false, 64, false)
+  const r = await f.run()
+  assert.match(r.stopped, /не вижу/)
+  assert.equal(r.steps.length, 0)
+})
 test('retry with zero new hits never descends to a previously attacked live golem', async () => {
   const f = fixture(true); const r = await f.run()
   assert.equal(r.hits, 0); assert.equal(r.killed, false)

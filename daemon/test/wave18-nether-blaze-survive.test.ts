@@ -218,7 +218,11 @@ test('W18-4 (s2): meleeCamp disengages from melee reach at hp < 11 without FR in
   bot.blockAt = (p: any) => (p.y <= 63 ? { name: 'nether_bricks', boundingBox: 'block' } : { name: 'air', boundingBox: 'empty' })
   bot.pathfinder = { movements: { scafoldingBlocks: [], blocksCantBreak: new Set() }, setMovements () {}, setGoal () {}, isMoving: () => false }
   bot.setControlState = (k: string, v: boolean) => {
-    if (k === 'back' && v) { backPressed++; ctl.aborted = true }
+    if (k === 'back' && v) {
+      backPressed++
+      bot.entity.position.x -= 0.3
+      ctl.aborted = true
+    }
   }
   bot.lookAt = async () => {}
   bot.equip = async () => {}
@@ -265,6 +269,29 @@ test('W18-4 (s2): meleeCamp disengages from melee reach at hp < 11 without FR in
     fresh.restore()
     for (const fn of restore) fn()
   }
+})
+
+test('one roaming blaze cannot trigger the trip home before the total requested for the portal', async t => {
+  const prev = process.env.ND_BLZ_RETRACE
+  process.env.ND_BLZ_RETRACE = '1'
+  t.after(() => { if (prev === undefined) delete process.env.ND_BLZ_RETRACE; else process.env.ND_BLZ_RETRACE = prev })
+  let count = 1, returns = 0
+  const bot = { health: 20, inventory: { items: () => [{ name: 'blaze_rod', count }] } }
+  const restore = [
+    stubModule('../src/blaze/potions', { hasEffect: () => true }),
+    stubModule('../src/blaze/targets', { liveBlazes: () => [], watchers: () => 0, droppedRods: () => 0 }),
+    stubModule('../src/combat-safety', { safeGround: () => true }),
+    stubModule('../src/fortress/legs', { retraceHome: async () => { returns++; return { ok: true } } })
+  ]
+  const fresh = reloadFresh('../src/blaze/farm-rods/stages')
+  try {
+    const fr: any = { bot, ctl: { aborted: false }, session: {}, here: 'the_nether', dead: new Set(), want: 1, p: { homeRods: 6 }, bail: true }
+    await fresh.mod.rodsLeave(fr)
+    assert.equal(returns, 0)
+    count = 6
+    await fresh.mod.rodsLeave(fr)
+    assert.equal(returns, 1)
+  } finally { fresh.restore(); for (const fn of restore) fn() }
 })
 
 test('W18-4 (s1): rodsLeave disengages + places screen wall BEFORE digInNear in "под землю от трона"', async () => {

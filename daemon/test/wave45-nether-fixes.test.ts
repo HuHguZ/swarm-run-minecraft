@@ -9,7 +9,7 @@ describe('Wave 45 Nether: real lure bag-delta & barter retention, Treasure floor
   it('W45-1: lure.ts counts real bag delta (no fake lying<prev self-pickup loop), seek.ts tracks _ndLastTradeSpot/short hops, and nether.ts stays near bastion perimeter on no-piglins', () => {
     const lureSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/lure.ts'), 'utf8')
     assert.doesNotMatch(lureSrc, /if \(lying < prev\) \{ out\.taken \+= prev - lying/)
-    assert.match(lureSrc, /if \(v\.pigs\.length > 0 && lying < Math\.min\(5, v\.pigs\.length \+ 1\) && gold\(\) > 0\)/)
+    assert.match(lureSrc, /Math\.max\(lying, outstanding\) < Math\.min\(5, ready\.length\) && gold\(\) > 0/)
     assert.match(lureSrc, /e\.name === 'piglin' && e\.dist <= 14 && bot\.entities\[e\.id\] && C\.aggressive\(bot, bot\.entities\[e\.id\]\)/)
 
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')

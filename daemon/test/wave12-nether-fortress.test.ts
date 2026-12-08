@@ -9,6 +9,7 @@ import { transformSync } from 'esbuild'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { REPO_ROOT } from '../src/paths'
 import { campaignVm } from './campaign-source'
+import { withClockFixture } from './clock-fixture'
 
 function loadModuleWithMocks (relPath: string, overrides: Record<string, any>) {
   const full = path.join(REPO_ROOT, relPath)
@@ -125,6 +126,23 @@ test('W12-1a: closedBore with descendFirst=3 descends inside sealed box before h
 // 3. W12-1a: stages/nether.ts callFortress breaks 2× tactical BlockOff livelock
 //    at the same spot by descending (shelter/dig_down) + tunneling away!
 // ---------------------------------------------------------------------------
+test('W88: interrupted bastion search accounts for elapsed game time even without a skill report', async () => {
+  const clock = { ms: 100000, duration: 302100 }
+  const ctx = campaignVm(`
+    state = { dimension: 'the_nether', pos: { x: 3, y: 83, z: 0 }, health: 20, inventory: { stone_pickaxe: 1 }, armor: { feet: 'golden_boots' } };
+    sit = { pickLeft: 130 };
+    spares = netherFillers = ensureEmergencyNetherBlocks = async () => {};
+    callFortress = async () => { testClock.ms += testClock.duration; throw Object.assign(new Error('interrupted'), { strategyInterrupted: true }) };
+    log = () => {};
+    module.exports = { run: () => STAGES.find(s => s.name === 'bastion').run(true), budget: () => [bastionSearchRuns, bastionSearchSeconds] }
+  `, { wrap: withClockFixture, globals: { testClock: clock, Date: class extends Date { static now() { return clock.ms } } } })
+  await ctx.module.exports.run()
+  assert.deepEqual(Array.from(ctx.module.exports.budget()), [1, 302])
+  clock.duration = 3000
+  await ctx.module.exports.run()
+  assert.deepEqual(Array.from(ctx.module.exports.budget()), [1, 312])
+})
+
 test('W12-1a: callFortress breaks repeated tactical BlockOff interrupts at (44,65,16) by descending & tunneling away before 3rd call', async () => {
   const calls: Array<{ method: string; params: any }> = []
   let fortressRuns = 0

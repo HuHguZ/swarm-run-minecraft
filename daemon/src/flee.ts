@@ -190,6 +190,20 @@ function cells (bot) {
   return v
 }
 
+// Вслепую предыдущий путь известен только по своим ногам. Расчёт нового отхода видит лишь
+// открытые глазу клетки и память прежних наблюдений, в том числе для луча от воображаемой позиции.
+function observedEscapeView (bot) {
+  const terrain = (require('./swarm-position') as typeof import('./swarm-position')).observedWorld(bot)
+  const view = Object.create(bot)
+  view._ndCells = true
+  view.blockAt = terrain.blockAt
+  view.world = { raycast: (from, dir, len) => {
+    const hit = (require('./pick') as typeof import('./pick')).blockOnRay(terrain, from, dir, len)
+    return hit && { position: hit.pos }
+  } }
+  return view
+}
+
 // The feet cell can contain the floor itself (slab, snow layer, stair tread).
 // Require the centre of the next step to rest on a real face at the current sole height.
 function levelPartialFloor(bot, p) {
@@ -524,7 +538,7 @@ function shaken (bot, hs, safeDist) {
 // Сам побег. Возвращает, когда вокруг безопасно, когда прижали (cornered) или
 // по времени. safeDist — дальше скольких блоков от ближайшего ходячего врага
 // считаем, что оторвались.
-async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reason = null, foes = [], chaseExit = false, goals = [], arena = null }: any = {}) {
+async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reason = null, foes = [], chaseExit = false, goals = [], arena = null, walkOnly = false }: any = {}) {
   const bot = session.bot
   if (arena?.avoid !== undefined && (!Array.isArray(arena.avoid) || !arena.avoid.every(e => e && [e.x, e.y, e.z, e.r].every(Number.isFinite) && e.r >= 0))) throw new Error('invalid arena avoid')
   try { bot.pathfinder.setGoal(null) } catch {}
@@ -562,7 +576,8 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
     while (!ctl.aborted && gameClock.now() < deadline) {
       if (!bot.entity || (bot.health ?? 20) <= 0) return { mode: 'погиб на бегу', from: [...fromNames] }
       // Стрелки — до дальности их оружия по jar (гаст 64): «оторвался» — когда ни один не видит или все дальше своей дальности.
-      const hs = hostilesAround(bot, 64, foes)
+      const visible = walkOnly ? new Set((require('./perception/eyes') as typeof import('./perception/eyes')).entities(bot, { radius: 64 }).filter(e => e.seen).map(e => e.id)) : null
+      const hs = hostilesAround(bot, 64, foes).filter(h => !visible || visible.has(h.e.id))
       // Overlapping loot exclusions are remembered risk, not physical walls or live hidden entities.
       for (const e of arena?.avoid || []) {
         const position = new Vec3(e.x, e.y, e.z)
@@ -583,7 +598,11 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
         }
       }
 
-      if (shaken(bot, hs, safeDist)) {
+      const pos = bot.entity.position
+      const stillRetreating = walkOnly && goals.length > 0 &&
+        Math.hypot(pos.x - goals[0].x, pos.z - goals[0].z) > 3 &&
+        Math.hypot(pos.x - start.x, pos.z - start.z) < 6
+      if (!stillRetreating && shaken(bot, hs, safeDist)) {
         stop()
         return {
           mode: 'оторвался',
@@ -606,20 +625,21 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
       }
       const retryEscape = !plan && (bot.entity.onGround !== false || !airborneMiss || !airborneMiss.equals(bot.entity.position.floored()))
       if (retryEscape || now >= replanAt || swell) {
-        plan = pickDirection(bot, hs, prevYaw, goals, arena, null, true)
+        const view = walkOnly ? observedEscapeView(bot) : bot
+        plan = pickDirection(view, hs, prevYaw, goals, arena, null, !walkOnly)
         // Прямой бег короткий (стены, комната) или прижали — путь по клеткам к выходу (ND_FLEE_ROUTE=0 — только лучи).
         if (process.env.ND_FLEE_ROUTE !== '0' && hs.some(h => h.doc.radius > 0 && h.d < 16) && (!plan || plan.drop || plan.run < 8)) {
-          const r = escapeRoute(bot, hs, 1500, 20, goals, arena)
+          const r = escapeRoute(view, hs, 1500, 20, goals, arena)
           if (r) {
             const end = new Vec3(r.to.x + .5, r.to.y, r.to.z + .5)
-            const cost = descentCost(bot, hs, end, goals, 0, Math.ceil(r.steps / SPRINT_BPS * 20)) + edgeRisk(bot, end) * 3 + enclosure(bot, end) * 2
+            const cost = descentCost(view, hs, end, goals, 0, Math.ceil(r.steps / SPRINT_BPS * 20)) + edgeRisk(view, end) * 3 + enclosure(view, end) * 2
             if (!plan?.drop || cost < plan.cost) plan = { yaw: r.yaw, run: r.steps, route: true }
           }
         }
         if (plan?.drop) {
           // Жемчуг сравниваем с тем же выходом до траты предмета; последний прицел пересчитается при броске.
           stop()
-          const pearl = await pearlOut(bot, hs, arena, plan.cost, goals)
+          const pearl = !walkOnly && await pearlOut(bot, hs, arena, plan.cost, goals)
           if (ctl.aborted) break
           if (pearl) return { mode: 'ушёл жемчугом вместо падения', pearl, at: xyz(bot.entity.position) }
           const ok = await runDrop(bot, ctl, plan, edgeGuard, arena, descent => bot.emit('nd_flee_drop', descent))
@@ -637,7 +657,7 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
           cornered++
           // Прижали, а в рюкзаке жемчуг — вылететь через головы (5 хп за
           // жизнь, если их больше шести).
-          if (cornered >= 2 && (bot.health ?? 20) > 6) {
+          if (!walkOnly && cornered >= 2 && (bot.health ?? 20) > 6) {
             const out = await pearlOut(bot, hs, arena)
             if (out) return { mode: 'прижали — ушёл жемчугом', pearl: out, from: [...fromNames], at: xyz(bot.entity.position) }
           }
@@ -677,7 +697,7 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
         // Рывок в сторону (10.10: «догоняю и бью одним ударом — пусть стрейфит резко»): быстрый преследователь (игрок, паук)
         // в 6 бл. — раз в 0.4–0.9 с (случайно, чтобы не читался ритм) уход на 50–80° туда, где свободно и тише, на 0.25–0.4 с.
         const fastNear = hs.find(h => !h.remembered && h.doc.radius && h.doc.fast && h.d < 6)
-        if (fastNear && now >= jukeNext) {
+        if (!walkOnly && fastNear && now >= jukeNext) {
           const turn = (50 + Math.random() * 30) * Math.PI / 180
           const side = [1, -1].map(sg => { const y = plan.yaw + sg * turn; const run = runLength(bot, { x: -Math.sin(y), z: -Math.cos(y) }, 4, 3, arena)
             return { y, ok: run.len >= 3 && insideArena(run.end, arena), cost: hs.reduce((a, h) => a + dangerAt(bot, run.end, h), 0) + Math.random() * 4 } })

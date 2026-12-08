@@ -7,6 +7,9 @@ import { type TacticalState } from '../src/tactics/state'
 import { commandedEscape } from '../src/tactics/minecraft/observe'
 import { TacticalSystem, digAirPocket } from '../src/tactics/minecraft/system'
 import { emergencySwimToLand } from '../src/survival/refuge-body'
+import { toShore } from '../src/survival/hold-out'
+import { rememberDryGround, rememberedSurfaceLand } from '../src/movement/water'
+import { occupiedByEntity } from '../src/build'
 
 function waterState (over: Partial<TacticalState> = {}): TacticalState {
   return {
@@ -60,6 +63,44 @@ function makeBlock (name: string, pos: Vec3, boundingBox = /^(air|cave_air|void_
     digTime: () => 500
   }
 }
+
+test('a thrown trident in the last refuge wall cell allows placement, while the Drowned itself blocks it', () => {
+  const cell = new Vec3(843, 63, -450), pos = cell.offset(.5, .25, .5)
+  const entities = { 2: { name: 'trident', position: pos, width: .5, height: .5 } }
+  const bot = { entities }
+  assert.equal(occupiedByEntity(bot, cell), null)
+  assert.equal(occupiedByEntity(bot, cell, { entities: [...Object.values(entities), { name: 'drowned', position: pos }] }), 'drowned')
+})
+
+test('in open ocean the swimmer returns towards its last visited dry bank beyond 64 blocks', async () => {
+  const ctl = { aborted: false }
+  const bank = new Vec3(-235, 71, -384)
+  let skyLight = 15, yaw = 0
+  const bot: any = { game: { dimension: 'overworld' }, entity: { position: bank.offset(.5, 0, .5), onGround: true }, health: 20,
+    food: 20, oxygenLevel: 20, entities: {}, blockAt: (p: Vec3) => {
+      const f = p.floored()
+      const name = f.x === bank.x && f.z === bank.z ? (f.y < bank.y ? 'sand' : 'air') : f.y <= 61 ? 'water' : 'air'
+      return { ...makeBlock(name, f), skyLight }
+    }, look: async (direction: number) => { yaw = direction },
+    setControlState: (key: string, active: boolean) => {
+      if (key !== 'forward' || !active) return
+      bot.entity.position = bot.entity.position.offset(-Math.sin(yaw) * 3, 0, -Math.cos(yaw) * 3)
+      ctl.aborted = true
+    } }
+  rememberDryGround(bot)
+  bot.entity.position = bank.offset(.5, -9.5, 125.5)
+  bot.entity.onGround = false
+  rememberDryGround(bot)
+  assert.deepEqual(rememberedSurfaceLand(bot), bank)
+  skyLight = 0
+  assert.equal(rememberedSurfaceLand(bot), null, 'a distant bank is irrelevant under a cave roof')
+  skyLight = 15
+  const result = await toShore({ bot }, ctl, { timeoutMs: 2000 })
+  assert.equal(result.ok, false, 'still swimming at the end of one leg')
+  assert.equal(result.shoreProgress, true)
+  assert.deepEqual(result.target, { x: bank.x, y: bank.y, z: bank.z })
+  assert.ok(Math.cos(yaw) > .99, 'swim north towards the island')
+})
 
 test('W4-3: commandedEscape protects refuge {shore:true} and flee in water, yielding only to lethal emergencies', () => {
   const ctl = { aborted: false, onAbort: [] as Array<() => void>, abort () { this.aborted = true } }

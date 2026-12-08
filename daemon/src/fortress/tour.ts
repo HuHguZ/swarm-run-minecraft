@@ -269,19 +269,25 @@ async function continueFortress (session, ctl, { deadline, planOnly = false, pla
   return out({ advanced,continuationTried:1,explored:visited.points.length,spawners:v.spawners,blazes:v.blazes,receipt:w })
 }
 
-function viewLeg (bot, visited, { toward = null, blocked = null }: any = {}) {
+function viewLeg (bot, visited, { toward = null, blocked = null, seenBricks = [], bearingDeck = false }: any = {}) {
   const { blockSeen }: typeof import('../pick') = require('../pick')
   const me = bot.entity.position
   const open = b => b && b.boundingBox === 'empty' && !/lava|water|fire/.test(b.name)
   let best = null
   let bestPrice = -Infinity
-  for (const p of bot.findBlocks({ matching: b => b.boundingBox === 'block', maxDistance: 16, count: 512 })) {
+  const near = bearingDeck ? [] : bot.findBlocks({ matching: b => b.boundingBox === 'block', maxDistance: 16, count: 512 })
+  const range = seenBricks.length ? 32 : 16
+  // В толще лимит ближайших 512 блоков выбирает почти одну породу под ногами.
+  // Поверхности моста, уже видимые в выбранном направлении, тоже годятся для обхода стены.
+  for (const p of [...seenBricks, ...near]) {
+    if (p.distanceTo(me) > range) continue
+    if (bearingDeck && Math.hypot(me.x - toward.x, me.z - toward.z) - Math.hypot(p.x + .5 - toward.x, p.z + .5 - toward.z) < 4) continue
     const b = bot.blockAt(p)
     if (!b?.shapes?.some(s => s[0] === 0 && s[2] === 0 && s[3] === 1 && s[4] === 1 && s[5] === 1)) continue
     const body = [1, 2].map(dy => bot.blockAt(p.offset(0, dy, 0)))
-    if (!body.every(b => seesBlock(bot, b) && open(b))) continue
+    if (!body.every(open) || !body.every(b => seesBlock(bot, b))) continue
     const feet = p.offset(0.5, 1, 0.5)
-    if (feet.distanceTo(me) < 0.8 || !blockSeen(bot, p, { range: 16 })) continue
+    if (feet.distanceTo(me) < 0.8 || !blockSeen(bot, p, { range })) continue
     const novel = Math.min(...visited.map(q => Math.hypot(feet.x - q.x, feet.z - q.z)))
     if (blocked && (novel < 0.8 || blocked.get(p.toString()) === [b, ...body].map(b => b.name).join(','))) continue
     const gain = toward ? me.distanceTo(toward) - feet.distanceTo(toward) : 0
@@ -367,7 +373,9 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     // S1f: ифриты видны рядом (≤ 16) или хп < 14 — обход с «пирогом» кончен: дальше бой ведёт blaze (коробка с окном, щит, отдых),
     // а не шаг по пеленгу под шары (s1f-H1-2: подсказки довели к спавнеру на 4 бл., огонь ифритов — смерть на 3.7 мин). ND_TOUR_STOP=0 — прежнее.
     // W50: if hp>=16 and blaze is 11..16 bl. away while F3 pie sees the spawner right ahead, take 1 quick peek step to register the spawner!
-    const closeBlazeStop = !!(v.blazes && (v.blazes.nearest <= 10 || (v.blazes.nearest <= 16 && ((bot.health ?? 20) < 16 || blazePeeked || spawnerHint(bot)?.by !== 'пирог'))))
+    const protectedFromStray = v.blazes && (require('../blaze/targets') as typeof import('../blaze/targets')).isolatedRangedBlaze(
+      (require('../blaze/potions') as typeof import('../blaze/potions')).hasEffect(bot, 'fire_resistance'), v.blazes.seen, v.blazes.nearest)
+    const closeBlazeStop = !!(v.blazes && !protectedFromStray && (v.blazes.nearest <= 10 || (v.blazes.nearest <= 16 && ((bot.health ?? 20) < 16 || blazePeeked || spawnerHint(bot)?.by !== 'пирог'))))
     if (pie && process.env.ND_TOUR_STOP !== '0' && (closeBlazeStop || (bot.health ?? 20) < 14)) { path.push({ handover: true, blazes: v.blazes, hp: Math.round(bot.health ?? 0) }); break }
     if (pie && v.blazes && v.blazes.nearest <= 16 && !closeBlazeStop) blazePeeked = true
     await keepBlocks(session, ctl)
@@ -379,9 +387,14 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
       .sort((a, b) => a.y - b.y)[0]
     const seek2Default = process.env.ND_BLZ_SEEK2 !== '0'
     const lead = !overhead && pie && hinted < 16 && process.env.ND_TOUR_PIE !== '0' ? spawnerHint(bot) : null
+    // Прямой ход по этому пеленгу не приблизил к цели. Следующий вызов тоже
+    // начинает с боковой видимой точки обзора, пока тело у того же препятствия.
+    const failedBearing = frontier.failedBearing
+    const reroute = lead?.by === 'пирог' && failedBearing && me.distanceTo(failedBearing.at) < 4 &&
+      Math.abs(((lead.yaw - failedBearing.yaw + 540) % 360) - 180) <= 30
     // W50: enable deckLong (fast 15–64 bl. bridge strides toward F3 pie / blazes / open-sky decks) BY DEFAULT
     // when standing on fortress deck (!advance), replacing the 1-block-at-a-time DFS deckLeg snail!
-    if (seek2Default && !advance && !overhead) {
+    if (seek2Default && !advance && !overhead && !reroute) {
       // Подсказка хода по палубе: пирог/слух (spawnerHint), иначе видимые ифриты (висят у спавнера ±4).
       const far = (v.blazeList || []).filter(b => b.distanceTo(me) > 6).sort((a, b) => a.distanceTo(me) - b.distanceTo(me))[0]
       const hint = lead || (pie ? spawnerHint(bot) : null) || (far ? { x: far.x, z: far.z, by: 'ифрит' } : null)
@@ -493,7 +506,7 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     const blazeLead = (v.blazeList || []).some(b => b.distanceTo(me) > 12)
     const pieLead = !advance && hint?.by === 'пирог'
     const farBrickLead = !advance && frontierTried >= 3 && (v.seenList || []).some(p => p.distanceTo(me) >= 16 && visited.every(q => Math.hypot(p.x - q.x, p.z - q.z) >= 12))
-    if (activeFrontier && !overhead && !pieLead && !blazeLead && !farBrickLead) {
+    if (activeFrontier && !overhead && (reroute || (!pieLead && !blazeLead && !farBrickLead))) {
       // W60 (w59-l25-ne-run slot-2: 4x "обход 4 остановок" in 7.2s with 0 movement):
       // yield activeFrontier once still >= 2 (BEFORE still >= 3 aborts the whole tour!) so climbTo/legTo breaks out!
       if (advance || (frontierTried < 4 && still < 2)) {
@@ -507,7 +520,7 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
         const rec = placeOf(session, PLACE)
         const brick = hint ? new Vec3(hint.x, me.y, hint.z) : (v.seenList || [])[0] || (rec && worlds.worldOfRecord(rec) === here ? new Vec3(rec.x, rec.y, rec.z) : null)
         // shortcut: видимый пол в 16 блоках; расширять по натурным отказам дальнего подхода.
-        const view = viewLeg(bot, views, { toward: brick, blocked: frontier.blocked })
+        const view = viewLeg(bot, views, { toward: brick, blocked: frontier.blocked, seenBricks: reroute ? v.seenList || [] : [] })
         if (view) {
           const before = me.clone()
           const fingerprint = [0, 1, 2].map(dy => bot.blockAt(view.offset(0, dy, 0))?.name).join(',')
@@ -546,14 +559,25 @@ async function tour (session, ctl, { deadline, hops = 8, pie = false, advance = 
     if (hint) {
       hinted++
       if (hint.by === 'пирог') lastHint = { yaw: hint.yaw, at: me.clone() }
-      const deck = Math.max(Math.floor(me.y), 52)
       const at0 = me.clone()
-      let w = await climbTo(session, ctl, new Vec3(hint.x, deck, hint.z), deadline)
+      const bearing = new Vec3(hint.x, me.y, hint.z)
+      const landing = hint.by === 'пирог' && !hint.vertical && (v.seenList || []).length
+        ? viewLeg(bot, views, { toward: bearing, seenBricks: v.seenList, bearingDeck: true, blocked: frontier.blocked }) : null
+      const top = landing || new Vec3(hint.x, Math.max(Math.floor(me.y), 52), hint.z)
+      let w = await climbTo(session, ctl, top, deadline)
       // «Дошёл», не сдвинувшись (s1f-S1-1: три подсказки подряд ok:true на месте 16,62,60) — тот же отрезок прямым ходом/штреком.
-      if ((!w.ok || bot.entity.position.distanceTo(at0) < 3) && !w.fought) w = await legTo(session, ctl, hint.x, hint.z, deadline, { preserveIron: false })
-      path.push({ to: { x: hint.x, z: hint.z }, hint: hint.by, yaw: hint.yaw, ok: w.ok, y: Math.floor(bot.entity.position.y), error: w.ok ? undefined : w.error })
-      stuckAt = bot.entity.position.distanceTo(at0) < 3 ? bot.entity.position.clone() : null
-      log('обход: подсказка', { ...hint, ok: w.ok, error: w.ok ? undefined : w.error, at: xyz(bot.entity.position) })
+      if (!landing && (!w.ok || bot.entity.position.distanceTo(at0) < 3) && !w.fought && !ctl.aborted) w = await legTo(session, ctl, hint.x, hint.z, deadline, { preserveIron: false })
+      const current = bot.entity.position
+      const gain = Math.hypot(at0.x - hint.x, at0.z - hint.z) - Math.hypot(current.x - hint.x, current.z - hint.z)
+      // F3 указывает азимут. Падение под мост не приближает к залу, даже если его азимут пройден.
+      const level = Math.min(at0.y, landing ? landing.y + 1 : at0.y)
+      const progressed = current.y >= level - 3 && (gain >= 3 || Math.hypot(current.x - hint.x, current.z - hint.z) <= 3)
+      if (hint.by === 'пирог') frontier.failedBearing = progressed ? null : { at: current.clone(), yaw: hint.yaw }
+      const ok = w.ok && progressed
+      const error = ok ? undefined : w.error || 'тело не приблизилось по пеленгу'
+      path.push({ to: { x: hint.x, z: hint.z }, hint: hint.by, yaw: hint.yaw, ok, gain, y: Math.floor(current.y), error })
+      stuckAt = progressed ? null : current.clone()
+      log('обход: подсказка', { ...hint, landing: landing ? xyz(landing) : undefined, ok, gain, error, at: xyz(current) })
       v = lookNow()
       continue
     }

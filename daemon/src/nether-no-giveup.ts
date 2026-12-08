@@ -13,11 +13,15 @@ interface BodyMemory {
   own: Map<string, string>
   floors: Map<string, string>
   trail: Cell[]
+  returnRoute?: { steps: Cell[]; cursor: number }
   failures: Map<string, number>
   recentDigs: Map<string, { count: number; at: number }>
   recentPos: Array<{ x: number; y: number; z: number; t: number; kind: string }>
   views: number
   attached: boolean
+  trailLoaded?: boolean
+  trailSavedAt?: number
+  trailSavedEnd?: string
 }
 const HARD_HAND_STONE = /^(cobbled_deepslate|deepslate|obsidian|crying_obsidian|blackstone|polished_blackstone|polished_blackstone_bricks|cracked_polished_blackstone_bricks|chiseled_polished_blackstone|basalt|polished_basalt|smooth_basalt|nether_bricks|cracked_nether_bricks|red_nether_bricks|end_stone)$/
 const OBSIDIAN_LIKE = /^(obsidian|crying_obsidian)$/
@@ -42,6 +46,7 @@ function memory(bot): BodyMemory {
   }
   if (m.dimension !== dimension(bot)) {
     m.dimension = dimension(bot); m.own.clear(); m.floors.clear(); m.trail = []; m.failures.clear(); m.recentDigs.clear(); m.recentPos = []; m.views = 0
+    m.trailLoaded = false; m.trailSavedAt = 0; m.trailSavedEnd = ''; delete m.returnRoute
   }
   return m
 }
@@ -55,9 +60,18 @@ export function recordOwnSupport(bot, p: Cell): void {
   if (own.size > 4096) own.delete(own.keys().next().value)
 }
 /** Starts with the first sensed body, never infers an unvisited route from chunks. */
-export function trackNetherBody(bot): void {
+export function trackNetherBody(bot, journal?: { state: any; patch: (update: (state: any) => void) => void }): void {
   if (!on() || !bot?.entity) return
   const m = memory(bot)
+  // После переподключения продолжаем только след того же тела у его последней
+  // записанной клетки. Новый заход через другой портал и смерть начинают свой след.
+  if (journal && inNether(bot) && !m.trailLoaded) {
+    m.trailLoaded = true
+    const saved = journal.state?.netherFootsteps
+    if (Array.isArray(saved) && saved.length && saved.length <= 4096 &&
+        saved.every(p => p && [p.x, p.y, p.z].every(Number.isInteger)) &&
+        vec(saved[saved.length - 1]).distanceTo(bot.entity.position) <= 3) m.trail = saved.slice()
+  }
   const sample = () => {
     if (!on() || !bot.entity) return
     const s = memory(bot)
@@ -72,19 +86,83 @@ export function trackNetherBody(bot): void {
     if (previous >= 0) s.trail.length = previous + 1
     else { s.trail.push(f); if (s.trail.length > 4096) s.trail.shift() }
   }
+  const save = () => {
+    if (!journal || !inNether(bot) || m.trail.length < 8) return
+    const end = key(m.trail[m.trail.length - 1])
+    if (end === m.trailSavedEnd) return
+    journal.patch(st => { st.netherFootsteps = m.trail.slice() })
+    m.trailSavedAt = clock.wall.now(); m.trailSavedEnd = end
+  }
   if (!m.attached) {
     m.attached = true
     bot.on('physicsTick', sample)
+    if (journal) bot.on('end', save)
     bot.on('death', () => {
       const s = memories.get(bot)
-      if (s) { s.own.clear(); s.floors.clear(); s.trail = []; s.failures.clear(); s.recentDigs.clear(); s.recentPos = []; s.views = 0 }
+      if (s) { s.own.clear(); s.floors.clear(); s.trail = []; s.failures.clear(); s.recentDigs.clear(); s.recentPos = []; s.views = 0; delete s.returnRoute }
+      if (journal?.state?.netherFootsteps) journal.patch(st => { delete st.netherFootsteps })
     })
   }
   sample()
+  // Сохранение на отключении и раз в полминуты реального времени при опросе
+  // кампании, чтобы ускоренный сервер не писал на диск с частотой игровых тиков.
+  if (clock.wall.now() - (m.trailSavedAt || 0) >= 30000) save()
 }
 
 /** Только чтение: след тела в Аду (клетки ног на твёрдом полу, петли сняты), от раннего к позднему (blz: ND_BLZ_RETRACE). */
 export function netherTrail(bot): Cell[] { const m = memories.get(bot); return m && inNether(bot) ? m.trail.slice() : [] }
+
+export function returnRoute(bot) {
+  const m = memory(bot)
+  if (!inNether(bot) || m.trail.length < 8 && !m.returnRoute) return null
+  // Отступление от мобов само добавляет новые следы. Они не являются дорогой, которой тело пришло в зал.
+  return m.returnRoute ??= { steps: m.trail.slice(), cursor: m.trail.length - 1 }
+}
+export function clearReturnRoute(bot) { const m = memories.get(bot); if (m) delete m.returnRoute }
+
+/** Первые по хронологии собственные шаги в пределах одного отхода: старый проход может огибать стену. */
+export function returnTrailSteps(bot): Cell[] {
+  const route = returnRoute(bot)
+  if (!route) return []
+  const me = bot.entity.position
+  const steps: Cell[] = []
+  for (let i = 0; i <= route.cursor; i++) {
+    const p = route.steps[i]
+    const far = Math.hypot(p.x + .5 - me.x, p.y - me.y, p.z + .5 - me.z)
+    if (far < 8 || far > 32 || steps.some(q => Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z) < 6)) continue
+    const floor = vec(p).offset(0, -1, 0)
+    if (!pick.blockSeen(bot, floor, { range: 34 })) continue
+    const block = bot.blockAt(floor)
+    if (!block || block.boundingBox !== 'block' || hazard.test(block.name)) continue
+    steps.push({ x: p.x + .5, y: p.y, z: p.z + .5 })
+    if (steps.length === 3) break
+  }
+  return steps
+}
+
+/** A gap in our trail can still have a visible landing in the direction of the route. */
+export function visibleRetreatLandings(bot, toward): Cell[] {
+  if (!Number.isFinite(toward?.x) || !Number.isFinite(toward?.z)) return []
+  const me = bot.entity.position, eye = pick.eyeOf(bot)
+  const angle = Math.atan2(toward.z - me.z, toward.x - me.x)
+  const landings: Cell[] = []
+  for (const turn of [0, Math.PI / 8, -Math.PI / 8]) {
+    for (const slope of [.09, .16, .28, .45]) {
+      const direction = new Vec3(Math.cos(angle + turn), -slope, Math.sin(angle + turn)).normalize()
+      const hit = pick.blockOnRay(bot, eye, direction, 32)
+      if (!hit || hit.t < 8 || !full(hit.block) || hit.pos.y + 1 < me.y - 4) continue
+      // Only a visible upper face is a landing. A wall face says nothing about the space on top.
+      if (Math.abs(eye.y + direction.y * hit.t - (hit.pos.y + 1)) > .01) continue
+      const feet = hit.pos.offset(.5, 1, .5)
+      if (landings.some(p => feet.distanceTo(vec(p)) < 5)) continue
+      const space = [1, 2].map(up => bot.blockAt(hit.pos.offset(0, up, 0)))
+      if (!space.every(b => empty(b) && sight.seesBlock(bot, b))) continue
+      landings.push({ x: feet.x, y: feet.y, z: feet.z })
+      if (landings.length === 2) return landings
+    }
+  }
+  return landings
+}
 
 /** One concrete recovery attempt. Unknown geometry and failed actions never prove impossibility. */
 export async function recoverNether(session, ctl, p: any = {}) {
@@ -98,6 +176,8 @@ export async function recoverNether(session, ctl, p: any = {}) {
   const own = p => full(read(p)) && m.own.get(key(p)) === read(p).name
   const free = p => empty(read(p)) && seen(p)
   const stand = p => full(read(at(p, 0, -1))) && seen(at(p, 0, -1)) && free(p) && free(at(p, 0, 1))
+  // До схода с края голова остаётся на прежней высоте. Низкий навес блокирует шаг даже при свободной площадке ниже.
+  const headClear = to => to.y === me.y || free(to.y > me.y ? at(me, 0, 2) : at(to, 0, 2))
   const items = () => bot.inventory.items()
   const count = re => items().filter(i => re.test(i.name)).reduce((n, i) => n + i.count, 0)
   const inv0 = items().map(i => `${i.name}:${i.count}:${i.durabilityUsed || 0}`).sort().join('|')
@@ -242,7 +322,7 @@ export async function recoverNether(session, ctl, p: any = {}) {
   const steps: Cell[] = []
   for (const [x, z] of around) for (const y of [-1, 0, 1]) {
     const to = at(me, x, y, z)
-    if (stand(to) && (y !== 1 || free(at(me, 0, 2)))) steps.push(to)
+    if (stand(to) && headClear(to)) steps.push(to)
   }
   // Trail is a sequence of grounded, physically visited body cells. Revalidate the immediate next step.
   const back = m.trail.slice(0, Math.max(0, m.trail.findIndex(q => key(q) === key(me))))
@@ -271,7 +351,7 @@ export async function recoverNether(session, ctl, p: any = {}) {
   // Controlled clutch: build a visible supported stair before moving, never jump toward an unconfirmed block.
   if (filler) for (const [x, z] of around) for (const dy of [-1, 0]) {
     const to = at(me, x, dy, z), floor = at(to, 0, -1)
-    if (!free(to) || !free(at(to, 0, 1)) || !empty(read(floor)) || !seen(floor)) continue
+    if (!free(to) || !free(at(to, 0, 1)) || !headClear(to) || !empty(read(floor)) || !seen(floor)) continue
     const faces = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]
     const anchored = faces.some(([dx,dy,dz]) => {
       const ref = at(floor, dx, dy, dz)
@@ -366,10 +446,13 @@ export async function recoverNether(session, ctl, p: any = {}) {
   add('explore', null, 45, lowHpRisk(.01), 'конкретная штатная разведка нового вида: видимые стебли, радиус 32, шаг 16, бюджет 45 с')
 
   const signature = `${dimension(bot)}|${key(me)}|${inv0}|${Math.floor(bot.health)}|${candidates.map(c => c.key).sort().join(';')}`
+  const recent = m.recentPos.filter(r => clock.now() - r.t < 120000)
   // Failed choices are repriced in unchanged evidence. The next alternative is no longer starved by a cheap failure.
   for (const c of candidates) {
     c.failures = m.failures.get(signature + '|' + c.key) || 0
-    c.retrySeconds = Math.min(3600, 15 * (2 ** Math.min(9, c.failures) - 1))
+    // Возврат на тот же след остаётся повтором и после изменения инвентаря или обзора.
+    const revisits = (c.kind === 'walk' || c.kind === 'trail') ? recent.filter(r => key(r) === key(c.target)).length : 0
+    c.retrySeconds = Math.min(3600, 15 * (2 ** Math.min(9, c.failures + revisits) - 1))
     c.cost = c.seconds + c.risk * 3600 + c.retrySeconds
   }
   if (candidates.length === 1 || candidates.filter(c => c.kind !== 'explore').every(c => c.failures > 0)) {
@@ -444,7 +527,7 @@ export async function recoverNether(session, ctl, p: any = {}) {
         recordOwnSupport(bot,chosen.floor)
         changed = true
       }
-      if (stand(to)) await (require('./sealed') as typeof import('./sealed')).stepMove(bot, ctl, { kind: to.y > me.y ? 'up' : to.y < me.y ? 'down' : 'flat', to }, () => stand(to))
+      if (stand(to) && headClear(to)) await (require('./sealed') as typeof import('./sealed')).stepMove(bot, ctl, { kind: to.y > me.y ? 'up' : to.y < me.y ? 'down' : 'flat', to }, () => stand(to) && headClear(to))
       changed ||= key(cell(bot.entity.position)) !== key(me) && bot.entity.onGround
     } else if (chosen.kind === 'tower') {
       if (free(at(me, 0, 2))) await build.towerUp(bot, ctl, 1, { item: chosen.item, sneak: true, fast: true })
@@ -529,7 +612,7 @@ export async function recoverNether(session, ctl, p: any = {}) {
     m.recentPos.push({ ...afterCell, t: finishNow, kind: chosen.kind })
     while (m.recentPos.length > 8) m.recentPos.shift()
     const within3 = m.recentPos.filter(rp => finishNow - rp.t < 120000 && Math.hypot(rp.x - afterCell.x, rp.y - afterCell.y, rp.z - afterCell.z) <= 3).length
-    if (progressed && within3 >= 4) {
+    if (progressed && within3 >= 4 && recent.some(r => key(r) === key(afterCell))) {
       progressed = false
       out.stalled = 'oscillation-radius-3'
       out.why = `осцилляция в радиусе 3 бл. (${within3} вызовов подряд) — не прогресс`

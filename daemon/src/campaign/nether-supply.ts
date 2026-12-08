@@ -1,3 +1,17 @@
+/** Repeating an observed trip without its provisions risks paying both legs again.
+ * FindFood succeeds at three travel rations; a partial refill buys a share of the trip. */
+export function foodReturnMissing(food: number): number {
+  return Math.max(0, 1 - food / 3)
+}
+
+export function foodReturnNeeded(food: number, health: number, hunger: number): boolean {
+  return food <= 0 || (food < 2 && (health < 16 || hunger < 14))
+}
+
+export function deepFoodAscentSeconds(y: number): number {
+  return y < 10 ? (64 - y) * 2.5 : 0
+}
+
 export interface NetherSupplyState {
   dimension: string
   health: number
@@ -54,7 +68,8 @@ export interface NetherToolsReadyOptions {
 // Доски и верстак нужны для пополнения, а не для использования уже готовых кирок.
 // Когда фактический запас взмахов покрывает задачу (по дистанции цели), будущий крафт не задерживает путь.
 export function netherToolsReady(state: NetherSupplyState, opts?: NetherToolsReadyOptions): boolean {
-  if (!pick(state)) return false
+  // Деревянные и золотые кирки открывают штрек к сундуку. Если более прочная кирка уже крафтится на месте, берём её первой.
+  if (!pick(state) && (!quantity(state, /^(wooden|golden)_pickaxe$/) || pickCraftable(state))) return false
   if (state.pickSwings >= 260) return true
   if (opts && (opts.requiredSwings != null || opts.taskDistance != null)) {
     // W17B-2: уже у самого бастиона (<= 32 бл.) с железной/алмазной/незеритовой киркой >= 15 взмахов
@@ -67,6 +82,11 @@ export function netherToolsReady(state: NetherSupplyState, opts?: NetherToolsRea
     if (state.pickSwings >= need && (!pickCraftable(state) || state.pickSwings >= Math.min(260, need + 40))) return true
   }
   return process.env.ND_NE_TOOLS_SOFT === '1' && state.pickSwings >= 100 && !pickCraftable(state)
+}
+// Сундуки можно осмотреть с любой киркой. Без намеченного золота approachSite начинает обзор в 40 блоках.
+export function bastionChestToolsReady(state: NetherSupplyState, distance: number): boolean {
+  return Number.isFinite(distance) && !quantity(state, /^(iron|diamond|netherite)_pickaxe$/) &&
+    netherToolsReady(state, { taskDistance: Math.max(0, distance - 40) })
 }
 // Кирка крафтится из принесённого сейчас, без похода за деревом: палки (или дерево на палки), алмаз/железо/камень, верстак (или 4 доски).
 export function pickCraftable(state: NetherSupplyState): boolean {
@@ -162,10 +182,7 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
   const stickNeed = quantity(state, /^stick$/) >= 2 ? 0 : 2
   // W28 (w27-l3-fullrun slot-4@63m): при наличии верстака, камня/блэкстоуна/железа и >=2 досок на палки —
   // это уже готовый рецепт 2 каменных кирок (=262 взмаха!) без похода за стеблями и без ReturnHomeForSupply.
-  const carriedRecipe = (quantity(state, /^stick$/) >= 2 && (diamond(state) >= 3 || stone(state) >= 3 || quantity(state, /^iron_ingot$/) >= 3) &&
-    planks(state) >= tableNeed) ||
-    (tableNeed === 0 && hasCarryHead && wood(state) >= stickNeed) ||
-    (diamond(state) >= 3 && wood(state) >= tableNeed + stickNeed)
+  const carriedRecipe = hasCarryHead && wood(state) >= tableNeed + stickNeed
   // Готовый рецепт пополняет кирку сейчас (алмазная 1561 / железная 250 / каменная 131); дерево для следующей замены не задерживает этот крафт.
   const minCraftWood = tableNeed + stickNeed + (woodenPickNeeded ? 3 : 0)
   // W17B-2 + W30 (w29-l25-ne-run slot-1,2): at critical pick depletion (<20 swings or 0 picks) with a crafting_table,
@@ -175,7 +192,9 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
   if (!(await ensureWood(firstWood))) return result(`нет безопасного дерева на ближайший крафт (${firstWood} досок)`)
   if (!quantity(state, /^crafting_table$/) && (!(await craft('crafting_table')) || !quantity(state, /^crafting_table$/))) return result('не удалось восстановить верстак')
   for (let attempt = 0; attempt < 4 && safe() && (!pick(state) || state.pickSwings < 260); attempt++) {
-    const stickWoodNeed = (diamond(state) >= 3 || (quantity(state, /^crafting_table$/) > 0 && hasCarryHead && (!pick(state) || state.pickSwings < 131))) ? 2 : RESERVE + 2
+    // При восстановлении стола доски на первую партию палок уже учтены в том же рецепте.
+    const sticksBudgeted = attempt === 0 && tableNeed > 0 && carriedRecipe
+    const stickWoodNeed = (sticksBudgeted || diamond(state) >= 3 || (quantity(state, /^crafting_table$/) > 0 && hasCarryHead && (!pick(state) || state.pickSwings < 131))) ? 2 : RESERVE + 2
     if (quantity(state, /^stick$/) < 2 && (!(await ensureWood(stickWoodNeed)) || !(await craft('stick', 4)))) break
     if (diamond(state) < 3 && quantity(state, /^iron_ingot$/) < 3 &&
       (!quantity(state, /^(iron|diamond|netherite)_pickaxe$/) || stone(state) < 3)) {

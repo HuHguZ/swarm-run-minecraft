@@ -110,8 +110,14 @@ function netherTunnel (this: any, p: any = {}) {
       // Вслепую в Аду — закрытым штреком по видимому (tunnelTo планирует по скрытому объёму: Codex q9, честность главной метрики).
       const NC: typeof import('../nether-cover') = require('../nether-cover')
       if (NC.blind() && (require('../worlds') as typeof import('../worlds')).worldOf(this.bot) === 'the_nether') {
-        const c = await NC.coveredTo(this, ctl, t, { deadline: gameClock.now() + budget * 1000, radius: p.radius ?? 4 })
-        return { ...c, note: c.ok ? `закрытым штреком дошёл: отрезков ${c.segs}, шагов ${c.moved}, копок ${c.dug}` : `закрытый штрек встал: ${c.why}` }
+        const bot = this.bot
+        const restore = p.ironOk === false
+          ? (require('../fortress/legs') as typeof import('../fortress/legs')).protectBastionTravelPick(bot, this.mcData, ctl)
+          : null
+        try {
+          const c = await NC.coveredTo(this, ctl, t, { deadline: gameClock.now() + budget * 1000, radius: p.radius ?? 4, matchY: p.matchY === true, approachWall: p.approachWall === true })
+          return { ...c, note: c.ok ? `закрытым штреком дошёл: отрезков ${c.segs}, шагов ${c.moved}, копок ${c.dug}` : `закрытый штрек встал: ${c.why}` }
+        } finally { restore?.() }
       }
       const r = await tunnelTo(this, ctl, t, { band: p.band, radius: p.radius ?? 4, via: p.via, budgetCheck: p.budgetCheck === true, ironOk: p.ironOk === true, noBreachNear: nb, deadline: gameClock.now() + budget * 1000, log: (w, d) => console.log('[tunnel] ' + w + ' ' + JSON.stringify(d)) })
       delete r.own

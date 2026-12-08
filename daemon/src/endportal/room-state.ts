@@ -63,6 +63,12 @@ export const roomKey = v => `${v.x},${v.y},${v.z}`
 export function roomMark (rx: RoomRun) {
   const { bot, visited } = rx
   const f = bot.entity.position.floored()
+  const memory = rx.session._roomExplore
+  if (memory.failedFrom && f.distanceTo(memory.failedFrom) >= 5) {
+    rx.failed.clear()
+    rx.picks.clear()
+    delete memory.failedFrom
+  }
   if (!visited.some(v => v.distanceTo(f) < 4)) visited.push(f)
   rx.walked += bot.entity.position.distanceTo(rx.last)
   rx.last = bot.entity.position.clone()
@@ -145,7 +151,7 @@ export async function enterExplore (rx: RoomRun) {
 
 // Итог обхода: увиденная комната (центр, рамки с оком) в память, или почему не нашёл.
 export function roomReport (rx: RoomRun) {
-  const { session, ctl, bot, t0, deadline, frameId, went, visited, frontier, legs, seenFrames, spawner, bricksSeen } = rx
+  const { session, ctl, bot, t0, deadline, went, visited, frontier, legs, seenFrames, spawner, bricksSeen } = rx
   const detail: any = {
     found: seenFrames.length > 0,
     frames: seenFrames.length,
@@ -160,8 +166,8 @@ export function roomReport (rx: RoomRun) {
     seconds: Math.round((gameClock.now() - t0) / 1000)
   }
   if (seenFrames.length) {
-    const all = bot.findBlocks({ matching: [frameId], maxDistance: 12, point: seenFrames[0].position, count: 24 })
-    const withEye = all.filter(pos => { const b = bot.blockAt(pos); return b && String(b.getProperties().eye) === 'true' }).length
+    const all = seenFrames.map(block => block.position)
+    const withEye = seenFrames.filter(block => String(block.getProperties().eye) === 'true').length
     const c = all.reduce((a, v) => a.plus(v), new Vec3(0, 0, 0)).scaled(1 / all.length)
     const centre = { x: Math.floor(c.x), y: all[0].y, z: Math.floor(c.z) }
     detail.room = { centre, frames: all.length, withEye, empty: all.length - withEye }
@@ -172,7 +178,7 @@ export function roomReport (rx: RoomRun) {
   } else {
     detail.stopped = ctl.aborted ? 'прервано' : (gameClock.now() >= deadline ? 'время вышло' : 'куда идти дальше, не вижу')
     detail.note = `${went && Number.isFinite(went.descentSeconds) ? `(спуск ${went.descentSeconds} с) ` : ''}Рамок не увидел: прошёл ${detail.walked} блоков, ${legs.length} переходов, кирпича видно ${bricksSeen}. ` +
-      'Позови ещё раз — граница разведки строится заново от того места, где стою.'
+      `Запомнил посещённых точек: ${visited.length}, осталось направлений обхода: ${frontier.size}.`
   }
   return detail
 }

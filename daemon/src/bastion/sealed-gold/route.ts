@@ -471,7 +471,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
           log('штрек: клетка копки исключена из плана', { cell: dk, why: digFail[2], count: cnt })
         }
       }
-      const hazardCell = /(?:жидкость|новый проём) после вскрытия у (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
+      const hazardCell = /жидкость после вскрытия у (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
       if (hazardCell) {
         ;(S.badDigs ||= new Set()).add(hazardCell[1])
         S.view?.forget?.()
@@ -574,12 +574,13 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         return 'next'
       }
     }
-    if (fresh) {
-      const openCell = /новый проём после вскрытия у (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
-      if (openCell) {
-        ;(S.badDigs ||= new Set()).add(openCell[1])
-        S.view?.forget?.()
-      }
+    const openCell = /новый проём после вскрытия у (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
+    if (openCell) {
+      // Это открытая соседняя клетка. Закладка ставилась в забой перед ней.
+      ;(S.badFloors ||= new Set()).add(openCell[1])
+      S.badDigs?.delete(openCell[1])
+      S.own.delete(openCell[1])
+      S.view?.forget?.()
     }
     log('штрек: стоп', { why: ex.why, done: ex.done, of: r.path.length, at: xyz(atNow), ...(fresh ? { info: S.infoStops } : {}), ...(bubbleStalled ? { stalled: true } : {}) })
     if (bubbleStalled || (S.infoStops || 0) >= 24) {

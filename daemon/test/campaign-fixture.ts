@@ -20,6 +20,7 @@ function campaign (state, situation, handle: (...args: any[]) => any = () => ({}
       wantBeds: n => { wantBeds = n },
       defers: name => STAGES.find(s => s.name === name).defer(),
       boot: () => ws.listeners.get('open')(), intelligenceObservation, executeStrategy,
+      chores: () => loopChores({ cooling: () => false }),
       keepStages: names => { const keep = STAGES.filter(s => names.includes(s.name)); STAGES.splice(0, STAGES.length, ...keep) },
       ironOnly: run => { STAGES.splice(0, STAGES.length, { name: 'iron', needed: () => !have(PICK_IRON),
         ready: () => true, defer: () => false, done: () => have(PICK_IRON) > 0, run }); },

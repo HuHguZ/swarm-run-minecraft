@@ -206,6 +206,12 @@ function witherClose (bot) {
     e.position.distanceTo(bot.entity.position) < 3.6 && seesMob(bot, e)) || null
 }
 
+// Странствующий ифрит тоже спавнится на мосту. Издали под действующей
+// огнестойкостью его шары не опасны, а одиночная цель не указывает зал.
+export function isolatedRangedBlaze (fireproof: boolean, seen: number, nearest: number) {
+  return fireproof && seen === 1 && nearest > 6
+}
+
 export {
   EYES_WANTED, SPAWNER_PLACE, clamp, log, rodsShort, reachTo, seesMob, ents, nearestBlaze, visibleSpawner,
   droppedRods, isRod, lavaNear, arrowsOnFloor, liveBlazes, watchers, sweepRisk, neutralBlockingHit, bystanderOnLine, OTHER_FOES,

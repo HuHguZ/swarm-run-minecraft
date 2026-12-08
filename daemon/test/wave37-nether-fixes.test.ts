@@ -7,7 +7,7 @@ import { REPO_ROOT } from '../src/paths'
 
 test('W37-1: sealed-gold/route.ts blacklists lava/opening cells into S.badDigs, bad floors into S.badFloors, and skips only stuck endTargets on bubbleStalled', () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'daemon', 'src', 'bastion', 'sealed-gold', 'route.ts'), 'utf8')
-  assert.match(src, /const hazardCell = \/\(\?:жидкость\|новый проём\) после вскрытия у/)
+  assert.match(src, /const hazardCell = \/жидкость после вскрытия у/)
   assert.match(src, /const badFloorCell = \/пол хода /)
   assert.match(src, /\(S\.badFloors \|\|= new Set\(\)\)\.add\(badFloorCell\[1\]\)/)
   assert.match(src, /const openCell = \/новый проём после вскрытия у /)

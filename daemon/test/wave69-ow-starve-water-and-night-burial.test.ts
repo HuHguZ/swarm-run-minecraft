@@ -2,6 +2,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { campaignVm } from './campaign-source'
+import { quickBreak } from '../src/mining/dig-core'
+
+test('emergency drift can pay the native hand-dig time for granite under water without consuming ore', () => {
+  const registry = require('minecraft-data')('1.21.11')
+  const Block = require('prismarine-block')('1.21.11')
+  const granite = Block.fromStateId(registry.blocksByName.granite.defaultState)
+  const ore = Block.fromStateId(registry.blocksByName.iron_ore.defaultState)
+  const bot = { inventory: { items: () => [] } }
+  const ms = granite.digTime(null, false, false, false, [], {})
+  assert.ok(ms > 1500 && ms < 20000)
+  assert.equal(quickBreak(bot, granite), false)
+  assert.equal(quickBreak(bot, granite, ms - 1), false)
+  assert.equal(quickBreak(bot, granite, ms), true)
+  assert.equal(quickBreak(bot, ore, 20000), false)
+})
 
 // ============================================================================
 // W69-1 (P0 #1 — w68-l3-fullrun slot-3@64.1m WATCHDOG:food, 2 551 lines):

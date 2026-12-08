@@ -104,7 +104,7 @@ async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: 
     try { await actions.craft(session, ctl, { item: 'crafting_table', count: 1 }) } catch {}
     if (!hasTableHandy(bot, session.mcData)) return 0
   }
-  for (let i = 0; i < want && !ctl.aborted; i++) {
+  while (made < want && !ctl.aborted) {
     if (countOf(bot, STONE_MAT) < 3) break
     // pickBudget считает и брёвна: этот запас надо реально распаковать, иначе после первой кирки
     // при одной доске и трёх брёвнах весь длинный маршрут копался рукой (main 30.09).
@@ -118,9 +118,12 @@ async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: 
       if (countOf(bot, /^stick$/) - reserve() < 2) break
     }
     const n = lowPicks(bot)
-    try { await actions.craft(session, ctl, { item: 'stone_pickaxe', count: 1 }) } catch {}
-    if (lowPicks(bot) <= n) break
-    made++
+    const count = Math.min(want - made, Math.floor((countOf(bot, /^stick$/) - reserve()) / 2),
+      Math.floor(countOf(bot, STONE_MAT) / 3))
+    try { await actions.craft(session, ctl, { item: 'stone_pickaxe', count }) } catch {}
+    const added = lowPicks(bot) - n
+    if (added <= 0) break
+    made += added
   }
   return made
 }

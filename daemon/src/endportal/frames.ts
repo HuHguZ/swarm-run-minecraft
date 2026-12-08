@@ -6,6 +6,7 @@ import { goals } from 'mineflayer-pathfinder'
 import { sleep, xyz } from '../movement'
 import { itemNamed, countOf, equipBestTool } from '../items'
 import { eyePos } from '../perception'
+import { seesBlock } from '../sight'
 import * as worlds from '../worlds'
 import * as pick from '../pick'
 import { ROOM, clamp, placeOf, savePlace, walkTo, visibleOf } from './common'
@@ -164,7 +165,9 @@ function scanPortalBlocks (bot, id, name, anchor, radius = 12) {
     if (!p) return
     const f = p.floored ? p.floored() : new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))
     const k = `${f.x},${f.y},${f.z}`
-    if (!seen.has(k)) seen.set(k, f)
+    if (seen.has(k)) return
+    const b = bot.blockAt(f)
+    if (b && b.name === name && seesBlock(bot, b)) seen.set(k, f)
   }
   // Mineflayer findBlocks(maxDistance=8) использует OctahedronIterator радиусом 1 (L1<=1) и пропускает
   // диагональные чанки, когда портальная комната сидит на углу чанков (w17b-l2-sh-dragon s4: 11/12 и 10/12).
@@ -269,9 +272,9 @@ async function fillFrames (session, ctl, p: any = {}) {
   let already = scanPortalBlocks(bot, portalId, 'end_portal', anchor, 12)
   // Видно 3..11 рамок (например, 11/12 с порога комнаты — w17b-l2-sh-dragon s4): сам шагни к центру/недостающей дуге
   // кольца (обходя лаву и ступени), досмотри 12-ю рамку и вставь очи вместо отказа «подойди ближе».
-  if (already.length < 9 && frames.length >= 3 && frames.length < 12) {
+  if (!already.length && frames.length >= 3 && frames.length < 12) {
     const triedSpots = new Set<string>()
-    for (let step = 0; step < 2 && frames.length < 12 && already.length < 9 && !ctl.aborted && gameClock.now() < deadline - 15000; step++) {
+    for (let step = 0; step < 2 && frames.length < 12 && !already.length && !ctl.aborted && gameClock.now() < deadline - 15000; step++) {
       const center = estimateRingCenter(frames)
       anchor = center
       const spot = pickRingApproachSpot(bot, center, frames, triedSpots)
@@ -289,7 +292,7 @@ async function fillFrames (session, ctl, p: any = {}) {
       already = scanPortalBlocks(bot, portalId, 'end_portal', center, 12)
     }
   }
-  if (already.length >= 9) {
+  if (already.length) {
     const c = already.reduce((a, v) => a.plus(v), new Vec3(0, 0, 0)).scaled(1 / already.length)
     const portal = { x: Math.floor(c.x), y: already[0].y, z: Math.floor(c.z) }
     if (p.enter) {
@@ -420,7 +423,7 @@ async function fillFrames (session, ctl, p: any = {}) {
   const after = scanPortalBlocks(bot, frameId, 'end_portal_frame', anchor, 12)
     .map(pos => frameState(bot, pos)).filter(Boolean)
   const withEye = after.filter(f => f.eye).length
-  const lit = portal.length >= 9
+  const lit = portal.length > 0
   const detail: any = {
     lit,
     portalBlocks: portal.length,
@@ -436,8 +439,8 @@ async function fillFrames (session, ctl, p: any = {}) {
   if (lit) {
     const c = portal.reduce((a, v) => a.plus(v), new Vec3(0, 0, 0)).scaled(1 / portal.length)
     detail.portal = { x: Math.floor(c.x), y: portal[0].y, z: Math.floor(c.z) }
-    savePlace(session, ROOM, { ...detail.portal, dimension: 'overworld', lit: true, note: 'портал в Край ГОРИТ: 9 клеток end_portal; шаг внутрь — сразу Край (задержки нет)' },
-      `портал в Край горит: центр ${detail.portal.x},${detail.portal.y},${detail.portal.z}`)
+    savePlace(session, ROOM, { ...detail.portal, dimension: 'overworld', lit: true, note: `портал в Край горит, видно клеток end_portal: ${portal.length}` },
+      `портал в Край горит: ${detail.portal.x},${detail.portal.y},${detail.portal.z}`)
     detail.note = `Портал в Край горит: ${portal.length} клеток end_portal над лавой. Вставил ${placed.length} глаз(а). ` +
       'Шаг в портал переносит в Край сразу, без задержки, и назад оттуда только через дракона — не наступай случайно.'
     if (p.enter) {

@@ -3,6 +3,8 @@
 import { Vec3 } from 'vec3'
 import { eyeOf, blockOnRay, faceAim } from '../pick'
 import { withTimeout } from '../build'
+import { missingHarvestTool } from '../items'
+import { bestFor } from '../tools'
 
 
 export const UP = new Vec3(0, 1, 0)
@@ -33,6 +35,16 @@ export const isSolid = b => !!b && b.boundingBox === 'block' && !hasFluid(b)
 export const isEmptyish = b => !!b && b.boundingBox === 'empty' && !/lava/.test(b.name)
 export const eyes = eyeOf
 export const centre = p => p.offset(0.5, 0.5, 0.5)
+
+// При расчистке нужен проём. Даже слабой киркой руду можно разбить, потеряв дроп.
+export function clearanceDig (bot, block, mcData) {
+  const problem = block.boundingBox === 'empty' ? null : missingHarvestTool(bot, block, mcData)
+  if (problem && /_ore$/.test(block.name)) {
+    const { ms } = bestFor(bot, block)
+    if (Number.isFinite(ms) && ms <= 30000) return { problem: null, timeout: Math.max(8000, ms + 1500) }
+  }
+  return { problem, timeout: 8000 }
+}
 
 // Геометрия раскладки: at(i,j) — клетки рамы и проёма, F(i,j) — ряд перед ней.
 export function geom (origin, axis, side) {

@@ -9,7 +9,7 @@ describe('Wave 68 Nether: goldless Piglin-opening stair detour, approached tunne
   it('W68-1: stages/nether.ts ducks under Piglin openings via dig_down stairs on blindApproach & sideSwitch and credits approached toward tunnelProgress', () => {
     const netherSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/nether.ts'), 'utf8')
     assert.match(netherSrc, /\/piglin\|hoglin\|newly visible opening\|проём\/i\.test\(ntWhy\)/)
-    assert.match(netherSrc, /проём с пиглином\/хоглином без золота — спускаюсь лестницей в толщу перед обходом/)
+    assert.match(netherSrc, /без золота — спускаюсь лестницей в толщу перед обходом/)
     assert.match(netherSrc, /if \(!got && approached && far > 40 && !\(b\.gold && b\.gold\.length\) && \/до бастиона не дошёл\/\.test\(String\(d\.stopped \|\| ''\)\)\)/)
     assert.match(netherSrc, /обходной штрек упёрся в проём/)
   })

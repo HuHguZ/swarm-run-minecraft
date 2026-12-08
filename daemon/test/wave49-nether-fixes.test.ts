@@ -10,7 +10,7 @@ describe('Wave 49 Nether: barter 50-ingot seek resilience, y>=62 ceiling descent
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
     assert.match(seekSrc, /const heard = heardFails < 2 \? all\.find\(e => e\.name === 'piglin' && !e\.seen && e\.heard\) : null/)
     assert.match(seekSrc, /const heardCloseBlocked = !!heard && !r\.ok && Math\.hypot\(to\.x - me\.x, to\.z - me\.z\) <= 14/)
-    assert.match(seekSrc, /if \(process\.env\.ND_SEEK_LURE !== '0' && pg\.dist <= 15 && gold\(bot\) > keep/)
+    assert.match(seekSrc, /if \(process\.env\.ND_SEEK_LURE !== '0' && trader && trader\.dist <= 15 && gold\(bot\) > keep/)
 
     const netherSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/nether.ts'), 'utf8')
     assert.match(netherSrc, /const keepTradingBigGold = bastionIngotsTraded > 0 && have\('gold_ingot'\) \+ 9 \* have\('gold_block'\) >= 18 && barterZero < 4/)

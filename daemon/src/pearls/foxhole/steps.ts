@@ -8,7 +8,7 @@ import { SWING_MS, POKE_R, log, ents, walkTo, pickUp } from '../common'
 import { safeAim, reachTo, lavaAround, openFight } from '../aim'
 import { trappedEm } from '../shelter'
 import { foxExit, foxEnter } from './site'
-import { type FoxHunt, foxStare, foxStarePool, foxNewSite, foxFightOpen } from './state'
+import { type FoxHunt, foxStare, foxStarePool, foxNewSite, foxFightOpen, holdHuntWeapon } from './state'
 
 export type Turn = 'next' | 'stop' | undefined
 
@@ -70,7 +70,7 @@ export async function stepStrike (fh: FoxHunt, tick: FoxTick): Promise<Turn> {
   const near: any = all.filter((e : any) => reachTo(bot, e) <= 2.8 && safeAim(bot, e) && !zpNear.some((o : any) => o.position.distanceTo(e.position) < 3)).sort((a, b) => reachTo(bot, a) - reachTo(bot, b))[0]
   if (near) {
     fh.lastReach = gameClock.now()
-    if (fh.weapon && (!bot.heldItem || bot.heldItem.name !== fh.weapon.name)) { try { await bot.equip(fh.weapon, 'hand') } catch {} }
+    await holdHuntWeapon(fh)
     const r: any = { id: near.id, t: Math.round((gameClock.now() - fh.t0) / 1000), swings: 0, angry: fh.angry(near) }
     const hpA = bot.health ?? 20
     const onMe0 = fh.hitsOnMe
@@ -94,7 +94,8 @@ export async function stepStrike (fh: FoxHunt, tick: FoxTick): Promise<Turn> {
         try { await bot.lookAt(aim.pt, true) } catch {}
         if (gameClock.now() - last >= SWING_MS) {
           await guard.raise(false)
-          if (fh.weapon && (!bot.heldItem || bot.heldItem.name !== fh.weapon.name)) { try { await bot.equip(fh.weapon, 'hand') } catch {} }
+          await holdHuntWeapon(fh)
+          r.weapon = bot.heldItem?.name || 'air'
           try { bot.attack(near); r.swings++; fh.hits++; last = gameClock.now() } catch {}
         } else if (gameClock.now() - last > 150) await guard.raise(true)
         await sleep(60)
@@ -201,7 +202,7 @@ export async function stepPoke (fh: FoxHunt): Promise<Turn> {
             if (reachTo(bot, calm) <= 2.9) {
               const a = (require('../../pick') as typeof import('../../pick')).aim(bot, calm)
               if (a && a.point) {
-                if (fh.weapon && (!bot.heldItem || bot.heldItem.name !== fh.weapon.name)) { try { await bot.equip(fh.weapon, 'hand') } catch {} }
+                await holdHuntWeapon(fh)
                 try { await bot.lookAt(calm.position.offset(0, 0.6, 0), true) } catch {}
                 try { bot.attack(calm); pk.hit = true } catch {}
                 break

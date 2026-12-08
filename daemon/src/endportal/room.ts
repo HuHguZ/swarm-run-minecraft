@@ -3,7 +3,7 @@
 // rx (room-state.ts), оборот цикла — шаги room-steps.ts по порядку.
 import * as gameClock from '../game-clock'
 import * as worlds from '../worlds'
-import { PLACE, BRICKS, clamp, placeOf, visibleOf } from './common'
+import { PLACE, ROOM, BRICKS, clamp, placeOf, visibleOf, walkTo } from './common'
 import { goStronghold } from './go'
 import { type RoomRun, type RoomTick, type Turn, roomMark, openExplore, enterExplore, roomReport } from './room-state'
 import { torchIfDark, roomTorch, roomHeal, roomEyes, roomVProbe, roomFrontier, roomLure, roomLureMove, roomPick, roomWalk } from './room-steps'
@@ -26,6 +26,11 @@ async function findRoom (session, ctl, p: any = {}) {
   const frameId = mcData.blocksByName.end_portal_frame.id
   const spawnerId = mcData.blocksByName.spawner.id
   const brickIds = (Object.values(mcData.blocksByName) as any[]).filter((b : any) => BRICKS.test(b.name)).map((b : any) => b.id)
+  const remembered = placeOf(session, ROOM)
+  if (remembered && worlds.worldOfRecord(remembered) === worlds.worldOf(bot) && !visibleOf(bot, [frameId], 32, 12).length) {
+    const distance = Math.hypot(bot.entity.position.x - remembered.x, bot.entity.position.y - remembered.y, bot.entity.position.z - remembered.z)
+    if (distance > 4 && distance <= 128) await walkTo(bot, ctl, remembered, 3, Math.min(30000, deadline - gameClock.now()))
+  }
 
   // Позвали прямо с поверхности (директор идёт find → room, минуя go): кирпича
   // рядом не видно, а крепость в памяти есть — сперва go (дойти, уточнить оком,

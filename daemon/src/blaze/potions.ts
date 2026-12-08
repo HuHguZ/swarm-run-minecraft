@@ -116,12 +116,14 @@ async function drinkFireResistance (bot, { renew = false }: any = {}) {
       return `взрывное не бросил: ${e.message}`
     }
   }
-  const count = () => bot.inventory.items().filter(i => i.name === 'potion' && /fire_resistance$/.test(potionOf(i) || '')).reduce((n, i) => n + i.count, 0)
-  // Выпито — по пустому флакону: зелье, переложенное в левую руку (автопилот, consumable-hands), тоже убывает из items(), а не выпито
-  // (cn02-s19-1 21.10: «2 → 1», в руке ведро, шары жгли сразу).
+  const count = () => bot.inventory.slots.reduce((n, i) => n + (i?.name === 'potion' && /fire_resistance$/.test(potionOf(i) || '') ? i.count : 0), 0)
+  // Считаем и левую руку. Перекладывание зелья или поднятый на помосте старый флакон не доказывают глоток.
   const bottles = () => bot.inventory.slots.reduce((n, i) => n + (i && i.name === 'glass_bottle' ? i.count : 0), 0)
   const before = count(), bottles0 = bottles()
-  const drunk = () => bottles() > bottles0
+  const effect = bot.registry?.effectsByName?.fire_resistance || bot.registry?.effectsByName?.FireResistance
+  const effectTicks = () => effect ? Number(bot.entity?.effects?.[effect.id]?.duration) || 0 : 0
+  const oldTicks = effectTicks()
+  const drunk = () => count() < before && (bottles() > bottles0 || effectTicks() > oldTicks)
   let error = null
   // Рука — зелью: путь pathfinder'а копает/ставит и меняет предмет в руке посреди глотка («Food is full» — consume видел кирку;
   // cm12-s19-1 21.10), щит в левой руке перебивает использование. Стоп хода и до двух попыток.

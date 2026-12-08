@@ -4,7 +4,7 @@ import { drinkFireResistance } from '../src/blaze/potions'
 
 // Зелье огнестойкости засчитано выпитым только по расходу; слот после глотка может прийти позже конца consume (cm12-s19-1 21.10),
 // а рука — смениться посреди глотка («Food is full» на кирке). Признак выпитого — пустой флакон.
-function fakeBot ({ lateSlotMs = 0, handStolen = false } = {}) {
+function fakeBot ({ lateSlotMs = 0, handStolen = false, pickedBottle = false } = {}) {
   const potion = () => ({ name: 'potion', count: 1, componentMap: new Map([['potion_contents', { data: { potion: 'minecraft:fire_resistance' } }]]) })
   let items: any[] = [potion(), potion()]
   const bot: any = {
@@ -15,11 +15,18 @@ function fakeBot ({ lateSlotMs = 0, handStolen = false } = {}) {
     async equip (it) { bot.heldItem = handStolen ? { name: 'iron_pickaxe' } : it },
     async consume () {
       if (bot.heldItem?.name !== 'potion') throw new Error('Food is full')
-      setTimeout(() => { items = [...items.slice(1), { name: 'glass_bottle', count: 1 }] }, lateSlotMs)
+      setTimeout(() => { items = [...(pickedBottle ? items : items.slice(1)), { name: 'glass_bottle', count: 1 }] }, lateSlotMs)
     }
   }
   return bot
 }
+
+test('picking up an old bottle while still holding both potions does not grant 178 seconds of fire resistance', async () => {
+  const bot = fakeBot({ pickedBottle: true })
+  assert.match(await drinkFireResistance(bot), /зелье не выпил/)
+  assert.equal(bot.inventory.items().filter(i => i.name === 'potion').length, 2)
+  assert.equal(bot._ndFrUntil, undefined)
+})
 
 test('fire resistance drink: late slot update still counts once; stolen hand is not a drink', async () => {
   const late = fakeBot({ lateSlotMs: 120 })

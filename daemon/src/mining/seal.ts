@@ -1,6 +1,6 @@
 'use strict'
 import { placeBlockAt, occupiedByEntity } from '../build'
-import { HOSTILES } from '../combat'
+import { HOSTILES, calmNeutral, liveAttacker } from '../combat/foes'
 import { reachOf } from '../reach'
 import { DIRS, SEAL_MS, columnSolid, walkableCell, walkTo } from './dig-core'
 
@@ -16,6 +16,7 @@ function hostilesWithin (bot, radius) {
     if (!e || e === bot.entity || !e.name || !e.position) continue
     if (!HOSTILES.has(e.name)) continue
     if (e.position.distanceTo(me) > radius) continue
+    if (e.name === 'enderman' && calmNeutral(bot, e) && liveAttacker(bot._ndGuard?.session) !== e) continue
     out.push(e)
   }
   return out.sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))

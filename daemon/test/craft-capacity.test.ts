@@ -9,6 +9,22 @@ import * as vm from 'node:vm'
 import { createRequire } from 'node:module'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
+test('a 1.21.11 table uses two blackstone and one cobbled deepslate for a stone pickaxe', () => {
+  const { tableRecipes } = require('../src/actions/craft')
+  const mc = require('minecraft-data')('1.21.11')
+  const { Recipe } = require('prismarine-recipe')(mc)
+  const id = (name: string) => mc.itemsByName[name].id
+  const stock = { blackstone: 2, cobbled_deepslate: 1, stick: 4 }
+  const bot = { version: '1.21.11', recipesFor: () => [], recipesAll: (itemId: number) => Recipe.find(itemId, null),
+    inventory: { items: () => Object.entries(stock).map(([name, count]) => ({ name, count, type: id(name) })) } }
+  const [recipe] = tableRecipes(bot, mc, 'stone_pickaxe', {})
+  assert.deepEqual(recipe.inShape[0].map(cell => mc.items[cell.id].name).sort(), ['blackstone', 'blackstone', 'cobbled_deepslate'])
+  assert.deepEqual(Object.fromEntries(recipe.delta.map(cell => [mc.items[cell.id].name, cell.count])),
+    { blackstone: -2, cobbled_deepslate: -1, stick: -2, stone_pickaxe: 1 })
+  stock.stick = 1
+  assert.deepEqual(tableRecipes(bot, mc, 'stone_pickaxe', {}), [])
+})
+
 function fixture ({ free = 0, output = true }: any = {} as Record<string, any>) {
   const file = path.join(__dirname, '../src/actions.js')
   const realRequire = createRequire(file)

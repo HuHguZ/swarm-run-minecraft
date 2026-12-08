@@ -183,7 +183,21 @@ export function fluidRoute (bot, fluid, { radius = 8, rise = 8, toward = null }:
 export async function swimTo (ctx, fluid, inFluid, { radius = 8, ms = 8000 }: any = {}) {
   const { bot } = ctx
   const toward = ctx.toward || null
-  const route = fluidRoute(bot, fluid, { radius, toward })
+  let route = fluidRoute(bot, fluid, { radius, toward })
+  if (!route && fluid === lavaB && inFluid() && !aborted(ctx)) {
+    // В открытом лавовом море нельзя отпускать прыжок между попытками найти берег.
+    const until = gameClock.now() + Math.min(ms, 1500)
+    bot.setControlState('jump', true)
+    try {
+      const startY = Math.floor(bot.entity.position.y)
+      while (inFluid() && !aborted(ctx) && bot.health > 0 && gameClock.now() < until) {
+        await (ctx.sleep || sleepReal)(50)
+        if (Math.floor(bot.entity.position.y) > startY) break
+      }
+    } finally { bot.setControlState('jump', false) }
+    if (aborted(ctx) || bot.health <= 0) return { applied: false, why: 'всплытие прервано' }
+    route = fluidRoute(bot, fluid, { radius, toward })
+  }
   if (!route) return { applied: false, why: 'берега рядом нет' }
   const t0 = gameClock.now()
   const p0 = bot.entity.position.clone()

@@ -2,16 +2,17 @@
 import * as gameClock from '../game-clock'
 import { sleep } from '../movement'
 import { equipBestTool, missingHarvestTool } from '../items'
-import { withTimeout } from '../build'
+import { placeBlockAt, withTimeout } from '../build'
 let unstuck: any
 const wallRescue = bot => process.env.ND_OW_BURIAL_STEP === '1' && bot.game?.dimension === 'overworld'
 const WALL_STEP_MS = 10 * 50
+const confirmedProbeMs = bot => WALL_STEP_MS / Math.max(.01, bot.physics?.sneakSpeed ?? .3) + WALL_STEP_MS + 50
 // in_wall deals one HP per damage-immunity window (10 ticks). Leave one HP for the next pulse.
 const exitBudget = (bot, digMs = Infinity) => {
   if (!Number.isFinite(digMs)) digMs = Infinity
   const lifeMs = Math.max(0, (bot.health ?? 20) - 1) * 500
   // If mining still fits, leave its time available after unsuccessful probes.
-  const probeMs = wallRescue(bot) ? Math.max(digMs, WALL_STEP_MS / Math.max(.01, bot.physics?.sneakSpeed ?? .3) + WALL_STEP_MS + 50) : digMs
+  const probeMs = wallRescue(bot) ? Math.max(digMs, confirmedProbeMs(bot)) : digMs
   return Math.max(50, Math.min(probeMs, digMs < lifeMs ? lifeMs - digMs : lifeMs))
 }
 const FALLS = new Set([
@@ -62,12 +63,15 @@ function buriedBy (this: any, bot) {
     if (head && suffocating(head) && (unstuck ??= (require('../unstuck') as typeof import('../unstuck'))).overlapsBody(bot, head)) return { name: head.name, block: head }
     // A server in_wall packet is an observation even when a predicted dig left local air.
     // It permits a physical exit, never excavation of an unseen neighbouring cell.
+    const torchAtEyes = bot.blockAt(eye)?.name === 'wall_torch'
     if (wallRescue(bot)) {
       this.syncDamageContext?.(bot)
       const hit = Math.max(this.inWallAt || -Infinity, this.session?._tacticalInWallAt ?? -Infinity)
-      if (gameClock.now() - hit < 2000) return { name: 'in_wall', block: null }
+      if (gameClock.now() - hit < (torchAtEyes ? WALL_STEP_MS + 50 : 2000)) return { name: 'in_wall', block: null }
     }
-    if (!this.announced) return null
+    // Gravel can rest above the wall torch. Its support is independent of
+    // the block at our feet, which the rescue can now remove safely.
+    if (!this.announced || torchAtEyes) return null
     const above = bot.blockAt(bot.entity.position.offset(0, 2.2, 0))
     if (above && above.boundingBox === 'block' && FALLS.has(above.name)) {
       return { name: above.name, block: null }
@@ -165,6 +169,8 @@ async function freeIfBuried (this: any, bot, { ctl = null, force = false }: any 
         }
         try {
           await equipBestTool(bot, cell)
+          const torch = wallRescue(bot) && FALLS.has(cell.name) && bot.inventory?.items?.().find(i => i.name === 'torch')
+          if (torch && !bot.heldItem?.name.endsWith('_shovel') && bot.heldItem?.name !== 'torch') await bot.equip(torch, 'hand')
           // Время копки — после экипировки (обсидиан алмазной киркой ~9.4 с не успевал в 8 с — копал заново и
           // утонул, S7d, ревью Codex №4).
           let toolMs = 0
@@ -178,7 +184,7 @@ async function freeIfBuried (this: any, bot, { ctl = null, force = false }: any 
           // Боковой выход с этой клетки уже не нашёлся (колодец 1×1: стены те же) — дальше только копка: проба перед КАЖДЫМ блоком
           // колонны стоила ~2.2 с упора в стены (≈ 4 хп) на блок (ow 27.10, A2-10 −3911: in_wall 19 → 3 хп на трёх гравиях).
           const here = bot.entity.position.floored().toString()
-          if ((column || !Number.isFinite(toolMs) || toolMs > WALL_STEP_MS) && noExit !== here) {
+          if ((column || !Number.isFinite(toolMs) || toolMs > (wallRescue(bot) ? confirmedProbeMs(bot) : WALL_STEP_MS)) && noExit !== here) {
             if (await this.stepOutOfWall(bot, { ctl, maxMs: exitBudget(bot, toolMs) })) break
             if (bot.entity.position.floored().toString() === here) noExit = here
           }
@@ -191,12 +197,25 @@ async function freeIfBuried (this: any, bot, { ctl = null, force = false }: any 
           await withTimeout(bot.dig(cell), Math.max(8000, (handMs || 0) + 1500, Number.isFinite(toolMs) ? toolMs + 1500 : 0), `${cell.name} не ломается`)
           this.dugTotal++
           why = null
+          // A torch has no player collision and drops falling gravel above it.
+          // Click a visible face of the freshly cleared cell before the next block lands.
+          if (torch && !ctl?.aborted && bot.blockAt(cell.position)?.boundingBox === 'empty') {
+            await placeBlockAt(bot, cell.position, { item: 'torch', honest: true, exactAim: true, wallMounted: true, visibleOccupantsOnly: true, timeoutMs: WALL_STEP_MS, ctl })
+          }
         } catch (e) {
           why = String((e && e.message) || e)
           try { bot.stopDigging() } catch {}
         }
-        // Mineflayer locally predicts air before a server receipt. Observe the next in_wall pulse.
-        await sleep(wallRescue(bot) ? WALL_STEP_MS + 50 : 400)
+        if (wallRescue(bot)) {
+          // A refill is already an observation. Keep the damage-immunity window
+          // only for empty headroom, where local prediction can mask another hit.
+          const settleUntil = gameClock.now() + WALL_STEP_MS + 50
+          while (!ctl?.aborted && gameClock.now() < settleUntil) {
+            const refilled = this.buriedBy(bot)?.block
+            if (refilled && FALLS.has(refilled.name) && this.visibleBurialBlock(bot, refilled)) break
+            await sleep(50)
+          }
+        } else await sleep(400)
       }
       const feet = bot.blockAt(bot.entity.position)
       const footProblem = feet && this.session.mcData

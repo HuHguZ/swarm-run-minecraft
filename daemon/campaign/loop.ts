@@ -106,6 +106,7 @@ async function runCampaign () {
     let arrivalPending = dim() === 'the_nether'
     let wasNight = !!sit.night
     for (let turn = 1; turn <= 5000 || (process.env.ND_NE_NO_GIVEUP === '1' && dim() === 'the_nether' && !died && (loop.netherRecoveryEmpty ?? 0) < 12); turn++) {
+      setStage('-')
       loop.watchdogRecoveredThisTurn = false
       await refresh()
       await sense()

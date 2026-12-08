@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { transformSync } from 'esbuild'
 import { scoutStructures } from '../src/campaign/structure-search'
 import { cjsContext } from './cjs-context'
+import { campaignVm } from './campaign-source'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 const data = (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11')
 const Block = (require('prismarine-block') as typeof import('prismarine-block'))(data as any)
@@ -18,7 +19,7 @@ function fixture(hidden: 'chest' | 'clue' | null) {
   if (hidden) for (const y of [64, 65]) cells.set(new Vec3(2, y, hidden === 'chest' ? 0 : 1).toString(), 'stone')
   const bot: any = { registry: data, game: { dimension: 'overworld' }, entity: { position: new Vec3(.5, 64, .5) }, entities: {},
     blockAt(p) { const at = p.floored(); const b = Block.fromStateId(data.blocksByName[cells.get(at.toString()) || 'air'].defaultState, 0); b.position = at; return b },
-    findBlocks({ matching }) { return [...cells].filter(([, name]) => data.blocksByName[name].id === matching).map(([at]) => new Vec3(...(at.slice(1, -1).split(',').map(Number) as [number, number, number]))) },
+    findBlocks({ matching }) { return [...cells].filter(([, name]) => [matching].flat().includes(data.blocksByName[name].id)).map(([at]) => new Vec3(...(at.slice(1, -1).split(',').map(Number) as [number, number, number]))) },
     findBlock(options) { return this.findBlocks(options)[0] || null } }
   const opens = []
   const structures = { recordedAt: () => null, playerMarks: () => [], STRUCTURE_PLACES: (require('../src/structures') as typeof import('../src/structures')).STRUCTURE_PLACES,
@@ -27,8 +28,35 @@ function fixture(hidden: 'chest' | 'clue' | null) {
   const context: any = { module: { exports: {} }, console, require: name => name === './structures' ? structures : req(name) }
   vm.runInNewContext(transformSync(fs.readFileSync(file, 'utf8'), { loader: 'ts', format: 'cjs' }).code, cjsContext(context), { filename: file })
   const session = { bot, journal: { state: { looted: [], places: {} }, patch(fn) { fn(this.state) } } }
-  return { chest, clue, bot, cells, opens, structures, session, loot: (options = { visibleOnly: true }) => context.module.exports.loot(session, { aborted: false, onAbort: [] }, { x: chest.x, y: chest.y, z: chest.z, ...options }) }
+  return { chest, clue, bot, cells, opens, structures, session, seen: options => context.module.exports.seen(session, options),
+    loot: (options = { visibleOnly: true }) => context.module.exports.loot(session, { aborted: false, onAbort: [] }, { x: chest.x, y: chest.y, z: chest.z, ...options }) }
 }
+
+test('a short stronghold supply stop only opens a visible natural chest and skips an already opened one', async () => {
+  for (const hidden of [null, 'chest', 'clue'] as const) {
+    const f = fixture(hidden)
+    f.cells.set(f.clue.toString(), 'mossy_cobblestone')
+    const scans: any[] = []
+    const opens: any[] = []
+    const ctx = campaignVm(`
+      state = { dimension: 'overworld', pos: {x: 338, y: -10, z: 1350}, inventory: { cooked_porkchop: 1, iron_pickaxe: 1 }, health: 20, food: 20 };
+      sit = { surface: false, night: true, foes: 0 }; known.stronghold = { x: 320, z: 1344 };
+      died = false; quickHuntAt = Infinity;
+      ws = { send: raw => { const { id, params } = JSON.parse(raw); pending.get(id).resolve({ detail: { chests: scan(params) } }); pending.delete(id) } };
+      act = async (m, p) => m === 'loot' ? open(p) : { status: 'done' };
+      module.exports = { run: () => loopChores({ cooling: () => false }) };
+    `, { globals: { scan: p => { scans.push(p); return f.seen(p) }, open: p => { opens.push(p); return f.loot(p) } } })
+    await ctx.module.exports.run()
+    assert.equal(scans.length, 1)
+    assert.equal(scans[0].visibleOnly, true)
+    assert.equal(opens.length, hidden ? 0 : 1)
+    if (!hidden) {
+      assert.equal(opens[0].visibleOnly, true)
+      assert.equal(opens[0].timeoutSeconds, 12)
+      assert.equal(f.seen({ radius: 12, visibleOnly: true }).length, 0)
+    }
+  }
+})
 
 test('scout loot takes a visible chest beside a visible structure clue', async () => {
   const f = fixture(null)

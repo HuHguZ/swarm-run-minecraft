@@ -31,6 +31,32 @@ function reloadFresh (id: string) {
   }
 }
 
+test('a visible angry piglin inside the sealed pocket is dealt with before mining can resume', async () => {
+  const pos = new Vec3(0.5, 43, 0.5)
+  const piglin = { id: 21, name: 'piglin', position: pos.offset(1, 0, 0) }
+  const bot = { health: 20, entity: { position: pos }, blockAt: () => ({ name: 'blackstone', boundingBox: 'block' }),
+    clearControlStates() {}, pathfinder: { setGoal() {} } }
+  const attacks = []
+  let present = true
+  const restore = [
+    stubModule('../src/bastion/take-gold-block', { inOwnTunnel: () => true, seesMob: () => true, log() {} }),
+    stubModule('../src/bastion/tower-scan', { foesNear: () => present ? [piglin] : [] }),
+    stubModule('../src/sealed', { exposure: () => [], fillerCount: () => 10 }),
+    stubModule('../src/ne-guard', { meleeFoes: () => [piglin], sit: async (_s, _c, _ms, opts) => {
+      assert.equal(opts.swing, true); assert.equal(opts.hitStop, true)
+      attacks.push('hold-cover'); present = false
+      return { swings: 3, left: 0 }
+    } }),
+    stubModule('../src/combat', { liveAttacker: () => null, fight: async (_s, _c, p) => { attacks.push(p.target); return { killed: true } } })
+  ]
+  const fresh = reloadFresh('../src/bastion/defense')
+  try {
+    const body = { sealedState: { own: new Set() }, fights: [] }
+    assert.equal(await fresh.mod.hunker({ bot }, { aborted: false }, body, 'заплатка не встала'), true)
+    assert.deepEqual(attacks, ['hold-cover'])
+  } finally { fresh.restore(); for (const fn of restore.reverse()) fn() }
+})
+
 test('W23-1a (slot-1/4 no-pick recovery): sgGuard tries restockPicks and sets st.supplyNeeded=true on no-pick failure instead of closing bastion', async () => {
   let restockCalled = 0
   const restore = [

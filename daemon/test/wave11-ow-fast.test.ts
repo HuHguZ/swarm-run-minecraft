@@ -183,6 +183,7 @@ test('W11-1c: lavaAtSeenRuins ignores blacklisted ruined portal; structureNeeds 
     state: { pos: { x: 43, y: 62, z: 14 }, inventory: { water_bucket: 1, fire_charge: 1, yellow_bed: 1 } },
     known: { portal: null },
     died: false,
+    pearlsNow: () => 0, eyesWant: () => 12, rodsShort: () => 7,
     have: (re: any) => Object.entries(ctx.state.inventory).reduce((n, [k, v]) => n + ((typeof re === 'string' ? k === re : re.test(k)) ? Number(v) : 0), 0),
     lighter: () => 1,
     goldOn: () => true,

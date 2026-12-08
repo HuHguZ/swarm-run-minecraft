@@ -16,7 +16,7 @@ const dim = () => state.dimension || 'overworld'
 
 const LOGS = /_(log|stem)$/
 const COBBLE = /^(cobblestone|cobbled_deepslate|blackstone)$/
-const RAW = /^(beef|porkchop|mutton|chicken|rabbit|cod|salmon)$/
+const RAW = /^(beef|porkchop|mutton|chicken|rabbit|cod|salmon|potato)$/
 const FOOD = /^(cooked_[a-z_]+|bread|baked_potato|golden_carrot|apple|carrot|sweet_berries|melon_slice|pumpkin_pie|golden_apple|mushroom_stew|beetroot_soup|rabbit_stew|dried_kelp|cookie)$/
 import { foodUnits as unitsOfFood, foodPoints as pointsOfFood } from '../src/play-policy'
 const foodUnits = () => unitsOfFood(state.inventory)

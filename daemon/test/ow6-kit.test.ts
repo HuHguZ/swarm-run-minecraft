@@ -160,6 +160,30 @@ test('source refusal can buy a second bucket and preserves windows without a hid
   assert.equal(f.calls.at(-1).params.one, undefined)
 })
 
+test('a blocked casting bank gets an addressed approach and a retry only on arrival within the original budget', async () => {
+  const shore = { x: -36, y: -54, z: -22 }
+  for (const arrived of [true, false]) {
+    const f = fixture()
+    let ms = 0
+    f.ctx.gameClock = { now: () => ms }
+    f.ctx.act = async (method, params) => {
+      f.calls.push({ method, params })
+      if (f.calls.length === 1) return { status: 'done', detail: { shore, seconds: 5, built: false } }
+      if (method === 'goto') {
+        ms += 8000
+        if (arrived) f.ctx.state.pos = { ...shore }
+      }
+      return { status: 'done', detail: { built: method === 'portal' } }
+    }
+    const result = await f.ctx.castForKit({ mode: 'cast', timeoutSeconds: 30 })
+    const go = f.calls[1].params
+    assert.deepEqual([go.x, go.y, go.z, go.range, go.timeoutSeconds], [-36, -54, -22, 1, 25])
+    assert.equal(result.detail.built, arrived)
+    assert.equal(f.calls.length, arrived ? 3 : 2)
+    if (arrived) assert.equal(f.calls[2].params.timeoutSeconds, 17)
+  }
+})
+
 test('frame switch restores the old shore-only fallback; expensive iron keeps the alternative', async () => {
   for (const env of [{ ND_OW_KIT_FRAME: '0' }, {}]) {
     const f = fixture(env); f.inventory.water_bucket = 1; f.inventory.bucket = 0

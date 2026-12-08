@@ -99,6 +99,9 @@ test('W8-1b: bastion sealed-gold sgRoute bounds SL.plan (<=4000 nodes, <=250ms) 
   while (turn === 'next' && rounds < 20) {
     rounds++
     turn = await mod.sgRoute(sg, tk)
+    const opening = `13,76,${50 + rounds}`
+    assert.ok(S.badFloors?.has(opening), 'the next planner must see the newly exposed space as air')
+    assert.ok(!S.badDigs?.has(opening), 'an opening cannot serve as a solid wall or floor')
   }
   assert.equal(turn, 'stop', 'sgRoute must stop cleanly on pocket bubble oscillation')
   assert.ok(rounds <= 4, `expected <=4 pocket replans before stopping, got ${rounds}`)
@@ -125,6 +128,13 @@ test('W8-1c: nether-cover.coveredTo detects 4-block bubble oscillation and retur
   assert.equal(res.ok, false)
   assert.equal(res.stalled, true)
   assert.ok(res.segs <= 4, `expected <=4 oscillating segments before stall exit, got ${res.segs}`)
+  // W95: X/Z inside receipt radius, observed bastion floor still 33 blocks above.
+  const upstairs = { x: 14, y: 108, z: 54 }
+  const precise = await mod.exports.coveredTo({ bot }, { aborted: false }, upstairs, { deadline: 600000, radius: 20, matchY: true })
+  assert.equal(precise.ok, false)
+  assert.equal(precise.stalled, true)
+  const search = await mod.exports.coveredTo({ bot }, { aborted: false }, { x: 14, z: 54 }, { deadline: 600000, radius: 20 })
+  assert.equal(search.ok, true)
 })
 
 test('W8-2b: fortress/legs legTo uses open walk when pickBudget < 260 and no piglins/brutes near, preserving closed cover near piglins or high pick budget', async () => {

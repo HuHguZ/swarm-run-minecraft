@@ -52,6 +52,23 @@ export const headWet = bot => {
   return waterCell(b) && !(process.env.ND_WATER_RESCUE === '1' && b.name === 'bubble_column')
 }
 export const dryFooting = bot => !!bot.entity.onGround && !inWater(bot) && bot.blockAt(bot.entity.position.offset(0, -0.2, 0))?.boundingBox === 'block'
+
+// Remember where our own feet stood before swimming out beyond sight of land.
+export function rememberDryGround (bot) {
+  if (!bot.entity?.onGround || bot.entity.isInLava || String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'overworld' || !dryFooting(bot)) return
+  const p = bot.entity.position.floored()
+  const feet = bot.blockAt(p); const ground = bot.blockAt(bot.entity.position.offset(0, -.2, 0))
+  if (feet?.skyLight >= 12 && feet.boundingBox === 'empty' && !/fire|lava|powder_snow/.test(feet.name) &&
+      !/magma|campfire|cactus|pointed_dripstone|powder_snow/.test(ground.name)) bot._ndLastDryGround = p
+}
+
+export function rememberedSurfaceLand (bot) {
+  const p = bot._ndLastDryGround
+  if (!p || String(bot.game?.dimension).replace(/^minecraft:/, '') !== 'overworld') return null
+  const me = bot.entity.position
+  const head = bot.blockAt(me.offset(0, 1, 0))
+  return head?.skyLight >= 12 && Math.hypot(p.x + .5 - me.x, p.z + .5 - me.z) > 2 ? p : null
+}
 export const idleBreath = bot => {
   const p = bot.entity.position.offset(0, 1.62, 0)
   if (!lazyEyes().seesNow(bot, p)) return false

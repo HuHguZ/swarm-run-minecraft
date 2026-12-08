@@ -36,7 +36,7 @@ function fixture(options: any = {}) {
         return { ok: true }
       }
     },
-    './items': { GROUPS: {}, resolveBlockIds: () => [10] }, './build': {}, './pick': {},
+    './items': { GROUPS: {}, resolveBlockIds: () => [10] }, './build': {}, './pick': {}, './tools': {},
     './sight': { visibleOf: (_bot, _ids, radius, { max }) => [flow, covered, hidden, source]
       .filter(b => b !== hidden && (b !== covered || options.rejectSources) && (b !== source || (!options.noSource && walks >= (options.revealAfter ?? 1))) &&
         (b !== flow || walks >= (options.flowAfter ?? 0)) && b.position.distanceTo(bot.entity.position) <= radius)

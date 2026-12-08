@@ -217,7 +217,8 @@ export function lavaInReach (bot, g, avoid = new Set(), { high = false, keep = 0
   const me = C().eyes(bot)
   // Запас по лучу с учётом ещё не выкопанного верха (G(±1,2..3) копаются со столба): без этого лава «за невыкопанным»
   // уходила на нижние клетки, а со столба её потом не было (rt-L3, пещеры 10/11/13/27: рамы 8–9/10, «со столба 1»).
-  const reserve = high ? new Set() : new Set([...lakeReach(p => bot.blockAt(p), g, { rays: true, dig }).top].filter(k => process.env.ND_CAST1_RESERVE === '0' || !avoid.has(k)))
+  const cols = shiftOn() ? [0, -1, 1] : [0]
+  const reserve = high ? new Set() : new Set([...lakeReach(p => bot.blockAt(p), g, { rays: true, dig, cols }).top].filter(k => process.env.ND_CAST1_RESERVE === '0' || !avoid.has(k)))
   for (let i = -4; i <= 5; i++) {
     for (const row of ['H', 'I', 'J', 'K']) {
       if (!g[row]) continue

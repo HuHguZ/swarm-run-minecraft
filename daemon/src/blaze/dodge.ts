@@ -60,16 +60,29 @@ const DIRS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1], [0.7071, 0.7071], [0.707
 // prev — ход прошлого тика: держать его, пока другой не лучше на 0.15 (rx8: план прыгал между сторонами каждый тик — скорость
 // падала до 0, тело стояло под шаром). Стоять — только если стоя зазор ≥ 0.35 и не хуже хода: зазор < 0 у всех — всё равно идти
 // лучшим ходом (модель неточна, стоя — попадание наверняка: rx8 «стою, зазор −0.08» ×6).
-export function planDodge (b: Body, balls: Ball[], canMove: (ux: number, uz: number) => boolean, watch = 1.2, prev: [number, number] | null = null) {
+export function planDodge (b: Body, balls: Ball[], canMove: (ux: number, uz: number) => boolean, watch = 1.2, prev: [number, number] | null = null, melee: { x: number, y: number, z: number }[] = []) {
   if (!balls.length) return null
   const still = clearance(b, balls, 0, 0)
   if (still >= watch) return null
   let best = { ux: 0, uz: 0, clear: still }, move = null
+  let bestScore = -Infinity
   for (const [ux, uz] of DIRS) {
     if (!ux && !uz) continue
     if (!canMove(ux, uz)) continue
-    const c = clearance(b, balls, ux, uz) + (prev && Math.abs(prev[0] - ux) < 0.01 && Math.abs(prev[1] - uz) < 0.01 ? 0.15 : 0)
-    if (!move || c > move.clear) move = { ux, uz, clear: c }
+    const c = clearance(b, balls, ux, uz)
+    let score = c
+    if (melee.length && c >= 0) {
+      // Зазор до шара может быть одинаковым с обеих сторон. Ифрит бьёт при
+      // расстоянии между ногами меньше двух блоков. Проверяем ближайшие шаги.
+      const path = bodyPath(b, ux, uz, 0.098, 5)
+      for (const [x, z] of path.slice(1)) for (const foe of melee) {
+        score = Math.min(score, Math.hypot(x - foe.x, b.y - foe.y, z - foe.z) - 2)
+      }
+    }
+    if (prev && Math.abs(prev[0] - ux) < 0.01 && Math.abs(prev[1] - uz) < 0.01) score += 0.15
+    if (!move || (c >= 0 && move.clear < 0) || ((c >= 0) === (move.clear >= 0) && score > bestScore)) {
+      move = { ux, uz, clear: c }; bestScore = score
+    }
   }
   if (move && (move.clear > still + 0.05 || still < 0.35)) best = move
   return best
@@ -89,7 +102,7 @@ export function keysFor (yaw: number, ux: number, uz: number) {
 // opts.near — ноги ифритов, чей удар вплотную близко (BlazeAttackGoal: d² < 4 по ногам и луч → удар 6 раз в 20 т и полёт к цели):
 // шаров нет — шаг прочь, пока дальний не дальше SPACE (rx3: урон «меч» 12 из ~35 за сцену — ифриты вплотную, пока тело бьёт).
 const SPACE = 2.7
-export function attachReflex (bot: any, radar: any, canMove: (ux: number, uz: number) => boolean, opts: { onStart?: () => void, preempt?: () => any, near?: () => any[] } = {}) {
+export function attachReflex (bot: any, radar: any, canMove: (ux: number, uz: number) => boolean, opts: { onStart?: () => void, preempt?: () => any, near?: () => any[], fireImmune?: () => boolean } = {}) {
   const KEYS = ['forward', 'back', 'left', 'right'] as const
   const stats = { ticks: 0, starts: 0, stuck: 0, preTicks: 0, spaceTicks: 0 }
   let on = false, lastDir: [number, number] | null = null, side = 1
@@ -98,14 +111,15 @@ export function attachReflex (bot: any, radar: any, canMove: (ux: number, uz: nu
   const release = () => { for (const k of KEYS) bot.setControlState(k, false); bot.setControlState('sprint', false) }
   const onTick = () => {
     let plan = null, balls: Ball[] = []
+    const fireImmune = !!opts.fireImmune?.()
     try {
       const p = bot.entity.position, v = bot.entity.velocity
-      balls = radar.flying()
+      balls = fireImmune ? [] : radar.flying()
       // Скорость тела из mineflayer — после трения (0.546): шаг следующего тика без клавиш — она же; модель ждёт шаг до трения.
-      plan = balls.length ? planDodge({ x: p.x, y: p.y, z: p.z, vx: v.x / 0.546, vz: v.z / 0.546 }, balls, canMove, 1.2, lastDir) : null
+      plan = balls.length ? planDodge({ x: p.x, y: p.y, z: p.z, vx: v.x / 0.546, vz: v.z / 0.546 }, balls, canMove, 1.2, lastDir, opts.near?.() || []) : null
       if (plan && plan.clear < 0) stats.stuck++
     } catch { plan = null }
-    if ((!plan || !plan.ux && !plan.uz && plan.clear >= 0.35) && opts.preempt) {
+    if (!fireImmune && (!plan || !plan.ux && !plan.uz && plan.clear >= 0.35) && opts.preempt) {
       try {
         const t = opts.preempt(), p = bot.entity.position
         if (t) {

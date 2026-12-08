@@ -1,10 +1,9 @@
 'use strict'
 // Литьё портала (cast.ts): выбор места рамы у лавы, план литья, продолжение начатой рамы, слух лавы и воды.
 import { xyz } from '../movement'
-import { missingHarvestTool } from '../items'
 import { visibleOf } from '../sight'
 import {
-  FALLING, LAVA_FAR, LAVA_KEEP, MAX_DIG, PROTECTED, UP, clearanceKeys, countOf, digRisk, frameKeys, geom, geomOf,
+  FALLING, LAVA_FAR, LAVA_KEEP, MAX_DIG, PROTECTED, UP, clearanceDig, clearanceKeys, countOf, digRisk, frameKeys, geom, geomOf,
   hasFluid, isAir, isEmptyish, isSolid, levelOf, steadyFloor
 } from './base'
 
@@ -69,8 +68,6 @@ export function judge (read, g, lava, me, { maxDig = MAX_DIG, keep = LAVA_KEEP, 
   for (const p of dig) {
     const risk = digRisk(read, p)
     if (risk) return { why: risk }
-    // Руда не по нашей кирке (золото, редстоун, алмаз у дна — каменной не ломаются): место не годится (ow-L3 02.10,
-    // слот 12: «расчистить место: для deepslate_gold_ore нужна кирка получше»).
     if (canDig) { const b = read(p); if (b && b.boundingBox === 'block' && !canDig(b)) return { why: `копать нечем: ${b.name}` } }
   }
   // Лава не ближе LAVA_KEEP к рабочему месту, но и не дальше LAVA_FAR.
@@ -107,7 +104,7 @@ export function judge (read, g, lava, me, { maxDig = MAX_DIG, keep = LAVA_KEEP, 
 }
 
 export function planCast (bot, lava, { radius = 7, maxDig = MAX_DIG, keep = LAVA_KEEP, groundY = null, mcData = null }: any = {}) {
-  const canDig = mcData ? (b => !missingHarvestTool(bot, b, mcData)) : null
+  const canDig = mcData ? (b => !clearanceDig(bot, b, mcData).problem) : null
   const read = p => bot.blockAt(p)
   const me = bot.entity.position.floored()
   let best = null

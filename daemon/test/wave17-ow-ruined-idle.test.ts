@@ -9,6 +9,20 @@ import { cjsContext } from './cjs-context'
 import { bodySource, partSource, statementOf } from './source-fixture'
 import { CAMPAIGN } from './campaign-source'
 import { candidates, threatLevel, type TacticalState } from '../src/tactics/state'
+import { routeStepsGather } from '../src/campaign/overworld-route/steps-gather'
+
+test('a completed empty ruin does not send the bot through the portal lake for the same chest', async () => {
+  for (const [done, expected] of [[true, ['structure']], [false, ['structure', 'goto', 'structure']]] as const) {
+    const calls: string[] = []
+    const ctx = {
+      routeGo: async () => true, refresh: async () => {}, lighter: () => true,
+      act: async (method: string) => { calls.push(method); return { status: 'done', detail: { done, took: {} } } }
+    }
+    const route = routeStepsGather(ctx, { caveMouth: null, golemEncounter: null }, {} as any)
+    await route.stepRuin({ at: { x: -264, y: 68, z: -387 } })
+    assert.deepEqual(calls, expected)
+  }
+})
 
 // ============================================================================
 // W17-1a & W17-1b: RSG ruinedPortal reads graphFacts + structureIron exhausts after 2 empty visits

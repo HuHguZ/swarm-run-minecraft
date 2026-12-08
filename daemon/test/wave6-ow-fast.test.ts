@@ -16,6 +16,57 @@ import { cjsContext } from './cjs-context'
 // W6-4a: Surface wood + pickaxe stock before deep descent (kit.ts:spares)
 // ============================================================================
 
+test('W87: из семи булыжников деревни делает рабочую кирку, даже если железная одна покрывает весь заказ', async () => {
+  const inventory = { iron_pickaxe: 1, wooden_pickaxe: 3, crafting_table: 1, cobblestone: 7, stick: 2, oak_planks: 6 }
+  const have = key => Object.entries(inventory).reduce((n, [k, v]) => n + ((typeof key === 'string' ? k === key : key.test(k)) ? v : 0), 0)
+  const crafted = []
+  const ctx: any = cjsContext({
+    have, COBBLE: /^(cobblestone|cobbled_deepslate|blackstone)$/, LOGS: /_log$/, PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
+    dim: () => 'overworld', sit: { pickLeft: 364, surface: true }, died: false, strategyInterrupted: false,
+    refresh: async () => {}, sense: async () => {}, craft: async name => { crafted.push(name); return true }
+  })
+  vm.runInNewContext(transformSync(declarationsOf(campaignTs(), 'spares'), { loader: 'ts' }).code, ctx)
+  await ctx.spares(254)
+  assert.deepEqual(crafted, ['stone_pickaxe'])
+})
+
+test('W103: spendIron buys only the missing tunnelling swings before the early cast consumes stone', async () => {
+  const inv: Record<string, number> = { iron_ingot: 7, fire_charge: 1, crafting_table: 1, cobblestone: 40, dirt: 15,
+    oak_log: 3, stripped_oak_log: 4, wooden_pickaxe: 1, stone_pickaxe: 1, stick: 2 }
+  const picks = [{ name: 'wooden_pickaxe', left: 44 }, { name: 'stone_pickaxe', left: 72 }]
+  const made: string[] = []
+  const have = key => Object.entries(inv).reduce((n, [k, v]) => n + ((typeof key === 'string' ? k === key : key.test(k)) ? v : 0), 0)
+  const noop = async () => {}
+  const ctx: any = cjsContext({ process: { env: { ND_OW_KIT_PICK: '1' } }, state: {}, sit: { picks }, known: {},
+    dim: () => 'overworld', COBBLE: /^(cobblestone|cobbled_deepslate|blackstone)$/, LOGS: /_log$/, PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
+    have, fillersNow: () => inv.cobblestone + inv.dirt, died: false, strategyInterrupted: false, sense: noop, refresh: noop, log() {},
+    earlyShield: async () => { if (!inv.shield) { inv.iron_ingot--; inv.shield = 1 } }, lighter: () => true, portalBuckets: () => 1,
+    ARMOR_POINTS: {}, worn: () => true, act: noop, sticks: async n => { if (inv.stick < n) { inv.oak_log--; inv.stick += 8 } },
+    craft: async (name, count = 1, opts: { localOnly?: boolean } = {}) => {
+      made.push(name)
+      if (name === 'iron_pickaxe') { inv.iron_ingot -= 3; inv.stick -= 2; picks.push({ name, left: 250 }) }
+      if (name === 'bucket') inv.iron_ingot -= 3
+      if (name === 'stone_pickaxe') {
+        assert.equal(opts.localOnly, true)
+        inv.stick -= 2 * count; inv.cobblestone -= 3 * count
+        for (let i = 0; i < count; i++) picks.push({ name, left: 131 })
+      }
+      inv[name] = (inv[name] || 0) + count
+      return true
+    } })
+  vm.runInNewContext(transformSync(declarationsOf(campaignTs(), 'spendIron', 'spares'), { loader: 'ts' }).code, ctx)
+  await ctx.spendIron()
+  await ctx.spendIron()
+  assert.deepEqual(made, ['bucket', 'iron_pickaxe', 'stone_pickaxe'])
+  assert.equal(inv.cobblestone, 34)
+  assert.equal(inv.stone_pickaxe, 3)
+  assert.equal(picks.filter(p => p.name !== 'iron_pickaxe').reduce((n, p) => n + p.left, 0), 378)
+  for (const p of picks) p.left = 1
+  inv.cobblestone = 6; inv.dirt = 2
+  await ctx.spendIron()
+  assert.equal(inv.cobblestone, 6, 'leave the remaining eight building blocks for the cast')
+})
+
 test('W6-4a: kit.ts spares(540) on surface chops logs when wood/sticks short for deep descent, smelts raw_iron, and stocks picks (Slot 1)', async () => {
   const source = campaignTs()
   const sparesCode = declarationsOf(source, 'spares')

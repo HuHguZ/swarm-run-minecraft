@@ -7,7 +7,7 @@ import { plan } from '../src/core/strategy'
 import { applyCosts } from '../src/core/cost-model'
 import { createCampaignIntelligence } from '../src/campaign/intelligence'
 import { worldFromObservation } from '../src/environments/mineflayer'
-import { replenishNetherTools } from '../src/campaign/nether-supply'
+import { bastionChestToolsReady, netherToolsReady, replenishNetherTools } from '../src/campaign/nether-supply'
 import { tacticalDeaths } from '../../farm/analysis/strategy-costs'
 
 const KIT = { iron_pickaxe: 1, stone_pickaxe: 1, stone_sword: 1, bucket: 1, flint_and_steel: 1, cobblestone: 48, stick: 4,
@@ -27,6 +27,29 @@ function withEnv<T>(env: Record<string, string>, body: () => T): T {
   try { return body() } finally { for (const [k, v] of Object.entries(old)) { if (v === undefined) delete process.env[k]; else process.env[k] = v } }
 }
 const first = (state: WorldState, excluded: string[] = []) => plan(speedrunRegistry({ eyes: 12 }), state, dragonGoal, { excluded: new Set(excluded) }).steps[0]?.id ?? null
+
+test('W82 fullrun: six wooden picks can reach bastion chests when no stone for an upgrade is visible', () => {
+  const inventory = { wooden_pickaxe: 6, crafting_table: 2, stick: 3, netherrack: 205, stone_sword: 1 }
+  const tools = { dimension: 'the_nether', health: 20, inventory, pickSwings: 290 }
+  const ready = netherToolsReady(tools)
+  const state = nether({ inventory, food: 18, known: { bastion: BASTION },
+    facts: { nether_portal: true, nether_tools_ready: ready, nether_pick_swings: tools.pickSwings } })
+  assert.equal(first(state), 'BastionBarter')
+  assert.equal(netherToolsReady(tools, { taskDistance: 45 }), true)
+  assert.equal(netherToolsReady({ ...tools, pickSwings: 12 }, { taskDistance: 45 }), false)
+})
+
+test('W86: a known bastion offers a chest route before a blind search for pick materials', () => {
+  const inventory = { wooden_pickaxe: 2, oak_planks: 7, stick: 7, crafting_table: 1, netherrack: 353, stone_sword: 1 }
+  const tools = { dimension: 'the_nether', health: 20, inventory, pickSwings: 67 }
+  const at = { x: 60, y: 58, z: 0 }
+  const state = nether({ inventory, food: 19, known: { bastion: at }, facts: {
+    nether_portal: true, nether_pick_swings: 67, nether_tools_ready: false,
+    bastion_chest_tools_ready: bastionChestToolsReady(tools, Math.hypot(60, 12)) } })
+  assert.equal(first(state), 'BastionBarter')
+  assert.equal(bastionChestToolsReady(tools, 160), false)
+  assert.equal(bastionChestToolsReady({ ...tools, pickSwings: 2 }, 45), false)
+})
 
 test('ND_GRAPH_TOOLS_PRICE: worn picks after a failed resupply still fight blazes with the sword', () => {
   const state = nether({ inventory: { ...KIT, iron_pickaxe: 0, ender_pearl: 12 }, known: { fortress: FORTRESS }, facts: worn })

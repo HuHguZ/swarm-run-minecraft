@@ -10,7 +10,26 @@ import { worldFromObservation } from '../src/environments/mineflayer'
 import { plan } from '../src/core/strategy'
 import { createCampaignIntelligence } from '../src/campaign/intelligence'
 import { cjsContext } from './cjs-context'
+import { campaignVm } from './campaign-source'
 const effects = (strategy: any, state: any) => typeof strategy.expectedEffects === 'function' ? strategy.expectedEffects(state) : strategy.expectedEffects
+
+test('W96: village loot turns two new hay bales into six loaves before the next casting trip', async () => {
+  const crafts = []
+  const ctx = campaignVm(`
+    state = { pos: { x: 18, y: 65, z: 37 }, dimension: 'overworld', inventory: { crafting_table: 1 }, health: 20, food: 16 };
+    sit = { surface: true, foes: 0, tod: 5000 };
+    sense = refresh = async () => {};
+    act = async (_, p) => {
+      if (p.mode === 'list') return { detail: { known: [{ kind: 'village', at: { x: 20, y: 64, z: 40 }, fit: { houses: 3, hay: 2, beds: 1, chests: [] } }] } };
+      if (p.mode === 'explore') { state.inventory.hay_block = 2; state.inventory.bread = 1 }
+      return { status: 'done', detail: {} }
+    };
+    craft = async (item, count) => { testCrafts.push([item, count]); return true };
+    module.exports = { lootSeenStructures };
+  `, { globals: { testCrafts: crafts } })
+  assert.ok(await ctx.module.exports.lootSeenStructures())
+  assert.equal(JSON.stringify(crafts), JSON.stringify([['bread', 6]]))
+})
 
 test('carried hay becomes three real bread without pretending the player has already eaten', () => {
   const registry = speedrunRegistry(), prepare = registry.get('PrepareBread')

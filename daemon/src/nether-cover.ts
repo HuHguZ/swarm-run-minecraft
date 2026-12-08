@@ -446,8 +446,9 @@ async function digDownInPlace (session, ctl, depth, out, minY) {
     if (!r.ok) { out.downWhy = r.why; break }
     out.dug++
     if (GUARDED_GOLD.test(below.name)) bot._ndGoldBreakAt = gameClock.now()
-    for (let t = 0; t < 12 && !ctl.aborted && feetCell(bot).y >= F.y; t++) await sleep(50)
+    for (let t = 0; t < 12 && !ctl.aborted && (feetCell(bot).y >= F.y || bot.entity.onGround === false); t++) await sleep(50)
     if (feetCell(bot).y >= F.y) { out.downWhy = 'вниз не опустился'; break }
+    if (bot.entity.onGround === false) { out.downWhy = 'не на опоре'; break }
     went++
   }
   out.down += went
@@ -455,7 +456,20 @@ async function digDownInPlace (session, ctl, depth, out, minY) {
   return went
 }
 
-async function closedBore (session, ctl, target, { deadline = gameClock.now() + 40000, maxSteps = 24, onOpen = null, goldOk = null, minY = 40, stop = null, adjacent = false, own = null, descendFirst = 0 }: any = {}) {
+export function shelfApproachPath(bot, start, target) {
+  const { walkable }: typeof import('./walkable') = require('./walkable')
+  const parents = new Map<string, any>()
+  const view = { blockAt: p => D.seen(bot, p) }
+  const nodes = walkable(view, start, { radius: 8, maxNodes: 180, onReach: (p, from) => parents.set(key(p), from) })
+  const distance = p => Math.hypot(target.x - p.x, target.z - p.z)
+  const cost = node => distance(node.pos) + node.d / 4
+  const best = nodes.reduce((a, b) => cost(a) <= cost(b) ? a : b)
+  const path = []
+  for (let at = best.pos; parents.has(key(at)); at = parents.get(key(at))) path.push(at)
+  return path.reverse()
+}
+
+async function closedBore (session, ctl, target, { deadline = gameClock.now() + 40000, maxSteps = 24, onOpen = null, goldOk = null, minY = 40, stop = null, adjacent = false, arrivalRadius = null, own = null, descendFirst = 0, approachWall = false }: any = {}) {
   const bot = session.bot
   const out: any = { dug: 0, placed: 0, moved: 0, mouths: 0, gold: 0, down: 0, unsealed: 0 }
   const mouthSet = new Set()
@@ -521,6 +535,33 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
       if(r.danger)return done(false,r.why)
       if(r.ok){entered=true;break}
     }
+    // У наблюдаемой стены бывает открытая полка над лавой. Отсутствие безопасного спуска
+    // не делает видимый твёрдый пол непроходимым. Проверяем каждую клетку и угрозы на ходу.
+    if (!entered && approachWall && !ctl.aborted && !out.danger) {
+      const eyes: typeof import('./perception/eyes') = require('./perception/eyes')
+      const sealed: typeof import('./sealed') = require('./sealed')
+      const { standable }: typeof import('./walkable') = require('./walkable')
+      const hp = bot.health
+      const safe = () => !ctl.aborted && bot.health >= hp && !bot.entity.isInLava && !eyes.entities(bot, { radius: 32 }).some(e =>
+        FOES.test(e.name) && (e.seen && e.dist <= 24 || /^(рядом|близко)$/.test(e.heard?.band || '')))
+      if (safe()) {
+        for (const next of shelfApproachPath(bot, F, target)) {
+          if (gameClock.now() >= deadline || !safe() || !standable({ blockAt: p => D.seen(bot, p) }, next)) break
+          const dy = next.y - feetCell(bot).y
+          if (!await sealed.stepMove(bot, ctl, { kind: dy > 0 ? 'up' : dy < 0 ? 'down' : 'flat', to: next }, safe)) break
+          if (!feetCell(bot).equals(next)) break
+          out.moved++
+          out.shelfSteps = (out.shelfSteps || 0) + 1
+        }
+        if (ctl.aborted) return done(false, 'прервано')
+        if (!safe()) {
+          out.danger = 'угроза на открытом подходе к стене'
+          out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out)
+          return done(false, out.danger)
+        }
+        if (out.shelfSteps) return done(false, 'прошёл по видимому полу к стене — новый обзор')
+      }
+    }
     // Ни вниз, ни в стену (площадка портала в пещере, d11-5-1) — коридором по полу к цели.
     if(!entered) {
       const r:any=await closedStep(session,ctl,main,{onOpen,goldOk,mouths:mouthSet,corridor:true,stop},out)
@@ -543,9 +584,11 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
     if (gameClock.now() > deadline) return done(false, 'время вышло')
     const F = feetCell(bot)
     remember()
-    if (adjacent) {
-      if (target.y >= F.y && bodyOf(F).some(p => Math.abs(p.x - target.x) + Math.abs(p.y - target.y) + Math.abs(p.z - target.z) === 1)) return done(true)
-      if (Math.hypot(target.x - F.x, target.z - F.z) <= 3 && (target.y < F.y || target.y > F.y + 1)) {
+    if (adjacent || arrivalRadius !== null) {
+      const position = bot.entity.position
+      if (arrivalRadius !== null && Math.hypot(target.x - position.x, target.y - position.y, target.z - position.z) <= arrivalRadius) return done(true)
+      if (adjacent && target.y >= F.y && bodyOf(F).some(p => Math.abs(p.x - target.x) + Math.abs(p.y - target.y) + Math.abs(p.z - target.z) === 1)) return done(true)
+      if (Math.hypot(target.x - F.x, target.z - F.z) <= (arrivalRadius ?? 3) && (target.y < F.y || target.y > F.y + 1)) {
         // Высота цели — из шаблона; ступень и её опора узнаются глазами при вскрытии.
         const d0 = axesNow().main; const k = Math.max(0, SPIRAL.findIndex(d => same(d, d0)))
         const protectsTarget = d => [F.offset(d[0], 0, d[1]), F.offset(d[0], 1, d[1]), F.offset(d[0], -1, d[1])].some(p => p.equals(target))
@@ -664,20 +707,22 @@ async function coverHere (session, ctl, { minY = 40 }: any = {}) {
 // Ход к точке закрытым штреком отрезками (nether_tunnel вслепую: tunnelTo планирует по скрытому объёму — Codex q9).
 // Защита от зацикливания в кармане и ухода прочь от цели: не более 12 отрезков, стоп при уходе > 16 бл. от лучшего приближения
 // и не более 3 отрезков подряд без приближения ≥ 4 бл. к цели.
-async function coveredTo (session, ctl, target, { deadline, radius = 2, maxSegs = 12, maxBubbleStops = 4 }: any) {
+async function coveredTo (session, ctl, target, { deadline, radius = 2, maxSegs = 12, maxBubbleStops = 4, matchY = false, approachWall = false }: any) {
   const bot = session.bot
   let moved = 0; let dug = 0; let placed = 0; let segs = 0; let why = null
   const p0 = bot.entity.position
   let anchor = { x: p0.x, y: p0.y, z: p0.z }
-  let bestDist = Math.hypot(target.x - p0.x, target.z - p0.z)
+  const knownFloor = matchY && Number.isFinite(target.y)
+  const distance = p => Math.hypot(target.x - p.x, knownFloor ? target.y - p.y : 0, target.z - p.z)
+  let bestDist = distance(p0)
   let bubbleStops = 0
   let noProgressSegs = 0
   while (!ctl.aborted && gameClock.now() < deadline && segs < maxSegs) {
-    const c: any = await closedBore(session, ctl, target, { deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 48 })
+    const c: any = await closedBore(session, ctl, target, { deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 48, approachWall, ...(knownFloor ? { arrivalRadius: radius + 1 } : {}) })
     segs++; moved += c.moved; dug += c.dug; placed += c.placed
     const p = bot.entity.position
-    const dist = Math.hypot(target.x - p.x, target.z - p.z)
-    if (c.ok || dist <= radius + 1) return { ok: true, segs, moved, dug, placed, why: undefined as string | undefined, at: xyz(p) }
+    const dist = distance(p)
+    if ((!knownFloor && c.ok) || dist <= radius + 1) return { ok: true, segs, moved, dug, placed, why: undefined as string | undefined, at: xyz(p) }
     why = c.why
     if (c.danger) return { ok: false, danger: true, segs, moved, dug, placed, why: why || c.danger, at: xyz(p) }
     if (!c.moved) return { ok: false, stalled: true, segs, moved, dug, placed, why: why || 'штрек не сдвинулся', at: xyz(p) }

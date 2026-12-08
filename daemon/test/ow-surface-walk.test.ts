@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Vec3 } from 'vec3'
-import { surfaceStepCost, priceSurfaceMoves, recoveryTarget, startSurfaceWalk, stopSurfaceWalk, surfaceDropGuard } from '../src/session/surface-walk'
+import { surfaceStepCost, priceSurfaceMoves, recoveryTarget, recoverSurface, startSurfaceWalk, stopSurfaceWalk, surfaceDropGuard } from '../src/session/surface-walk'
 
 function env(t, key, value) {
   const was = process.env[key]
@@ -68,6 +68,32 @@ test('a visible slope six blocks higher is no reason to pillar from a normal val
   bot._ndOwSurfaceWalk.samples = [{ x: 6, y: 70, z: 0 }]
   assert.equal(surfaceStepCost(bot, cell(0, 64, 0)), 0)
   assert.equal(recoveryTarget(bot), null)
+})
+
+test('a second scout retains the observed rim when a bare-handed ascent only makes partial progress', async t => {
+  const { bot, scope } = fixture(t)
+  env(t, 'ND_OW_SURFACE_RECOVER', '1')
+  bot.entity.position = new Vec3(2.5, 42, .5)
+  bot.inventory = { items: () => [] }
+  const survival: typeof import('../src/survival') = require('../src/survival')
+  const clock: typeof import('../src/game-clock') = require('../src/game-clock')
+  const ctl = { aborted: false }
+  const requests = []
+  t.mock.method(survival, 'surface', async (_session, _ctl, p) => {
+    requests.push(p)
+    bot.entity.position.y++
+  })
+  assert.equal(await recoverSurface({ bot }, ctl, clock.now() + 30000), false)
+  assert.equal(requests[0].hand, true)
+  stopSurfaceWalk(bot, scope)
+  const retry = startSurfaceWalk(bot)
+  assert.deepEqual(recoveryTarget(bot), { x: 0, y: 64, z: 0 })
+  bot.inventory.items = () => [{ name: 'stone_pickaxe', count: 1 }]
+  bot.entity.position.y = 56
+  assert.equal(await recoverSurface({ bot }, ctl, clock.now() + 30000), true)
+  assert.equal(requests[1].hand, false)
+  stopSurfaceWalk(bot, retry)
+  assert.equal(bot._ndOwSurfaceRim, null)
 })
 
 test('drop guard signals before the path completes and removes its listener', async t => {

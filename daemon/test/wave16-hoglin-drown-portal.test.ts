@@ -7,6 +7,9 @@ import { createRequire } from 'node:module'
 import { Vec3 } from 'vec3'
 import { cjsContext } from './cjs-context'
 import { bodySource } from './source-fixture'
+import { declarationsOf } from './source-fixture'
+import { readFileSync } from 'node:fs'
+import { transformSync } from 'esbuild'
 
 const holdOut = require('../src/survival/hold-out') as typeof import('../src/survival/hold-out')
 const { digAirPocket } = require('../src/tactics/minecraft/system') as typeof import('../src/tactics/minecraft/system')
@@ -24,6 +27,34 @@ function mkSimpleBlock (name: string, p: any) {
 }
 
 // ---------- W16-1b: Close Hoglin/Zoglin pillar & low-ceiling wall ----------
+
+test('W105: a full-health stayIn refuge leaves its rider on a defended pillar, but exits an exposed one', async t => {
+  const file = path.resolve(__dirname, '../src/survival/refuge-body.ts')
+  const bot: any = { entity: { position: new Vec3(5.5, 78, 22.5), onGround: true }, health: 20, food: 20,
+    blockAt: p => mkSimpleBlock(p.floored().y === 77 ? 'cobblestone' : 'air', p) }
+  const hoglin = { e: { name: 'hoglin', isValid: true, height: 1.4, position: new Vec3(5.5, 75, 23.5) },
+    doc: { radius: 2, range: 0 }, d: 3.2 }
+  const ghast = { e: { name: 'ghast', isValid: true, position: new Vec3(5.5, 83, 47.5) },
+    doc: { radius: 0, range: 64 }, d: 26 }
+  let exposed = false, exits = 0
+  t.mock.method(require('../src/flee'), 'hostilesAround', () => exposed ? [hoglin, ghast] : [hoglin])
+  t.mock.method(require('../src/assess'), 'inSight', () => true)
+  const context: any = { takePillar: async () => ({ height: 3 }), holdOut: holdOut.holdOut,
+    leavePillar: async () => { exits++; return { ok: true } } }
+  vm.runInNewContext(transformSync(declarationsOf(readFileSync(file, 'utf8'), 'pillarRefuge'), { loader: 'ts' }).code, cjsContext(context))
+  const run = async stayIn => {
+    const rf: any = { a: {}, session: { bot }, ctl: { aborted: false }, bot, minHp: 20, deadline: 10000, out: { stayIn }, step() {} }
+    await context.pillarRefuge(rf)
+    return rf
+  }
+  const safe = await run(true)
+  assert.equal(safe.out.stayed, true); assert.equal(safe.exitRes, undefined); assert.equal(exits, 0)
+  exposed = true
+  const shot = await run(true)
+  assert.equal(shot.out.stayed, undefined); assert.equal(shot.exitRes.ok, true)
+  exposed = false
+  assert.equal((await run(false)).exitRes.ok, true)
+})
 
 test('W16-1b: closeHoglinPillar returns 3-block pillar when >=3 air above, null on low ceiling or fire', () => {
   const openBot: any = {
@@ -141,6 +172,7 @@ test('W16-1b: refugeBody places 2-block emergencyCoverWall against close Hoglin 
 
 test('W16-3a: digAirPocket digs overhead cave ceiling at y=56 even with 5x underwater digTime (>3500ms)', async () => {
   const dugCells = new Set<string>()
+  let swimmingUp = false
   const bot: any = {
     entity: { position: new Vec3(16.5, 56, -36.5), onGround: false, isInWater: true, effects: {} },
     health: 10,
@@ -151,6 +183,7 @@ test('W16-3a: digAirPocket digs overhead cave ceiling at y=56 even with 5x under
     pathfinder: { setGoal () {} },
     clearControlStates () {},
     setControlState (k: string, v: boolean) {
+      if (k === 'jump') swimmingUp = v
       if (k === 'jump' && v && dugCells.has('16,58,-37')) {
         bot.entity.position = new Vec3(16.5, 57.1, -36.5)
         bot.oxygenLevel = 20
@@ -174,6 +207,9 @@ test('W16-3a: digAirPocket digs overhead cave ceiling at y=56 even with 5x under
       return mkSimpleBlock('stone', f)
     },
     async dig (block: any) {
+      // W87/s12: without the swim stroke a floating miner sank four blocks during the dig.
+      if (!swimmingUp) bot.entity.position.y -= 4
+      if (bot.entity.position.distanceTo(block.position) > 4.5) throw Error('roof out of reach')
       const f = block.position.floored()
       dugCells.add(`${f.x},${f.y},${f.z}`)
     }
@@ -182,6 +218,7 @@ test('W16-3a: digAirPocket digs overhead cave ceiling at y=56 even with 5x under
   assert.equal(r.ok, true, 'must dig ceiling air pocket at y=56 despite underwater dig penalty')
   assert.equal(r.how, 'ceiling_pocket')
   assert.ok(r.dug >= 1)
+  assert.equal(swimmingUp, false)
 })
 
 test('W16-3a: refuge({shore:true}) at y=56 submerged under ceiling immediately digs air pocket instead of IN_WATER', async () => {

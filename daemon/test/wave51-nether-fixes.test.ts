@@ -13,7 +13,7 @@ describe('Wave 51 Nether: free 72-ingot s1 trap, allow iron_pickaxe spare on Tre
 
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
     assert.match(seekSrc, /const canDigSeek = pickSwingsLeft\(bot\) > 15/)
-    assert.match(seekSrc, /if \(stuck >= 2 && pickSwingsLeft\(bot\) <= 0 && \(out\.plugBreaks \|\| 0\) < 2 && !ctl\.aborted\)/)
+    assert.match(seekSrc, /if \(stuck >= 2 && \(out\.plugBreaks \|\| 0\) < 2 && !ctl\.aborted\)/)
   })
 
   it('W51-2: bastion/run.ts watchDamage preserves iron_pickaxe on blackstone when durability<=36 and keeps _ndBastionSearchReserve=true (W52 rollback of iron burn)', async () => {

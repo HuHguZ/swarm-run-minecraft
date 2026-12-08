@@ -516,7 +516,7 @@ async function toSurface (tries = 4, deadline = Infinity) {
       if (Math.hypot(dx, dz) < 1 || wetTried.has(dir)) dir = ['east', 'south', 'west', 'north'].find(d => !wetTried.has(d)) || dir
       wetTried.add(dir)
       const before = state.pos && { ...state.pos }
-      const t = await act('tunnel', { direction: dir, length: 10, torchEvery: 0, timeoutSeconds: 90 })
+      const t = await act('tunnel', { direction: dir, length: 10, torchEvery: 0, timeoutSeconds: left(90), ...(!pick ? { hand: true } : {}) })
       const tWhy = String((t && t.detail && t.detail.stopped) || (t && t.error) || '')
       const tMoved = before && state.pos ? Math.hypot(state.pos.x - before.x, state.pos.z - before.z) : 0
       // W39-1 (w38-l3-fullrun slot-4@47.8m WATCHDOG:food, 10 489 lines): when surface(preferPillar:false) hits side water

@@ -33,6 +33,7 @@ const { spawn, execFileSync }: typeof import('child_process') = require('child_p
 const { connect, createKit, sleep, classify, campaignFacts }: typeof import('../lib/scene-kit') = require('../lib/scene-kit')
 const { farmBootstrap }: typeof import('../lib/farm-bootstrap') = require('../lib/farm-bootstrap')
 const { deathFreeEnd, netherPass, bastionMetrics, explicitBarterMetrics }: typeof import('../../src/campaign/nether-progress') = require('../../src/campaign/nether-progress')
+import { barterReport } from '../../src/barter-marks'
 const { netherToolsReady }: typeof import('../../src/campaign/nether-supply') = require('../../src/campaign/nether-supply')
 const { prepareOverworldEntry, confirmSurvivalReadiness, cleanupPreparationThreats, entryDied }: typeof import('../lib/scene-nether-entry') = require('../lib/scene-nether-entry')
 
@@ -711,7 +712,7 @@ async function nrFinish (nr: NeRun) {
     gold: cnt(inv, /^gold_ingot$/) + 9 * cnt(inv, /^gold_block$/),
     bastions,
     explicitBarters,
-    ingotsTraded: [...bastions, ...explicitBarters].reduce((n, b) => n + (Number(b.ingots) || 0), 0),
+    ingotsTraded: barterReport(text, explicitBarters.reduce((n, b) => n + b.ingots, 0)).ingotsTraded,
     miles: facts.miles,
     lastStage: facts.lastStage,
     lastCodes: facts.codes.filter(c => c.code !== 'OK').slice(-5).map(c => `${c.method}:${c.code}@${c.minute}м`),

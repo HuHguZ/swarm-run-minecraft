@@ -26,7 +26,7 @@ export async function castCell (ox: OneCast, t) {
   if (process.env.ND_CAST1_DEBUG === '2') tr(ox, `прицел воды готов: вода ${dbgWater()}`)
   const ca = await aimClear(ox, t.lava, t.c)
   if (!ca.aim) return { ok: false, why: `лава: ${ca.why}` }
-  const lavaOpts = () => ({ high: ox.h > 0, keep: ox.h > 0 || ox.col !== 0 ? 0 : topLeft(ox), dig: digKeys })
+  const lavaOpts = () => ({ high: ox.h > 0, keep: ox.h > 0 ? 0 : topLeft(ox), dig: digKeys })
   let Ls = lavaInReach(bot, g, used, lavaOpts())
   // W14-3: underground at Y=-54, overhanging deepslate can block lava rays at ox.h===0 too — clear before giving up.
   if (!Ls.length && await clearLavaRay(ox)) Ls = lavaInReach(bot, g, used, lavaOpts())
@@ -143,7 +143,7 @@ export async function shiftPillar (ox: OneCast, want = 2) {
     await C().centreOn(bot, ctl, S)
     const w = want > 0 ? await climb(ox, want) : null
     if (w) { tr(ox, `столб в ${S.x},${S.z}: ${w}`); syncH(ox); if (ox.h > 0) await C().descend(bot, ctl, ox.pc.y, report); syncH(ox); continue }
-    const lOpts = { high: want > 0 || k !== 0, keep: want > 0 || k !== 0 ? 0 : topLeft(ox), dig: ox.digKeys }
+    const lOpts = { high: want > 0, keep: want > 0 ? 0 : topLeft(ox), dig: ox.digKeys }
     let n = lavaInReach(bot, g, used, lOpts).length
     if (!n && !late(ox) && await clearLavaRay(ox)) n = lavaInReach(bot, g, used, lOpts).length
     tr(ox, `${want > 0 ? 'столб сдвинут' : 'место сдвинуто'} в ${S.x},${S.z}: лавы ${want > 0 ? 'со столба' : 'с земли'} ${n}`)

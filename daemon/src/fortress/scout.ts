@@ -8,7 +8,7 @@ import {
   rememberBastion, rememberSpawner, highLook, placeOf
 } from './look'
 import { walkLine, sweep } from './sweep'
-import { makeBastionSearchToolFilter } from './legs'
+import { makeBastionSearchToolFilter, retraceHome } from './legs'
 import { continueFortress, tour } from './tour'
 import { toSpawner } from './spawner'
 
@@ -86,6 +86,8 @@ async function scoutBody (session, ctl, p: any = {}) {
   const high = !!p.high || process.env.ND_SCOUT_HIGH === '1'
   const radius = clamp(p.radius ?? (['look', 'explore', 'forget'].includes(p.mode) ? 64 : high ? 128 : 96), 16, high ? 128 : 96)
   const here = worlds.worldOf(bot)
+  if (p.mode === 'retrace') return await retraceHome(session, ctl, { deadline, stopNear: 12 }) || { ok: false, why: 'след тела недоступен' }
+  if (here === 'the_nether' && (p.mode === 'spawner' || p.mode === 'advance' || p.mode === 'explore')) (require('../nether-no-giveup') as typeof import('../nether-no-giveup')).clearReturnRoute(bot)
   if (p.mode === 'spawner') return toSpawner(session, ctl, { deadline, tunnel: p.tunnel === true || process.env.ND_SPAWNER_TUNNEL === '1', breach: p.breach === true })
   if (p.mode === 'advance' && process.env.ND_FORTRESS_FRONTIER === '0') return { advanced: false, frontierTried: 0, disabled: true }
   if (p.mode === 'advance' && here === 'the_nether') {

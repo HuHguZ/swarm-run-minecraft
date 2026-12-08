@@ -60,12 +60,13 @@ function lavaStepCost (bot, pos) {
 }
 
 async function walkTo (bot, ctl, target, range, ms) {
+  const goal = new goals.GoalNear(target.x, target.y, target.z, range)
   const guard = stuckGuard(bot, ctl, 10000)
   let timer = null
   let lavaTimer = null
   try {
     await Promise.race([
-      bot.pathfinder.goto(new goals.GoalNear(target.x, target.y, target.z, range)),
+      bot.pathfinder.goto(goal),
       guard.promise,
       new Promise<any>((_resolve, reject) => { timer = gameClock.setTimeout(() => reject(new Error('время вышло')), Math.max(500, ms)) }),
       new Promise<any>((_resolve, reject) => {
@@ -85,6 +86,7 @@ async function walkTo (bot, ctl, target, range, ms) {
       // Обрыв (nether.guarded: ударили по дороге) — не ждать конца пути.
       new Promise<any>((_resolve, reject) => { if (ctl && Array.isArray(ctl.onAbort)) ctl.onAbort.push(() => reject(new Error('прервано'))) })
     ])
+    if (ctl?.aborted || !goal.isEnd(bot.entity.position.floored())) throw new Error('не дошёл до цели в крепости')
     return { ok: true }
   } catch (e) {
     try { bot.pathfinder.setGoal(null) } catch {}

@@ -5,7 +5,7 @@ import { log } from './log'
 import { have, dim, PICK_IRON, planksFor, portalBuckets, ARMOR_POINTS, armorPointsNow, shieldOn, lighter } from './queries'
 import { sense, refresh } from './observe'
 import { act } from './act'
-import { ensureTable, craft, sticks } from './kit'
+import { ensureTable, craft, sticks, spares } from './kit'
 let earlyShieldBusy = false
 let earlyShieldFailed = null
 async function earlyShield () {
@@ -79,6 +79,9 @@ async function spendIron () {
     await craft(item)
   }
   await act('armor')
+  // The climb and portal cast can spend the cobble we are standing on now.
+  if (!known.portal && have(/bucket$/) && have(PICK_IRON) && have('crafting_table') &&
+      have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3) await spares(260, { carriedStoneOnly: true })
 }
 
 // Цена смерти — та же, что у графа (riskPenalty 72000 тиков = 60 мин, core/strategy.ts): при keep_inventory=false смерть —

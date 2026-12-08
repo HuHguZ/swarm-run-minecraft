@@ -12,7 +12,7 @@ import { sense, refresh, readMemory } from './observe'
 import { STAGES, READY, DONE, stageRun } from './stages/table'
 import { EXIT_KIT, pendingExitFrame, obsShort, eyesWant, notePortalEyes, nextBastion, activeBastion, barterExhausted, barterSite,
   bastionSearchWanted, bastionPearlsPending, netherRetryState, endermenSecondsPerPearl, bastionPriceChoice, netherSupply,
-  netherSupplyState } from './nether-plan'
+  netherSupplyState, chestApproachReady } from './nether-plan'
 import { act } from './act'
 import { rest } from './guards'
 import { returnFromNether, walkAway } from './travel'
@@ -28,6 +28,7 @@ import { enterNether, replenishNetherSupply, goldUp } from './nether-trip'
 import { ENDKIT_OFF, checkEndEntry, SH_NETHER, canLink } from './endgame'
 import * as gameClock from '../src/game-clock'
 import { createCampaignIntelligence } from '../src/campaign/intelligence'
+import { foodReturnNeeded } from '../src/campaign/nether-supply'
 import type { ExecutionResult } from '../src/core/environment'
 const graphFacts: Record<string, import('../src/core/world-state').Fact> = {}
 const graphFact = (name: string, value: import('../src/core/world-state').FactValue | null, source: import('../src/core/world-state').FactSource = 'observed') => { graphFacts[name] = { status: value === null ? 'unknown' : 'known', value, source, at: gameClock.now(), confidence: value === null ? 0 : 1 } }
@@ -42,6 +43,7 @@ async function intelligenceObservation () {
   await sense()
   await readMemory()
   graphFact('nether_ready', READY.nether())
+  if (known.foodReturnSeconds || graphFacts.food_return_seconds) graphFact('food_return_seconds', known.foodReturnSeconds || 0)
   if (Number.isFinite(sit.tod)) graphFact('tod', sit.tod)
   graphFact('nether_portal', !!known.netherPortal)
   if (known.netherPortal && Number.isFinite(known.netherPortal.x) && Number.isFinite(known.netherPortal.z)) {
@@ -64,6 +66,7 @@ async function intelligenceObservation () {
   graphFact('endermen_seconds_per_pearl', Math.round(endermenSecondsPerPearl()))
   graphFact('bastions_exhausted', !activeBastion() && !bastionSearchWanted())
   const next = nextBastion()
+  graphFact('bastion_chest_tools_ready', chestApproachReady(next))
   if (next) {
     graphFact('bastion', true, 'map')
     graphFact('bastion_position', { x: next.x, y: next.y ?? 64, z: next.z }, 'map')
@@ -219,12 +222,23 @@ async function executeStrategy (command, signal) {
       await refresh()
       log(`кровати по пути: шерсти ${w0} → ${have(/_wool$/)}; овец на виду ${r.detail?.seen ?? 0}, убито ${r.detail?.killed ?? 0}, острижено ${r.detail?.sheared ?? 0}`)
       if (have(/_wool$/) <= w0 && !strategyInterrupted) return { outcome: 'FAILURE', reason: 'шерсти не прибавилось', events: [] }
-    } else if (skill === 'enterNether') await enterNether()
+    } else if (skill === 'enterNether') await enterNether(true)
     // LeaveNether к точке выхода у крепости Края, а не домой (COORD 00:55 S5c: s5c-f3-1 — граф уводил к порталу дома, 12 мин
     // впустую, дальше пешком): при ND_SH_NETHER и известной крепости выход ведёт этап stronghold (viaNetherTo; не вышло — он сам домой).
     else if (skill === 'leaveNether') {
-      if (SH_NETHER && known.stronghold && !known.endPortal && canLink() && !obsShort()) { await stageRun('stronghold')(); await refresh() }
-      if (dim() === 'the_nether' && !died && !pendingExitFrame()) await returnFromNether()
+      const foodTrip = command.strategy === 'ReturnHomeForSupply' && dim() === 'the_nether' &&
+        foodReturnNeeded(foodUnits(), state.health ?? 20, state.food ?? 20)
+      const left = gameClock.now()
+      try {
+        if (SH_NETHER && known.stronghold && !known.endPortal && canLink() && !obsShort()) { await stageRun('stronghold')(); await refresh() }
+        if (dim() === 'the_nether' && !died && !pendingExitFrame()) await returnFromNether()
+      } finally {
+        // The arrival packet can precede a tactical interruption in the blocked portal mouth.
+        if (foodTrip && !died && state.health > 0 && dim() === 'overworld') {
+          known.foodReturnSeconds = 2 * Math.max(0, gameClock.now() - left) / 1000
+          log(`возврат за едой: ${foodUnits()} порц., ещё один путь туда и обратно ≈ ${Math.round(known.foodReturnSeconds)} с`)
+        }
+      }
     }
     else if (skill === 'enterEnd') {
       if (!ENDKIT_OFF) await act('kit', { for: 'end' })

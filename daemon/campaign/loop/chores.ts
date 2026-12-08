@@ -2,23 +2,34 @@
 // Дела хода между этапами: щит в Аду, печь прерванной плавки, осмотр лавы вдаль, лут построек на виду, еда по пути.
 import { died, state, sit, known, lavaSourceKnown, nearEmptySkySurvey, quickHuntAt, setQuickHuntAt, setStage } from '../state'
 import { log } from '../log'
-import { have, dim, LOGS, foodUnits, planksFor, shieldOn } from '../queries'
+import { have, dim, LOGS, COBBLE, RAW, FOOD, foodUnits, planksFor, shieldOn } from '../queries'
 import { sense, refresh } from '../observe'
-import { STAGES, castNear, stageProgress, stageRun, owFastTrack } from '../stages/table'
+import { STAGES, castNear, stageProgress, stageRun, owFastTrack, netherFoodNeed } from '../stages/table'
 import { act } from '../act'
+import { call } from '../rpc'
 import { craft, sticks } from '../kit'
-import { quickHunt } from '../food'
+import { quickHunt, cook } from '../food'
 import { dayLavaActive, earlyLavaLookout, lavaLookout, skyLavaLook, lootSeenStructures } from '../scout'
 import type { CampaignTurn } from './turn'
 import * as gameClock from '../../src/game-clock'
 let foodSearchAt = 0
 let skyLookNext = 0
 let structLootNext = 0
+let foodChestNext = 0
 let netherShieldAt = -Infinity
 let ironPickSmeltAt = 0
 
 async function loopChores (loop: CampaignTurn): Promise<void> {
   const { cooling } = loop
+  // Use a calm stop before the next expedition or return leg. W106 carried six potatoes,
+  // two coal and stone for a furnace while the planner priced its ready meals at zero.
+  if (dim() === 'the_nether' && !died && have(RAW) && have(FOOD) < 3 &&
+      !sit.onFire && !sit.inLava && !sit.foes && (state.tactics?.threatLevel ?? 0) < 1 &&
+      (have('furnace') || have(COBBLE) >= 8) &&
+      have(/^(coal|charcoal|lava_bucket)$|^(?!crimson_|warped_).*_(log|planks)$/)) {
+    await cook({ reserveHunger: netherFoodNeed() * 6 })
+    if (died) return
+  }
   // W39-2 (w38-l3-fullrun slot-1@95m): after returning from Nether to Overworld with 0 pickaxes while carrying
   // stone + wood + crafting_table, craft a stone_pickaxe immediately in calm conditions instead of walking into dusk/night
   // without a pickaxe and trying to craft one at hp=4 under skeleton/zombie fire!
@@ -116,6 +127,21 @@ async function loopChores (loop: CampaignTurn): Promise<void> {
       gameClock.now() >= structLootNext && process.env.ND_STRUCT_LOOT !== '0') {
     structLootNext = gameClock.now() + 60000
     try { await lootSeenStructures() } catch (e) { if (e.stopCampaign) throw e }
+  }
+  // Stronghold travel can keep the autopilot busy right past a dungeon chest.
+  // Search only within a short detour while low on provisions and out of combat.
+  if (known.stronghold && dim() === 'overworld' && !died && sit.surface === false && !sit.inWater && !sit.inLava && !sit.onFire &&
+      !sit.foes && (state.tactics?.threatLevel ?? 0) < 1 && foodUnits() < 4 &&
+      gameClock.now() >= foodChestNext && process.env.ND_STRUCT_LOOT !== '0') {
+    foodChestNext = gameClock.now() + 5000
+    const seen = await call('loot_seen', { radius: 12, visibleOnly: true }) as {
+      detail?: { chests?: Array<{ lootable: boolean, at: { x: number, y: number, z: number }, entityId?: number }> }
+    }
+    const chest = seen.detail?.chests?.find(c => c.lootable)
+    if (chest) {
+      foodChestNext = gameClock.now() + 60000
+      await act('loot', { ...chest.at, entityId: chest.entityId, visibleOnly: true, timeoutSeconds: 12 })
+    }
   }
   // Еда по пути, как у игрока: днём, звери на виду, запас мал — добыть сейчас (quickHunt: только видимые в 24 бл., ≤ 60 с).
   // Граф ставит FindFood перед входом в Ад; cl-a/cl-c 14.10: первые 15–18 мин без еды, урон не лечится, смерть ночью.

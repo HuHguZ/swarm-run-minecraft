@@ -64,11 +64,11 @@ test('r4 exit: a stopped mapped-room approach is not retried six times in one st
 })
 
 // S5d (07.10): к крепости Края через Ад — по умолчанию; рама (10 обсидиана) и огниво есть, крепость дальше 500 — сперва в Ад.
-test('s5d: stronghold far away with a frame kit goes through the Nether by default, ND_SH_NETHER=0 walks', async () => {
-  for (const [env, viaNether] of [[{}, true], [{ ND_SH_NETHER: '0' }, false]] as const) {
+test('a distant stronghold with a frame kit uses the Nether with enough pick durability and walks when the route costs more', async () => {
+  for (const [env, picks, viaNether] of [[{}, 4, true], [{ ND_SH_NETHER: '0' }, 4, false], [{}, 0, false]] as const) {
     const calls = []
-    const state: Record<string, any> = { health: 20, food: 20, dimension: 'overworld', pos: { x: 0, y: 70, z: 0 }, inventory: { ender_eye: 12, obsidian: 10, flint_and_steel: 1, cooked_beef: 8 } }
-    const c = campaign(state, { surface: true, foes: 0 }, (method, params) => { calls.push({ method, params }); return {} as Record<string, any> }, { env: { ND_ENDKIT: '0', ...env } })
+    const state: Record<string, any> = { health: 20, food: 20, dimension: 'overworld', pos: { x: 0, y: 70, z: 0 }, inventory: { ender_eye: 12, obsidian: 10, flint_and_steel: 1, cooked_beef: 8, stone_pickaxe: picks } }
+    const c = campaign(state, { surface: true, foes: 0, pickLeft: 131 * picks }, (method, params) => { calls.push({ method, params }); return {} as Record<string, any> }, { env: { ND_ENDKIT: '0', ...env } })
     c.known.portal = { x: 1, y: 70, z: 1 }; c.known.stronghold = { x: 1500, z: 0 }
     await c.runStage('stronghold').catch(() => {})
     const first = calls.findIndex(x => x.method === 'portal' && x.params && x.params.mode === 'enter')
