@@ -56,7 +56,13 @@ async function doubleRunAt (session, ctl, rep, stats, track, P, plan, onSpot) {
       continue
     }
     if (bot.health < 8) return { ok: false, why: 'мало хп перед щелчком', booms }
-    if (!onSpot()) return { ok: false, why: 'сдвинуло с места', booms }
+    if (!onSpot()) {
+      const pp0 = bot.entity.position
+      if (Math.hypot(pp0.x - plan.feet.x, pp0.z - plan.feet.z) <= 2.5 && Math.abs(pp0.y - plan.y) < 0.8) {
+        await stepTo(bot, ctl, plan.feet, { ms: 650, stopAt: 0.35, sprint: false }).catch(() => {})
+      }
+      if (!onSpot()) return { ok: false, why: 'сдвинуло с места', booms }
+    }
     if (!(await shieldFor(session, ctl, stats, plan, plan.X))) return { ok: false, why: 'взрыв X видит нас — стенку не поправить', booms }
     const hit = doubleHit(bot, plan, plan.X)
     if (!hit) return { ok: false, why: 'X не видно', booms }
@@ -82,15 +88,17 @@ async function doubleRunAt (session, ctl, rep, stats, track, P, plan, onSpot) {
     const r = await doubleBuild(session, ctl, stats, plan)
     if (!r.ok) { if (ctl.trace) ctl.trace.ev('bedFail', { why: `повтор X: ${r.why}` }); break }
   }
-  if (await tryC(session, ctl, stats, track, P)) booms++
+  if (await tryC(session, ctl, stats, track, P, true)) booms++
   return { ok: true, booms }
 }
 
-async function tryC (session, ctl, stats, track, P) {
+async function tryC (session, ctl, stats, track, P, allowSitting = false) {
   const bot = session.bot
   const pc = stats.pendingC
   const d3 = dragonOf(bot)
-  if (!pc || !d3 || phaseOf(bot, d3) !== PHASE.TAKEOFF || gameClock.now() - (stats.lastBoom || 0) > 900) return false
+  const ph3 = d3 ? phaseOf(bot, d3) : null
+  const phOk = ph3 === PHASE.TAKEOFF || (allowSitting && SITTING.has(ph3))
+  if (!pc || !d3 || !phOk || gameClock.now() - (stats.lastBoom || 0) > 1200) return false
   const hb = bot.blockAt(new Vec3(pc.C.H.x, pc.y, pc.C.H.z))
   if (!hb || !/_bed$/.test(hb.name)) { stats.pendingC = null; return false }
   if (exposedNow(bot, pc.y, pc.C)) { if (ctl.trace) ctl.trace.ev('bedFail', { why: 'C: взрыв видит нас' }); return false }
@@ -207,24 +215,26 @@ async function bedsPerch (session, ctl, rep, stats, track) {
       const p = bot.entity.position
       stayAt = { x: Math.floor(p.x), z: Math.floor(p.z) }
     }
-    // Видящий, голова встала (рёв/огонь): станции в окопе у неё — A (≤ 50 − счёт), потом B.
-    if (OC_ON && process.env.ND_SEE_TS === '1' && sitting && !takeoffWin && rec && rec.roared && ph !== PHASE.SCANNING && countOf(bot, /_bed$/) >= 1 && (P.seeFails || 0) < 3) {
+    // Видящий, голова встала (рёв/огонь): станции в окопе у неё (lift 2/1/0 → 55–68 урона) — A (≤ 46 − счёт), потом B.
+    const bedsLeftNow = countOf(bot, /_bed$/)
+    const canKillInOne = hpD != null && hpD <= 68
+    if (OC_ON && process.env.ND_SEE_TS !== '0' && sitting && !takeoffWin && rec && rec.roared && ph !== PHASE.SCANNING && bedsLeftNow >= 1 && (P.seeFails || 0) < 3) {
       seeCalibrate(bot, d)
-      const capS = sitAcc.dmg < 25 ? 49 - sitAcc.dmg : null
+      const capS = sitAcc.dmg < 25 && bedsLeftNow >= 2 && !canKillInOne ? 46 - sitAcc.dmg : null
       const r: any = await seeStation(session, ctl, stats, track, d, P, { cap: capS })
       if (r.dmg != null) { tries++; continue }
       P.seeFails = (P.seeFails || 0) + 1
     }
     // Слепой сидит, A уже была (счёт 20…50): вместо B (поднимет на взлёт с толчком) — T1 на
-    if (OC_ON && process.env.ND_OC_T1 === '1' && sitting && !takeoffWin && blindKnown(rec, now) && sitAcc.dmg >= 20 && sitAcc.dmg <= 50 && !P.t1Tried && rec && now - rec.t0 < 2700 && countOf(bot, /_bed$/) >= 1) {
+    if (OC_ON && process.env.ND_OC_T1 === '1' && sitting && !takeoffWin && blindKnown(rec, now) && sitAcc.dmg >= 20 && sitAcc.dmg <= 50 && !P.t1Tried && rec && now - rec.t0 < 2700 && bedsLeftNow >= 1) {
       P.t1Tried = true
       const r: any = await ocT1(session, ctl, stats, track, d, rec, P)
       if (r.dmg != null) break
     }
     const brave = bot.health >= 16 || (hasEffect(bot, 'absorption') && bot.health >= 12)
-    // Первая кровать посадки — не больше 50 сидячего урона (иначе сразу взлёт и
-    // второй сидя не будет). Настоящий урон — ожидаемый ± 3 (b1, 30.09).
-    const cap = sitting && sitAcc.dmg < 30 ? 46 - sitAcc.dmg : null
+    // Первая кровать посадки — не больше 45 сидячего урона (иначе сразу взлёт и второй сидя не будет).
+    // Но на добивании (≤ 68 хп — убьёт одной кроватью!) или с последней кроватью потолок снимаем.
+    const cap = sitting && sitAcc.dmg < 30 && bedsLeftNow >= 2 && !canKillInOne ? 45 - sitAcc.dmg : null
     // Добить мечом: слепой сидит, хп ≤ остатка сидячего счёта (удары его не поднимут).
     if (sitting && blindKnown(rec, now) && hpD != null && hpD <= Math.max(7, 50 - sitAcc.dmg) && !P.finished) {
       P.finished = true
@@ -247,12 +257,12 @@ async function bedsPerch (session, ctl, rep, stats, track) {
       }
       P.noDouble = bedsDouble.why
     }
-    // Слепой сидит, первая кровать уже была (счёт ≥ 30): вторая — станцией в окопе под
-    if (process.env.ND_OC_TSB === '1' && OC_ON && sitting && !takeoffWin && cap == null && blindKnown(rec, now) && !P.tsTried && rec && now - rec.t0 < 3300) {
+    // Слепой сидит, первая кровать уже была (или добивание/последняя кровать): вторая — станцией в окопе (lift 2→1 → 55–68 урона).
+    if (process.env.ND_OC_TSB !== '0' && OC_ON && sitting && !takeoffWin && cap == null && blindKnown(rec, now) && !P.tsTried && rec && now - rec.t0 < 3300) {
       const fix = sitFix.get(d.id)
       if (fix && fix.head) {
         P.tsTried = true
-        const tp = tsPlan(bot, fix.head, { lift: 1, dpos: d.position })
+        const tp = tsPlan(bot, fix.head, { lift: 2, dpos: d.position }) || tsPlan(bot, fix.head, { lift: 1, dpos: d.position })
         if (ctl.trace) ctl.trace.ev('ocB', tp ? { H: [tp.H.x, tp.yb, tp.H.z], dist: tp.dist, expect: tp.expect } : { no: tsPlan.why })
         if (tp && tp.expect >= 52) {
           ctl.holdStation = true
@@ -271,7 +281,7 @@ async function bedsPerch (session, ctl, rep, stats, track) {
       }
     }
     const hurry = OC_ON && sitting && cap == null && blindKnown(rec, now) && !!rec && now - rec.t0 > 3000
-    const plan = bedsLayout(bot, d, parts, { headAt, stayAt: takeoffWin ? stayAt : null, brave, cap, skip: skipNow(), liftMax: OC_ON && cap == null && blindKnown(rec, now) && !hurry ? 1 : 0, hurry })
+    const plan = bedsLayout(bot, d, parts, { headAt, stayAt: takeoffWin ? stayAt : null, brave, cap, skip: skipNow(), liftMax: OC_ON && cap == null && !hurry ? 1 : 0, hurry })
     if (!plan) {
       P.noPlan = bedsLayout.why
       if (takeoffWin) { if (ctl.trace) ctl.trace.ev('bedFail', { why: 'взлёт: плана нет', no: bedsLayout.why }); break }
@@ -295,9 +305,17 @@ async function bedsPerch (session, ctl, rep, stats, track) {
       // Взлетел, пока строили (его огни кончились) — кровать лежит: щёлкнуть, если голова ещё рядом.
       const hp2 = headPoint(bot, d2, track, 0)
       if (!(ph2 === PHASE.TAKEOFF && hp2.distanceTo(plan.centre) < 5)) break
+    } else if (ph2 === PHASE.TAKEOFF) {
+      // На взлёте голова могла уже уйти за радиус эффективного взрыва — не жечь кровать впустую на 0 урона (w17c s2).
+      const hp2 = headPoint(bot, d2, track, 0)
+      if (hp2.distanceTo(plan.centre) > 6.5) break
     }
     if (bot.health < 8) { P.why = 'мало хп перед щелчком'; break }
-    const pp = bot.entity.position
+    let pp = bot.entity.position
+    if (Math.hypot(pp.x - plan.feet.x, pp.z - plan.feet.z) > 0.55 && Math.hypot(pp.x - plan.feet.x, pp.z - plan.feet.z) <= 2.5 && Math.abs(pp.y - plan.y) < 0.8) {
+      await stepTo(bot, ctl, plan.feet, { ms: 650, stopAt: 0.35, sprint: false }).catch(() => {})
+      pp = bot.entity.position
+    }
     if (Math.hypot(pp.x - plan.feet.x, pp.z - plan.feet.z) > 0.55 || Math.abs(pp.y - plan.y) > 0.3) { tries++; P.lastWhy = 'сдвинуло с места'; continue }
     const hit = bedClickPoint(bot, plan)
     if (!hit) { tries++; P.fails++; P.lastWhy = 'кровать не видно'; if (ctl.trace) ctl.trace.ev('bedFail', { why: 'не видно' }); continue }

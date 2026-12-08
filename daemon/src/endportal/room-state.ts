@@ -5,8 +5,9 @@ import * as gameClock from '../game-clock'
 import { Vec3 } from 'vec3'
 import { xyz } from '../movement'
 import { countOf } from '../items'
-import { PLACE, ROOM, log, placeOf, savePlace, walkTo, noInfested } from './common'
+import { PLACE, ROOM, log, placeOf, savePlace, walkTo, noInfested, visibleOf } from './common'
 import { enterByBricks, breakIn } from './break-in'
+import { guardedStrongholdDig } from './silverfish'
 
 export type Turn = 'next' | 'stop' | undefined
 
@@ -23,6 +24,7 @@ export interface RoomRun {
   went: any
   visited: any[]
   frontier: Map<string, any>
+  holdCells?: Set<string>
   known: Map<string, any>
   failed: Set<string>
   legs: any[]
@@ -36,6 +38,7 @@ export interface RoomRun {
   lureStale: number
   lurePie: boolean
   lurePrecise: boolean
+  lureKind?: 'silverfish' | 'pie' | 'lava' | null
   vertTries: number
   lureBores: number
   usedLures: any[]
@@ -74,11 +77,21 @@ export function openExplore (rx: RoomRun) {
   const { session, ctl, bot } = rx
   const recK = placeOf(session, PLACE)
   const memKey = recK ? `${recK.x},${recK.z}` : 'нет'
-  if (!session._roomExplore || session._roomExplore.key !== memKey) session._roomExplore = { key: memKey, visited: [], known: new Map(), failed: new Set() }
+  if (!session._roomExplore || session._roomExplore.key !== memKey) session._roomExplore = { key: memKey, visited: [], frontier: new Map(), holdCells: new Set(), known: new Map(), failed: new Set(), usedLures: [] }
+  if (!session._roomExplore.frontier) session._roomExplore.frontier = new Map()
+  if (!session._roomExplore.holdCells) session._roomExplore.holdCells = new Set()
+  if (!session._roomExplore.usedLures) session._roomExplore.usedLures = []
   rx.visited = session._roomExplore.visited
-  rx.frontier = new Map()
+  rx.frontier = session._roomExplore.frontier
+  rx.holdCells = session._roomExplore.holdCells
   rx.known = session._roomExplore.known
   rx.failed = session._roomExplore.failed
+  for (const [k, v] of [...rx.frontier.entries()]) {
+    if (rx.failed.has(k) || rx.visited.some(u => u.distanceTo(v) < 5)) {
+      rx.frontier.delete(k)
+      rx.holdCells.delete(k)
+    }
+  }
   rx.legs = []
   rx.walked = 0
   rx.last = bot.entity.position.clone()
@@ -92,9 +105,10 @@ export function openExplore (rx: RoomRun) {
   rx.lureStale = 0
   rx.lurePie = false
   rx.lurePrecise = false
+  rx.lureKind = null
   rx.vertTries = 0
   rx.lureBores = 0
-  rx.usedLures = []
+  rx.usedLures = session._roomExplore.usedLures
   rx.picks = new Map()
   rx.spawner = null
   rx.bricksSeen = 0
@@ -115,14 +129,15 @@ export async function enterExplore (rx: RoomRun) {
   let pre: any = { steps: [] }
   const eb = await enterByBricks(session, ctl, { deadline })
   log('вход по кирпичу', eb)
-  if (eb.inside) session._roomExplore.entered = bot.entity.position.clone()
-  else if (session._roomExplore.entered) {
+  if (eb.inside && (!session._roomExplore.entered || visibleOf(bot, rx.brickIds, 12, 8).length >= 8)) {
+    session._roomExplore.entered = bot.entity.position.clone()
+  } else if (!eb.inside && session._roomExplore.entered) {
     // Уже посещённый коридор — вернуться из штрека; повторный спуск уводил ниже крепости при каждом room.
     const back = session._roomExplore.entered
     const w = await walkTo(bot, ctl, back, 1, Math.min(30000, Math.max(0, deadline - gameClock.now())))
     legs.push({ why: 'назад в коридор', to: xyz(back), ok: w.ok })
   } else {
-    pre = await breakIn(session, ctl, { deadline, tries: 8, toward: recS && recS.refined ? { x: recS.x + 4, z: recS.z + 4 } : null })
+    pre = await guardedStrongholdDig(session, ctl, sub => breakIn(session, sub, { deadline, tries: 8, toward: recS && recS.refined ? { x: recS.x + 4, z: recS.z + 4 } : null }))
     if (pre.inside) session._roomExplore.entered = bot.entity.position.clone()
   }
   if (pre.steps.length) legs.push({ why: 'пробился внутрь', steps: pre.steps, inside: pre.inside })

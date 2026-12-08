@@ -9,9 +9,11 @@ import { BRICKS, honestDescent, look } from './common'
 import { shaftToBricks } from './shaft'
 
 // Верх земли в колонке: первая клетка сверху, где можно стоять (пол твёрдый или
-// вода — её тоже надо увидеть), в окне ±20 от высоты тела.
+// вода — её тоже надо увидеть), с покрытием от берега моря (y=58) до гор (y=110+).
 function surfaceY (bot, x, z, fromY) {
-  for (let y = fromY + 20; y >= fromY - 20; y--) {
+  const hi = Math.max(fromY + 20, 110)
+  const lo = Math.min(fromY - 20, 58)
+  for (let y = hi; y >= lo; y--) {
     const g = look(bot, new Vec3(x, y - 1, z))
     const f = look(bot, new Vec3(x, y, z))
     if (!g || !f) continue
@@ -163,35 +165,34 @@ async function goAround (session, ctl, target, { deadline, far = 20, fromHere = 
   const bottom0 = lowestLiquid(bot, target.x, target.z, me.y)
   const depth = bottom0 !== null ? Math.min(16, Math.max(4, me.y - bottom0 + 3)) : 4
   // Сначала — сухие клетки, до которых точно дойдём (заливка «куда дойду»):
-  // выбранная по кругу клетка бывала за озером или на скале — «до сухой клетки
-  // не дошёл: Took to long to decide path» (room-A-9).
-  try {
-    const { walkable }: typeof import('../walkable') = require('../walkable')
-    const dH = q => Math.hypot(q.x - target.x, q.z - target.z)
-    const nodes = walkable(bot, bot.entity.position, { radius: 40, maxNodes: 8000 })
-      .map(n => n.pos).filter(q => dH(q) >= 2 && dH(q) <= 20).sort((a, c) => dH(a) - dH(c))
-    const avoid = session._wetAvoid || []
-    const mr = honestDescent() ? 4 : 2
-    for (const q of nodes) {
-      if (avoid.some(v => Math.hypot(v.x - q.x, v.z - q.z) < 8)) continue
-      if (!wetColumn(bot, q.x, q.z, q.y) && !wetNear(bot, q.x, q.y, q.z, mr) && !wetNearDeep(bot, q.x, q.y, q.z, mr, depth)) { from = q.clone(); break }
-    }
-  } catch {}
-  // far > 20 (крепость под морем, S5e 07.10): суша дальше — кольца через 4 бл.; штрек под дном туда длиннее, но это 1–2 мин
-  // против «другой крепости кольца» в 2000+ бл.
-  if (!from) for (let r = 2; r <= far && !from; r += r < 20 ? 1 : 4) {
-    for (let dx = -r; dx <= r && !from; dx += r < 20 ? 1 : 2) {
-      for (const dz of [-r, r]) {
-        for (const [x, z] of [[target.x + dx, target.z + dz], [target.x + dz, target.z + dx]]) {
-          const y = surfaceY(bot, x, z, me.y)
-          // Сухо и в 2 блоках вокруг нет воды: с кромки озера вода течёт в шахту,
-          // и копка рвётся («не сломал dirt: Digging aborted» — ферма, крепость
-          // A, 2 из 5 подходов). Честно — 4 бл. (лестница 2×2 шире шахты 1×1) и не у залитых мест.
-          const mr = honestDescent() ? 4 : 2
-          if ((session._wetAvoid || []).some(v => Math.hypot(v.x - x, v.z - z) < 8)) continue
-          if (y !== null && !wetColumn(bot, x, z, y) && !wetNear(bot, x, y, z, mr) && !wetNearDeep(bot, x, y, z, mr, depth)) { from = new Vec3(x, y, z); break }
+  // в честном режиме сначала ищем широкий сухой берег (mr=4), а если рядом только узкая полоса берега (w28 s3) — принимаем mr=2.
+  const mrPasses = honestDescent() ? [4, 2] : [2]
+  for (const mr of mrPasses) {
+    if (from) break
+    try {
+      const { walkable }: typeof import('../walkable') = require('../walkable')
+      const dH = q => Math.hypot(q.x - target.x, q.z - target.z)
+      const nodes = walkable(bot, bot.entity.position, { radius: 40, maxNodes: 8000 })
+        .map(n => n.pos).filter(q => dH(q) >= 2 && dH(q) <= 20).sort((a, c) => dH(a) - dH(c))
+      const avoid = session._wetAvoid || []
+      for (const q of nodes) {
+        if (avoid.some(v => Math.hypot(v.x - q.x, v.z - q.z) < 8)) continue
+        if (!wetColumn(bot, q.x, q.z, q.y) && !wetNear(bot, q.x, q.y, q.z, mr) && !wetNearDeep(bot, q.x, q.y, q.z, mr, depth)) { from = q.clone(); break }
+      }
+    } catch {}
+    // far > 20 (крепость под морем, S5e 07.10): суша дальше — кольца через 4 бл.; штрек под дном туда длиннее, но это 1–2 мин
+    // против «другой крепости кольца» в 2000+ бл.
+    if (!from) for (let r = 2; r <= far && !from; r += r < 20 ? 1 : 4) {
+      for (let dx = -r; dx <= r && !from; dx += r < 20 ? 1 : 2) {
+        for (const dz of [-r, r]) {
+          for (const [x, z] of [[target.x + dx, target.z + dz], [target.x + dz, target.z + dx]]) {
+            // Если бот уже ниже y=64 в штреке, искать поверхность от y=110+, а surfaceY сканирует вниз до y=58 (w21 s2 + w26 s3).
+            const y = surfaceY(bot, x, z, Math.max(me.y, 110))
+            if ((session._wetAvoid || []).some(v => Math.hypot(v.x - x, v.z - z) < 8)) continue
+            if (y !== null && !wetColumn(bot, x, z, y) && !wetNear(bot, x, y, z, mr) && !wetNearDeep(bot, x, y, z, mr, depth)) { from = new Vec3(x, y, z); break }
+          }
+          if (from) break
         }
-        if (from) break
       }
     }
   }
@@ -205,11 +206,13 @@ async function goAround (session, ctl, target, { deadline, far = 20, fromHere = 
   if (!fromHere) {
     session._seaDig = { key: `${target.x},${target.z}`, from: xyz(from) }
     const w = await travelXZ(bot, ctl, from.x, from.z, { range: 0, retries: 2, deadline })
-    if (!w.ok) return { ok: false, from: xyz(from), why: `до сухой клетки не дошёл: ${w.error}` }
-    // Издали вода у клетки могла быть не видна (честно: суждение по видимому) — пришёл, посмотрел: вода в 4 бл. — другое место.
+    // Недостижимую клетку берега обязательно заносить в _wetAvoid — иначе goAround повторял ту же клетку 8 раз за 40 мин (w20-l2-sh-dragon s3).
+    if (!w.ok) return avoidHere(`до сухой клетки не дошёл: ${w.error}`)
+    // Издали вода у клетки могла быть не видна (честно: суждение по видимому) — пришёл, посмотрел: вода ближе 2 бл. — другое место
+    // (порог 2 вместо 4: узкие берега у заливов w28 s3 пригодны для 2×2 спуска, а подземную воду закладывает honestDescent).
     if (honestDescent()) {
       const f = bot.entity.position.floored()
-      if (wetNear(bot, f.x, f.y, f.z, 4) || wetColumn(bot, f.x, f.z, f.y)) return avoidHere('у сухой клетки вблизи вода — другое место')
+      if (wetNear(bot, f.x, f.y, f.z, 2) || wetColumn(bot, f.x, f.z, f.y)) return avoidHere('у сухой клетки вблизи вода — другое место')
     }
   }
   // Вниз — ниже дна: дно видно сквозь воду, его и берём (у -3760,-3408

@@ -96,7 +96,7 @@ export async function ocPlanL0 (oc: OcLanding) {
   const { bot, blindLid } = oc
   // Вторая кровать снижения (L0) с другой стороны того же окопа — за ≥ 10 тиков до L.
   oc.refHead = oc.fc.head
-  if (process.env.ND_OC_L0 === '1' && !blindLid && oc.fc.n >= 60) {
+  if (process.env.ND_OC_L0 !== '0' && !blindLid && oc.fc.n >= 60 && countOf(bot, /_bed$/) >= 2) {
     const dpos = new Vec3(oc.fc.sit.x, oc.fc.sit.y, oc.fc.sit.z)
     const P = podiumTop(bot)
     const seenKeys = new Set()
@@ -196,17 +196,17 @@ export async function ocPlanOwn (oc: OcLanding) {
   oc.fcA = null
   oc.ownA = null
   oc.ownB = null
-  if (process.env.ND_OC_A === '1' && !blindLid && !oc.plan.second && oc.fc.n >= 120 && sight.get(oc.d.id + ':' + bot.entity.id) === 'blind') {
+  if (process.env.ND_OC_A !== '0' && !blindLid && !oc.plan.second && oc.fc.n >= 120 && countOf(bot, /_bed$/) >= 2 && sight.get(oc.d.id + ':' + bot.entity.id) === 'blind') {
     oc.fcA = pushedForecast(oc.fc, oc.fc.n - 3, oc.plan.centre, oc.plan.seen || 1, oc.P)
     if (oc.fcA) {
       const acc = sitAcc.id === oc.d.id ? sitAcc.dmg : 0
-      const cap = acc < 25 ? 49 - acc : null
+      const cap = acc < 25 && countOf(bot, /_bed$/) >= 3 ? 46 - acc : null
       const tA = gameClock.now()
       oc.ownA = tsOwnPlan(bot, oc.plan, oc.fcA, { cap, dpos: new Vec3(oc.fcA.sit.x, oc.fcA.sit.y, oc.fcA.sit.z) })
       oc.ev('ocA', oc.ownA ? { ms: gameClock.now() - tA, H: [oc.ownA.H.x, oc.ownA.yb, oc.ownA.H.z], B: [oc.ownA.B.x, oc.ownA.G, oc.ownA.B.z], depth: oc.ownA.depth, expect: oc.ownA.expect, dist: r1(oc.ownA.centre.distanceTo(oc.fcA.head)), seen: oc.ownA.seen, cap, acc: r1(acc) } : { ms: gameClock.now() - tA, no: tsOwnPlan.why, cap, acc: r1(acc) })
       // B — тоже свой окоп у головы сидящего, без потолка (её взрыв поднимет на взлёт); цела после
       // взрывов L и A, её окоп не в их воронках.
-      if (oc.ownA && process.env.ND_OC_B !== '0') {
+      if (oc.ownA && countOf(bot, /_bed$/) >= 3 && process.env.ND_OC_B !== '0') {
         const tB = gameClock.now()
         const world = stationWorld(oc.ownA, stationWorld(oc.plan, oc.plan.world))
         oc.ownB = tsOwnStation(bot, oc.fcA.head, { fc: { ...oc.fcA, n: oc.fcA.n + 3 }, dpos: new Vec3(oc.fcA.sit.x, oc.fcA.sit.y, oc.fcA.sit.z), world, priors: [oc.plan, oc.ownA], avoid: [oc.plan, oc.ownA], sitP: predParts(oc.fcA) })

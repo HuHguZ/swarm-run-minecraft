@@ -1,9 +1,9 @@
 'use strict'
 // Этапы Края: pearls, eyes, endkit, stronghold, dragon и готовность DONE поздних этапов.
 import { EYES_NEED, BEDS_END, END_PREP_PRICE } from '../flags'
-import { state, sit, died, known, bastionDry, endkitRuns, setEndkitRuns, setHuntWool, setWantBeds } from '../state'
+import { strategyInterrupted, state, sit, died, known, bastionDry, endkitRuns, setEndkitRuns, setHuntWool, setWantBeds } from '../state'
 import { log } from '../log'
-import { have, dim, LOGS, FOOD, foodUnits, planksFor, fillersNow, nearBastion, shieldOn, spawnAtPortal, lighter,
+import { have, dim, LOGS, COBBLE, FOOD, foodUnits, planksFor, fillersNow, nearBastion, shieldOn, spawnAtPortal, lighter,
   pearlsNow, arrowsNow } from '../queries'
 import { sense, refresh, readMemory } from '../observe'
 import { READY, DONE, defStage, FOOD_STOCK, entrySupplies, stageRun } from './table'
@@ -16,8 +16,8 @@ import { craft, sticks, sticksReserve, spares, lumber, mineSeenAll, smeltAll } f
 import { makeBed } from '../food'
 import { enterNether } from '../nether-trip'
 import { OBSIDIAN_END, obsidianEnd, ARROWS_END, BUCKETS_END, fillNow, fillWant, waterWant, ENDKIT_OFF, END_SEAM,
-  endPrepRelevant, endPrepOffer, pricedEndPrep, checkEndEntry, endkitPending, SH_NETHER, SH_BLIND, SH_NETHER_MIN,
-  canLink, viaNetherTo } from '../endgame'
+  endPrepRelevant, endPrepOffer, pricedEndPrep, canHurtEnd, checkEndEntry, endkitPending, SH_NETHER, SH_BLIND, SH_NETHER_MIN,
+  shRouteChoice, canLink, viaNetherTo, resetEndgameState } from '../endgame'
 import * as gameClock from '../../src/game-clock'
 defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye') < eyesWant(), async () => {
   if (dim() !== 'the_nether') {
@@ -88,14 +88,26 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
   }
 })
 
-defStage('eyes', () => have('ender_eye') < eyesWant() && have('ender_pearl') > 0 && (have('blaze_rod') + have('blaze_powder')) > 0, async () => {
-  const want = Math.min(eyesWant() - have('ender_eye'), have('ender_pearl'))
+// Резерв 1–2 жемчужин на Энд (pearlApproach / pearl clutch) поверх обязательных очей (SPEEDRUN.md S1/E6).
+function eyesCraftTarget () {
+  const want = eyesWant()
+  if (known.endPortal) return want
+  const reserve = Math.max(0, Number(process.env.ND_END_PEARL_RESERVE ?? 2))
+  const minEyes = Math.min(want, EYES_NEED)
+  const capByReserve = have('ender_eye') + Math.max(0, have('ender_pearl') - reserve)
+  return Math.min(want, Math.max(minEyes, capByReserve))
+}
+defStage('eyes', () => have('ender_eye') < eyesCraftTarget() && have('ender_pearl') > 0 && (have('blaze_rod') + have('blaze_powder')) > 0, async () => {
+  const want = Math.min(eyesCraftTarget() - have('ender_eye'), have('ender_pearl'))
+  if (want <= 0) return
   if (have('blaze_powder') < want) await craft('blaze_powder', Math.min(2 * have('blaze_rod'), want - have('blaze_powder') + 1))
   await craft('ender_eye', Math.min(want, have('blaze_powder')))
 })
 defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
   if (END_PREP_PRICE) { await pricedEndPrep(); return }
   setEndkitRuns(endkitRuns + 1)
+  const beforeSnap = [have(/_bed$/), have('water_bucket'), have(/_boat$/), have('bow'), arrowsNow(), have('golden_apple'), obsidianEnd(), fillNow()].join(',')
+  const farFromPortal = !!(known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) > 400)
   await nightGuard()
   await sense()
   if (!sit.surface && !sit.night) await act('shelter', { mode: 'exit' })
@@ -135,7 +147,7 @@ defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
   }
   if (have(/_bed$/) < BEDS_END) {
     const l = await act('structure', { mode: 'list' })
-    const v = ((l.detail && l.detail.known) || []).filter(x => x.kind === 'village' && x.dist != null && x.dist < 800).sort((a, b) => a.dist - b.dist)[0]
+    const v = ((l.detail && l.detail.known) || []).filter(x => x.kind === 'village' && x.dist != null && x.dist < 300).sort((a, b) => a.dist - b.dist)[0]
     if (v) {
       log(`за кроватями — деревня ${v.at.x},${v.at.z} (${v.dist} бл.)`)
       for (let k = 0; k < 8 && !died; k++) { await nightGuard(); if (await goToward(v.at, 24)) break }
@@ -144,11 +156,17 @@ defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
       log(`деревня: кроватей ${have(/_bed$/)}`)
     }
   }
+  // Лук из string×3 крафтить ДО makeBed: иначе makeBed сжигал 4 нити из 6 в 1 бесполезную шерсть и оставлял бота без лука (w17c-l2-sh-dragon s1..s4).
+  if (!have('bow') && have('string') >= 3) { await sticks(3); await craft('bow') }
   if (have(/_bed$/) < BEDS_END) {
-    setWantBeds(BEDS_END)
-    setHuntWool(true)
-    try { await stageRun('food')() } finally { setHuntWool(false) }
-    for (let k = 0; k < BEDS_END && have(/_bed$/) < BEDS_END; k++) {
+    // Далеко от портала базы (например, уже у крепости на 1200+ бл. — w17c-l2-sh-dragon s1/s3): stageRun('food') звал
+    // homeLeash() и уводил бота обратно к спавну! Охотимся за шерстью только рядом с базой или при острой нехватке еды.
+    if (!farFromPortal && have(FOOD) < 6) {
+      setWantBeds(BEDS_END)
+      setHuntWool(true)
+      try { await stageRun('food')() } finally { setHuntWool(false) }
+    }
+    for (let k = 0; k < BEDS_END && have(/_bed$/) < BEDS_END && have(/_wool$/) >= 3; k++) {
       const n = have(/_bed$/)
       if (have(/_planks$/) < 3 && !have(LOGS)) await lumber(2)
       await makeBed()
@@ -157,7 +175,6 @@ defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
     }
     setWantBeds(1)
   }
-  if (!have('bow') && have('string') >= 3) { await sticks(3); await craft('bow') }
   for (let k = 0; k < 8 && arrowsNow() < ARROWS_END && have('feather') && !died; k++) {
     if (!have('flint')) {
       const g = await act('mine', { block: 'gravel', dry: true, count: 6, radius: 40, timeoutSeconds: 120 })
@@ -170,22 +187,53 @@ defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
     if (c && c.status !== 'done') break
   }
   if (!have(/_boat$/)) {
-    if (have(/_planks$/) < 5 && !have(LOGS)) await lumber(3)
-    if (have(/_planks$/) < 5) { const p = planksFor(); if (p) await craft(p, 8) }
-    await act('ride', { kind: 'boat', mode: 'craft' })
-    await refresh()
+    const canCraftBoatLocally = have(/_planks$/) >= 5 || have(LOGS) >= 2
+    if (!canCraftBoatLocally && !farFromPortal) await lumber(3)
+    if (have(/_planks$/) < 5 && have(LOGS) > 0) { const p = planksFor(); if (p) await craft(p, 8) }
+    if (have(/_planks$/) >= 5) {
+      await act('ride', { kind: 'boat', mode: 'craft' })
+      await refresh()
+    }
   }
   if (obsidianEnd() < OBSIDIAN_END && have(/^(diamond|netherite)_pickaxe$/) && !died) {
     await act('obsidian', { count: OBSIDIAN_END - obsidianEnd(), radius: 24, timeoutSeconds: 300 })
   }
+  const afterSnap = [have(/_bed$/), have('water_bucket'), have(/_boat$/), have('bow'), arrowsNow(), have('golden_apple'), obsidianEnd(), fillNow()].join(',')
+  if (afterSnap === beforeSnap && canHurtEnd() && have('ender_eye') >= Math.min(10, EYES_NEED)) {
+    setEndkitRuns(3)
+    log('endkit: локального прогресса нет, базовый набор боя есть — не трачу время на поверхности, перехожу к крепости/Энду')
+  }
   log(`набор на дракона: кроватей ${have(/_bed$/)}, обсидиана ${obsidianEnd()}, стрел ${arrowsNow()}, вёдер воды ${have('water_bucket')}, блоков ${fillNow()}, золотых яблок ${have('golden_apple')}, лук ${have('bow') ? 'есть' : 'нет'}, лодка ${have(/_boat$/) ? 'есть' : 'нет'}`)
 })
+const strongholdReliable = (sh: any) => !!(sh && (sh.refined === true || (typeof sh.p === 'number' && sh.p >= 0.8) || (sh.refined === undefined && sh.p === undefined)))
+function syncStrongholdRouteState () {
+  const k = known.stronghold && Number.isFinite(known.stronghold.x) && Number.isFinite(known.stronghold.z)
+    ? `${Math.round(known.stronghold.x)},${Math.round(known.stronghold.z)}` : null
+  if (k !== shRouteKey) { shRouteKey = k; altTried = false; detours = 0; shCliffShifts = 0 }
+}
+function resetEndStageState () {
+  altTried = false
+  detours = 0
+  shRouteKey = null
+  shRoomTacticalStreak = 0
+  shCliffShifts = 0
+  lastDragonHp = null
+  lastCrystalsLeft = null
+  resetEndgameState()
+}
 defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.min(10, EYES_NEED) || !!known.endPortal) && (!known.endPortal || process.env.ND_END_ENTRY !== '0') &&
   // ND_GRAPH_END_ORDER: крепость ищется и с несобранным набором на дракона; найден портал — набор (endkit), затем вход.
   (!endkitPending() || (process.env.ND_GRAPH_END_ORDER === '1' && !known.endPortal)), async () => {
+  syncStrongholdRouteState()
   if (known.endPortal && process.env.ND_END_ENTRY !== '0') {
+    await refresh()
     if (dim() !== 'overworld') return
+    if (endkitPending()) { log('портал найден, но набор на дракона ещё не собран — сперва endkit'); return }
     notePortalEyes(await act('stronghold', { mode: 'room', timeoutSeconds: 120 }))
+    if (!ENDKIT_OFF) await act('kit', { for: 'end' })
+    await ensureEndPickaxe(100)
+    await checkEndEntry()
+    if (died || dim() !== 'overworld') return
     notePortalEyes(await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 90 }))
     await refresh()
     return
@@ -197,7 +245,7 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
       log(`выход у крепости Края — нужно 10 обсидиана, есть ${have('obsidian')}: сперва бартер (ND_OBS_EXIT)`)
       return
     }
-    if (SH_NETHER && known.stronghold && canLink()) {
+    if (SH_NETHER && known.stronghold && strongholdReliable(known.stronghold) && canLink()) {
       out = await viaNetherTo({ x: known.stronghold.x, z: known.stronghold.z }, 'к крепости Края')
       if (out && !stay) return
     } else if (SH_BLIND && !known.stronghold && canLink() && state.pos) {
@@ -207,7 +255,10 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
       if (out && !stay) return
     }
     if (!out || dim() !== 'overworld') {
-      if (EXIT_KIT && SH_NETHER && known.stronghold) { log('переход у комнаты не закончен — продолжаю отсюда, путь домой не начинаю'); return }
+      if ((EXIT_KIT || canLink()) && SH_NETHER && known.stronghold && strongholdReliable(known.stronghold) && !died) {
+        log('переход к крепости по Аду не закончен — продолжаю отсюда, путь домой не начинаю')
+        return
+      }
       if (dim() === 'the_nether') await returnFromNether()
       return
     }
@@ -216,23 +267,78 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
   }
   if (have(/_bed$/)) await act('sleep', { mode: 'take' })
   if (!known.stronghold) {
-    const r = await act('stronghold', { mode: 'find', timeoutSeconds: 400 })
-    if (r.detail && (r.detail.at || r.detail.estimate)) known.stronghold = r.detail.at || r.detail.estimate
+    for (let t = 0; t < 2 && !died && dim() === 'overworld'; t++) {
+      const r = await act('stronghold', { mode: 'find', timeoutSeconds: 400 })
+      const d = r.detail || {}
+      const pt = d.at || d.estimate
+      if (!pt) break
+      const reliable = strongholdReliable(d)
+      if (reliable) {
+        known.stronghold = { ...pt, ...(d.refined !== undefined ? { refined: d.refined } : {}), ...(d.p !== undefined ? { p: d.p } : {}) }
+        break
+      }
+      log(`триангуляция не точна (p=${d.p ?? '?'}, refined=${d.refined}) — без подтверждённого пересечения в Ад не иду`)
+      if (t === 0 && have('ender_eye') > 0 && state.pos) {
+        // Перпендикулярный шаг от луча первого броска (а не слепое +32,+32, которое может идти вдоль луча).
+        const bDeg = d.throws && d.throws[0] && Number.isFinite(d.throws[0].bearingDeg) ? d.throws[0].bearingDeg : null
+        const rayRad = bDeg !== null
+          ? bDeg * Math.PI / 180
+          : Math.atan2(pt.x - state.pos.x, pt.z - state.pos.z)
+        const perp = rayRad + Math.PI / 2
+        const stepX = Math.round(state.pos.x + Math.sin(perp) * 32)
+        const stepZ = Math.round(state.pos.z + Math.cos(perp) * 32)
+        await nightGuard()
+        await goToward({ x: stepX, z: stepZ }, 6)
+        await refresh()
+        continue
+      }
+      known.stronghold = { ...pt, refined: false, p: d.p ?? 0 }
+    }
+    syncStrongholdRouteState()
   }
-  if (SH_NETHER && known.stronghold && state.pos && dim() === 'overworld' && !died && canLink() &&
-    Math.hypot(known.stronghold.x - state.pos.x, known.stronghold.z - state.pos.z) > SH_NETHER_MIN) {
-    await viaNetherTo({ x: known.stronghold.x, z: known.stronghold.z }, 'к крепости Края')
-    await refresh()
-    if (dim() === 'the_nether') { await returnFromNether(); return }
+  if (SH_NETHER && known.stronghold && strongholdReliable(known.stronghold) && state.pos && dim() === 'overworld' && !died && canLink()) {
+    const choice = shRouteChoice({
+      pos: state.pos,
+      stronghold: known.stronghold,
+      portal: known.portal,
+      dimension: dim(),
+      obsidian: have('obsidian'),
+      hasDiamondPick: have(/^(diamond|netherite)_pickaxe$/) > 0,
+      hasIgniter: !!lighter(),
+      hasBoat: have(/_boat$/) > 0,
+      shNether: SH_NETHER,
+      canLinkNow: canLink()
+    })
+    if (choice.route === 'nether') {
+      log(`маршрут к крепости: Ад 8:1 (${choice.netherS}с < пешком ${choice.walkS}с, ${choice.dist} бл.)`)
+      await viaNetherTo({ x: known.stronghold.x, z: known.stronghold.z }, 'к крепости Края')
+      await refresh()
+      if (dim() === 'the_nether') {
+        if (canLink() && !died) {
+          log('путь к крепости по Аду ещё идёт — остаюсь в Аду, продолжу к цели')
+          return
+        }
+        await returnFromNether()
+        return
+      }
+    }
   }
   for (let k = 0; k < 6 && known.stronghold && state.pos && !died && dim() === 'overworld'; k++) {
     await refresh()
+    await sense()
     const far = Math.hypot(known.stronghold.x - state.pos.x, known.stronghold.z - state.pos.z)
     if (far <= 160) break
     log(`к крепости ${known.stronghold.x},${known.stronghold.z}: ${Math.round(far)} блоков`)
     await nightGuard()
     await recoverGuard()
     if ((state.health ?? 20) < 12 && have(FOOD)) await act('eat')
+    // В воде с лодкой — переплыть на лодке (~8 бл/с), а не буксовать в goto (w17a-l2-end s3: 8 мин «застрял (water)»).
+    if (sit.inWater && have(/_boat$/) > 0 && !died) {
+      const bBefore = state.pos ? { ...state.pos } : null
+      await act('ride', { kind: 'boat', mode: 'go', x: known.stronghold.x, z: known.stronghold.z, timeoutSeconds: 180 })
+      await refresh()
+      if (bBefore && state.pos && Math.hypot(state.pos.x - bBefore.x, state.pos.z - bBefore.z) >= 24) continue
+    }
     await goToward({ x: known.stronghold.x, z: known.stronghold.z }, 150)
   }
   if (!END_SEAM && known.stronghold && state.pos && dim() === 'overworld' && have(/_bed$/) >= 2) {
@@ -245,10 +351,48 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
   for (let i = 0; i < 6 && !known.endPortal; i++) {
     await recoverGuard()
     if (died) return
-    if (dim() === 'overworld') { await sense(); if (sit.surface) await nightGuard() }
+    if (dim() === 'overworld') {
+      await sense()
+      if (sit.surface) await nightGuard()
+      else if (have('torch') < 4 && have(/^(coal|charcoal)$/) >= 1 && have('stick') >= 1) await act('craft', { item: 'torch', count: 4 })
+    }
     const r = await act('stronghold', { mode: 'room', timeoutSeconds: 500 })
     notePortalEyes(r)
-    if (r.detail && r.detail.room) { known.endPortal = r.detail.room.centre || r.detail.room; break }
+    const rd = r.detail || {}
+    const roomProgressed = !!(rd.room || (Number(rd.bricksSeen) || 0) > 0 || (Number(rd.walked) || 0) >= 6 ||
+      (rd.went && ((Number(rd.went.dug) || 0) >= 4 || !!rd.went.bricks || !!rd.went.inside)))
+    if (roomProgressed) {
+      shRoomTacticalStreak = 0
+      if (known.stronghold && ((Number(rd.bricksSeen) || 0) > 0 || (rd.went && (rd.went.bricks || rd.went.inside)))) {
+        known.stronghold.entered = true
+      }
+    }
+    if (rd.room) { known.endPortal = rd.room.centre || rd.room; break }
+    if (r.status === 'interrupted' || r.code === 'TACTICAL') {
+      if (died) break
+      if (strategyInterrupted) {
+        if (roomProgressed || shRoomTacticalStreak < 2) {
+          if (!roomProgressed) shRoomTacticalStreak++
+          throw Object.assign(new Error('STRATEGY_INTERRUPTED: разведка крепости прервана тактикой — продолжаю'), { strategyInterrupted: true })
+        }
+        shRoomTacticalStreak = 0
+        break
+      }
+      await recoverGuard()
+      if ((state.health ?? 20) < 12 && have(FOOD) && !sit.foes) await act('eat')
+      continue
+    }
+    if (r.detail && /спуск встал.*за ступенью обрыв/.test(String(r.detail.stopped || '')) && state.pos && !died && dim() === 'overworld') {
+      // Персистентный счётчик поворота: после TACTICAL следующий вызов не повторяет ту же клетку обрыва (w26 s4: 3× -82,63,1414).
+      const ang = (shCliffShifts++ % 4) * (Math.PI / 2)
+      const sx = Math.round(state.pos.x + Math.cos(ang) * 8)
+      const sz = Math.round(state.pos.z + Math.sin(ang) * 8)
+      log(`спуск у обрыва — смещаюсь на 8 бл. к ${sx},${sz}`)
+      await sense()
+      if (sit.surface) await goToward({ x: sx, z: sz }, 2)
+      else await act('goto', { x: sx, y: Math.round(state.pos.y), z: sz, range: 2, surface: false, timeoutSeconds: 45, maxFallHp: 0 })
+      continue
+    }
     if (process.env.ND_ROOM_MAP !== '0' && require('../../src/stronghold').mappedRoom(known.stronghold)) {
       log(`подход к комнате по карте остановлен: ${(r.detail || {}).stopped || r.error || 'нет прогресса'} — одинаковый вызов в этом ходе не повторяю`)
       break
@@ -274,18 +418,39 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
         .sort((a, b) => Math.hypot(a.x - me.x, a.z - me.z) - Math.hypot(b.x - me.x, b.z - me.z))
       const P = pts[0]
       log(`крепость под морем — иду к другой крепости кольца: точка ${P.x},${P.z} (${Math.round(Math.hypot(P.x - me.x, P.z - me.z))} бл.)`)
-      for (let k = 0; k < 8 && !died; k++) {
-        if (dim() === 'overworld') await nightGuard()
-        const t = await act('stronghold', { mode: 'travel', x: P.x, z: P.z, go: false, timeoutSeconds: 500 })
-        if (t.detail && t.detail.arrived) break
-        await recoverGuard()
+      const originPos = state.pos ? { x: state.pos.x, z: state.pos.z } : null
+      let travelStalls = 0
+      if (canLink()) {
+        await viaNetherTo(P, 'к другой крепости кольца')
+        await refresh()
+      } else {
+        for (let k = 0; k < 8 && !died; k++) {
+          if (dim() === 'overworld') await nightGuard()
+          const p0 = state.pos ? { x: state.pos.x, z: state.pos.z } : null
+          const t = await act('stronghold', { mode: 'travel', x: P.x, z: P.z, go: false, timeoutSeconds: 500 })
+          if (t.detail && t.detail.arrived) break
+          await recoverGuard()
+          const moved = p0 && state.pos ? Math.hypot(state.pos.x - p0.x, state.pos.z - p0.z) : 0
+          if (moved < 8) { if (++travelStalls >= 2) break } else travelStalls = 0
+        }
       }
-      const f = await act('stronghold', { mode: 'find', timeoutSeconds: 400 })
-      if (f.detail && (f.detail.at || f.detail.estimate)) known.stronghold = f.detail.at || f.detail.estimate
-      log(`новая крепость: ${JSON.stringify(known.stronghold)}`)
+      const movedTotal = originPos && state.pos ? Math.hypot(state.pos.x - originPos.x, state.pos.z - originPos.z) : 0
+      if (!died && dim() === 'overworld' && movedTotal >= 200) {
+        const f = await act('stronghold', { mode: 'find', timeoutSeconds: 400 })
+        if (f.detail && (f.detail.at || f.detail.estimate)) known.stronghold = f.detail.at || f.detail.estimate
+        log(`новая крепость: ${JSON.stringify(known.stronghold)}`)
+      }
     }
   }
   if (known.endPortal && process.env.ND_END_ENTRY !== '0' && !died && dim() === 'overworld') {
+    if (endkitPending()) {
+      log('портал найден, но набор на дракона ещё не собран — вход отложен до endkit')
+      return
+    }
+    if (!ENDKIT_OFF) await act('kit', { for: 'end' })
+    await ensureEndPickaxe(100)
+    await checkEndEntry()
+    if (died || dim() !== 'overworld') return
     const r = await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 90 })
     notePortalEyes(r)
     await refresh()
@@ -294,6 +459,70 @@ defStage('stronghold', () => dim() !== 'the_end' && (have('ender_eye') >= Math.m
 })
 let altTried = false
 let detours = 0
+let shRouteKey: string | null = null
+let shRoomTacticalStreak = 0
+let shCliffShifts = 0
+let lastDragonHp: number | null = null
+let lastCrystalsLeft: number | null = null
+
+// Перед входом в Энд с почти сломанной киркой (w19-l2-sh-dragon s4: 24 удара -> сломалась в стене острова на x=92)
+// скрафтить запасную кирку прямо из карманных ресурсов без подъёма на поверхность и без рубки леса;
+// также скрафтить лук из карманных нитей/палок при наличии стрел (w30 s3: string×7, stick×6, spectral_arrow×12, без лука).
+async function ensureEndPickaxe (minSwings = 100) {
+  if (died || dim() !== 'overworld') return false
+  await sense()
+  if (!have('bow') && arrowsNow() > 0 && have('string') >= 3 && have('crafting_table')) {
+    const canBowStick = have('stick') >= 3 || have(/_planks$/) >= 2 || have(LOGS) >= 1
+    if (canBowStick) {
+      if (have('stick') < 3) {
+        if (have(/_planks$/) < 2 && have(LOGS) >= 1) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }) }
+        await refresh()
+        if (have(/_planks$/) >= 2) await act('craft', { item: 'stick', count: 4 })
+        await refresh()
+      }
+      if (have('stick') >= 3) {
+        const rb = await act('craft', { item: 'bow', count: 1 })
+        await refresh()
+        if (rb.status === 'done' && have('bow')) log('перед входом в Энд: скрафтил лук из карманных нитей и палок')
+      }
+    }
+  }
+  if ((sit.pickLeft ?? 0) >= minSwings) return false
+  const pickItem = have('diamond') >= 3 ? 'diamond_pickaxe'
+    : have('iron_ingot') >= 3 ? 'iron_pickaxe'
+      : have(COBBLE) >= 3 ? 'stone_pickaxe'
+        : null
+  if (!pickItem) return false
+  let canStick = have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1
+  // Если в крепости сломали все кирки, а досок только 0–1 (w34 s1: oak_planks×1, 8/10 кристаллов и ступор на 2 клетках без кирки!) —
+  // быстро срубить 2 oak_planks / oak_fence прямо в коридоре/библиотеке крепости на палки (и верстак, если потерян).
+  const needPlanks = (have('crafting_table') ? 0 : 4) + (have('stick') >= 2 ? 0 : 2)
+  if ((!canStick || !have('crafting_table')) && have(/_planks$/) < needPlanks && have(LOGS) < 1) {
+    await act('mine', { block: 'oak_planks,oak_fence', count: Math.max(2, needPlanks - have(/_planks$/)), radius: 24, timeoutSeconds: 25, dry: true })
+    await refresh()
+    if (!have('crafting_table') && have(/_planks$/) >= 4) {
+      await act('craft', { item: 'crafting_table', count: 1 })
+      await refresh()
+    }
+    canStick = have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1
+  }
+  if (!have('crafting_table') || !canStick) return false
+  if (have('stick') < 2) {
+    if (have(/_planks$/) < 2) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }) }
+    await refresh()
+    if (have(/_planks$/) >= 2) await act('craft', { item: 'stick', count: 4 })
+    await refresh()
+  }
+  if (have('stick') < 2) return false
+  const before = have(pickItem)
+  const r = await act('craft', { item: pickItem, count: 1 })
+  await refresh()
+  if (r.status === 'done' && have(pickItem) > before) {
+    log(`перед входом в Энд: скрафтил запасную ${pickItem} (было ${sit.pickLeft ?? 0} ударов)`)
+    return true
+  }
+  return false
+}
 
 DONE.prep = () => entrySupplies() && known.portal ? READY.nether() && !!lighter() : shieldOn() && lighter() && foodUnits() >= FOOD_STOCK && (spawnAtPortal() || have(/_bed$/) > 0)
 DONE.nether = () => !rodsWanted()
@@ -301,30 +530,59 @@ DONE.bastion = () => pearlsNow() >= eyesWant() && !obsShort()
 DONE.pearls = () => have('ender_pearl') + have('ender_eye') >= eyesWant()
 DONE.eyes = () => have('ender_eye') >= eyesWant()
 DONE.endkit = () => END_PREP_PRICE ? endPrepRelevant() && (ENDKIT_OFF || !endPrepOffer())
-  : have(/_bed$/) >= BEDS_END && obsidianEnd() >= OBSIDIAN_END && have('water_bucket') >= waterWant() &&
-    have(/_boat$/) > 0 && fillNow() >= fillWant()
+  : (have(/_bed$/) >= BEDS_END && obsidianEnd() >= OBSIDIAN_END && have('water_bucket') >= waterWant() &&
+    have(/_boat$/) > 0 && fillNow() >= fillWant()) ||
+    (process.env.ND_END_GEAR_PRICE !== '0' && endkitRuns >= 3 && !!known.endPortal && canHurtEnd())
 DONE.stronghold = () => process.env.ND_END_ENTRY !== '0' ? dim() === 'the_end' : !!known.endPortal
 
 defStage('dragon', () => !known.dragonWon && (dim() === 'the_end' || !!known.endPortal), async () => {
   if (dim() !== 'the_end') {
     if (dim() === 'the_nether' && !(await returnFromNether())) return
     const E = known.endPortal
-    for (let k = 0; k < 8 && E && state.pos && !died && Math.hypot(E.x - state.pos.x, E.z - state.pos.z) > 12; k++) {
+    const portalDist = () => {
+      if (!E || !state.pos) return 0
+      const horiz = Math.hypot(E.x - state.pos.x, E.z - state.pos.z)
+      const vert = E.y != null ? Math.abs(E.y - state.pos.y) : 0
+      return Math.max(horiz, vert)
+    }
+    for (let k = 0; k < 8 && E && state.pos && !died && portalDist() > 12; k++) {
       await nightGuard()
-      await goToward(E, 4)
+      if (E.y != null && Math.abs(E.y - state.pos.y) > 12 && Math.hypot(E.x - state.pos.x, E.z - state.pos.z) <= 24) {
+        await act('goto', { x: E.x, y: E.y, z: E.z, range: 4, timeoutSeconds: 120 })
+      } else {
+        await goToward(E, 4)
+      }
       await refresh()
     }
     await act('kit', { for: 'end' })
+    await ensureEndPickaxe(100)
     if (!END_SEAM && have(/_bed$/) >= 2) await act('sleep', { mode: 'spawn', why: 'у портала в Энд' })
     await checkEndEntry()
     if (died) return
     const f = await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 200 })
     notePortalEyes(f)
     if (!(f.detail && f.detail.entered)) throw new Error('в Энд не вошёл')
+    await refresh()
   }
-  let dragonHp = null
+  let dragonHp = lastDragonHp
+  const tDragonStage = gameClock.now()
   for (let i = 0; i < 6 && !known.dragonWon; i++) {
     if (died || dim() !== 'the_end') return
+    if (i > 0 && gameClock.now() - tDragonStage >= 680000) break
+    // В Энде с 0 кирок при живых кристаллах в клетках — скрафтить запасную кирку из карманных материалов прямо на острове.
+    if (have(/_pickaxe$/) === 0 && (lastCrystalsLeft === null || lastCrystalsLeft > 0) && have('crafting_table') && have(COBBLE) >= 3) {
+      const canEndStick = have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1
+      if (canEndStick) {
+        if (have('stick') < 2) {
+          if (have(/_planks$/) < 2 && have(LOGS) >= 1) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }); await refresh() }
+          if (have(/_planks$/) >= 2) { await act('craft', { item: 'stick', count: 4 }); await refresh() }
+        }
+        if (have('stick') >= 2) {
+          await act('craft', { item: 'stone_pickaxe', count: 1 })
+          await refresh()
+        }
+      }
+    }
     // Кровати кончились — бой не бросать: лук по кристаллам и меч по сидящему (режим full; S5d s5d-N-2 07.10: 5 кроватей мимо
     // головы, навык «ни шагу» без кроватей ×6, граф ушёл в legacy-этап nether прямо в Энде). ND_DRAGON_FALLBACK=0 — прежнее.
     const noBeds = !have(/_bed$/) && process.env.ND_DRAGON_FALLBACK !== '0'
@@ -333,20 +591,33 @@ defStage('dragon', () => !known.dragonWon && (dim() === 'the_end' || !!known.end
     // самого сразу (режим dragon: меч по сидящему, лук), пока кристаллы не вылечили; иначе — кристаллы и бой (full). Своё хп < 14 —
     // сперва поесть и отлежаться (ждать), потом бить. ND_DRAGON_FINISH=0 — всегда full.
     let mode = noBeds ? 'full' : null
+    let recoverFirst = false
     if (noBeds && process.env.ND_DRAGON_FINISH !== '0') {
-      if ((state.health ?? 20) < 14) {
-        log(`без кроватей, хп ${Math.round(state.health ?? 0)} — сперва ем и отлёживаюсь, потом бой`)
+      if ((state.health ?? 20) < 14 && (have(FOOD) > 0 || (state.food ?? 0) >= 18)) {
+        // Без голого wait 15 с в Энде (сторожа сняты): быстрый укус, если голоден, а отхил — внутри dragon под lookGuard/fallGuard/cloudReflex.
+        // Если еды 0 и сытость < 18, recoverFirst не ставить — hideAndHeal не вылечит и сожжёт 400с (w23-l2-sh-dragon s2).
+        log(`без кроватей, хп ${Math.round(state.health ?? 0)} — лечение под сторожами боя с драконом`)
         if (have(FOOD) && (state.food ?? 20) < 20) await act('eat')
-        await act('wait', { seconds: 15 })
-        await refresh()
+        recoverFirst = true
         if (died || dim() !== 'the_end') return
       }
-      if (dragonHp !== null && dragonHp <= 40) mode = 'dragon'
+      // Пока известны живые кристаллы (> 0) и есть чем их сбить столбами (ведро + кирка/блоки), остаёмся в mode='full',
+      // чтобы не отдавать 3–4 кристаллам отхил дракона обратно в 200 (w25-l2-sh-dragon s2); при неизвестном (null) и 0 стрел — mode='dragon' (P0-E1).
+      const canTowerCrystals = (have('water_bucket') > 0 || have('bucket') > 0) && (have(/_pickaxe$/) > 0 || fillNow() >= 24)
+      const crystalsNeedClear = lastCrystalsLeft !== null && lastCrystalsLeft > 0 && (dragonHp === null || dragonHp > 40) && canTowerCrystals
+      if ((dragonHp !== null && dragonHp <= 40) || (!crystalsNeedClear && (!have('bow') || arrowsNow() < 1))) mode = 'dragon'
     }
     if (noBeds) log(`кроватей нет — бой с драконом (${mode}): хп дракона ${dragonHp ?? '?'}, стрел ${arrowsNow()}, меч ${have(/_sword$/) ? 'есть' : 'нет'}`)
-    const r = await act('dragon', { timeoutSeconds: 600, ...(mode ? { mode } : {}) })
+    // Бюджет шага ≤ 740 с < 800 с таймаута стратегии KillDragon: не ловим CANCELLED посреди посадки (w20-l2-sh-dragon s2).
+    const stepTimeout = Math.max(120, Math.min(380, Math.floor((740000 - (gameClock.now() - tDragonStage)) / 1000)))
+    const r = await act('dragon', { timeoutSeconds: stepTimeout, flexible: true, egg: false, xp: false, ...(recoverFirst ? { recoverFirst: true } : {}), ...(mode ? { mode } : {}) })
     const dd = r.detail && r.detail.dragon
-    if (dd && Number.isFinite(dd.hpNow)) dragonHp = dd.hpNow
+    if (dd && Number.isFinite(dd.hpNow)) { dragonHp = dd.hpNow; lastDragonHp = dd.hpNow }
+    if (r.detail && r.detail.crystals && Number.isFinite(r.detail.crystals.left)) lastCrystalsLeft = r.detail.crystals.left
     if (dd && dd.won) { known.dragonWon = true; log('ДРАКОН УБИТ') }
+    else if (dd && Number.isFinite(dd.hpNow)) log(`бой с драконом: хп дракона ${Math.round(dd.hpNow)}, кристаллов осталось ${r.detail?.crystals?.left ?? '?'}`)
+    if (strategyInterrupted || r.status === 'interrupted') break
   }
 })
+
+export { resetEndStageState }

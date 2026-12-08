@@ -32,20 +32,41 @@ async function bedsGo (session, ctl, plan, brave, parts = null) {
   // (b2-22, попытка 2, 100.8–101.3 с: шёл к месту — удар головой).
   const scanStop = () => { const dd = dragonOf(bot); return !!dd && phaseOf(bot, dd) === PHASE.SCANNING && !blindKnown(sitRec) && !turnSafe(dd, bot.entity.position) }
   const near = off < 8 && Math.abs(me.y - plan.feet.y) < 1.2 && clearOfDragon(bot, me, plan.feet, parts)
+  const waitGround = async () => {
+    const tg = gameClock.now()
+    while (!ctl.aborted && !bot.entity.onGround && gameClock.now() - tg < 350) await sleep(30)
+  }
+  const onTarget = () => {
+    const cur = bot.entity.position
+    return Math.hypot(cur.x - plan.feet.x, cur.z - plan.feet.z) <= 0.5 && Math.abs(cur.y - plan.y) <= 0.3
+  }
   let r: any = near ? await stepTo(bot, ctl, plan.feet, { ms: 3000, sprint: off > 3, stopAt: 0.15, clouds: true, stop: scanStop }) : { ok: false }
   if (scanStop()) return { ok: false, why: 'высматривает — голова пойдёт к нам' }
-  if (!r.ok) {
+  if (r.ok) await waitGround()
+  // stepTo проверяет только 2D-расстояние XZ: если остались на 1 блок ниже в воронке от прошлой кровати, нужно подняться через walkTo.
+  if (!r.ok || !onTarget()) {
     const g = new Vec3(plan.B.x + 0.5, plan.y, plan.B.z + 0.5)
     r = await walkTo(session, ctl, g, { range: 0.3, timeoutMs: 8000, hazards: true, stopIf: () => scanStop() ? 'высматривает — голова пойдёт к нам' : null })
+    await waitGround()
+    if (Math.hypot(bot.entity.position.x - g.x, bot.entity.position.z - g.z) > 0.7 || Math.abs(bot.entity.position.y - plan.y) > 0.5) {
+      r = await walkTo(session, ctl, g, { range: 0, timeoutMs: 4000, hazards: true, stopIf: () => scanStop() ? 'высматривает — голова пойдёт к нам' : null })
+      await waitGround()
+    }
     if (Math.hypot(bot.entity.position.x - g.x, bot.entity.position.z - g.z) > 0.7) return { ok: false, why: r.why || 'не дошёл' }
     await stepTo(bot, ctl, plan.feet, { ms: 900, sprint: false, stopAt: 0.12, clouds: false })
   }
   clearControls(bot)
+  await waitGround()
   const p = bot.entity.position
   if (Math.hypot(p.x - plan.feet.x, p.z - plan.feet.z) > 0.5 || Math.abs(p.y - plan.y) > 0.3) {
-    // Чуть не дошёл/проскочил — ещё шаг клавишами.
+    // Чуть не дошёл/проскочил — поправить (если не на том Y, допрыгнуть через walkTo вместо плоского stepTo).
+    if (Math.abs(p.y - plan.y) > 0.3) {
+      await walkTo(session, ctl, new Vec3(plan.B.x + 0.5, plan.y, plan.B.z + 0.5), { range: 0, timeoutMs: 3000, hazards: true, stopIf: () => scanStop() ? 'высматривает — голова пойдёт к нам' : null })
+      await waitGround()
+    }
     await stepTo(bot, ctl, plan.feet, { ms: 700, sprint: false, stopAt: 0.12, clouds: false })
     clearControls(bot)
+    await waitGround()
     const q = bot.entity.position
     if (Math.hypot(q.x - plan.feet.x, q.z - plan.feet.z) > 0.5 || Math.abs(q.y - plan.y) > 0.3) return { ok: false, why: 'не на месте' }
   }

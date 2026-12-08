@@ -23,10 +23,67 @@ import { DEG, EYE_REACH, POS_ERR, SIGMA_MIN, r1, snap16, withTimeout } from './r
 // Око на кроне дерева (лаборатория: око на листве в 8 блоках над землёй,
 // pathfinder «partial» 37 с): встать под ним, столбом вверх до листвы над
 // головой, сломать её — око падает на нас. Потом столб разобрать.
+function fetchDanger (bot, hp0) {
+  const hp = bot.health ?? 20
+  if (hp < hp0 - 1 || hp <= 10) return 'урон при подборе ока'
+  if (typeof bot.oxygenLevel === 'number' && bot.oxygenLevel <= 6) return 'мало воздуха при подборе ока'
+  try {
+    const hostile = (require('../combat') as typeof import('../combat')).nearestHostile(bot, 8)
+    if (hostile && (hp < 16 || bot.entity?.isInWater)) return `рядом враг (${hostile.name || 'моб'})`
+  } catch {}
+  return null
+}
+
+function safeThrowPitch (bot, yaw, desiredPitch = 0.6) {
+  const me = bot.entity?.position
+  if (!me || !bot.entities) return desiredPitch
+  const eye = me.offset(0, 1.62, 0)
+  const stared = (pitch) => {
+    const lx = -Math.sin(yaw) * Math.cos(pitch)
+    const ly = Math.sin(pitch)
+    const lz = -Math.cos(yaw) * Math.cos(pitch)
+    for (const en of Object.values(bot.entities) as any[]) {
+      if (!en || en.name !== 'enderman' || en.isValid === false || !en.position) continue
+      const tx = en.position.x - eye.x
+      const ty = en.position.y + 2.55 - eye.y
+      const tz = en.position.z - eye.z
+      const len = Math.hypot(tx, ty, tz)
+      if (len > 64 || len < 0.3) continue
+      if ((lx * tx + ly * ty + lz * tz) / len > 1 - 0.025 / len) return true
+    }
+    return false
+  }
+  if (!stared(desiredPitch)) return desiredPitch
+  for (const alt of [0.95, 1.25, 1.45, 0.25]) {
+    if (!stared(alt)) return alt
+  }
+  return 1.45
+}
+
+function safeDigUnder (bot, feet) {
+  const under2 = bot.blockAt(feet.offset(0, -2, 0))
+  if (under2 && /lava|fire|magma|cactus|pointed_dripstone/.test(under2.name)) return false
+  let gap = 0
+  for (let d = 2; d <= 5; d++) {
+    const c = bot.blockAt(feet.offset(0, -d, 0))
+    if (!c) return false
+    if (/lava|fire|magma/.test(c.name)) return false
+    if (c.boundingBox === 'block') break
+    gap++
+  }
+  if (gap > 3) return false
+  try {
+    const hostile = (require('../combat') as typeof import('../combat')).nearestHostile(bot, 6)
+    if (hostile && hostile.position && hostile.position.y < feet.y) return false
+  } catch {}
+  return true
+}
+
 async function climbFor (bot, ctl, item) {
   const { towerUp }: typeof import('../build') = require('../build')
   const { standable }: typeof import('../walkable') = require('../walkable')
   const tools: typeof import('../tools') = require('../tools')
+  const hp0 = bot.health ?? 20
   const p = item.position.floored()
   // Клетка под ним или рядом (до 2 по горизонтали): столб рядом тоже годится —
   // подбор берёт на блок вбок (коробка тела +1), лишь бы встать на его высоту.
@@ -73,6 +130,8 @@ async function climbFor (bot, ctl, item) {
     }
   }
   for (let i = 0; i < 26 && !ctl.aborted && bot.entities[item.id]; i++) {
+    const danger = fetchDanger(bot, hp0)
+    if (danger) return { ok: false, placed, why: danger }
     const feet = bot.entity.position.floored()
     if (item.position.y - feet.y < 0.6) {
       await sleep(400)
@@ -90,12 +149,14 @@ async function climbFor (bot, ctl, item) {
     placed++
   }
   await sleep(600)
-  // Вниз: свой столб — из-под ног (блоки назад в рюкзак).
+  // Вниз: свой столб — из-под ног (блоки назад в рюкзак), но не вслепую над лавой/пропастью/мобами.
   for (let i = 0; i < placed + 2 && !ctl.aborted; i++) {
+    if (fetchDanger(bot, hp0)) break
     const feet = bot.entity.position.floored()
     if (feet.y <= base.y) break
     const b = bot.blockAt(feet.offset(0, -1, 0))
     if (!b || b.boundingBox !== 'block') break
+    if (!safeDigUnder(bot, feet)) break
     try { await tools.breakFast(bot, b.position, { maxMs: 3000 }) } catch { break }
     await sleep(450)
   }
@@ -105,10 +166,14 @@ async function climbFor (bot, ctl, item) {
 async function fetchDrop (bot, ctl, item, had, { maxMs = 30000 }: any = {}) {
   const { inWater, escapeWater }: typeof import('../movement') = require('../movement')
   const t0 = gameClock.now()
+  const hp0 = bot.health ?? 20
   let how = 'пешком'
   let swam = 0
+  let abortWhy = null
   try {
     while (!ctl.aborted && bot.entities[item.id] && item.isValid !== false && gameClock.now() - t0 < maxMs) {
+      const danger = fetchDanger(bot, hp0)
+      if (danger) { abortWhy = danger; break }
       const p = item.position
       const cell = bot.blockAt(p.floored())
       const under = bot.blockAt(p.floored().offset(0, -1, 0))
@@ -145,7 +210,7 @@ async function fetchDrop (bot, ctl, item, had, { maxMs = 30000 }: any = {}) {
   }
   let back = null
   if (inWater(bot)) back = await escapeWater(bot, ctl, { timeoutMs: 25000 }).catch(e => ({ ok: false, error: e.message }))
-  return { ok: countOf(bot, 'ender_eye') >= had, how, seconds: Math.round((gameClock.now() - t0) / 1000), back: back ? back.ok : undefined }
+  return { ok: countOf(bot, 'ender_eye') >= had, how, ...(abortWhy ? { why: abortWhy } : {}), seconds: Math.round((gameClock.now() - t0) / 1000), back: back ? back.ok : undefined }
 }
 
 export async function throwEye (session, ctl) {
@@ -188,8 +253,8 @@ export async function throwEye (session, ctl) {
   bot.on('entityGone', onGone)
   try {
     // Взгляд вверх — чтобы клик не попал в рамку портала (EnderEyeItem.use:
-    // по рамке end_portal_frame око не летит, а вставляется).
-    await bot.look(bot.entity.yaw, 0.6, true)
+    // по рамке end_portal_frame око не летит, а вставляется); не смотреть в глаза эндермену.
+    await bot.look(bot.entity.yaw, safeThrowPitch(bot, bot.entity.yaw, 0.6), true)
     await sleep(50)
     bot.activateItem()
     while (!flying && gameClock.now() - t0 < 1500 && !ctl.aborted) await sleep(25)

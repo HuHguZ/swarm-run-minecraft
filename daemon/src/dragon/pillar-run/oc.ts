@@ -255,6 +255,7 @@ async function seeStation (session, ctl, stats, track, d, P, { cap = null }: any
   const ev = (k, o) => { if (ctl.trace) ctl.trace.ev(k, o) }
   const t0 = gameClock.now()
   const out: any = { cap }
+  if (bot.health < 10) { out.why = 'мало хп'; return out }
   try {
     const fx = sitFix.get(d.id)
     const S = { x: d.position.x, y: d.position.y, z: d.position.z, yRot: yRotOf(d.yaw), yRotA: fx ? fx.yRotA : 0, vx: 0, vy: 0, vz: 0, hist: new Array(12).fill(d.position.y) }

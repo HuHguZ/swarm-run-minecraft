@@ -19,6 +19,7 @@ const eyes: typeof import('./perception/eyes') = require('./perception/eyes')
 const geometry: typeof import('./navigation/geometry') = require('./navigation/geometry')
 
 const LIQUID = /^(water|lava|bubble_column)$/
+const FALLING_BLOCK = /^(red_)?sand$|^gravel$|^suspicious_(sand|gravel)$|_concrete_powder$/
 const HAZARD_FLOOR = /lava|magma|pointed_dripstone|powder_snow|cactus|campfire|fire/
 const ROOM = /^(end_portal_frame|end_portal|spawner)$/
 // Восток → юг → запад → север: четыре ступени — круг, тело в квадрате 2×2 над целью.
@@ -111,9 +112,9 @@ function judgeStep (bot, F, d, { bricks = null, careful = false, hp = 20, throug
 }
 
 // noDrop judges the future stair only AFTER digging. A toe can still stand on
-// N-1 while floor(position) names the next air cell: do not cut that sole support.
+// N-1 while floor(position) names the next air cell: do not cut that sole support (active across all dimensions).
 function cutsOnlySupport (bot, block) {
-  if (process.env.ND_LAVA_FALL_GUARD !== '1' || !/nether/.test(String(bot.game?.dimension || ''))) return false
+  if (process.env.ND_LAVA_FALL_GUARD === '0') return false
   const p = bot.entity?.position
   if (!p || !block?.position) return false
   const body = geometry.bodyBox(bot, p), eps = 1e-7
@@ -126,24 +127,80 @@ function cutsOnlySupport (bot, block) {
   return !geometry.supportAt(remaining, p, .04)
 }
 
-async function digCell (bot, mcData, cell) {
-  for (let pass = 0; pass < 6; pass++) {
+function fallingBlockNear (bot, cell) {
+  const ents = bot && bot.entities ? Object.values(bot.entities) as any[] : []
+  for (const e of ents) {
+    if (!e || e.isValid === false || !e.position) continue
+    if (e.name !== 'falling_block' && e.type !== 'falling_block') continue
+    if (Math.abs(e.position.x - (cell.x + 0.5)) < 0.85 && Math.abs(e.position.z - (cell.z + 0.5)) < 0.85 &&
+        e.position.y >= cell.y - 0.25 && e.position.y <= cell.y + 8) return true
+  }
+  return false
+}
+
+// Песок/гравий падает 1 блок за ~350 мс (7 тиков) и ещё дольше с высоты 2+ блока (w18-l2-sh-dragon s2: in_wall в пустыне).
+// Ждём, пока падающий блок реально приземлится и снова станет твёрдым в cell (тогда digCell докопает его до шага).
+async function waitFallingSettled (bot, ctl, cell, maxMs = 550) {
+  if (typeof bot?.blockAt !== 'function') return false
+  const t0 = gameClock.now()
+  while (!(ctl && ctl.aborted) && gameClock.now() - t0 < maxMs) {
+    const cur = bot.blockAt(cell)
+    if (cur && cur.boundingBox === 'block') return true
+    const falling = fallingBlockNear(bot, cell)
+    const above = seen(bot, cell.offset(0, 1, 0))
+    const aboveFalling = !!(above && FALLING_BLOCK.test(above.name))
+    if (!falling && !aboveFalling && gameClock.now() - t0 >= 350) return false
+    await sleep(50)
+  }
+  const cur = bot.blockAt(cell)
+  return !!(cur && cur.boundingBox === 'block')
+}
+
+async function clearOwnHeadIfSuffocating (bot, mcData) {
+  const p = bot?.entity?.position
+  if (!p || typeof bot.blockAt !== 'function') return false
+  const headPos = p.floored().offset(0, 1, 0)
+  const hb = bot.blockAt(headPos)
+  if (!hb || hb.boundingBox !== 'block') return false
+  try {
+    await equipBestTool(bot, hb)
+    await bot.dig(hb, true)
+    return true
+  } catch { return false }
+}
+
+async function digCell (bot, mcData, cell, ctl = null) {
+  for (let pass = 0; pass < 12; pass++) {
+    if (ctl && ctl.aborted) return { ok: false, why: 'прервано' }
     const b = bot.blockAt(cell)
-    if (!b || b.boundingBox === 'empty') return { ok: true }
+    if (!b || b.boundingBox === 'empty') {
+      if (fallingBlockNear(bot, cell)) {
+        await waitFallingSettled(bot, ctl, cell, 550)
+        const refilled = bot.blockAt(cell)
+        if (refilled && refilled.boundingBox === 'block') continue
+      }
+      return { ok: true }
+    }
     if (!sees(bot, cell)) return { ok: false, why: 'блок не виден' }
     const problem = missingHarvestTool(bot, b, mcData)
     let t = Infinity
     try { t = bot.digTime(b) } catch {}
     if (problem && t > 10000) return { ok: false, why: problem }
+    const wasFalling = FALLING_BLOCK.test(b.name)
     try {
       await equipBestTool(bot, b)
       if (cutsOnlySupport(bot, b)) return { ok: false, why: 'LAVA_FALL_GUARD: единственная опора под телом — сначала отойти на твёрдый пол' }
       await bot.dig(b, true)
     } catch (e) { return { ok: false, why: `не сломал ${b.name}: ${e.message}` } }
-    // Гравий/песок над клеткой падает за 1–2 тика: подождать их и проверить снова (больше ждать нечего — 2 игр. тика на блок).
-    if (/gravel|sand|powder/.test(String((bot.blockAt(cell.offset(0, 1, 0)) || {}).name))) await sleep(150); else await sleep(50)
+    // Гравий/песок над клеткой падает 350–550 мс: дождаться приземления, а не выходить, пока сущность falling_block летит в голову.
+    const above = seen(bot, cell.offset(0, 1, 0))
+    if (wasFalling || (above && FALLING_BLOCK.test(above.name)) || fallingBlockNear(bot, cell)) {
+      await waitFallingSettled(bot, ctl, cell, 550)
+    } else {
+      await sleep(50)
+    }
   }
-  return { ok: false, why: 'сыплется (гравий/песок) — 6 раз' }
+  return { ok: false, why: 'сыплется (гравий/песок) — 12 раз' }
 }
 
 async function placeAt (bot, cell, ctl = null) {
@@ -160,6 +217,8 @@ async function walkInto (bot, ctl, goal, fall, early = false) {
   try {
     while (!ctl.aborted && gameClock.now() - t0 < 2500) {
       const p = bot.entity.position
+      const headOwn = typeof bot.blockAt === 'function' ? bot.blockAt(p.floored().offset(0, 1, 0)) : null
+      if (solid(headOwn) || fallingBlockNear(bot, goal)) break
       if (early && (p.y < goal.y - 0.1 || bot.entity.isInLava)) break
       if (Math.floor(p.x) === goal.x && Math.floor(p.z) === goal.z && (Math.floor(p.y) <= goal.y && (!early || bot.entity.onGround && Math.hypot(p.x - cx, p.z - cz) < 0.2 && Math.hypot(bot.entity.velocity.x, bot.entity.velocity.z) < 0.03))) break
       // Застрял на углу (тело не по центру своей клетки в проходе 1 бл.): сперва в центр своей клетки, потом снова к цели
@@ -220,7 +279,7 @@ async function stairStep (session, ctl, k, o: any = {}) {
     for (let a = 0; a < 10 && !ctl.aborted; a++) {
       j = judgeStep(bot, F, d, { ...o, wetOk, hp: bot.health ?? 20 })
       if (j.act === 'dig') {
-        const r = await digCell(bot, session.mcData, j.cell)
+        const r = await digCell(bot, session.mcData, j.cell, ctl)
         if (!r.ok) { j = { act: 'turn', why: r.why }; break }
         dug++
         blocked=await guard()
@@ -263,9 +322,17 @@ async function stairStep (session, ctl, k, o: any = {}) {
     if (j.act === 'brick') return { moved: false, k, found: j.name, at: j.cell, room: j.room || undefined, dug, placed }
     if (j.act === 'turn') { why = j.why; continue }
     if (j.act === 'step') {
+      const stepGoal = F.offset(d[0], -1, d[1])
+      await clearOwnHeadIfSuffocating(bot, session.mcData)
+      if (fallingBlockNear(bot, stepGoal)) {
+        await waitFallingSettled(bot, ctl, stepGoal, 550)
+        const refilled = [stepGoal.offset(0, 2, 0), stepGoal.offset(0, 1, 0), stepGoal].find(c => solid(bot.blockAt(c)))
+        if (refilled) { why = 'осыпался песок/гравий на ступени'; continue }
+      }
       // Зигзаг 2×1 (следующая ступень — обратно): клетка головы следующей ступени — ноги этой, уже воздух: 2 блока на уровень
       // вместо 3 у спирали 2×2 (s5e-M-1: 80 ступеней по ~3.1 игр. с). Пол следующей ступени так же виден в проём до шага.
-      if (await move(F.offset(d[0], -1, d[1]), j.fall, !!o.early)) return { moved: true, k: (k + t + (process.env.ND_STAIR_SPIRAL === '1' ? 1 : 2)) % 4, fall: j.fall, dug, placed }
+      if (await move(stepGoal, j.fall, !!o.early)) return { moved: true, k: (k + t + (process.env.ND_STAIR_SPIRAL === '1' ? 1 : 2)) % 4, fall: j.fall, dug, placed }
+      await clearOwnHeadIfSuffocating(bot, session.mcData)
       if(blocked)return{moved:false,k,dug,placed,...blocked}
       if (!bot.entity.position.floored().equals(F)) return { moved: false, k, why: 'после шага клетка изменилась — нужен новый обзор', dug, placed }
       why = 'не шагнул на ступень'
@@ -388,9 +455,24 @@ async function honestTunnelStep (session, ctl, cell, { bricks = null, throughBri
       if (!fl || !solid(fl)) j = { act: 'bridge', cell: cell.offset(0, -1, 0) }
       else if (HAZARD_FLOOR.test(fl.name)) j = { act: 'turn', why: `${fl.name} под ногами` }
     }
+    if (!j) {
+      // Видимый потолок над клеткой штрека — сыпучий песок/гравий с водой выше/рядом: не лезть под обвал (w18 s2).
+      const ceilB = seen(bot, cell.offset(0, 2, 0))
+      if (ceilB && FALLING_BLOCK.test(ceilB.name)) {
+        const wetCeil = N6.some(([x, y, z]) => {
+          const qb = seen(bot, cell.offset(x, 2 + y, z))
+          return qb && LIQUID.test(qb.name)
+        })
+        if (wetCeil) return { ok: false, dug, wet: true, why: 'сыпучий песок под водой над штреком' }
+      }
+      if (fallingBlockNear(bot, cell)) {
+        await waitFallingSettled(bot, ctl, cell, 550)
+        if (solid(bot.blockAt(cell.offset(0, 1, 0))) || solid(bot.blockAt(cell))) continue
+      }
+    }
     if (!j) break
     if (j.act === 'turn' || j.act === 'brick') return { ok: false, dug, why: j.why || `${j.name} в забое`, brick: j.act === 'brick' ? j.name : undefined }
-    if (j.act === 'dig') { const r = await digCell(bot, session.mcData, j.cell); if (!r.ok) return { ok: false, dug, why: r.why }; dug++; continue }
+    if (j.act === 'dig') { const r = await digCell(bot, session.mcData, j.cell, ctl); if (!r.ok) return { ok: false, dug, why: r.why }; dug++; continue }
     if (j.act === 'plug') { await placeAt(bot, j.cell); return { ok: false, dug, wet: true, why: `${j.name} в забое — заткнул` } }
     if (!(await placeAt(bot, j.cell))) {
       // Источник рядом не заложил — заткнуть свою клетку забоя у него и отказ (вода в штреке — утонуть).
@@ -398,7 +480,9 @@ async function honestTunnelStep (session, ctl, cell, { bricks = null, throughBri
       return { ok: false, dug, why: 'пол — пустота, мост не встал' }
     }
   }
+  await clearOwnHeadIfSuffocating(bot, session.mcData)
   const ok = await walkInto(bot, ctl, cell, 0)
+  if (!ok) await clearOwnHeadIfSuffocating(bot, session.mcData)
   return ok ? { ok, dug } : { ok, dug, why: `не шагнул в ${cell.x},${cell.y},${cell.z} (${d.join(',')})` }
 }
 
@@ -541,8 +625,9 @@ async function toLevel (session, ctl, ty, { deadline, bricks = null, maxSteps = 
   return { ok: Math.abs(bot.entity.position.floored().y - ty) <= 1, moved, dug, why }
 }
 
-module.exports = { picksForDig, honestShaft, honestEnter, honestTunnelStep, honestBore, stairStep, judgeStep, visibleDrop, seen, SPIRAL, pieElevation, upStep, toLevel, digCell, placeAt, walkInto, waterSource }
+module.exports = { picksForDig, honestShaft, honestEnter, honestTunnelStep, honestBore, stairStep, judgeStep, visibleDrop, seen, SPIRAL, pieElevation, upStep, toLevel, digCell, placeAt, walkInto, waterSource, FALLING_BLOCK, fallingBlockNear, waitFallingSettled, clearOwnHeadIfSuffocating }
 export {
   honestShaft, honestEnter, honestTunnelStep, honestBore, stairStep, judgeStep, visibleDrop, seen, SPIRAL,
-  pieElevation, upStep, toLevel, digCell, placeAt, walkInto, waterSource, picksForDig
+  pieElevation, upStep, toLevel, digCell, placeAt, walkInto, waterSource, picksForDig,
+  FALLING_BLOCK, fallingBlockNear, waitFallingSettled, clearOwnHeadIfSuffocating
 }

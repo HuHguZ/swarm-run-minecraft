@@ -1,7 +1,7 @@
 import { countOf, DIRS4, virtualBot, SNEAK_EYE, fillPlaceable, exposure, landingForecast, lookAtSafe, bedDamage } from './evade-raw'
 import { pillowDys, pillarPlan, pillarKey, pillarCells, faceClick, runnerAim, headPoint } from './pillar-plan'
 import { cloudsOf, Vec3, cloudHits, runnerOn, EYE, findItem, gameClock, dragonOf, hpOf, phaseOf, PHASE, PHASE_RU, sleep, pick, partsOf, makeTrack, isAirish, envNum, supportCell, CENTER, offIsland, dbg, lookSafe, voidBelow, isSolid, clearControls, FILLER_RE, bow, SITTING, actions, build, items } from './dig-down-to'
-import { surfaceY, r1, inClouds, doing, standY } from './fall-guard'
+import { surfaceY, r1, inClouds, doing, standY, nearEdge, dragonVel } from './fall-guard'
 import { FACE_IDX, AXES, DAMAGE_TYPES } from './ts-plan'
 async function waterToHotbar (bot) {
   const i = bot.inventory.slots.findIndex((it, k) => k >= 36 && k <= 44 && it && it.name === 'water_bucket')
@@ -46,7 +46,7 @@ function dropSpot (bot, dir) {
   for (const k of [1, 2]) {
     const x = Math.floor(p.x) + dir.x * k; const z = Math.floor(p.z) + dir.z * k
     const land = surfaceY(bot, x + 0.5, z + 0.5, Math.floor(p.y) - 1)
-    if (!land || voidBelow(bot, x + 0.5, land.y + 0.5, z + 0.5, 4)) continue
+    if (!land || land.y < 46 || voidBelow(bot, x + 0.5, land.y + 0.5, z + 0.5, 12) || nearEdge(bot, new Vec3(x + 0.5, land.y, z + 0.5), 2)) continue
     if (/lava|fire|portal/.test(land.name)) continue
     if (inClouds(cloudsOf(bot), new Vec3(x + 0.5, land.y, z + 0.5), 1.5)) continue
     // Сбоку по пути падения — воздух (иначе зацепимся за свой же мост).
@@ -160,11 +160,23 @@ function towerUnsafe (bot) {
   const d = dragonOf(bot)
   if (!d) return null
   const ph = phaseOf(bot, d)
-  const dist = d.position.distanceTo(bot.entity.position)
+  const me = bot.entity.position
+  const dist = d.position.distanceTo(me)
+  const horiz = Math.hypot(d.position.x - me.x, d.position.z - me.z)
   if (SITTING.has(ph)) return 'дракон сидит — будет таран'
   if (ph === PHASE.CHARGING) return 'таран'
   if (ph === PHASE.STRAFE && dist < 70) return 'заходит с фаерболом'
   if (ph === PHASE.LANDING) return 'садится'
+  // Орбита HOLDING идёт на y=75..100 прямо сквозь вершины башен: стоя у основания (y=60),
+  // |dy| может быть 25..40, поэтому проверяем горизонталь <26 независимо от dy (w33 s3).
+  if (horiz < 26 || (dist < 22 && Math.abs(d.position.y - me.y) < 16)) return 'дракон рядом с башней'
+  if (horiz < 36) {
+    const v = dragonVel(d, gameClock.now())
+    if (v) {
+      const closing = ((me.x - d.position.x) * v.x + (me.z - d.position.z) * v.z) / Math.max(horiz, 0.1)
+      if (closing > 0.25) return 'дракон летит к башне'
+    }
+  }
   return null
 }
 

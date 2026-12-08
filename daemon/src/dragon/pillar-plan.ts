@@ -1,5 +1,5 @@
-import { EYE, gameClock, sleep, envNum, runnerOn, BREATH_R, CLOUD_SLAB, Vec3, playerBox, overlap, inflate, HURT_PAD, HEAD_AHEAD, boxDist, MELEE_REACH, isAirish, isSolid, pick, sitFix, partsOf, SITTING, phaseOf, PHASE, envv, CENTER, SAFE_FROM_CRYSTAL, bow, cloudsOf, yieldTick, nearPortal, PART, TOWER_FAR, RUN_FACING, PILLOW_DY, HEAD_ROOM } from './dig-down-to'
-import { lookAtSafe, BED_TOP, simClone, simHead, wrapDeg, msin, mcos, simNeck, SEEN_XZ, virtualBot, exposure, dragonSeen, DIRS4, SEEN_Y5 } from './evade-raw'
+import { EYE, gameClock, sleep, envNum, runnerOn, BREATH_R, CLOUD_SLAB, Vec3, playerBox, overlap, inflate, HURT_PAD, HEAD_AHEAD, boxDist, MELEE_REACH, isAirish, isSolid, pick, sitFix, partsOf, SITTING, phaseOf, PHASE, envv, CENTER, SAFE_FROM_CRYSTAL, bow, cloudsOf, yieldTick, nearPortal, PART, TOWER_FAR, RUN_FACING, PILLOW_DY, HEAD_ROOM, stepTo } from './dig-down-to'
+import { lookAtSafe, BED_TOP, simClone, simHead, wrapDeg, msin, mcos, simNeck, SEEN_XZ, virtualBot, exposure, dragonSeen, DIRS4, SEEN_Y5, countOf } from './evade-raw'
 import { FACE_IDX, placeNoBed, placeBedAt, yRotOf } from './ts-plan'
 import { breathOf, standY, doing, r1, cageBars, podiumTop, surfaceY, inClouds, nearEdge, nearPillar } from './fall-guard'
 function crysOn () { return envv('ND_CRYSTALS') !== '0' }
@@ -100,40 +100,96 @@ async function crystalSpot (bot, targets, me, bad: any = []) {
   return null
 }
 
-function meleeSpot (bot, d, parts, { blind = false }: any = {}) {
+function meleeSpot (bot, d, parts, { blind = false, flame = null, wideCone = false }: any = {}) {
   const breath = breathOf(bot, d, parts)
   const hc = parts.headC
-  let best = null
-  for (let dx = -4; dx <= 4; dx++) {
-    for (let dz = -4; dz <= 4; dz++) {
-      const x = Math.floor(hc.x) + dx; const z = Math.floor(hc.z) + dz
-      const gy = standY(bot, x + 0.5, z + 0.5, parts.head.min.y - 1, 3, 6)
-      if (gy == null) continue
-      if (x === breath.column.x && z === breath.column.z) continue
-      // Сколько блоков под себя, чтобы стоять над облаком огня: облако ляжет
-      // по земле В ЕГО СТОЛБЦЕ, а земля неровная — его низ бывает выше нашего.
-      const inBreath = Math.hypot(x + 0.5 - breath.pos.x, z + 0.5 - breath.pos.z) < BREATH_R + 0.8
-      const lift = inBreath ? Math.max(1, Math.ceil(breath.pos.y + CLOUD_SLAB - gy)) : 1
-      if (lift > 2) continue
-      const pedestal = gy + lift
-      const feet = new Vec3(x + 0.5, pedestal, z + 0.5)
-      const pb = playerBox(feet)
-      if (overlap(pb, inflate(parts.head, HURT_PAD)) || overlap(pb, inflate(parts.neck, HURT_PAD)) || overlap(pb, inflate(parts.body, 0.6))) continue
-      // Только перед мордой: сбоку голова метёт дугой, когда дракон
-      const rx = feet.x - parts.pos.x; const rz = feet.z - parts.pos.z
-      const rh = Math.hypot(rx, rz)
-      if (rh < (blind ? 5.5 : HEAD_AHEAD + 1.9)) continue
-      if (Math.acos(Math.max(-1, Math.min(1, (rx * parts.dir.x + rz * parts.dir.z) / rh))) > (blind ? 1.3 : 0.14)) continue
-      // Голову бьём и с прыжка: проверяем от глаз стоя и в верхней точке.
-      const eye = feet.offset(0, EYE, 0)
-      const reach = boxDist(eye, parts.head)
-      if (reach > MELEE_REACH - 0.2) continue
-      // Над головой свободно для прыжка.
-      if (!isAirish(bot.blockAt(new Vec3(x, pedestal + 2, z)))) continue
-      const along = (feet.x - hc.x) * parts.dir.x + (feet.z - hc.z) * parts.dir.z
-      const cost = reach + (along < 0 ? 1.5 : 0) + feet.distanceTo(bot.entity.position) * 0.05
-      if (!best || cost < best.cost) best = { feet, ground: new Vec3(x + 0.5, gy, z + 0.5), reach, cost, breath, lift }
+  const scan = (maxAng: number) => {
+    let best = null
+    for (let dx = -4; dx <= 4; dx++) {
+      for (let dz = -4; dz <= 4; dz++) {
+        const x = Math.floor(hc.x) + dx; const z = Math.floor(hc.z) + dz
+        const gy = standY(bot, x + 0.5, z + 0.5, parts.head.min.y - 1, 3, 6)
+        if (gy == null) continue
+        if (x === breath.column.x && z === breath.column.z) continue
+        // Сколько блоков под себя, чтобы стоять над облаком огня: облако ляжет
+        // по земле В ЕГО СТОЛБЦЕ, а земля неровная — его низ бывает выше нашего.
+        // Слепой не дышит огнём: сначала проверяем землю (lift=0), и только если голова не достаёт — lift=1.
+        // При высокой чаше (P=64..65, земля gy=58..59, dY=6..7) одного блока мало по reach — пробуем также baseLift+1 до 3.
+        const inBreath = !blind && (Math.hypot(x + 0.5 - breath.pos.x, z + 0.5 - breath.pos.z) < BREATH_R + 0.8 ||
+          (!!flame && Math.hypot(x + 0.5 - flame.pos.x, z + 0.5 - flame.pos.z) < flame.r + 0.8))
+        const cloudTopY = flame ? Math.max(breath.pos.y, flame.pos.y) : breath.pos.y
+        const baseLift = inBreath ? Math.max(1, Math.ceil(cloudTopY + CLOUD_SLAB + 0.1 - gy)) : 1
+        const lifts = blind ? [0, 1] : [baseLift, baseLift + 1, baseLift + 2].filter(l => l >= 1 && l <= 3)
+        for (const lift of lifts) {
+          if (lift > 3) continue
+          const pedestal = gy + lift
+          const feet = new Vec3(x + 0.5, pedestal, z + 0.5)
+          const pb = playerBox(feet)
+          // Серверная коробка урона головы/шеи в 1.21.11 — inflate(..., 1.0): 1.15 даёт запас без выброса из melee reach (w17c s2).
+          const meleePad = Math.min(HURT_PAD, 1.15)
+          if (overlap(pb, inflate(parts.head, meleePad)) || overlap(pb, inflate(parts.neck, meleePad)) || overlap(pb, inflate(parts.body, 0.6))) continue
+          // Только перед мордой: сбоку голова метёт дугой, когда дракон
+          const rx = feet.x - parts.pos.x; const rz = feet.z - parts.pos.z
+          const rh = Math.hypot(rx, rz)
+          if (rh < (blind ? 5.5 : HEAD_AHEAD + 1.9)) continue
+          if (Math.acos(Math.max(-1, Math.min(1, (rx * parts.dir.x + rz * parts.dir.z) / rh))) > maxAng) continue
+          const eye = feet.offset(0, EYE, 0)
+          const reach = boxDist(eye, parts.head)
+          if (reach > MELEE_REACH - 0.2) continue
+          if (!isAirish(bot.blockAt(new Vec3(x, pedestal + 1, z)))) continue
+          const along = (feet.x - hc.x) * parts.dir.x + (feet.z - hc.z) * parts.dir.z
+          // Слепой не поворачивает голову и не дышит — выбираем ближайшую безопасную клетку к боту, а не обходим голову спереди (+1.5..2.5 с).
+          const cost = blind
+            ? reach + feet.distanceTo(bot.entity.position) * 0.25 + (lift > 0 ? 0.6 : 0)
+            : reach + (along < 0 ? 1.5 : 0) + feet.distanceTo(bot.entity.position) * 0.05 + (lift > 1 ? (lift - 1) * 0.4 : 0)
+          if (!best || cost < best.cost) best = { feet, ground: new Vec3(x + 0.5, gy, z + 0.5), reach, cost, breath, lift }
+        }
+      }
     }
+    return best
+  }
+  return scan(blind ? 1.3 : 0.14) || (!blind && wideCone ? scan(0.30) : null)
+}
+
+// Безопасная точка внутри бедроковой чаши фонтана (y = P - 4, макс. верх игрока P - 2.2 <= Y - 2.0):
+// ниже коробок крыльев/головы/шеи и в >= 6.5 бл. от облака дыхания — 0 урона дыханием и 0 расхода блоков/еды (1.21.11).
+const BOWL_MELEE_CELLS: [number, number][] = [[1, 1], [-1, 1], [1, -1], [-1, -1], [0, 2], [0, -2], [2, 0], [-2, 0]]
+
+function bowlMeleeSpot (bot, d, parts) {
+  const P = podiumTop(bot)
+  if (P == null || !d || !d.position || !parts || !parts.body) return null
+  if (Math.hypot(d.position.x - CENTER.x, d.position.z - CENTER.z) > 3.0) return null
+  // Требуем d.y >= P - 0.15, чтобы на дне чаши (feet.y = P - 4) верх игрока (1.8 стоя / 1.5 присев)
+  // гарантированно оставался ниже коробки крыльев взлёта (wing.min.y = d.y - 2.0 >= P - 2.15).
+  if (d.position.y < P - 0.15 || d.position.y > P + 1.5) return null
+  const clouds = cloudsOf(bot)
+  const me = bot.entity && bot.entity.position
+  let best = null
+  for (const [bx, bz] of BOWL_MELEE_CELLS) {
+    const floor = bot.blockAt(new Vec3(bx, P - 5, bz))
+    if (!floor || floor.name !== 'bedrock') continue
+    if (!isAirish(bot.blockAt(new Vec3(bx, P - 4, bz))) ||
+        !isAirish(bot.blockAt(new Vec3(bx, P - 3, bz))) ||
+        !isAirish(bot.blockAt(new Vec3(bx, P - 2, bz)))) continue
+    const feet = new Vec3(bx + 0.5, P - 4, bz + 0.5)
+    if (inClouds(clouds, feet, 0.8)) continue
+    const pb = playerBox(feet)
+    if (overlap(pb, inflate(parts.head, 1.15)) || overlap(pb, inflate(parts.neck, 1.15))) continue
+    const eye = feet.offset(0, EYE, 0)
+    const reach = boxDist(eye, parts.body)
+    const jumpReach = boxDist(feet.offset(0, EYE + 1.0, 0), parts.body)
+    if (reach > 2.99 && jumpReach > 2.99) continue
+    const ax = Math.max(parts.body.min.x + 0.25, Math.min(eye.x, parts.body.max.x - 0.25))
+    const ay = parts.body.min.y + 0.1
+    const az = Math.max(parts.body.min.z + 0.25, Math.min(eye.z, parts.body.max.z - 0.25))
+    const aim = new Vec3(ax, ay, az)
+    const dv = aim.minus(eye)
+    const len = dv.norm()
+    if (len > 1e-4 && pick.blockOnRay(bot, eye, dv.scaled(1 / len), Math.min(len, 3.0))) continue
+    const along = (feet.x - parts.pos.x) * parts.dir.x + (feet.z - parts.pos.z) * parts.dir.z
+    const r = Math.hypot(feet.x - CENTER.x, feet.z - CENTER.z)
+    const cost = (along > 0.4 ? 3.0 : 0) + (r >= 1.8 ? 0.5 : 0) + (reach > 2.99 ? 0.4 : 0) + reach + (me ? feet.distanceTo(me) * 0.04 : 0)
+    if (!best || cost < best.cost) best = { feet, ground: feet, P, bx, bz, reach, jumpReach, aim, cost, bowl: true }
   }
   return best
 }
@@ -221,7 +277,7 @@ function faceClickFacing (vbot, eye, blockPos, face, want, { reach = Math.min(4.
   return best
 }
 
-function runnerPlan (bot, P) {
+function runnerPlan (bot, P, opts: { checkObs?: boolean } = {}) {
   const options = []
   const why = {}; const no = k => { why[k] = (why[k] || 0) + 1 }
   runnerPlan.why = why
@@ -231,6 +287,10 @@ function runnerPlan (bot, P) {
     const feet = new Vec3(0.5 + shift * side, P - 4, 2 * s + 0.5)
     if ((bot.blockAt(feet.offset(0, -1, 0)) || {}).name !== 'bedrock' || !isAirish(bot.blockAt(feet)) || !isAirish(bot.blockAt(feet.offset(0, 1, 0)))) { no(`чаша ${s}: ${(bot.blockAt(feet.offset(0, -1, 0)) || {}).name}/${(bot.blockAt(feet) || {}).name}/${(bot.blockAt(feet.offset(0, 1, 0)) || {}).name}`); continue }
     const baseCells = [[side, P - 1, 0, OBS], [side, P - 1, s, OBS], [side, P, s, OBS], [side, P + 1, s, OBS]]
+    if (opts.checkObs && bot.inventory && typeof bot.inventory.items === 'function') {
+      const needObs = baseCells.filter(c => !OBS_ANY.test((bot.blockAt(new Vec3(c[0] as number, c[1] as number, c[2] as number)) || {}).name || '')).length
+      if (countOf(bot, OBS_ANY) < needObs) { no('мало обсидиана'); continue }
+    }
     const torch = [0, P - 2, s, 'air'] // снять факел при подготовке, прежде чем занимать чашу
     const cells = [...baseCells, torch]
     const busy = baseCells.find(c => { const b = bot.blockAt(new Vec3(...(c.slice(0, 3) as [number, number, number]))); return !(isAirish(b) || (b && OBS_ANY.test(b.name))) })
@@ -452,7 +512,7 @@ const BED_GAP_MS = 560
 
 const BEDS_DOUBLE = process.env.ND_BEDS_DOUBLE === '1'
 
-const BEDS_TAKEOFF = process.env.ND_BEDS_TAKEOFF === '1'
+const BEDS_TAKEOFF = process.env.ND_BEDS_TAKEOFF !== '0'
 
 const takeoffSeen = new Map()
 
@@ -550,8 +610,26 @@ async function bedsBuild (session, ctl, stats, plan) {
   }
   const w = bot.blockAt(at(plan.W, plan.y))
   if (!w || !isSolid(w)) {
+    const wPos = at(plan.W, plan.y)
+    // occupiedByEntity пропускает bot.entity: если бот стоит чуть ближе к W (bedsGo допускает 0.5 бл.), сервер отвергает блок в своей рамке (w18 s1/s3).
+    const wBox = { min: new Vec3(wPos.x - 0.02, wPos.y, wPos.z - 0.02), max: new Vec3(wPos.x + 1.02, wPos.y + 1, wPos.z + 1.02) }
+    if (plan.feet && bot.entity?.position && overlap(playerBox(bot.entity.position), wBox)) {
+      await stepTo(bot, ctl, plan.feet, { ms: 450, sprint: false, stopAt: 0.12, clouds: false }).catch(() => {})
+    }
+    // Воронка от прошлой кровати или checkWalls дракона могли снести опору под заслоном W — поставить 1-блочную опору сначала.
+    const wSupPos = at(plan.W, plan.y - 1)
+    const wSup = bot.blockAt(wSupPos)
+    if (!wSup || !isSolid(wSup)) {
+      doing(ctl, 'beds:wall-support')
+      const rs: any = await placeNoBed(bot, wSupPos, { timeoutMs: 1200 })
+      if (rs.ok) stats.bedBlocks = (stats.bedBlocks || 0) + 1
+    }
     doing(ctl, 'beds:wall')
-    const r: any = await placeNoBed(bot, at(plan.W, plan.y), { timeoutMs: 1200 })
+    let r: any = await placeNoBed(bot, wPos, { timeoutMs: 1200 })
+    if (!r.ok && plan.feet && bot.entity?.position && Math.hypot(bot.entity.position.x - plan.feet.x, bot.entity.position.z - plan.feet.z) > 0.12) {
+      await stepTo(bot, ctl, plan.feet, { ms: 450, sprint: false, stopAt: 0.1, clouds: false }).catch(() => {})
+      r = await placeNoBed(bot, wPos, { timeoutMs: 1200 })
+    }
     if (!r.ok) return { ok: false, why: `заслон не встал: ${r.reason || r.why}` }
     stats.bedBlocks = (stats.bedBlocks || 0) + 1
   }
@@ -718,7 +796,7 @@ function portalBlocks (bot) {
 }
 
 export {
-  crysOn, crystalTimingAllowed, crystalShotFrom, crysState, crysTargets, crystalSpot, meleeSpot, OC_ON,
+  crysOn, crystalTimingAllowed, crystalShotFrom, crysState, crysTargets, crystalSpot, meleeSpot, bowlMeleeSpot, OC_ON,
   scanPredict, OBS, OBS_ANY, pillarCells, faceClick, faceClickFacing, runnerPlan, runnerAim,
   pillarPlan, RUN_SWORD, SWORD_V2, SWORD_PED, SWORD_REACH, swordPick, BED_GAP_MS, BEDS_DOUBLE,
   BEDS_TAKEOFF, takeoffSeen, noteTakeoff, bedClickPoint, clickBedAt, bedsBuild, cardOf, cellsOnSeg, SEEN_Y,

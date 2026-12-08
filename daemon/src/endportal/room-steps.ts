@@ -7,9 +7,10 @@ import { Vec3 } from 'vec3'
 import { sleep, xyz } from '../movement'
 import { raySees, eyePos } from '../perception'
 import { walkable } from '../walkable'
-import { BRICKS, honestDescent, log, walkTo, visibleOf } from './common'
+import { BRICKS, honestDescent, log, walkTo, visibleOf, visibleLavaAt } from './common'
 import { FLOOR, breakIn } from './break-in'
 import { type RoomRun, type RoomTick, type Turn, roomKey } from './room-state'
+import { clearSilverfish, watchSilverfishWalk, guardedStrongholdDig } from './silverfish'
 
 // ------------------------------------------------------------------ room
 
@@ -39,35 +40,79 @@ export async function torchIfDark (bot, torches) {
   return false
 }
 
+export async function roomTorch (rx: RoomRun): Promise<void> {
+  await torchIfDark(rx.bot, rx.torches)
+}
+
+function rangedThreatNear (bot, radius = 16) {
+  const me = bot.entity?.position
+  if (!me || !bot.entities) return false
+  return (Object.values(bot.entities) as any[]).some((e: any) =>
+    e && /^(skeleton|stray|bogged|witch|pillager)$/.test(String(e.name || '')) &&
+    e.isValid !== false && e.position && e.position.distanceTo(me) <= radius)
+}
+
 export async function roomHeal (rx: RoomRun, t: RoomTick): Promise<void> {
   const { session, ctl, bot, deadline } = rx
-  // Лечиться, пока не поздно: в тёмных коридорах зомби и скелеты снимают
-  // по 2–4 хп за бой, и обход умирал на третьем-четвёртом (репетиция:
-  // «slain», хп 6 → 0). Врагов в 10 блоках нет — есть и стоять до 16.
-  if ((bot.health ?? 20) < 12 && !(require('../combat') as typeof import('../combat')).nearestHostile(bot, 10)) {
+  const combat: typeof import('../combat') = require('../combat')
+  // Лечиться, пока не поздно: в тёмных коридорах зомби, скелеты и чешуйницы быстро снимают хп (w26 s1: hp 20→6→CORNERED).
+  // Быстрый укус при hp < 16 и сытости < 19 держит регенерацию активной даже при мобах в 6–10 бл.; пауза до 16 — когда тихо.
+  if ((bot.health ?? 20) < 16 && (bot.food ?? 20) < 19 && !combat.nearestHostile(bot, 4.5) && !rangedThreatNear(bot, 16)) {
+    try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
+  }
+  if ((bot.health ?? 20) < 14 && !combat.nearestHostile(bot, 8) && !rangedThreatNear(bot, 16)) {
     try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
     const tH = gameClock.now()
-    while (!ctl.aborted && gameClock.now() - tH < 40000 && (bot.health ?? 20) < 16 && gameClock.now() < deadline && !(require('../combat') as typeof import('../combat')).nearestHostile(bot, 8)) {
+    let hpCheck = bot.health ?? 20
+    while (!ctl.aborted && gameClock.now() - tH < 40000 && (bot.health ?? 20) < 16 && gameClock.now() < deadline && !combat.nearestHostile(bot, 8) && !rangedThreatNear(bot, 16)) {
+      if ((bot.health ?? 20) < hpCheck - 0.1) break
+      hpCheck = Math.max(hpCheck, bot.health ?? 20)
       if ((bot.food ?? 20) < 18) { try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {} }
       await sleep(1000)
     }
   }
 }
 
+function silverfishNear (bot, radius = 5.5) {
+  const me = bot.entity?.position
+  if (!me || !bot.entities) return false
+  return (Object.values(bot.entities) as any[]).some((e: any) =>
+    e && e.name === 'silverfish' && e.isValid !== false && e.position && e.position.distanceTo(me) <= radius)
+}
+
 export async function roomEyes (rx: RoomRun, t: RoomTick): Promise<Turn> {
-  const { ctl, bot, deadline, frameId, spawnerId, brickIds, legs } = rx
+  const { session, ctl, bot, deadline, frameId, spawnerId, brickIds, legs } = rx
   // --- глаза
   rx.seenFrames = visibleOf(bot, [frameId], 48, 24)
-  if (rx.seenFrames.length) return 'stop'
+  if (rx.seenFrames.length) {
+    // Увидев рамки портала, сразу сломать видимый спавнер и добить чешуйниц до выхода в endkit/fill (w21-l2-sh-dragon s1).
+    if (!ctl.aborted && gameClock.now() < deadline - 15000 && (silverfishNear(bot, 7) || visibleOf(bot, [spawnerId], 16, 4).length > 0)) {
+      try {
+        const { breakRoomSpawner }: typeof import('./frames') = require('./frames')
+        await breakRoomSpawner(session, ctl, rx.seenFrames[0].position, deadline)
+      } catch {}
+    }
+    return 'stop'
+  }
   const sp = visibleOf(bot, [spawnerId], 32, 8)
   if (sp.length) {
     rx.spawner = sp[0].position
-    // Спавнер в крепости — на лестнице портальной комнаты: подойти к нему,
-    // рамки откроются с площадки.
+    // Спавнер в крепости — на лестнице портальной комнаты: сначала сбить чешуйниц вплотную 1-ударным топором, подойти и сломать спавнер.
+    if (!ctl.aborted && silverfishNear(bot, 5.5)) {
+      try { await clearSilverfish(session, ctl, { target: 'silverfish', timeoutSeconds: 12, retreatAtHealth: 10 }) } catch {}
+    }
     const w = await walkTo(bot, ctl, rx.spawner, 2, Math.min(20000, deadline - gameClock.now()))
     legs.push({ to: xyz(rx.spawner), why: 'спавнер', ok: w.ok })
     rx.seenFrames = visibleOf(bot, [frameId], 48, 24)
-    if (rx.seenFrames.length) return 'stop'
+    if (rx.seenFrames.length) {
+      if (!ctl.aborted && gameClock.now() < deadline - 15000) {
+        try {
+          const { breakRoomSpawner }: typeof import('./frames') = require('./frames')
+          await breakRoomSpawner(session, ctl, rx.seenFrames[0].position, deadline)
+        } catch {}
+      }
+      return 'stop'
+    }
     // ND_END2_PIE: дошёл до видимого спавнера, рамок нет — его трек «пирога» не комната.
     if (process.env.ND_END2_PIE === '1' && w.ok && rx.session._pieTrack) {
       for (const tr of rx.session._pieTrack.tracks) if (!tr.notRoom && tr.est && Math.hypot(tr.est.x - rx.spawner.x, tr.est.z - rx.spawner.z) <= 8) { tr.notRoom = 'дошёл до спавнера — рамок нет'; log('«пирог»: спавнер не комната', { track: tr.id, why: tr.notRoom }) }
@@ -104,7 +149,7 @@ export async function roomVProbe (rx: RoomRun, t: RoomTick): Promise<Turn> {
     vp.dir = -vp.dir; vp.flipped = true
   }
   const D: typeof import('../endportal-descent') = require('../endportal-descent')
-  const v = await D.toLevel(session, ctl, y + 3 * vp.dir, { deadline: Math.min(deadline, gameClock.now() + 30000), bricks: null, maxSteps: 4 })
+  const v = await guardedStrongholdDig(session, ctl, sub => D.toLevel(session, sub, y + 3 * vp.dir, { deadline: Math.min(deadline, gameClock.now() + 30000), bricks: null, maxSteps: 4 }))
   legs.push({ why: 'проба по высоте у «пирога»', dir: vp.dir, from: y, to: Math.floor(bot.entity.position.y), ok: v.ok, stop: v.why })
   log('проба по высоте у «пирога»', { dir: vp.dir, from: y, to: Math.floor(bot.entity.position.y), base: vp.base, ok: v.ok, why: v.why })
   if (!v.ok && !v.moved) { if (vp.flipped) vp.turns = 14; else { vp.dir = -vp.dir; vp.flipped = true } }
@@ -129,10 +174,18 @@ export function roomFrontier (rx: RoomRun, t: RoomTick): void {
     const k = roomKey(n.pos)
     if (failed.has(k)) continue
     if (visited.some(v => v.distanceTo(n.pos) < 5)) continue
+    if (visibleLavaAt(bot, n.pos) || visibleLavaAt(bot, n.pos.offset(0, -1, 0))) continue
     if (sampled++ > 1200) break
-    if (raySees(bot, eye, n.pos.offset(0.5, 1.2, 0.5))) { frontier.set(k, n.pos); fresh.push(n) }
+    if (raySees(bot, eye, n.pos.offset(0.5, 1.2, 0.5))) {
+      frontier.set(k, n.pos)
+      if (rx.holdCells) {
+        const fl = bot.blockAt(n.pos.offset(0, -1, 0))
+        if (fl && FLOOR.test(fl.name)) rx.holdCells.add(k)
+      }
+      fresh.push(n)
+    }
   }
-  for (const [k, v] of frontier) if (visited.some(x => x.distanceTo(v) < 5)) frontier.delete(k)
+  for (const [k, v] of frontier) if (visited.some(x => x.distanceTo(v) < 5)) { frontier.delete(k); rx.holdCells?.delete(k) }
 }
 
 // «Пирог» F3: оценка места спавнера чешуйниц пеленгами из разных мест обхода (pieLure — точка, pieLurePrecise — надёжно).
@@ -206,7 +259,7 @@ export async function roomLure (rx: RoomRun, t: RoomTick): Promise<void> {
   // им ползают рядом (сервер шлёт их позиции в радиусе слежения, как и звук у
   // человека). Видели чешуйниц — идём к ним, а не «слоями от старта».
   // Дошли до приманки, а рамок не видно — она пустая (лава в пещере): забыть.
-  if (rx.lure && rx.lure.distanceTo(me) < 5 && !(rx.lurePie && Math.abs(rx.lure.y - me.y) >= 3 && rx.vertTries < 3)) { usedLures.push(rx.lure.clone ? rx.lure.clone() : rx.lure); rx.lure = null }
+  if (rx.lure && rx.lure.distanceTo(me) < 5 && !(rx.lurePie && Math.abs(rx.lure.y - me.y) >= 3 && rx.vertTries < 3)) { usedLures.push(rx.lure.clone ? rx.lure.clone() : rx.lure); rx.lure = null; rx.lureKind = null }
   const { pieLure, pieLurePrecise } = roomPieLure(rx, me)
   // S10 (честное восприятие): чешуйницы — видимые лучом (место) или слышимые (сторона и полоса → точка-оценка), не все
   // в радиусе слежения; на уровне знания scan или ND_HONEST_LURE=0 — как было.
@@ -218,11 +271,12 @@ export async function roomLure (rx: RoomRun, t: RoomTick): Promise<void> {
   if (fish.length) {
     const c = (fish.reduce((a: any, e: any) => a.plus(e.position), new Vec3(0, 0, 0)) as any).scaled(1 / fish.length)
     if (!rx.lure || c.distanceTo(rx.lure) > 4) log('чешуйницы', { n: fish.length, at: xyz(c.floored()) })
-    rx.lure = c; rx.lurePie = false; rx.lurePrecise = false
+    rx.lure = c; rx.lurePie = false; rx.lurePrecise = false; rx.lureKind = 'silverfish'
   } else if (pieLure) {
     if (!rx.lure || pieLure.distanceTo(rx.lure) > 6) { rx.lure = pieLure; rx.lureBest = null; rx.lureStale = 0 }
     rx.lurePie = true
     rx.lurePrecise = pieLurePrecise
+    rx.lureKind = 'pie'
   }
   // Лава — «слышно» тоже: клиент игры сам играет звуки лавы для лавы в 32
   // блоках (ClientLevel.animateTick → LavaFluid.animateTick), сквозь стены;
@@ -243,7 +297,7 @@ export async function roomLure (rx: RoomRun, t: RoomTick): Promise<void> {
       }
     } catch {}
     // Оценка по звуку дрожит на шаг румба/дальности — приманку меняем, только если звук ушёл дальше 12 бл. (честный слух).
-    if (heard && (!rx.lure || heard.distanceTo(rx.lure) > (honestLure ? 12 : 6))) { log('слышу лаву', { at: xyz(heard), d: Math.round(heard.distanceTo(me)) }); rx.lure = heard; rx.lurePie = false; rx.lureBest = null; rx.lureStale = 0 }
+    if (heard && (!rx.lure || heard.distanceTo(rx.lure) > (honestLure ? 12 : 6))) { log('слышу лаву', { at: xyz(heard), d: Math.round(heard.distanceTo(me)) }); rx.lure = heard; rx.lurePie = false; rx.lureKind = 'lava'; rx.lureBest = null; rx.lureStale = 0 }
   }
 }
 
@@ -257,7 +311,7 @@ export async function roomLureMove (rx: RoomRun, t: RoomTick): Promise<Turn> {
   // У оценки «пирога» по горизонтали, а по высоте далеко — ступенями к её высоте (вверх/вниз), рамки откроются оттуда.
   if (rx.lure && rx.lurePie && honestDescent() && rx.vertTries < 3 && Math.hypot(rx.lure.x - me.x, rx.lure.z - me.z) <= 8 && Math.abs(rx.lure.y - me.y) >= 3 && !ctl.aborted && gameClock.now() < deadline - 20000) {
     rx.vertTries++
-    const v = await (require('../endportal-descent') as typeof import('../endportal-descent')).toLevel(session, ctl, Math.round(rx.lure.y), { deadline: Math.min(deadline, gameClock.now() + 40000), bricks: BRICKS })
+    const v = await guardedStrongholdDig(session, ctl, sub => (require('../endportal-descent') as typeof import('../endportal-descent')).toLevel(session, sub, Math.round(rx.lure.y), { deadline: Math.min(deadline, gameClock.now() + 40000), bricks: BRICKS }))
     legs.push({ why: 'к высоте спавнера', to: Math.round(rx.lure.y), moved: v.moved, ok: v.ok, stop: v.why })
     log('к высоте спавнера («пирог»)', { from: Math.round(me.y), to: Math.round(rx.lure.y), ok: v.ok, moved: v.moved, why: v.why })
     return 'next'
@@ -269,18 +323,34 @@ export async function roomLureMove (rx: RoomRun, t: RoomTick): Promise<Turn> {
     // 4.6 игр. мин коридорами и тупиками при оценке с разбросом 0.4).
     const piePrecise = rx.lurePie && rx.lurePrecise
     const xzNear = Math.hypot(rx.lure.x - me.x, rx.lure.z - me.z) <= 2
-    if (!xzNear && rx.lureStale >= (piePrecise ? 0 : rx.lurePie ? 2 : 4) && rx.lureBores < (rx.lurePie ? 6 : 4) && !ctl.aborted && gameClock.now() < deadline - 20000) {
+    const invItems = rx.bot.inventory?.items?.() || []
+    const hasPick = !invItems.length || invItems.some((i: any) => i && /_pickaxe$/.test(i.name))
+    // В пещере без кирпичей (w33 s1: 237 cobbled_deepslate и 4 сломанных кирки на пещерной лаве!) — не долбить штрек на звук пещерной лавы.
+    const lavaInCave = rx.lureKind === 'lava' && visibleOf(rx.bot, rx.brickIds || [], 16, 4).length < 4
+    if (lavaInCave) {
+      rx.usedLures.push(rx.lure.clone ? rx.lure.clone() : rx.lure)
+      rx.lure = null
+      rx.lureKind = null
+      return
+    }
+    if (hasPick && !xzNear && rx.lureStale >= (piePrecise ? 0 : rx.lurePie ? 2 : 4) && rx.lureBores < (rx.lurePie ? 6 : 4) && !ctl.aborted && gameClock.now() < deadline - 20000) {
       rx.lureBores++
       rx.lureStale = 0
       const yLvl = Math.floor(rx.lure.y) + 1
       try {
-        const b = honestDescent()
-          ? await (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, ctl, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, { deadline: Math.min(deadline, gameClock.now() + (piePrecise ? 90000 : 45000)), maxSteps: piePrecise ? 48 : 24, bricks: BRICKS })
-          : await (require('../nether') as typeof import('../nether')).bore(session, ctl, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, {
+        const b = await guardedStrongholdDig(session, ctl, sub => honestDescent()
+          ? (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, sub, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, { deadline: Math.min(deadline, gameClock.now() + (piePrecise ? 90000 : 45000)), maxSteps: piePrecise ? 48 : 24, bricks: BRICKS })
+          : (require('../nether') as typeof import('../nether')).bore(session, sub, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, {
             deadline: Math.min(deadline, gameClock.now() + 45000), maxSteps: 24, minY: yLvl, maxY: yLvl, throughBricks: true
-          })
+          }))
         legs.push({ why: 'к приманке штреком', to: xyz(rx.lure.floored ? rx.lure.floored() : rx.lure), moved: b.moved, dug: b.dug, stop: b.why })
         log('штрек к приманке', { to: xyz(rx.lure.floored ? rx.lure.floored() : rx.lure), moved: b.moved, dug: b.dug, why: b.why })
+        // После штрека к лаве по звуку пометить точку проверенной, чтобы не долбить одну и ту же пещерную лаву до поломки кирок.
+        if (rx.lureKind === 'lava' && rx.lure) {
+          rx.usedLures.push(rx.lure.clone ? rx.lure.clone() : rx.lure)
+          rx.lure = null
+          rx.lureKind = null
+        }
       } catch (e) { log('штрек к приманке', { error: e.message }) }
       return 'next'
     }
@@ -295,11 +365,26 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
   // назад к поверхности. Клетки без пола крепости — дороже на 20 (не запрет: проходы бывают и по камню пещер).
   const hold = honestDescent()
   const offHold = v => { if (!hold) return 0; const fl = bot.blockAt(v.offset(0, -1, 0)); return fl && FLOOR.test(fl.name) ? 0 : 20 }
-  const score = v => v.distanceTo(goal) + 0.35 * v.distanceTo(me) + offHold(v)
-  const live = fresh.filter(n => frontier.has(roomKey(n.pos))).sort((a, b) => score(a.pos) - score(b.pos))
-  const next = t.next = live.length
-    ? live[0].pos
-    : [...frontier.values()].sort((a, b) => score(a) - score(b))[0]
+  // По видимым клеткам коридора без приманки шагаем полным прогоном (до 18 бл.), а не по 3–5 бл. (w19-l2-sh-dragon s1:
+  // 233 бл. за 32 перехода = 7.2 бл./переход), сохраняя приоритет ветвей ближе к лестнице старта (origin).
+  const liveScore = rx.lure
+    ? v => v.distanceTo(goal) + 0.15 * v.distanceTo(me) + offHold(v)
+    : v => v.distanceTo(origin) - 1.15 * Math.min(18, v.distanceTo(me)) + offHold(v)
+  const backScore = v => v.distanceTo(goal) + 0.35 * v.distanceTo(me) + offHold(v)
+  const live = fresh.filter(n => frontier.has(roomKey(n.pos))).sort((a, b) => liveScore(a.pos) - liveScore(b.pos))
+  // Не уходить в бесконечную сланцевую пещеру, пока в frontier остались непройденные коридоры крепости (w33 s1: 45м в пещере).
+  const strongLure = rx.lure && (rx.lureKind === 'silverfish' || rx.lureKind === 'pie')
+  const liveHold = hold && !strongLure ? live.filter(n => offHold(n.pos) === 0) : live
+  const frontierHold = hold && !strongLure && !liveHold.length
+    ? [...frontier.entries()].filter(([k, v]) => (rx.holdCells && rx.holdCells.has(k)) || offHold(v) === 0).map(([, v]) => v).sort((a, b) => backScore(a) - backScore(b))
+    : []
+  const next = t.next = liveHold.length
+    ? liveHold[0].pos
+    : frontierHold.length
+      ? frontierHold[0]
+      : live.length
+        ? live[0].pos
+        : [...frontier.values()].sort((a, b) => backScore(a) - backScore(b))[0]
   if (!next) {
     // Видимой границы нет: коридор кончился дверью или завалом. Ощупью —
     // любая связанная клетка, где не был.
@@ -325,16 +410,25 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
       // прошлых обходов — 9 клеток).
       // Тупик, а приманка есть («пирог»/слух/чешуйницы) — штрек к ней на своём уровне, а не вниз сквозь пол (s5e-Q-2 07.10: тупик →
       // пробиться → честный вход ступенями вниз 46 → 30, а спавнер в 40 бл. по пеленгу).
-      if (rx.lure && rx.lureBores < 6 && honestDescent() && !ctl.aborted && gameClock.now() < deadline - 20000) {
+      const invItems2 = bot.inventory?.items?.() || []
+      const hasPick = !invItems2.length || invItems2.some((i: any) => i && /_pickaxe$/.test(i.name))
+      if (hasPick && rx.lure && rx.lureBores < 6 && honestDescent() && !ctl.aborted && gameClock.now() < deadline - 20000) {
         rx.lureBores++
-        const b = await (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, ctl, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, { deadline: Math.min(deadline, gameClock.now() + 45000), maxSteps: 24, bricks: BRICKS })
+        const b = await guardedStrongholdDig(session, ctl, sub => (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, sub, { x: Math.floor(rx.lure.x), z: Math.floor(rx.lure.z) }, { deadline: Math.min(deadline, gameClock.now() + 45000), maxSteps: 24, bricks: BRICKS }))
         legs.push({ why: 'тупик — штрек к приманке', to: xyz(rx.lure.floored ? rx.lure.floored() : rx.lure), moved: b.moved, dug: b.dug, stop: b.why })
         log('тупик — штрек к приманке', { to: xyz(rx.lure.floored ? rx.lure.floored() : rx.lure), moved: b.moved, dug: b.dug, why: b.why })
         if (b.moved) return 'next'
       }
-      if (rx.digOuts < 3 && !ctl.aborted && gameClock.now() < deadline - 20000) {
+      if (hasPick && rx.digOuts < 3 && !ctl.aborted && gameClock.now() < deadline - 20000) {
         rx.digOuts++
-        const bi = await breakIn(session, ctl, { deadline: Math.min(deadline, gameClock.now() + 40000), tries: 6, allowDescent: !session._roomExplore.entered })
+        // Если зашли в глухой тупик с 0 переходов (w34 s4: 6× подряд на (-98,41,1407)), сбросить временные отказы и
+        // со 2-й попытки разрешить breakIn спуск на нижний этаж коридоров.
+        if (legs.length === 0 && failed.size > 0 && !(rx as any).failedCleared) {
+          ;(rx as any).failedCleared = true
+          failed.clear()
+          return 'next'
+        }
+        const bi = await guardedStrongholdDig(session, ctl, sub => breakIn(session, sub, { deadline: Math.min(deadline, gameClock.now() + 40000), tries: 6, allowDescent: !session._roomExplore.entered || rx.digOuts >= 2 }))
         legs.push({ why: 'тупик — пробиваюсь', steps: bi.steps.slice(-4), inside: bi.inside })
         if (!bi.inside || walkable(bot, bot.entity.position, { radius: 8, maxNodes: 60, doors: true }).length < 20) {
           const me2 = bot.entity.position
@@ -342,9 +436,9 @@ export async function roomPick (rx: RoomRun, t: RoomTick): Promise<Turn> {
           const dir = rx.digOuts % 2 ? 1 : -1
           const tgt = ax ? { x: Math.round(me2.x + dir * 12), z: Math.round(me2.z) } : { x: Math.round(me2.x), z: Math.round(me2.z + dir * 12) }
           try {
-            const b = honestDescent()
-              ? await (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, ctl, tgt, { deadline: Math.min(deadline, gameClock.now() + 40000), maxSteps: 12, bricks: BRICKS })
-              : await (require('../nether') as typeof import('../nether')).bore(session, ctl, tgt, { deadline: Math.min(deadline, gameClock.now() + 40000), maxSteps: 12, minY: Math.floor(me2.y), maxY: Math.floor(me2.y), throughBricks: true })
+            const b = await guardedStrongholdDig(session, ctl, sub => honestDescent()
+              ? (require('../endportal-descent') as typeof import('../endportal-descent')).honestBore(session, sub, tgt, { deadline: Math.min(deadline, gameClock.now() + 40000), maxSteps: 12, bricks: BRICKS })
+              : (require('../nether') as typeof import('../nether')).bore(session, sub, tgt, { deadline: Math.min(deadline, gameClock.now() + 40000), maxSteps: 12, minY: Math.floor(me2.y), maxY: Math.floor(me2.y), throughBricks: true }))
             legs.push({ why: 'тупик — штрек', to: tgt, moved: b.moved, dug: b.dug })
           } catch {}
         }
@@ -361,21 +455,73 @@ export async function roomWalk (rx: RoomRun, t: RoomTick): Promise<Turn> {
   const { session, ctl, bot, t0, deadline, visited, frontier, failed, legs, picks, torches } = rx
   const { next } = t
   frontier.delete(roomKey(next))
+  rx.holdCells?.delete(roomKey(next))
+  // Чешуйница вплотную в коридоре/на лестнице (strongholdFillOwned не рвёт room): сперва убить 1-ударным топором,
+  // чтобы каменный меч (5 урона < 8 хп) не будил рой из заражённых кирпичей вокруг (w27 s1/s3).
+  if (!ctl.aborted && silverfishNear(bot, 5.5)) {
+    try { await clearSilverfish(session, ctl, { target: 'silverfish', timeoutSeconds: 10, retreatAtHealth: 10 }) } catch {}
+  }
   // В тёмных коридорах крепости — зомби и скелеты: переход под охраной
-  // (nether.guarded: ударили — бой, еда, потом дальше). Лаборатория
-  // 2026-09-27, джунгли 1232,2208: в крепость дошёл, 7 минут обходил
-  // комнаты и умер от зомби («slain by Zombie»), ни разу не ответив.
-  const w = await (require('../nether') as typeof import('../nether')).guarded(session, ctl, sub => walkTo(bot, sub, next, 1, Math.min(25000, deadline - gameClock.now())))
+  // (nether.guarded: ударили — бой, еда, потом дальше). Чешуйниц перехватываем сторожем ДО укуса (watchSilverfishWalk),
+  // чтобы nether.guarded не звал combat.fight каменным мечом с retreatAtHealth=5.
+  const w = await (require('../nether') as typeof import('../nether')).guarded(session, ctl, sub =>
+    watchSilverfishWalk(bot, sub, () => walkTo(bot, sub, next, 1, Math.min(25000, deadline - gameClock.now())))
+  )
+  // Если тактика перехватила бой/щит без обрыва FindStronghold (strongholdRoomResume), дождаться отпуска тела и не сжигать клетку в failed.
+  const tacActive = !!session.tactics && (session.tactics.snapshot?.()?.owner === 'Tactical' || session.tactics.snapshot?.()?.owner === 'Emergency')
+  if (tacActive && typeof session.tactics.waitForRelease === 'function' && !ctl.aborted) {
+    await session.tactics.waitForRelease().catch(() => {})
+    if (!w.ok && !w.fought && !ctl.aborted) {
+      frontier.set(roomKey(next), next)
+      return 'next'
+    }
+  }
   await torchIfDark(bot, torches).catch(() => false)
+  if ((w.silverfish || silverfishNear(bot, 5.5)) && !ctl.aborted) {
+    try { await clearSilverfish(session, ctl, { target: 'silverfish', timeoutSeconds: 10, retreatAtHealth: 10 }) } catch {}
+    frontier.set(roomKey(next), next)
+    return 'next'
+  }
+  if (w.rangedHit && !ctl.aborted) {
+    // Скелет обстрелял с 9–18 бл. вдоль коридора (w29 s1/s2): ответить со щитом (порог 10 хп) и перекусить, а не идти под стрелами.
+    const combat: typeof import('../combat') = require('../combat')
+    const shooter = (Object.values(bot.entities || {}) as any[])
+      .filter((e: any) => e && /^(skeleton|stray|bogged|witch|pillager)$/.test(String(e.name || '')) && e.isValid !== false && e.position && e.position.distanceTo(bot.entity.position) <= 18)
+      .sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+    if (shooter && (bot.health ?? 20) >= 12) {
+      try { await combat.fight(session, ctl, { target: '#' + shooter.id, timeoutSeconds: 20, retreatAtHealth: 10, shield: 'always', clearArea: 0 }) } catch {}
+    }
+    if (!ctl.aborted && (bot.health ?? 20) < 16 && (bot.food ?? 20) < 19 && !combat.nearestHostile(bot, 4.5) && !rangedThreatNear(bot, 16)) {
+      try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
+    }
+    frontier.set(roomKey(next), next)
+    return 'next'
+  }
   if (w.fought) {
     legs.push({ fought: w.fought })
     log('бой в крепости', w.fought)
     frontier.set(roomKey(next), next)
-    if ((bot.health ?? 20) < 8 && !ctl.aborted) {
-      // Мало хп — поесть и постоять (сытость 18+ лечит), не ходить дальше вслепую.
-      try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
-      const tH = gameClock.now()
-      while (!ctl.aborted && gameClock.now() - tH < 25000 && (bot.health ?? 20) < 14 && gameClock.now() < deadline) await sleep(1000)
+    if (!ctl.aborted && (bot.health ?? 20) < 16 && (bot.food ?? 20) < 19) {
+      const combat: typeof import('../combat') = require('../combat')
+      if (!combat.nearestHostile(bot, 4.5) && !rangedThreatNear(bot, 16)) {
+        try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
+      }
+    }
+    if ((bot.health ?? 20) < 13 && !ctl.aborted) {
+      // Мало хп — поесть и постоять (сытость 18+ лечит), но не сидеть под врагами/стрелками.
+      const combat: typeof import('../combat') = require('../combat')
+      if (!combat.nearestHostile(bot, 8) && !rangedThreatNear(bot, 16)) {
+        try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {}
+        const tH = gameClock.now()
+        let hpCheck = bot.health ?? 20
+        while (!ctl.aborted && gameClock.now() - tH < 25000 && (bot.health ?? 20) < 16 && gameClock.now() < deadline &&
+            !combat.nearestHostile(bot, 8) && !rangedThreatNear(bot, 16)) {
+          if ((bot.health ?? 20) < hpCheck - 0.1) break
+          hpCheck = Math.max(hpCheck, bot.health ?? 20)
+          if ((bot.food ?? 20) < 18) { try { await (require('../actions') as typeof import('../actions')).eat(session, {}) } catch {} }
+          await sleep(1000)
+        }
+      }
     }
     return 'next'
   }

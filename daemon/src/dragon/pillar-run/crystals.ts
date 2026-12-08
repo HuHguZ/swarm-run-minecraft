@@ -1,8 +1,8 @@
 'use strict'
 // Бой с драконом (dragon/pillar-run.ts): кристаллы: выстрел, ранний шаг, ожидание, клетки, обход башен, копка эндерняка.
-const { gameClock, Vec3, findItem, FILLER_RE, voidBelow, cloudZones, cloudsOf, dbg, SAFE_FROM_CRYSTAL, bow, starer, sleep, CENTER, isSolid, yieldTick, stepTo, dragonOf, phaseOf, PHASE, digDownTo, items, build, EYE, SITTING, supportCell, clearControls, PHASE_RU, hpOf, envNum, envv, pick }: typeof import('../dig-down-to') = require('../dig-down-to')
-const { hunters, doing, surfaceY, inClouds, pickSpot, nearPillar, fastTower, r1, overCloud, crystalsOf }: typeof import('../fall-guard') = require('../fall-guard')
-const { countOf, evade }: typeof import('../evade-raw') = require('../evade-raw')
+const { gameClock, Vec3, findItem, FILLER_RE, voidBelow, cloudZones, cloudsOf, dbg, SAFE_FROM_CRYSTAL, bow, starer, sleep, CENTER, isSolid, isAirish, yieldTick, stepTo, dragonOf, phaseOf, PHASE, digDownTo, items, build, EYE, SITTING, supportCell, clearControls, PHASE_RU, hpOf, envNum, envv, pick, hasEndCeiling, digUpThrough }: typeof import('../dig-down-to') = require('../dig-down-to')
+const { hunters, doing, surfaceY, inClouds, pickSpot, nearPillar, nearEdge, fastTower, r1, overCloud, crystalsOf, dragonVel }: typeof import('../fall-guard') = require('../fall-guard')
+const { countOf, evade, sneakPlace, exposure }: typeof import('../evade-raw') = require('../evade-raw')
 const { crystalShotSpot, pointBlank }: typeof import('../crystal-shot-spot') = require('../crystal-shot-spot')
 const { towerUnsafe, waterToHotbar, dropOff, onSpike, getDown, onOwnPillar, tidy }: typeof import('../station-plan') = require('../station-plan')
 const { crysState, crysTargets, crystalTimingAllowed, crystalShotFrom, crystalSpot, crysOn }: typeof import('../pillar-plan') = require('../pillar-plan')
@@ -133,6 +133,7 @@ async function crystalWait (session, ctl, stats, d, ph) {
       return !!stopWhy
     }
     C.shots++
+    C.failMoves = 0
     stats.arrows++
     stats.crysArrows = (stats.crysArrows || 0) + 1
     C.tries.set(t.id, (C.tries.get(t.id) || 0) + 1)
@@ -154,56 +155,138 @@ async function crystalWait (session, ctl, stats, d, ph) {
   if (spot.feet.distanceTo(me) > 6) await walkTo(session, ctl, spot.feet, { range: 0.8, timeoutMs: 12000, sprint: true, digCost: 4 })
   else await stepTo(bot, ctl, spot.feet, { ms: 2500, stopAt: 0.4 })
   clearControls(bot)
-  // не дошли (облако, путь) — к этой точке 10 с не возвращаться
-  if (bot.entity.position.distanceTo(spot.feet) > 2) C.noSpotUntil = gameClock.now() + 10000
+  // не дошли (облако, путь, уступ/потолок) — эту точку в «плохие», чтобы не биться в неё 57 раз подряд (w18 s2), и счётчик отказов.
+  if (bot.entity.position.distanceTo(spot.feet) > 2) {
+    C.bad.push(spot.feet)
+    C.lastMove = null
+    C.failMoves = (C.failMoves || 0) + 1
+    C.noSpotUntil = gameClock.now() + 10000
+  } else {
+    C.failMoves = 0
+  }
   return true
 }
 
-async function openCage (session, ctl, cr, rep, stats) {
+// Измерить реальный внешний край обсидиановой башни (в 1.21.11 радиусы r=2..5, диаметр 5..11:
+// для башен r>=3 клетка d=3 попадала внутрь обсидиана и отвергалась как «obsidian», w22-l2-sh-dragon s2).
+function pillarOutDist (bot, cr, cand) {
+  let dOut = 3
+  for (let d = 2; d <= 6; d++) {
+    const bTop = bot.blockAt(new Vec3(cr.cx + d * cand.x, cr.top, cr.cz + d * cand.z))
+    const bMid = bot.blockAt(new Vec3(cr.cx + d * cand.x, cr.top - 1, cr.cz + d * cand.z))
+    if ((bTop && bTop.name === 'obsidian') || (bMid && bMid.name === 'obsidian')) dOut = d + 1
+    else break
+  }
+  return dOut
+}
+
+// Угроза от пролетающего дракона на вершине башни (w31 s3 / w33 s3: размах крыльев 16 бл., скорость ~14 бл/с):
+// орбита HOLDING проходит по r~42 на высоте y=75..95 прямо сквозь крыши башен — уходить заранее.
+function dragonTowerThreat (bot) {
+  const d = dragonOf(bot)
+  if (!d || !d.position || !bot?.entity?.position) return null
+  const ph = phaseOf(bot, d)
+  if (ph === PHASE.CHARGING) return 'таран'
+  const me = bot.entity.position
+  const dist = d.position.distanceTo(me)
+  const dy = Math.abs(d.position.y - me.y)
+  if (dist < 18 && dy < 12) return 'дракон у башни'
+  if (dist < 30 && dy < 14) {
+    const v = dragonVel(d, gameClock.now())
+    if (v) {
+      const closing = ((me.x - d.position.x) * v.x + (me.y - d.position.y) * v.y + (me.z - d.position.z) * v.z) / Math.max(dist, 0.1)
+      if (closing > 0.25) return 'дракон летит на башню'
+    }
+  }
+  return null
+}
+
+async function openCage (session, ctl, cr, rep, stats, { melee = false }: any = {}) {
   const bot = session.bot
+  if (cr.bars > 0 && !findItem(bot, /_pickaxe$/)) return { ok: false, why: 'нет кирки для решётки' }
   const t0 = gameClock.now()
   const toC = { x: CENTER.x - cr.pos.x, z: CENTER.z - cr.pos.z }
   // Сторона — к центру острова (там земля и туда же прыгать вниз), потом
   const main = Math.abs(toC.x) >= Math.abs(toC.z) ? { x: Math.sign(toC.x), z: 0 } : { x: 0, z: Math.sign(toC.z) }
-  // Место столба — стена клетки, по три клетки вдоль каждой стороны (сдвиг
-  const faces = [main, { x: -main.z, z: main.x }, { x: main.z, z: -main.x }, { x: -main.x, z: -main.z }]
-  const sides = []
-  for (const off of [0, 1, -1]) for (const f of faces) sides.push({ ...f, off })
-  let s = null; let tx = 0; let tz = 0; let sf = null; let off = 0
-  const skipped = []
-  for (const cand of sides) {
-    const x = cr.cx + 3 * cand.x - cand.z * cand.off; const z = cr.cz + 3 * cand.z + cand.x * cand.off
-    const top = surfaceY(bot, x + 0.5, z + 0.5, cr.top + 3)
-    if (!top) { skipped.push(`${x},${z}: пусто`); continue }
-    let ground = top
-    // Наш блок — наполнитель, но не эндерняк (эндерняк — сама земля острова).
-    const ours = n => FILLER_RE.test(n) && n !== 'end_stone'
-    if (ours(top.name)) {
-      // Столб из наших блоков: спуститься по нему до естественной земли.
-      let y = top.y - 1
-      while (y > 0 && bot.blockAt(new Vec3(x, y, z)) && ours(bot.blockAt(new Vec3(x, y, z)).name)) y--
-      if (top.y - (y + 1) >= 4) { skipped.push(`${x},${z}: наш столб`); continue }
-      const nat = bot.blockAt(new Vec3(x, y, z))
-      ground = nat && isSolid(nat) ? { y: top.y, name: nat.name } : null
+  // Место столба — внешний край башни (dOut = r+1: 3 для r=2, 4..6 для широких открытых башен r=3..5), по 3 клетки на грань.
+  // На внешних башнях (r >= 30 от центра) НИКОГДА не лезть с внешней грани к пустоте (-main) — только внутрь и по бокам (w26 s2).
+  const pillarR = Math.hypot(cr.cx + 0.5 - CENTER.x, cr.cz + 0.5 - CENTER.z)
+  const faces = pillarR >= 30
+    ? [main, { x: -main.z, z: main.x }, { x: main.z, z: -main.x }]
+    : [main, { x: -main.z, z: main.x }, { x: main.z, z: -main.x }, { x: -main.x, z: -main.z }]
+  // Детект своего 1×1 столба (включая столбы из добытого end_stone — раньше ours('end_stone')=false,
+  // и openCage пытался идти на верхушку собственного 25-блочного столба или браковал его как край пустоты, w28 s2).
+  const ours = n => FILLER_RE.test(n) && n !== 'end_stone'
+  const isEndStonePole = (x, topY, z) => {
+    const bTop = bot.blockAt(new Vec3(x, topY, z))
+    if (!bTop || bTop.name !== 'end_stone') return false
+    // Если во всех 4 горизонтальных соседях (не обсидиан) на 3 блока ниже пусто — это наш 1×1 столб из эндерняка.
+    let airSides = 0
+    let nonObs = 0
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const n0 = bot.blockAt(new Vec3(x + dx, topY, z + dz))
+      if (n0 && n0.name === 'obsidian') continue
+      nonObs++
+      let solidNear = false
+      for (let dy = 0; dy <= 3; dy++) {
+        const nb = bot.blockAt(new Vec3(x + dx, topY - dy, z + dz))
+        if (nb && isSolid(nb) && nb.name !== 'obsidian') { solidNear = true; break }
+      }
+      if (!solidNear) airSides++
     }
-    if (!ground || !/^(end_stone|cobblestone|cobbled_deepslate|dirt|stone|netherrack)$/.test(ground.name)) { skipped.push(`${x},${z}: ${ground ? ground.name : 'пусто'}`); continue }
-    if (voidBelow(bot, x + 0.5, ground.y, z + 0.5, 6)) { skipped.push(`${x},${z}: пустота`); continue }
-    // Облако у основания столба: и столб растёт из него, и спрыгнуть придётся в
-    // него (d3-22, 30.09: столб в облаке фаербола, спуск в него же — смерть).
-    if (inClouds(cloudsOf(bot), new Vec3(x + 0.5, ground.y, z + 0.5), 2)) { skipped.push(`${x},${z}: облако`); continue }
-    s = { x: cand.x, z: cand.z }; tx = x; tz = z; sf = ground; off = cand.off
-    break
+    return nonObs >= 2 && airSides === nonObs
+  }
+  const sidesStrict = []
+  for (const f of faces) for (const off of [0, 1, -1]) sidesStrict.push({ ...f, off, edgeR: 2 })
+  const sidesFallback = []
+  for (const f of faces) for (const off of [0, 1, -1, 2, -2]) sidesFallback.push({ ...f, off, edgeR: 1 })
+  let s = null; let tx = 0; let tz = 0; let sf = null; let off = 0; let dOut = 3
+  const skipped = []
+  for (const pass of [sidesStrict, sidesFallback]) {
+    for (const cand of pass) {
+      const distOut = pillarOutDist(bot, cr, cand)
+      if (Math.abs(cand.off) > 1 && distOut < 4) continue
+      const x = cr.cx + distOut * cand.x - cand.z * cand.off; const z = cr.cz + distOut * cand.z + cand.x * cand.off
+      const top = surfaceY(bot, x + 0.5, z + 0.5, cr.top + 3)
+      if (!top) { skipped.push(`${x},${z}: пусто`); continue }
+      let ground = top
+      if (ours(top.name)) {
+        // Столб из наших блоков: спуститься по нему до естественной земли.
+        let y = top.y - 1
+        while (y > 0 && bot.blockAt(new Vec3(x, y, z)) && ours(bot.blockAt(new Vec3(x, y, z)).name)) y--
+        if (top.y - (y + 1) >= 4) { skipped.push(`${x},${z}: наш столб`); continue }
+        const nat = bot.blockAt(new Vec3(x, y, z))
+        ground = nat && isSolid(nat) ? { y: top.y, name: nat.name } : null
+      } else if (isEndStonePole(x, top.y - 1, z)) {
+        skipped.push(`${x},${z}: наш столб (end_stone)`)
+        continue
+      }
+      if (!ground || !FILLER_RE.test(ground.name)) { skipped.push(`${x},${z}: ${ground ? ground.name : 'пусто'}`); continue }
+      if (ground.y < 48 || voidBelow(bot, x + 0.5, ground.y, z + 0.5, 12) || nearEdge(bot, new Vec3(x + 0.5, ground.y, z + 0.5), cand.edgeR)) { skipped.push(`${x},${z}: край пустоты`); continue }
+      // Облако у основания столба: и столб растёт из него, и спрыгнуть придётся в
+      // него (d3-22, 30.09: столб в облаке фаербола, спуск в него же — смерть).
+      if (inClouds(cloudsOf(bot), new Vec3(x + 0.5, ground.y, z + 0.5), 2)) { skipped.push(`${x},${z}: облако`); continue }
+      s = { x: cand.x, z: cand.z }; tx = x; tz = z; sf = ground; off = cand.off; dOut = distOut
+      break
+    }
+    if (s) break
   }
   if (!s) return { ok: false, why: `под столб нет места: ${skipped.join('; ')}` }
   const gy = sf.y
-  const topY = cr.top + 2
-  const need = topY - gy
-  if (countOf(bot, FILLER_RE) < need + 6) await mineEndStone(session, ctl, need + 12, stats)
-  if (countOf(bot, FILLER_RE) < need + 6) return { ok: false, why: `на столб нужно ${need + 6} блоков, есть ${countOf(bot, FILLER_RE)}` }
+  // В ближнем бою (без стрел) стоим на cr.top + 1 за цельным блоком-заслоном на cr.top + 1:
+  // глаза на cr.top + 2.62 (свободный удар по верхней половине кристалла на reach 2.0 бл.), а взрыв из (0.5, cr.top+1.0)
+  // полностью перекрыт заслоном (exposure = 0.0 -> 0 урона и 0 отбрасывания).
+  const topY = melee ? cr.top + 1 : cr.top + 2
+  const need = Math.max(0, topY - gy)
+  const blockFloor = melee ? need + 3 : need + 6
+  if (countOf(bot, FILLER_RE) < blockFloor) await mineEndStone(session, ctl, need + 10, stats)
+  if (countOf(bot, FILLER_RE) < blockFloor) return { ok: false, why: `на столб нужно ${blockFloor} блоков, есть ${countOf(bot, FILLER_RE)}` }
   const base = new Vec3(tx + 0.5, gy, tz + 0.5)
   doing(ctl, 'cage:walk')
-  const w = await walkTo(session, ctl, base, { range: 0.5, timeoutMs: 45000 })
-  if (!w.ok && Math.hypot(bot.entity.position.x - base.x, bot.entity.position.z - base.z) > 1.2) return { ok: false, why: `не дошёл до столба: ${w.why}` }
+  if (Math.hypot(bot.entity.position.x - base.x, bot.entity.position.z - base.z) > 0.6 || Math.abs(bot.entity.position.y - gy) > 0.6) {
+    const w = await walkTo(session, ctl, base, { range: 0.5, timeoutMs: 45000 })
+    if (!w.ok && Math.hypot(bot.entity.position.x - base.x, bot.entity.position.z - base.z) > 1.2) return { ok: false, why: `не дошёл до столба: ${w.why}` }
+  }
   const cage: any = { at: { x: cr.cx, y: cr.top, z: cr.cz }, tower: need }
   rep.cages = rep.cages || []
   rep.cages.push(cage)
@@ -211,7 +294,7 @@ async function openCage (session, ctl, cr, rep, stats) {
   doing(ctl, 'cage:wait')
   const tw = gameClock.now()
   let stage = null
-  while (!ctl.aborted && towerUnsafe(bot) && gameClock.now() - tw < 60000) {
+  while (!ctl.aborted && towerUnsafe(bot) && gameClock.now() - tw < 60000 && gameClock.now() < (ctl.deadline || Infinity)) {
     await yieldTick()
     const bad = hazardNow(bot)
     if (bad) { await evade(bot, ctl, stats, bad); continue }
@@ -237,12 +320,11 @@ async function openCage (session, ctl, cr, rep, stats) {
   if (Math.hypot(bot.entity.position.x - base.x, bot.entity.position.z - base.z) > 0.8 || Math.abs(bot.entity.position.y - gy) > 0.6) {
     return { ok: false, why: 'не встал на место столба', moved: true }
   }
-  // На столбе бросать всё — только когда уже летит: фаербол упадёт рядом,
+  // На столбе бросать всё — только когда уже летит: фаербол, облако, таран или пролёт дракона прямо на башню.
   const threat = () => {
     const bad = hazardNow(bot)
     if (bad) return bad.kind
-    const d = dragonOf(bot)
-    return d && phaseOf(bot, d) === PHASE.CHARGING ? 'таран' : null
+    return dragonTowerThreat(bot)
   }
   // Ведро — в хотбар перед столбом (его выталкивает из хотбара любой equip из
   await waterToHotbar(bot)
@@ -256,7 +338,13 @@ async function openCage (session, ctl, cr, rep, stats) {
   cage.towerMs = up.ms
   const bailOut = async (why) => {
     cage.bailed = why
-    const d = await dropOff(bot, ctl, stats, s, why)
+    // Прыгать со столба сначала ВНУТРЬ к центру острова (main), потом по грани s — иначе копаться вниз, без шага в пустоту.
+    const dropDirs = (s.x === main.x && s.z === main.z) ? [main] : [main, s]
+    let d: any = { ok: false }
+    for (const dir of dropDirs) {
+      d = await dropOff(bot, ctl, stats, dir, why)
+      if (d.ok) break
+    }
     if (!d.ok) { const dn = await digDownTo(bot, ctl, gy, need + 6); cage.down = dn }
     else cage.drop = d
   }
@@ -267,36 +355,190 @@ async function openCage (session, ctl, cr, rep, stats) {
   // копка впятеро медленнее (Player.getDestroySpeed: не на земле ÷5), а
   const tl = gameClock.now()
   while (!bot.entity.onGround && gameClock.now() - tl < 800) await sleep(50)
-  doing(ctl, 'cage:bar')
-  const barPos = new Vec3(cr.cx + 2 * s.x - s.z * off, cr.top + 3, cr.cz + 2 * s.z + s.x * off)
-  const bar = bot.blockAt(barPos)
-  if (bar && bar.name === 'iron_bars') {
-    try {
-      await items.equipBestTool(bot, bar)
-      await build.withTimeout(bot.dig(bar, true), 6000)
-    } catch (e) { dbg('bar', e.message) }
-  }
-  cage.hole = !bot.blockAt(barPos) || bot.blockAt(barPos).name !== 'iron_bars'
   const alive = () => !!bot.entities[cr.id] && bot.entities[cr.id].isValid !== false
-  if (cage.hole && alive()) {
-    doing(ctl, 'cage:shoot')
-    // Путь стрелы (u — расстояние от центра кристалла к нам по оси s, у нас
-    const lat = off ? { x: s.z * off, z: -s.x * off } : { x: -s.z, z: s.x }
-    const uB = (bot.entity.position.x - (cr.cx + 0.5)) * s.x + (bot.entity.position.z - (cr.cz + 0.5)) * s.z
-    const d1 = uB - 2.0625; const d2 = uB - 1.0625
-    const h = bot.entity.position.y + EYE - 0.1 - (cr.top + 3)
-    const slope = d1 > 0.3 && d2 > d1 && h > 0.2 ? (h / d1 + h / d2) / 2 : 0.41
-    const eyeNow = () => bot.entity.position.offset(0, EYE, 0)
-    const aimAt = () => eyeNow().offset(-s.x * 2 + lat.x * 0.26, -slope * 2, -s.z * 2 + lat.z * 0.26)
-    cage.slope = r1(slope)
-    for (let k = 0; k < 3 && alive() && !ctl.aborted; k++) {
-      const why = threat()
-      if (why) break
-      const r = await pointBlank(bot, ctl, aimAt, () => !alive() || !!threat())
-      if (!r.shot) { cage.refused = r.why; continue }
-      stats.arrows++
-      const tw2 = gameClock.now()
-      while (alive() && gameClock.now() - tw2 < 1500) await sleep(50)
+  if (melee) {
+    cage.melee = true
+    cage.dOut = dOut
+    // Для широких башен (r=3..5, dOut=4..6): шагнуть внутрь на плоскую обсидиановую крышу к d=3, off=0.
+    // В 1.21.11 крыша обсидиана на y=cr.top-1 (ноги на cr.top, на 1 ниже чем cr.top+1):
+    // ставим под ноги 1 блок (towerUp 1), чтобы ноги были ровно на cr.top+1, а глаза на cr.top+2.62 над заслоном (w28 s2).
+    // Прерывать копку решёток посреди замаха (3–6 с), если дракон подлетает к башне (w33 s3).
+    const digBarGuarded = async (b) => {
+      let abortedBy = null
+      const iv = gameClock.setInterval(() => {
+        const why = threat()
+        if (why && !abortedBy) {
+          abortedBy = why
+          try { bot.stopDigging() } catch {}
+        }
+      }, 120)
+      try {
+        await items.equipBestTool(bot, b)
+        await build.withTimeout(bot.dig(b, true), 6000)
+      } catch (e) {
+        if (!abortedBy) dbg('bar-melee', e.message)
+      } finally {
+        gameClock.clearInterval(iv)
+      }
+      return abortedBy
+    }
+    let walkedRoof = false
+    let bailedTop: string | null = null
+    if (dOut > 3 && !ctl.aborted && !threat()) {
+      const standPos = new Vec3(cr.cx + 3 * s.x + 0.5, cr.top + 1, cr.cz + 3 * s.z + 0.5)
+      bot.setControlState('sneak', true)
+      await stepTo(bot, ctl, standPos, { ms: 2500, sprint: false, stopAt: 0.25, clouds: false }).catch(() => {})
+      clearControls(bot)
+      bot.setControlState('sneak', true)
+      if (Math.hypot(bot.entity.position.x - standPos.x, bot.entity.position.z - standPos.z) <= 0.65) {
+        walkedRoof = true
+        const whyRoof = threat()
+        if (whyRoof) {
+          bailedTop = whyRoof
+        } else if (Math.floor(bot.entity.position.y + 0.01) < cr.top + 1 && countOf(bot, FILLER_RE) >= 2) {
+          await build.towerUp(bot, ctl, 1).catch(() => {})
+          await waterToHotbar(bot).catch(() => {})
+        }
+      }
+    }
+    const useOff = walkedRoof ? 0 : off
+    const shieldCells = useOff === 0
+      ? [new Vec3(cr.cx + 2 * s.x, cr.top + 1, cr.cz + 2 * s.z)]
+      : [
+          new Vec3(cr.cx + 2 * s.x - s.z * useOff, cr.top + 1, cr.cz + 2 * s.z + s.x * useOff),
+          new Vec3(cr.cx + 2 * s.x, cr.top + 1, cr.cz + 2 * s.z)
+        ]
+    const windowPos = new Vec3(cr.cx + 2 * s.x - s.z * useOff, cr.top + 2, cr.cz + 2 * s.z + s.x * useOff)
+    bot.setControlState('sneak', true)
+    try {
+      if (!bailedTop && cr.bars > 0) {
+        doing(ctl, 'cage:bar')
+        // В 1.21.11 iron_bars клетки стоят на y=cr.top, cr.top+1, cr.top+2 (на обсидиане cr.top-1)!
+        // Обязательно ломаем и решётку на y=cr.top (sup под заслоном), иначе isSolid(iron_bars)=true
+        // не даёт поставить цельную опору и sneakPlace заслона поверх тонкой решётки падает (w28 s2: последние 2 кристалла!).
+        // При useOff !== 0 ломаем также центральную решётку окна (off=0, y=cr.top+2), чтобы луч удара не цеплял угол.
+        const barsToDig = [windowPos]
+        if (useOff !== 0) barsToDig.push(new Vec3(cr.cx + 2 * s.x, cr.top + 2, cr.cz + 2 * s.z))
+        for (const sp of shieldCells) barsToDig.push(sp, sp.offset(0, -1, 0))
+        for (const bp of barsToDig) {
+          const why = threat()
+          if (why) { bailedTop = why; break }
+          const b = bot.blockAt(bp)
+          if (b && b.name === 'iron_bars') {
+            const ab = await digBarGuarded(b)
+            if (ab) { bailedTop = ab; break }
+          }
+        }
+        await waterToHotbar(bot).catch(() => {})
+      }
+      if (!bailedTop) {
+        doing(ctl, 'cage:shield')
+        const isFullShield = b => !!b && isSolid(b) && !/iron_bars|glass_pane|fence|wall|slab|stairs/.test(b.name)
+        for (const sp of shieldCells) {
+          const why = threat()
+          if (why) { bailedTop = why; break }
+          const sup = sp.offset(0, -1, 0)
+          if (!isFullShield(bot.blockAt(sup))) {
+            await sneakPlace(bot, sup, { timeoutMs: 2500 }).catch(() => {})
+          }
+          const why2 = threat()
+          if (why2) { bailedTop = why2; break }
+          if (!isFullShield(bot.blockAt(sp))) {
+            await sneakPlace(bot, sp, { timeoutMs: 2500 }).catch(() => {})
+          }
+        }
+        await waterToHotbar(bot).catch(() => {})
+        if (!bailedTop) {
+          const shieldOk = shieldCells.every(sp => isFullShield(bot.blockAt(sp)))
+          const windowOk = isAirish(bot.blockAt(windowPos))
+          cage.hole = shieldOk && windowOk
+          if (!shieldOk) cage.refused = 'заслон от взрыва кристалла не встал'
+          else if (!windowOk) cage.refused = 'окно к кристаллу перекрыто'
+          else if ((bot.health ?? 20) < 10) cage.refused = `мало хп (${Math.round(bot.health ?? 0)}) для подрыва кристалла`
+          else if (alive()) {
+            doing(ctl, 'cage:smash')
+            await waterToHotbar(bot)
+            // Встать строго по центру за заслоном и проверить реальную экспозицию взрыва 1.21.11 (w34 s2:
+            // "doomed to fall by NeuroFarm2" — взрыв последнего кристалла сбил бота с 35-блочного столба!).
+            const standTarget = new Vec3(cr.cx + 3 * s.x - s.z * useOff + 0.5, cr.top + 1, cr.cz + 3 * s.z + s.x * useOff + 0.5)
+            if (Math.hypot(bot.entity.position.x - standTarget.x, bot.entity.position.z - standTarget.z) > 0.25) {
+              bot.setControlState('sneak', true)
+              await stepTo(bot, ctl, standTarget, { ms: 1200, sprint: false, stopAt: 0.2, clouds: false }).catch(() => {})
+              clearControls(bot)
+              bot.setControlState('sneak', true)
+            }
+            const sb0 = typeof bot.blockAt === 'function' ? bot.blockAt(shieldCells[0]) : null
+            const expNow = sb0 && Array.isArray(sb0.shapes) ? exposure(bot, bot.entity.position, cr.pos) : 0
+            const offStand = Math.hypot(bot.entity.position.x - standTarget.x, bot.entity.position.z - standTarget.z) > 0.45 || Math.abs(bot.entity.position.y - (cr.top + 1)) > 0.35
+            if (expNow > 0.05 || offStand) {
+              cage.refused = expNow > 0.05 ? `опасная экспозиция кристалла (${expNow.toFixed(2)})` : 'не по центру за заслоном'
+            } else {
+              for (let k = 0; k < 3 && alive() && !ctl.aborted; k++) {
+                const why = threat()
+                if (why) { bailedTop = why; break }
+                const ent = bot.entities[cr.id]
+                if (!ent) break
+                bot.setControlState('sneak', true)
+                await bot.lookAt(cr.pos.offset(0, 1.35, 0), true).catch(() => {})
+                bot.attack(ent)
+                const tw2 = gameClock.now()
+                while (alive() && gameClock.now() - tw2 < 600) await sleep(50)
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      bot.setControlState('sneak', false)
+    }
+    if (bailedTop) {
+      await bailOut(bailedTop)
+      return { ok: !alive(), why: bailedTop, moved: true }
+    }
+    // Вернуться к краю башни перед спрыгиванием (dropOff), чтобы dropSpot видел землю под краем.
+    if (walkedRoof && !ctl.aborted) {
+      await stepTo(bot, ctl, new Vec3(tx + 0.5, cr.top + 1, tz + 0.5), { ms: 2500, sprint: false, stopAt: 0.3, clouds: false }).catch(() => {})
+      clearControls(bot)
+    }
+  } else {
+    doing(ctl, 'cage:bar')
+    const barPos = new Vec3(cr.cx + 2 * s.x - s.z * off, cr.top + 3, cr.cz + 2 * s.z + s.x * off)
+    const bar = bot.blockAt(barPos)
+    const whyBar = threat()
+    if (whyBar) {
+      await bailOut(whyBar)
+      return { ok: !alive(), why: whyBar, moved: true }
+    }
+    if (bar && bar.name === 'iron_bars') {
+      bot.setControlState('sneak', true)
+      try {
+        await items.equipBestTool(bot, bar)
+        await build.withTimeout(bot.dig(bar, true), 6000)
+      } catch (e) { dbg('bar', e.message) } finally {
+        bot.setControlState('sneak', false)
+      }
+    }
+    cage.hole = !bot.blockAt(barPos) || bot.blockAt(barPos).name !== 'iron_bars'
+    if (cage.hole && alive()) {
+      doing(ctl, 'cage:shoot')
+      // Путь стрелы (u — расстояние от центра кристалла к нам по оси s, у нас
+      const lat = off ? { x: s.z * off, z: -s.x * off } : { x: -s.z, z: s.x }
+      const uB = (bot.entity.position.x - (cr.cx + 0.5)) * s.x + (bot.entity.position.z - (cr.cz + 0.5)) * s.z
+      const d1 = uB - 2.0625; const d2 = uB - 1.0625
+      const h = bot.entity.position.y + EYE - 0.1 - (cr.top + 3)
+      const slope = d1 > 0.3 && d2 > d1 && h > 0.2 ? (h / d1 + h / d2) / 2 : 0.41
+      const eyeNow = () => bot.entity.position.offset(0, EYE, 0)
+      const aimAt = () => eyeNow().offset(-s.x * 2 + lat.x * 0.26, -slope * 2, -s.z * 2 + lat.z * 0.26)
+      cage.slope = r1(slope)
+      for (let k = 0; k < 3 && alive() && !ctl.aborted; k++) {
+        const why = threat()
+        if (why) break
+        const r = await pointBlank(bot, ctl, aimAt, () => !alive() || !!threat())
+        if (!r.shot) { cage.refused = r.why; continue }
+        stats.arrows++
+        const tw2 = gameClock.now()
+        while (alive() && gameClock.now() - tw2 < 1500) await sleep(50)
+      }
     }
   }
   const destroyed = !alive()
@@ -320,6 +562,11 @@ async function destroyCrystals (session, ctl, rep, stats, { deadline = Infinity 
   for (let round = 0; round < 60 && !ctl.aborted && gameClock.now() < deadline; round++) {
     await yieldTick()
     doing(ctl, 'crystals')
+    if (hasEndCeiling(bot)) {
+      doing(ctl, 'crystals:dig-up')
+      await digUpThrough(session, ctl, 24, { anywhere: true })
+      if (ctl.aborted) break
+    }
     // Сначала — не стоять в облаке. Прогон 2026-09-25: pathfinder дважды ответил
     for (let k = 0; k < 4 && !ctl.aborted; k++) {
       const bad = hazardNow(bot)
@@ -354,21 +601,31 @@ async function destroyCrystals (session, ctl, rep, stats, { deadline = Infinity 
       if (!list.length) break
     }
     rep.crystals.seen = Math.max(rep.crystals.seen, list.length + stats.crystals)
-    // Открытые — первыми (ближний), клетки — потом.
-    list.sort((a, b) => (((a.bars > 0) as any) - ((b.bars > 0) as any)) || (a.pos.distanceTo(me) - b.pos.distanceTo(me)))
-    let cr = list.find(c => (tried.get(c.id) || 0) < 4)
+    // Открытые — первыми (ближний), клетки — потом. Без стрел можно залезть столбом с ведром воды и сломать из-за 1-блочного заслона!
+    const hasPick = !!findItem(bot, /_pickaxe$/)
+    const hasBow = !!findItem(bot, /^bow$/) && countOf(bot, /arrow$/) > 0
+    const hasWater = !!findItem(bot, /^water_bucket$/) || !!findItem(bot, /^bucket$/)
+    const canTower = hasWater && (countOf(bot, FILLER_RE) >= 24 || hasPick)
+    const breakable = list.filter(c => c.bars > 0 ? (hasPick && hasWater && (hasBow || canTower)) : (hasBow || canTower))
+    if (!breakable.length) {
+      note(!hasBow && !canTower ? 'стрел нет и на столб не хватает ведра/блоков — перехожу к бою с драконом' : !hasPick ? 'без кирки клетки не открыть — перехожу к бою с драконом' : 'нечем сбить оставшиеся кристаллы — перехожу к бою с драконом')
+      rep.crystals.stuck = list.map(c => ({ x: c.cx, y: c.top + 1, z: c.cz, caged: c.bars > 0 }))
+      break
+    }
+    breakable.sort((a, b) => (((a.bars > 0) as any) - ((b.bars > 0) as any)) || (a.pos.distanceTo(me) - b.pos.distanceTo(me)))
+    let cr = breakable.find(c => (tried.get(c.id) || 0) < 4)
     // (EnderDragon.checkCrystals: +1 хп раз в 10 тиков) — прогоны repro2: 9 из 10,
-    if (!cr && reprieve-- > 0) { tried.clear(); cr = list[0] }
+    if (!cr && reprieve-- > 0) { tried.clear(); cr = breakable[0] }
     if (!cr) { rep.crystals.stuck = list.map(c => ({ x: c.cx, y: c.top + 1, z: c.cz, caged: c.bars > 0 })); break }
     tried.set(cr.id, (tried.get(cr.id) || 0) + 1)
     await guard(session, ctl)
     await tidy(session, ctl, rep, stats)
-    if (cr.bars > 0) {
-      // Столб у клетки — только с ведром: пустое — сперва набрать.
+    if (cr.bars > 0 || !hasBow) {
+      // Столб у кристалла (клетка или добивание без стрел) — с ведром: пустое сперва набрать.
       if (!findItem(bot, /^water_bucket$/) && findItem(bot, /^bucket$/)) await refillBucket(session, ctl, stats)
-      const o = await openCage(session, ctl, cr, rep, stats)
+      const o = await openCage(session, ctl, cr, rep, stats, { melee: !hasBow })
       if (!o.ok && o.moved) tried.set(cr.id, (tried.get(cr.id) || 1) - 0.5)
-      if (!o.ok) note(`клетка ${cr.cx},${cr.top + 1},${cr.cz}: ${o.why}`)
+      if (!o.ok) note(`${cr.bars > 0 ? 'клетка' : 'столб'} ${cr.cx},${cr.top + 1},${cr.cz}: ${o.why}`)
       continue
     }
     const r = await shootCrystal(session, ctl, crystalsOf(bot).find(c => c.id === cr.id) || cr, rep, stats)
@@ -382,8 +639,7 @@ async function destroyCrystals (session, ctl, rep, stats, { deadline = Infinity 
 
 async function mineEndStone (session, ctl, want, stats) {
   const bot = session.bot
-  const pick = findItem(bot, /_pickaxe$/)
-  if (!pick) return 0
+  if (!findItem(bot, /_pickaxe$/)) return 0
   const t0 = gameClock.now()
   const have0 = countOf(bot, FILLER_RE)
   const was = ctl.doing
@@ -391,14 +647,27 @@ async function mineEndStone (session, ctl, want, stats) {
   // Сел или садится — бросить: высматривая, он через 100 тиков таранит того, кто
   // дальше 20 блоков (c2-4, 30.09, 63.8–70.2 с: копал в 27 блоках, таран, два удара).
   const perched = () => { const dd = dragonOf(bot); if (!dd) return false; const p = phaseOf(bot, dd); return SITTING.has(p) || p === PHASE.LANDING }
-  // Только с земли острова: на обелиске (обсидиан) кольцо пусто, а «новое место в
+  // Если стоим на обсидиане/подставке/фонтане — сначала отойти 3–8 бл. на чистый end_stone, а не возвращать 0.
   {
     const sup = supportCell(bot)
     const ub = sup && bot.blockAt(sup)
-    if (!ub || ub.name !== 'end_stone') { doing(ctl, was); if (ctl.trace) ctl.trace.ev('mined', { got: 0, secs: 0, have: countOf(bot, FILLER_RE), why: ub ? ub.name : 'нет опоры' }); return 0 }
+    if (!ub || ub.name !== 'end_stone') {
+      const esSpot = pickSpot(bot, bot.entity.position, {
+        rMin: 2, rMax: 10, step: 1, edge: 3,
+        avoid: f => {
+          const under = bot.blockAt(f.floored().offset(0, -1, 0))
+          return !under || under.name !== 'end_stone' || nearPillar(bot, f, 2) || Math.hypot(f.x - CENTER.x, f.z - CENTER.z) < 7
+        }
+      })
+      if (esSpot && !ctl.aborted) await walkTo(session, ctl, esSpot.feet, { range: 0.8, timeoutMs: 10000 })
+      const sup2 = supportCell(bot)
+      const ub2 = sup2 && bot.blockAt(sup2)
+      if (!ub2 || ub2.name !== 'end_stone') { doing(ctl, was); if (ctl.trace) ctl.trace.ev('mined', { got: 0, secs: 0, have: countOf(bot, FILLER_RE), why: ub2 ? ub2.name : 'нет опоры' }); return 0 }
+    }
   }
   try {
-    for (let round = 0; round < 8 && !ctl.aborted && !perched() && countOf(bot, FILLER_RE) < want && gameClock.now() - t0 < 60000; round++) {
+    for (let round = 0; round < 14 && !ctl.aborted && !perched() && countOf(bot, FILLER_RE) < want && gameClock.now() - t0 < 75000; round++) {
+      if (!findItem(bot, /_pickaxe$/)) break
       const me = bot.entity.position
       const fy = Math.floor(me.y + 0.01) - 1
       const ring = []
@@ -412,6 +681,9 @@ async function mineEndStone (session, ctl, want, stats) {
       }
       for (const b of ring) {
         if (ctl.aborted || countOf(bot, FILLER_RE) >= want || perched()) break
+        // Искать кирку заново на каждом блоке: если железная сломалась в середине копки, сразу переключиться на каменную (w28 s2).
+        const pickNow = findItem(bot, /_pickaxe$/)
+        if (!pickNow) break
         const bad = hazardNow(bot)
         if (bad) { await evade(bot, ctl, stats, bad); break }
         // Бьёт эндермен — отбиться, а не копать дальше (d5-26, 30.09, 227–233 с:
@@ -419,12 +691,12 @@ async function mineEndStone (session, ctl, want, stats) {
         const pest = hunters(bot, 4)[0]
         if (pest) { await fightEnderman(session, ctl, stats, pest, null); break }
         try {
-          await bot.equip(pick, 'hand')
+          await bot.equip(pickNow, 'hand')
           await build.withTimeout(bot.dig(b, true), 3000)
         } catch (e) { dbg('mine', e.message) }
       }
       await sleep(700)
-      if (countOf(bot, FILLER_RE) >= want) break
+      if (countOf(bot, FILLER_RE) >= want || !findItem(bot, /_pickaxe$/)) break
       // Дальше — на новое место в 3–4 блоках, на ровную землю.
       const spot = pickSpot(bot, bot.entity.position, { rMin: 3, rMax: 5, step: 1, edge: 3, avoid: f => nearPillar(bot, f, 2) || Math.hypot(f.x - CENTER.x, f.z - CENTER.z) < 7 })
       if (!spot) break
@@ -438,5 +710,5 @@ async function mineEndStone (session, ctl, want, stats) {
 }
 
 export {
-  shootCrystal, earlyCrystalStep, crystalWait, openCage, destroyCrystals, mineEndStone
+  shootCrystal, earlyCrystalStep, crystalWait, pillarOutDist, dragonTowerThreat, openCage, destroyCrystals, mineEndStone
 }

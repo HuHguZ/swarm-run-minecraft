@@ -10,11 +10,11 @@ import {
 } from './fight-state'
 import { fightPillar } from './fight-pillar'
 import { fightBedsPlan, fightKeepBeds, fightBedsPerch, fightBedsOnly } from './fight-beds'
-import { fightSurvive, fightSupplies, fightStation, fightFlying } from './fight-steps'
+import { fightCriticalSurvive, fightSurvive, fightSupplies, fightStation, fightFlying } from './fight-steps'
 
-// Порядок шагов оборота — порядок веток прежнего тела while: первая сработавшая ветка решает оборот.
+// Порядок шагов оборота: смертельные угрозы и критическое хп ≤ 7 (fightCriticalSurvive) идут раньше fightPillar/fightBedsPlan.
 const FIGHT_STEPS: ((fx: Fight, t: FightTick) => Promise<Turn>)[] = [
-  fightTrack, fightPillar, fightBedsPlan, fightKeepBeds, fightBedsPerch, fightSurvive, fightSupplies, fightBedsOnly,
+  fightTrack, fightCriticalSurvive, fightPillar, fightBedsPlan, fightKeepBeds, fightBedsPerch, fightSurvive, fightSupplies, fightBedsOnly,
   fightStation, fightFlying
 ]
 

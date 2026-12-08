@@ -2,7 +2,7 @@
 // Тело боя с драконом (часть фасада src/dragon.ts); части — в dragon/pillar-run/.
 
 export { sitRec, sightMe, sightKey, sitState, blindKnown, sitAcc, noteSitDamage, takeoffOnHit, hazardNow, dragonZones } from './pillar-run/sight-zones'
-export { refillBucket, endMovements, walkTo, guarding, guard, walkOnce, heal, clearOfClouds, hideAndHeal, zonesCache, dragonStepCost, fightEnderman } from './pillar-run/walk'
+export { refillBucket, endMovements, walkTo, guarding, guard, walkOnce, heal, clearOfClouds, canHealNow, hideAndHeal, zonesCache, dragonStepCost, fightEnderman } from './pillar-run/walk'
 export { lastDragonHit, feedTicks, makeDragonFeed } from './pillar-run/feed'
 export { bedBlast, leaveFront, perchFar, perchApproach, keepInScan, perchAttack } from './pillar-run/perch'
 export { shootCrystal, earlyCrystalStep, crystalWait, openCage, destroyCrystals, mineEndStone } from './pillar-run/crystals'

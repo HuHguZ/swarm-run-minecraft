@@ -647,10 +647,20 @@ function clearOfDragon (bot, from, to, parts) {
 async function placeBedAt (bot, F, H, y) {
   const floor = bot.blockAt(new Vec3(F.x, y - 1, F.z))
   if (!floor || !isSolid(floor)) return { ok: false, why: 'нет пола под изножьем' }
-  if (!pick.faceAim(bot, floor.position, new Vec3(0, 1, 0))) return { ok: false, why: 'пол под изножьем не видно' }
-  try {
+  const aim = pick.faceAim(bot, floor.position, new Vec3(0, 1, 0))
+  if (!aim) return { ok: false, why: 'пол под изножьем не видно' }
+  // Изголовье кровати в 1.21.11 ставится по горизонтальному направлению взгляда игрока (yaw от F к H).
+  // Обычный bot.lookAt(F) при малейшем смещении вбок кладёт кровать поперёк (air/red_bed, w17a-l2-dragon-e2e s4).
+  const dxH = H.x - F.x; const dzH = H.z - F.z
+  const wantYaw = (dxH || dzH) ? Math.atan2(-dxH, -dzH) : bot.entity.yaw
+  const eye = bot.entity.position.offset(0, EYE, 0)
+  const targetPt = floor.position.offset(0.5, 1, 0.5)
+  const horiz = Math.hypot(targetPt.x - eye.x, targetPt.z - eye.z) || 0.01
+  const pitch = Math.atan2(targetPt.y - eye.y, horiz)
+  const doPlace = async () => {
     await bot.equip(findItem(bot, /_bed$/), 'hand')
-    await bot.lookAt(floor.position.offset(0.5, 1, 0.5), true)
+    if (typeof bot.look === 'function') await bot.look(wantYaw, pitch, true)
+    else await bot.lookAt(targetPt, true)
     await new Promise<any>(resolve => bot.once('physicsTick', resolve))
     // В руке должна быть кровать: иначе «кровать» встаёт булыжником досыпки
     // (b4, попытка 2: «кровать не встала (air/cobblestone)»).
@@ -659,11 +669,32 @@ async function placeBedAt (bot, F, H, y) {
       await new Promise<any>(resolve => bot.once('physicsTick', resolve))
       if (!bot.heldItem || !/_bed$/.test(bot.heldItem.name)) return { ok: false, why: 'кровать не в руке' }
     }
-    await build.withTimeout(bot.placeBlock(floor, new Vec3(0, 1, 0)), 1500)
+    if (typeof bot._placeBlockWithOptions === 'function') {
+      const delta = typeof aim.minus === 'function' ? aim.minus(floor.position) : new Vec3(0.5, 1, 0.5)
+      await build.withTimeout(bot._placeBlockWithOptions(floor, new Vec3(0, 1, 0), { forceLook: 'ignore', swingArm: 'right', delta }), 1500)
+    } else {
+      await build.withTimeout(bot.placeBlock(floor, new Vec3(0, 1, 0)), 1500)
+    }
+    return { ok: true }
+  }
+  try {
+    const r = await doPlace()
+    if (!r.ok) return r
   } catch (e) { dbg('beds bed', e.message) }
   await sleep(60)
-  const h = bot.blockAt(new Vec3(H.x, y, H.z)); const f = bot.blockAt(new Vec3(F.x, y, F.z))
+  let h = bot.blockAt(new Vec3(H.x, y, H.z)); let f = bot.blockAt(new Vec3(F.x, y, F.z))
   if (h && /_bed$/.test(h.name) && f && /_bed$/.test(f.name)) return { ok: true }
+  // Если изножье встало, но кровать легла вбок (air/red_bed), аккуратно сломать её (не взрывая!) и повторить один раз.
+  if (f && /_bed$/.test(f.name) && (!h || !/_bed$/.test(h.name)) && findItem(bot, /_bed$/)) {
+    try { await build.withTimeout(bot.dig(f, true), 1500) } catch {}
+    await sleep(60)
+    if (findItem(bot, /_bed$/)) {
+      try { await doPlace() } catch (e) { dbg('beds bed retry', e.message) }
+      await sleep(60)
+      h = bot.blockAt(new Vec3(H.x, y, H.z)); f = bot.blockAt(new Vec3(F.x, y, F.z))
+      if (h && /_bed$/.test(h.name) && f && /_bed$/.test(f.name)) return { ok: true }
+    }
+  }
   return { ok: false, why: `кровать не встала (${h ? h.name : '?'}/${f ? f.name : '?'})` }
 }
 
@@ -689,7 +720,13 @@ async function placeNoBed (bot, pos, { timeoutMs = 1200 }: any = {}) {
       if (!aim) continue
       try {
         await bot.lookAt(aim, true)
-        await build.withTimeout(bot.placeBlock(ref, face), timeoutMs)
+        if (typeof bot._placeBlockWithOptions === 'function') {
+          await new Promise<any>(resolve => bot.once('physicsTick', resolve))
+          const delta = typeof aim.minus === 'function' ? aim.minus(ref.position) : new Vec3(0.5, 0.5, 0.5)
+          await build.withTimeout(bot._placeBlockWithOptions(ref, face, { forceLook: 'ignore', swingArm: 'right', delta }), timeoutMs)
+        } else {
+          await build.withTimeout(bot.placeBlock(ref, face), timeoutMs)
+        }
       } catch (e) { dbg('placeNoBed', e.message) }
       if (isSolid(bot.blockAt(pos))) return { ok: true }
     }

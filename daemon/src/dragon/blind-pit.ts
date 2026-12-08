@@ -473,7 +473,10 @@ async function pearlApproach (session, ctl, stats) {
   const me = bot.entity.position
   const r0 = Math.hypot(me.x - CENTER.x, me.z - CENTER.z)
   if (r0 < 30) return null
-  const reserve = Number(process.env.ND_PEARL_RESERVE ?? 1)
+  const under0 = bot.blockAt(me.floored().offset(0, -1, 0))
+  // На обсидиановой платформе без блоков последняя жемчужина — единственный способ выбраться на остров (reserve=0).
+  const strandedOnPlatform = !!under0 && under0.name === 'obsidian' && countOf(bot, FILLER_RE) < 16
+  const reserve = strandedOnPlatform ? 0 : Number(process.env.ND_PEARL_RESERVE ?? 1)
   if (countOf(bot, /^ender_pearl$/) <= reserve) return null
   let goal = null; let goalWhy = 'r8'
   const P0 = podiumTop(bot)

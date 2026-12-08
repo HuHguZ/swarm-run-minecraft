@@ -3,10 +3,21 @@
 import * as gameClock from '../game-clock'
 import { itemNamed } from '../items'
 import { travelXZ } from '../movement'
-import { DEG, bearingOf, flat } from './rings'
+import { DEG, bearingOf, flat, wrap } from './rings'
 import { dryAt, rememberThrow, report, solve, storedThrows } from './solve'
 import { throwEye } from './throw'
 
+
+// Детектор пересечения границы Вороного между двумя крепостями кольца: при коротком шаге (<120 бл.)
+// азимут не-ближнего ока на ту же крепость не может скакнуть > 26° (0.45 рад).
+export function crossedBisector (prev: any, curr: any) {
+  if (!prev || !curr || prev.near || curr.near) return false
+  if (!Number.isFinite(prev.bearing) || !Number.isFinite(curr.bearing)) return false
+  const p1 = prev.start || prev.from
+  const p2 = curr.start || curr.from
+  if (!p1 || !p2) return false
+  return flat(p1, p2) < 120 && Math.abs(wrap(curr.bearing - prev.bearing)) > 0.45
+}
 
 // Броски до уверенности: первый — отсюда; дальше шаг вбок на sideways (и
 // немного вперёд) и новый бросок, пока лучший угол не наберёт want (0.95), но
@@ -21,7 +32,8 @@ export async function findStronghold (session, ctl, { sideways = 24, maxThrows =
   let sol = null
   let side = 1
   let misses = 0
-  while (!ctl.aborted && gameClock.now() < deadline && throws.length < maxThrows) {
+  let totalThrows = 0
+  while (!ctl.aborted && gameClock.now() < deadline && throws.length < maxThrows && totalThrows < maxThrows + 2) {
     if (!itemNamed(bot, 'ender_eye')) break
     if (throws.length) {
       // Отход: вбок от направления на лучшего кандидата и вперёд к нему.
@@ -31,16 +43,33 @@ export async function findStronghold (session, ctl, { sideways = 24, maxThrows =
       const fwd = throws.length === 1 ? sideways / 2 : Math.min(240, Math.max(sideways, dist * 0.12))
       // Сторона и отход — туда, где суша: в воду pathfinder заходит, а
       // выплывает плохо (прогон 2026-09-26 у моря: тело встало в воде до конца
-      // срока). Сначала своя сторона, потом другая, потом ближе.
+      // срока). Сначала своя сторона (±90°), потом ±60°/±120° и ближе.
       let tx = null
       let tz = null
-      for (const [sd, k] of [[side, 1], [-side, 1], [side, 0.5], [-side, 0.5], [side, 0.25]]) {
+      const offsets: Array<[number, number, number]> = [
+        [side, 1, Math.PI / 2], [-side, 1, Math.PI / 2],
+        [side, 1, Math.PI / 3], [-side, 1, Math.PI / 3],
+        [side, 1, 2 * Math.PI / 3], [-side, 1, 2 * Math.PI / 3],
+        [side, 0.5, Math.PI / 2], [-side, 0.5, Math.PI / 2],
+        [side, 0.25, Math.PI / 2]
+      ]
+      for (const [sd, k, ang] of offsets) {
         const lat = sideways * k * sd
-        const x = Math.round(me.x + Math.sin(toward) * fwd * k + Math.sin(toward + Math.PI / 2) * lat)
-        const z = Math.round(me.z + Math.cos(toward) * fwd * k + Math.cos(toward + Math.PI / 2) * lat)
+        const x = Math.round(me.x + Math.sin(toward) * fwd * k + Math.sin(toward + ang) * lat)
+        const z = Math.round(me.z + Math.cos(toward) * fwd * k + Math.cos(toward + ang) * lat)
         if (tx === null) { tx = x; tz = z }
         if (dryAt(bot, x, z, Math.floor(me.y))) { tx = x; tz = z; side = sd; break }
       }
+      // Охрана перед отходом: при ближнем враге/низком хп не идти вслепую по поверхности.
+      try {
+        const combat: typeof import('../combat') = require('../combat')
+        const foe = combat.nearestHostile(bot, 8)
+        if (foe && (bot.health ?? 20) <= 10) break
+        if (foe && !ctl.aborted) {
+          await combat.fight(session, ctl, { timeoutSeconds: 12, retreatAtHealth: 8 }).catch(() => {})
+          if (ctl.aborted || (bot.health ?? 20) <= 10) break
+        }
+      } catch {}
       const w = await travelXZ(bot, ctl, tx, tz, { range: 3, retries: 1, deadline: Math.min(deadline, gameClock.now() + 60000) })
       walks.push({ to: { x: tx, z: tz }, ok: w.ok, error: w.ok ? undefined : w.error })
       if (ctl.aborted) break
@@ -60,6 +89,10 @@ export async function findStronghold (session, ctl, { sideways = 24, maxThrows =
     if (!t.thrown) {
       if (!throws.length) return { stopped: t.why, throws: [] }
       break
+    }
+    totalThrows++
+    if (throws.length && crossedBisector(throws[throws.length - 1], t)) {
+      throws.length = 0
     }
     throws.push(t)
     rememberThrow(session, t)

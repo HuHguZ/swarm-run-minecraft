@@ -56,19 +56,53 @@ export async function goToCorner (gx: GoRun) {
   const far = gx.seaAround ? 0 : Math.hypot(bot.entity.position.x - walkTarget.x - 4, bot.entity.position.z - walkTarget.z - 4)
   // Ближе 16 — уже у лестницы (дальше — бросок ока и шахта): walkOrBridge у воды над лестницей крутился на месте (s5e-A-4).
   if (far > 16 && pd0) {
-    const w = await walkOrBridge(session, ctl, pd0.shaft, deadline)
-    walks.push({ toPieShaft: pd0.shaft, ok: w.ok, error: w.error })
-    if (!w.ok) return { went: false, walks, stopped: `до места шахты у портальной комнаты не дошёл: ${w.error}` }
+    // Под землёй (y < 55 и нет неба, w32 s2: 40 мин на (967,39,1131) в walkOrBridge) — не звать поверхностный walkOrBridge,
+    // а идти горизонтальным штреком прямо к оценке «пирога» до кирпича крепости!
+    if (!skyAbove(bot) && bot.entity.position.y < 55 && !ctl.aborted && gameClock.now() < deadline - 20000) {
+      const target = pd0.est ? { x: Math.round(pd0.est.x), z: Math.round(pd0.est.z) } : pd0.shaft
+      const D: typeof import('../endportal-descent') = require('../endportal-descent')
+      const b = await D.honestBore(session, ctl, target, { deadline: Math.min(deadline, gameClock.now() + 90000), maxSteps: 64, bricks: BRICKS })
+      walks.push({ undergroundPieBore: target, ok: b.ok, dug: b.dug, moved: b.moved, why: b.why })
+      log('под землёй к оценке «пирога» — штрек', { target, ok: b.ok, dug: b.dug, moved: b.moved, why: b.why })
+      if (b.ok) {
+        gx.shaft = target
+        return
+      }
+      // Штрек к pd0 встал — сбросить устаревший pd0, чтобы следующий ход искал от текущей позиции / лестницы.
+      session._pieDig = null
+      gx.pd0 = null
+    } else {
+      const w = await walkOrBridge(session, ctl, pd0.shaft, deadline)
+      walks.push({ toPieShaft: pd0.shaft, ok: w.ok, error: w.error })
+      if (!w.ok) {
+        pd0.fails = (pd0.fails || 0) + 1
+        if (pd0.fails >= 2 || /время вышло|на сухой берег/.test(String(w.error || ''))) session._pieDig = null
+        return { went: false, walks, stopped: `до места шахты у портальной комнаты не дошёл: ${w.error}` }
+      }
+    }
   } else if (far > 16) {
+    // Если лестница старта уже видна под водой (w32 s3: прыжок с сухого берега в океан к утопленникам!),
+    // сразу копаем с ближней суши (goAround), НЕ прыгая в воду через swimToward / walkOrBridge.
+    const cornerSurf0 = far <= 96 ? surfaceY(bot, corner.x + 4, corner.z + 4, 110) : null
+    const cornerWet0 = cornerSurf0 !== null && !!wetColumn(bot, corner.x + 4, corner.z + 4, cornerSurf0)
+    if (far <= 96 && (cornerWet0 || !!oceanAt(bot, corner)) && process.env.ND_SEA_TUNNEL !== '0' && !ctl.aborted && gameClock.now() < deadline - 60000) {
+      const st0 = await goAround(session, ctl, { x: corner.x + 4, z: corner.z + 4 }, { deadline, far: 96 })
+      walks.push({ seaTunnelEarly: st0.from, ok: st0.ok, why: st0.why, dug: st0.dug })
+      log('крепость под водой — сразу с суши штреком (без заплыва)', { ok: st0.ok, from: st0.from, why: st0.why, dug: st0.dug })
+      if (st0.ok) { gx.seaAround = st0; return }
+    }
     const sw = await swimToward(bot, ctl, corner, Math.min(120000, Math.max(0, deadline - gameClock.now() - 30000)))
     if (sw.swam) walks.push({ swam: sw })
     const w = await walkOrBridge(session, ctl, corner, deadline)
     walks.push({ to: corner, ok: w.ok, error: w.error, bridged: w.bridged || undefined, legs: w.legs.length })
     let sea = oceanAt(bot, corner)
-    // Крепость под морем (S5e 07.10, замечание (в) к S5d: сид −7145914149339214824 — «впереди вода 46 бл.» ×N, 35 мин вышли):
+    // Крепость под морем или берег бухты (S5e 07.10; w28 s3: 20м «хода нет: 4 витков на месте» в 49 бл. от подводной крепости):
     // как человек — с ближней суши (до 96 бл.) шахтой вниз и штреком под дном к лестнице старта (честно: увиденную воду — заложить).
     // ND_SEA_TUNNEL=0 — прежний отказ («другая крепость кольца»).
-    if ((sea || (w.sea && w.sea.open)) && process.env.ND_SEA_TUNNEL !== '0' && !ctl.aborted && gameClock.now() < deadline - 60000) {
+    const cornerSurfY = surfaceY(bot, corner.x + 4, corner.z + 4, 110)
+    const cornerWet = cornerSurfY !== null && !!wetColumn(bot, corner.x + 4, corner.z + 4, cornerSurfY)
+    const waterBlocked = !w.ok && far <= 96 && (/впереди вода|на сухой берег|хода нет: 4 витков/.test(String(w.error || '')) || cornerWet)
+    if ((sea || (w.sea && w.sea.open) || waterBlocked) && process.env.ND_SEA_TUNNEL !== '0' && !ctl.aborted && gameClock.now() < deadline - 60000) {
       const st = await goAround(session, ctl, { x: corner.x + 4, z: corner.z + 4 }, { deadline, far: 96 })
       walks.push({ seaTunnel: st.from, ok: st.ok, why: st.why, dug: st.dug })
       log('крепость под водой — с суши штреком', { ok: st.ok, from: st.from, why: st.why, dug: st.dug })
@@ -232,7 +266,11 @@ export async function chooseShaft (gx: GoRun) {
 
 // К месту шахты: уже в своей шахте — копать дальше; над лестницей вода — обход с сухой клетки; иначе дойти.
 export async function reachShaft (gx: GoRun) {
-  const { session, ctl, bot, deadline, corner, walks, seaAround, shaft, pieKey } = gx
+  const { session, ctl, bot, deadline, corner, walks, seaAround, pieKey } = gx
+  if (session._shaftShift && session._shaftShift.key === pieKey && session._shaftShift.shaft && !(session._pieDig && session._pieDig.key === pieKey)) {
+    gx.shaft = session._shaftShift.shaft
+  }
+  const { shaft } = gx
   gx.minY = (bot.game && Number.isFinite(bot.game.minY) ? bot.game.minY : -64) + 6
   gx.around = null
   // Уже в своей шахте под землёй (второй вызов после «пещера под ногами»):
@@ -247,7 +285,9 @@ export async function reachShaft (gx: GoRun) {
   // Своя винтовая лестница (честный спуск начат здесь же, тело ниже её начала) — «под землёй», даже если в неё натекла вода.
   const own = session._ownShaft
   const inOwn = gx.inOwn = !!own && own.key === `${corner.x},${corner.z}` && Math.hypot(me3.x - own.x, me3.z - own.z) <= 4 && me3.y < own.y - 2
-  const underground = inOwn || (!wetMe && Math.hypot(me3.x - shaft.x - 0.5, me3.z - shaft.z - 0.5) <= 3 && (me3.y < 55 || !skyAbove(bot)))
+  // Под землёй (нет неба над головой — в т.ч. в пещере под горой на y=65, w32 s4!) уже ниже поверхностных водоёмов:
+  // surfaceY(y=65) под горой y=115 возвращал null → ложный «нет суши» и увод на 2872 бл. как «крепость под морем»!
+  const underground = inOwn || (!wetMe && ((!skyAbove(bot) && me3.y < 56) || !skyAbove(bot) || (Math.hypot(me3.x - shaft.x - 0.5, me3.z - shaft.z - 0.5) <= 3 && me3.y < 55)))
   const topY = underground || seaAround ? me3.floored().y : surfaceY(bot, shaft.x, shaft.z, bot.entity.position.floored().y)
   const wet = gx.wet = underground || seaAround ? null : session._wetStairs === pieKey && !(session._pieDig && session._pieDig.key === pieKey && session._pieDig.est) ? 'вода (спуск залило)'
     : (topY === null ? 'нет суши' : wetColumn(bot, shaft.x, shaft.z, topY) || (honestDescent() && wetNear(bot, shaft.x, topY, shaft.z, 4) ? 'вода в 4 бл.' : null))
@@ -264,6 +304,11 @@ export async function reachShaft (gx: GoRun) {
   } else if (!underground) {
     const w2 = await travelXZ(bot, ctl, shaft.x, shaft.z, { range: 1, retries: 2, deadline })
     walks.push({ to: shaft, ok: w2.ok, error: w2.error })
+  } else if (session._shaftShift && session._shaftShift.key === pieKey && Math.hypot(me3.x - shaft.x - 0.5, me3.z - shaft.z - 0.5) > 3) {
+    // В горной пещере (underground=true, w34 s4: 12× «мост не встал» на кромке обрыва (-88,64,1401)):
+    // реально отойти к смещённой точке _shaftShift вместо повтора на той же кромке.
+    const w2 = await travelXZ(bot, ctl, shaft.x, shaft.z, { range: 2, retries: 1, deadline: Math.min(deadline, gameClock.now() + 20000) })
+    walks.push({ toShiftedInCave: shaft, ok: w2.ok, error: w2.error })
   }
 }
 
@@ -294,6 +339,21 @@ export async function digDown (gx: GoRun) {
       // У лестницы старта — обход воды: сухая клетка дальше 8 бл. от залитого места, шахта ниже дна, штрек под водой (goAround).
       session._wetStairs = pieKey
       log('спуск залило — к лестнице обходом воды', { avoid: av })
+    }
+  }
+  // Спуск встал на поверхности/у обрыва («за ступенью обрыв» или «мост не встал», w17a/w21 s4: застрял на кромке пещеры на y=66) —
+  // сместить точку шахты на 4-32 бл. на ровную сушу, вместо бесконечного повтора на той же кромке.
+  if (!gx.dig.found && !(gx.dig as any).wet && !around && /спуск встал/.test(String(gx.dig.stopped || '')) &&
+      ((gx.dig.dug || 0) <= 3 || /мост не встал|за ступенью обрыв/.test(String(gx.dig.stopped || '')))) {
+    const av = session._wetAvoid || (session._wetAvoid = [])
+    av.push({ x: Math.round(bot.entity.position.x), z: Math.round(bot.entity.position.z) })
+    session._ownShaft = null
+    const stairs = { x: corner.x + 4, z: corner.z + 4 }
+    const next = pickDryShaft(bot, pd ? pd.est : stairs, stairs, av, 4, 32)
+    if (next) {
+      if (pd) session._pieDig = { ...pd, shaft: next, dry: true }
+      else session._shaftShift = { key: pieKey, shaft: next }
+      log('спуск встал у обрыва — смещаю шахту на ровную сушу', { avoid: av.slice(-3), next })
     }
   }
   // Спуск к высоте спавнера («пирог») — дальше штрек к оценке на этой высоте; дошёл — «у крепости» (вход и разведка — как от кирпича).
@@ -347,6 +407,10 @@ export function goReport (gx: GoRun) {
     else if (broke && !broke.inside) detail.stopped = `кирпич рядом, но внутрь не пробился${broke.stopped ? `: ${broke.stopped}` : ''} — mc_stronghold mode=room попробует ещё`
   } else {
     detail.stopped = `до кирпича не докопался: ${dig.stopped}` + (refined ? '' : '. Точку оком не уточнил — брось око рядом (mc_stronghold mode=throw)')
+    const underSky = typeof bot.blockAt === 'function' ? skyAbove(bot) : here.y >= 56
+    if (gx.around && !gx.around.ok && /сухой земли.*нет/.test(String(gx.around.why || '')) && underSky) {
+      detail.ocean = { ocean: true, onTheWay: false, alternatives: altStrongholds(corner) }
+    }
   }
   return detail
 }

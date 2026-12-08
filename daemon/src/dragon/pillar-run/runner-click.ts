@@ -9,8 +9,11 @@ import { pushedForecast } from '../ts-plan'
 import { bedsBoom } from './beds-act'
 import { type RunState, type RunTick, type Turn } from './runner-state'
 
-// Тиков после прохода головы по прогнозу до щелчка: +1 на 20 тиках (an-pilltiming, 81 из 90), 0 на ускоренных (s5 06.10).
-function clickLead (rate = gameClock.snapshot()?.tickRate ?? 20) { return envNum('ND_CLICK_LEAD', rate > 100 ? 0 : 1) }
+// Тиков после прохода головы по прогнозу до щелчка: +1 на 20 тиках (an-pilltiming, 81 из 90) и в lockstep (тик ждёт клиент,
+// пакетной задержки в 1–2 тика нет); 0 на свободном ускорении >100 TPS (s5 06.10, 750 TPS без lockstep).
+function clickLead (rate = gameClock.snapshot()?.tickRate ?? 20, lockstep = !!gameClock.snapshot()?.lockstep) {
+  return envNum('ND_CLICK_LEAD', !lockstep && rate > 100 ? 0 : 1)
+}
 
 export async function runAim (rs: RunState, tk: RunTick): Promise<Turn> {
   const { bot, ctl, session, feed } = rs

@@ -50,7 +50,8 @@ export async function fightPillar (fx: Fight, t: FightTick): Promise<Turn> {
     const far = ph === PHASE.HOLDING || ph === PHASE.STRAFE || ph === PHASE.CHARGING || (ph === PHASE.APPROACH && approachFar(d))
     const nearC = Math.hypot(bot.entity.position.x - 0.5, bot.entity.position.z - 0.5) < 30
     // не чаще раза в 2.5 с (pil5-28: 6 попыток за 3 с у облака — и больше ни одной за бой)
-    if ((!ctl.pillar || !ctl.pillar.built) && far && nearC && (ctl.pillarTries || 0) < pillarTriesMax() && gameClock.now() >= (ctl.pillarNext || 0) && (runnerOn() || countOf(bot, /^(obsidian|crying_obsidian)$/) >= 1) && !hunters(bot, 6).length && bot.health >= 12) {
+    const obsHave = countOf(bot, /^(obsidian|crying_obsidian)$/)
+    if ((!ctl.pillar || !ctl.pillar.built) && far && nearC && (ctl.pillarTries || 0) < pillarTriesMax() && gameClock.now() >= (ctl.pillarNext || 0) && (obsHave >= 2 || !!ctl.partialPlan) && !hunters(bot, 6).length && bot.health >= 12) {
       ctl.pillarTries = (ctl.pillarTries || 0) + 1
       ctl.pillarNext = gameClock.now() + 2500
       const P0 = podiumTop(bot)
@@ -64,8 +65,8 @@ export async function fightPillar (fx: Fight, t: FightTick): Promise<Turn> {
         const okObs = (partial.pp.cells || []).filter(c => /obsidian/.test(c[3])).every(c => { const b = bot.blockAt(new Vec3(c[0], c[1], c[2])); return b && (/obsidian/.test(b.name) || isAirish(b)) })
         if (okObs) pp = partial.pp; else ctl.partialPlan = null
       }
-      if (!pp && P0 != null && runnerOn() && (ctl.runnerNull || 0) < 2) { pp = runnerPlan(bot, P0); if (!pp) { ctl.runnerNull = (ctl.runnerNull || 0) + 1; rNo = runnerPlan.why } }
-      if (P0 != null && !pp && (envv('ND_RUNNER') !== '1' || (ctl.runnerNull || 0) >= 2)) pp = await pillarPlanAutoAsync(bot, P0, PILLAR_BAD ? (ctl.pillarBad || (ctl.pillarBad = new Map())) : null)
+      if (!pp && P0 != null && runnerOn() && obsHave >= 4 && (ctl.runnerNull || 0) < 2) { pp = runnerPlan(bot, P0, { checkObs: true }); if (!pp) { ctl.runnerNull = (ctl.runnerNull || 0) + 1; rNo = runnerPlan.why } }
+      if (P0 != null && !pp && (obsHave < 4 || envv('ND_RUNNER') !== '1' || (ctl.runnerNull || 0) >= 2)) pp = await pillarPlanAutoAsync(bot, P0, PILLAR_BAD ? (ctl.pillarBad || (ctl.pillarBad = new Map())) : null)
       if (ctl.trace) ctl.trace.ev('pillarPlan', pp ? { ms: gameClock.now() - tP, R: !!pp.runner, try: ctl.pillarTries, H: [pp.H.x, pp.yb, pp.H.z], F: [pp.F.x, pp.F.z], B: [pp.B.x, pp.feet.y, pp.B.z], dig: pp.dig, nObs: pp.nObs, seen: pp.seen, n: (pillarPlan.all || []).length, ...(rNo ? { rNo } : {}) } : { ms: gameClock.now() - tP, no: rNo || pillarPlan.why, P: P0 })
       if (pp) {
         doing(ctl, 'pillar:build')

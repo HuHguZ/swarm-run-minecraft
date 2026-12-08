@@ -147,7 +147,7 @@ const KIT = { arrows: 32, blocks: 64, food: 6 }
 
 const BEDS_KIT = 12
 
-const FILLER_RE = /^(cobblestone|cobbled_deepslate|dirt|netherrack|stone|deepslate|andesite|diorite|granite|tuff|blackstone|end_stone|oak_planks|spruce_planks|birch_planks)$/
+const FILLER_RE = /^(cobblestone|cobbled_deepslate|dirt|netherrack|stone|deepslate|andesite|diorite|granite|tuff|blackstone|end_stone|dripstone_block|calcite|sandstone|red_sandstone|basalt|smooth_basalt|terracotta|stone_bricks|.*_stone_bricks|.*_planks)$/
 
 function metaOf (bot, e, key) {
   try {
@@ -278,41 +278,73 @@ function voidBelow (bot, x, y, z, depth = 64) {
   return true
 }
 
-async function digUpThrough (session, ctl, maxUp = 24) {
+function hasEndCeiling (bot, maxK = 18) {
+  const p = bot?.entity?.position
+  if (!p || typeof bot.blockAt !== 'function') return false
+  if (Math.hypot(p.x - CENTER.x, p.z - CENTER.z) < 5) return false
+  const f = p.floored()
+  const under = bot.blockAt(f.offset(0, -1, 0))
+  if (!under || !isSolid(under)) return false
+  if (!isAirish(bot.blockAt(f)) || !isAirish(bot.blockAt(f.offset(0, 1, 0)))) return false
+  for (let k = 2; k <= maxK; k++) {
+    const b = bot.blockAt(f.offset(0, k, 0))
+    if (b && b.name === 'end_stone') return true
+  }
+  return false
+}
+
+async function digUpThrough (session, ctl, maxUp = 24, { anywhere = false }: any = {}) {
   const bot = session.bot
   const out: any = { ok: false, dug: 0, up: 0, why: null }
   const p0 = bot.entity.position
-  const ceil = (() => { for (let k = 2; k <= 7; k++) { const b = bot.blockAt(p0.floored().offset(0, k, 0)); if (b && b.name === 'end_stone') return true } return false })()
+  const ceilLim = 18
+  const ceil = (() => { for (let k = 2; k <= ceilLim; k++) { const b = bot.blockAt(p0.floored().offset(0, k, 0)); if (b && b.name === 'end_stone') return true } return false })()
   if (!ceil) { out.why = 'над головой нет острова'; return out }
-  let plat = false
-  for (let k = 1; k <= 3 && !plat; k++) { const b = bot.blockAt(p0.floored().offset(0, -k, 0)); if (b && b.name === 'obsidian' && Math.abs(b.position.x - 100) <= 2 && Math.abs(b.position.z) <= 2) plat = true }
-  if (!plat) { out.why = 'не на платформе'; return out }
-  // к середине платформы (вокруг — обсидиан: шаг в сторону не в пустоту)
-  const mid = new Vec3(100.5, p0.y, 0.5)
-  if (Math.hypot(p0.x - mid.x, p0.z - mid.z) > 0.4) {
-    // свой блок под ногами на краю — спуститься на платформу
-    if (p0.y > 49.5) { await digDownTo(bot, ctl, 49, 3).catch(() => {}); clearControls(bot) }
-    await stepTo(bot, ctl, new Vec3(100.5, bot.entity.position.y, 0.5), { ms: 3000, sprint: false, stopAt: 0.15, clouds: false })
-    clearControls(bot)
+  if (!anywhere) {
+    let plat = false
+    for (let k = 1; k <= 3 && !plat; k++) { const b = bot.blockAt(p0.floored().offset(0, -k, 0)); if (b && b.name === 'obsidian' && Math.abs(b.position.x - 100) <= 2 && Math.abs(b.position.z) <= 2) plat = true }
+    if (!plat) { out.why = 'не на платформе'; return out }
+    // к середине платформы (вокруг — обсидиан: шаг в сторону не в пустоту)
+    const mid = new Vec3(100.5, p0.y, 0.5)
+    if (Math.hypot(p0.x - mid.x, p0.z - mid.z) > 0.4) {
+      // свой блок под ногами на краю — спуститься на платформу
+      if (p0.y > 49.5) { await digDownTo(bot, ctl, 49, 3).catch(() => {}); clearControls(bot) }
+      await stepTo(bot, ctl, new Vec3(100.5, bot.entity.position.y, 0.5), { ms: 3000, sprint: false, stopAt: 0.15, clouds: false })
+      clearControls(bot)
+    }
+    if (Math.hypot(bot.entity.position.x - mid.x, bot.entity.position.z - mid.z) > 0.6) { out.why = 'к середине платформы не дошёл'; return out }
+  } else {
+    const f0 = p0.floored()
+    if (!isSolid(bot.blockAt(f0.offset(0, -1, 0)))) { out.why = 'под ногами нет опоры'; return out }
+    const cx = f0.x + 0.5; const cz = f0.z + 0.5
+    if (Math.hypot(p0.x - cx, p0.z - cz) > 0.35) {
+      await stepTo(bot, ctl, new Vec3(cx, p0.y, cz), { ms: 1200, sprint: false, stopAt: 0.15, clouds: false }).catch(() => {})
+      clearControls(bot)
+    }
   }
-  if (Math.hypot(bot.entity.position.x - mid.x, bot.entity.position.z - mid.z) > 0.6) { out.why = 'к середине платформы не дошёл'; return out }
-  const pick = findItem(bot, /_pickaxe$/)
   const okDig = b => b && /^(end_stone|cobblestone|cobbled_deepslate|netherrack|dirt|stone|.*_planks)$/.test(b.name)
   for (let i = 0; i < maxUp && !ctl.aborted; i++) {
     const f = bot.entity.position.floored()
     const h1 = bot.blockAt(f.offset(0, 1, 0)); const h2 = bot.blockAt(f.offset(0, 2, 0)); const h3 = bot.blockAt(f.offset(0, 3, 0))
-    // вышли: над головой воздух на 3, а на ярусе ног сбоку — остров (стоим вровень с его поверхностью)
+    // вышли: над головой воздух на 3 и нет потолка эндерняка до 18 бл., а на ярусе ног сбоку — остров
     if (isAirish(h1) && isAirish(h2) && isAirish(h3)) {
+      const moreCeil = (() => { for (let k = 4; k <= 18; k++) { const b = bot.blockAt(f.offset(0, k, 0)); if (b && b.name === 'end_stone') return true } return false })()
       let side = false
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const b = bot.blockAt(f.offset(dx, -1, dz)); if (b && b.name === 'end_stone') side = true }
-      if (side && i > 0) { out.ok = true; break }
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const b = bot.blockAt(f.offset(dx, -1, dz))
+        if (b && b.name === 'end_stone' && isAirish(bot.blockAt(f.offset(dx, 0, dz))) && isAirish(bot.blockAt(f.offset(dx, 1, dz)))) side = true
+      }
+      if (!moreCeil && side && i > 0) { out.ok = true; break }
     }
     // 03.10 (ca1-s10, смерть): потолок на ноги + 3 — прыжок упирался в него (ноги поднимались на ~1.2 вместо 1.25), блок под
     for (const hb of [h1, h2, h3]) {
       if (!hb || isAirish(hb)) continue
       if (hb === h3 && !okDig(hb)) continue
       if (!okDig(hb)) { out.why = `над головой ${hb.name}`; return out }
-      try { if (pick) await bot.equip(pick, 'hand'); await build.withTimeout(bot.dig(hb, true, 'raycast'), 3000); out.dug++ } catch (e) { bot.stopDigging(); out.why = 'копать: ' + e.message; return out }
+      const curPick = findItem(bot, /_pickaxe$/)
+      // Рукой эндерняк (hardness 3.0) копается 15 с — 3000 мс обрывали выход после поломки кирки (w19-l2-sh-dragon s4).
+      const digMs = curPick ? 4000 : 19000
+      try { if (curPick) await bot.equip(curPick, 'hand'); await build.withTimeout(bot.dig(hb, true, 'raycast'), digMs); out.dug++ } catch (e) { bot.stopDigging?.(); out.why = 'копать: ' + e.message; return out }
     }
     let t = null
     for (let k = 0; k < 3 && !ctl.aborted; k++) {
@@ -337,33 +369,35 @@ async function padOverVoid (bot, sup) {
     for (const d of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const c = sideOf(d)
       if (isSolid(bot.blockAt(c))) continue
-      // к краю крадучись ~0.8 от середины опоры в сторону d
+      // к краю крадучись ~0.72 от середины опоры в сторону d (непрерывный forward, без 50мс рывков)
       bot.setControlState('sneak', true)
-      const goal = centre.offset(d[0] * 0.8, 0, d[1] * 0.8)
+      const goal = centre.offset(d[0] * 0.72, 0, d[1] * 0.72)
       const t0 = gameClock.now()
-      while (gameClock.now() - t0 < 1500) {
-        const q = bot.entity.position
-        if (Math.abs(q.x - goal.x) < 0.12 && Math.abs(q.z - goal.z) < 0.12) break
-        await lookSafe(bot, Math.atan2(-(goal.x - q.x), -(goal.z - q.z)), -0.6)
-        bot.setControlState('forward', true)
-        await sleep(50)
-        bot.setControlState('forward', false)
-        if (bot.entity.position.y < sup.y + 0.9) break
-      }
-      bot.setControlState('forward', false)
+      bot.setControlState('forward', true)
+      try {
+        while (gameClock.now() - t0 < 1500) {
+          const q = bot.entity.position
+          if (q.y < sup.y + 0.9) break
+          const proj = (q.x - centre.x) * d[0] + (q.z - centre.z) * d[1]
+          if (proj >= 0.60) break
+          await lookSafe(bot, Math.atan2(-(goal.x - q.x), -(goal.z - q.z)), -0.6)
+          await sleep(50)
+        }
+      } finally { bot.setControlState('forward', false) }
       if (bot.entity.position.y < sup.y + 0.9) { out.fell = true; break }
       const r = await placeItemAt(bot, c, FILLER_RE).catch(() => ({ ok: false }))
       if (r && r.ok) out.placed++
       // назад в середину крадучись
       const t1 = gameClock.now()
-      while (gameClock.now() - t1 < 1200) {
-        const q = bot.entity.position
-        if (Math.hypot(q.x - centre.x, q.z - centre.z) < 0.15) break
-        await lookSafe(bot, Math.atan2(-(centre.x - q.x), -(centre.z - q.z)), -0.3)
-        bot.setControlState('forward', true)
-        await sleep(50)
-        bot.setControlState('forward', false)
-      }
+      bot.setControlState('forward', true)
+      try {
+        while (gameClock.now() - t1 < 1200) {
+          const q = bot.entity.position
+          if (Math.hypot(q.x - centre.x, q.z - centre.z) < 0.18) break
+          await lookSafe(bot, Math.atan2(-(centre.x - q.x), -(centre.z - q.z)), -0.3)
+          await sleep(50)
+        }
+      } finally { bot.setControlState('forward', false) }
     }
     // углы — к уже стоящим соседям, с середины
     for (const d of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) {
@@ -773,10 +807,11 @@ async function placeItemAt (bot, pos, itemRe) {
 
 function fillerItem (bot) {
   if (build.pickFiller(bot, { steady: true })) return undefined
-  return findItem(bot, /^end_stone$/) ? 'end_stone' : undefined
+  const it = findItem(bot, /^end_stone$/) || findItem(bot, FILLER_RE)
+  return it ? it.name : undefined
 }
 
-module.exports = { gameClock, Vec3, Movements, goals, sleep, bow, build, threats, pvp, items, armor, actions, pick, pearlHop, DEBUG, yieldTick, dbg, PHASE, PHASE_RU, SITTING, PILLOW_DY, TOWER_FAR, RUN_TOWER1, RUN_FACING, RUN_ARROW, RUN_HIGH, RUN_MELEE, RUN_BOX, RUN_SEEN, RUN_GAPARROW, RUN_KEEPCOB, RUN_TICKSEEN, RUN_LATEHEAD, pillarTriesMax, KEEP_ON, KEEP_N, FIRST_MAX, BUILD_MAX_MS, PLACE_LEAD, PILLAR_BAD, HEAD_ROOM, LABENV, envv, runnerOn, envNum, HEAD_AHEAD, HURT_PAD, NECK_AHEAD, SIT_HEAD_DY, PART, SIT_TAKEOFF, CRYSTAL_BLAST, SAFE_FROM_CRYSTAL, BREATH_R, BREATH_AHEAD, FIREBALL_SNAP, CLOUD_SLAB, STARE_TOL, STARE_MARGIN, ENDERMAN_EYE, MELEE_REACH, EYE, CENTER, holdingOdds, dragonWaitBand, dragonWaitStop, KIT, BEDS_KIT, FILLER_RE, metaOf, dragonOf, phaseOf, hpOf, headDir, makeTrack, box, inflate, boxDist, overlap, playerBox, partsOf, isSolid, isAirish, blockDef, voidBelow, digUpThrough, padOverVoid, supportCell, offIsland, floorAt, runwayAhead, stepKeys, nearPortal, zoneCache, cloudZones, zonesOf, inZone, stepIntoZone, cloudsOf, cloudHits, starer, safePitch, fbAlarmAt, fbAlarm, lookSafe, findItem, runnerBowl, clearControls, stepTo, digDownTo, fbSpawn, FB_PATH, fbTicksTo, fbLineHit, lineDist, fbSeen, fireballsOf, cloudBorn, sitFix, placeItemAt, fillerItem }
+module.exports = { gameClock, Vec3, Movements, goals, sleep, bow, build, threats, pvp, items, armor, actions, pick, pearlHop, DEBUG, yieldTick, dbg, PHASE, PHASE_RU, SITTING, PILLOW_DY, TOWER_FAR, RUN_TOWER1, RUN_FACING, RUN_ARROW, RUN_HIGH, RUN_MELEE, RUN_BOX, RUN_SEEN, RUN_GAPARROW, RUN_KEEPCOB, RUN_TICKSEEN, RUN_LATEHEAD, pillarTriesMax, KEEP_ON, KEEP_N, FIRST_MAX, BUILD_MAX_MS, PLACE_LEAD, PILLAR_BAD, HEAD_ROOM, LABENV, envv, runnerOn, envNum, HEAD_AHEAD, HURT_PAD, NECK_AHEAD, SIT_HEAD_DY, PART, SIT_TAKEOFF, CRYSTAL_BLAST, SAFE_FROM_CRYSTAL, BREATH_R, BREATH_AHEAD, FIREBALL_SNAP, CLOUD_SLAB, STARE_TOL, STARE_MARGIN, ENDERMAN_EYE, MELEE_REACH, EYE, CENTER, holdingOdds, dragonWaitBand, dragonWaitStop, KIT, BEDS_KIT, FILLER_RE, metaOf, dragonOf, phaseOf, hpOf, headDir, makeTrack, box, inflate, boxDist, overlap, playerBox, partsOf, isSolid, isAirish, blockDef, voidBelow, hasEndCeiling, digUpThrough, padOverVoid, supportCell, offIsland, floorAt, runwayAhead, stepKeys, nearPortal, zoneCache, cloudZones, zonesOf, inZone, stepIntoZone, cloudsOf, cloudHits, starer, safePitch, fbAlarmAt, fbAlarm, lookSafe, findItem, runnerBowl, clearControls, stepTo, digDownTo, fbSpawn, FB_PATH, fbTicksTo, fbLineHit, lineDist, fbSeen, fireballsOf, cloudBorn, sitFix, placeItemAt, fillerItem }
 export {
   gameClock, Vec3, Movements, goals, sleep, bow, build, threats, pvp, items, armor, actions, pick, pearlHop,
   DEBUG, yieldTick, dbg, PHASE, PHASE_RU, SITTING, PILLOW_DY, TOWER_FAR, RUN_TOWER1, RUN_FACING, RUN_ARROW,
@@ -786,7 +821,7 @@ export {
   BREATH_AHEAD, FIREBALL_SNAP, CLOUD_SLAB, STARE_TOL, STARE_MARGIN, ENDERMAN_EYE, MELEE_REACH, EYE, CENTER,
   holdingOdds, dragonWaitBand, dragonWaitStop, KIT, BEDS_KIT, FILLER_RE, metaOf, dragonOf, phaseOf, hpOf, headDir,
   makeTrack, box, inflate, boxDist, overlap, playerBox, partsOf, isSolid, isAirish, blockDef, voidBelow,
-  digUpThrough, padOverVoid, supportCell, offIsland, floorAt, runwayAhead, stepKeys, nearPortal, zoneCache,
+  hasEndCeiling, digUpThrough, padOverVoid, supportCell, offIsland, floorAt, runwayAhead, stepKeys, nearPortal, zoneCache,
   cloudZones, zonesOf, inZone, stepIntoZone, cloudsOf, cloudHits, starer, safePitch, fbAlarmAt, fbAlarm, lookSafe,
   findItem, runnerBowl, clearControls, stepTo, digDownTo, fbSpawn, FB_PATH, fbTicksTo, fbLineHit, lineDist,
   fbSeen, fireballsOf, cloudBorn, sitFix, placeItemAt, fillerItem

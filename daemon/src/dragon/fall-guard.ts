@@ -1,4 +1,4 @@
-const { voidBelow, blockDef, Vec3, isSolid, isAirish, stepIntoZone, CENTER, runwayAhead, cloudZones, nearPortal, cloudsOf, CLOUD_SLAB, cloudHits, BREATH_AHEAD, BREATH_R, starer, safePitch, gameClock, pvp, EYE, clearControls, dbg, fireballsOf, fbAlarmAt, cloudBorn, FILLER_RE, sleep, items, build, metaOf, findItem, actions, HEAD_AHEAD, stepTo, digDownTo }: typeof import('./dig-down-to') = require('./dig-down-to')
+const { voidBelow, blockDef, Vec3, isSolid, isAirish, stepIntoZone, CENTER, runwayAhead, cloudZones, nearPortal, cloudsOf, CLOUD_SLAB, cloudHits, BREATH_AHEAD, BREATH_R, starer, safePitch, gameClock, pvp, EYE, clearControls, dbg, fireballsOf, fbAlarmAt, cloudBorn, FILLER_RE, sleep, items, build, metaOf, findItem, actions, HEAD_AHEAD, stepTo, digDownTo, supportCell, offIsland }: typeof import('./dig-down-to') = require('./dig-down-to')
 function nearEdge (bot, pos, r = 3) {
   for (let dx = -r; dx <= r; dx++) {
     for (let dz = -r; dz <= r; dz++) {
@@ -157,6 +157,7 @@ function fallGuard (bot, stats, ctl = null) {
   let placed = null
   let steering = false
   let drinking = false
+  let equippingWater = false
   const hotbar = name => bot.inventory.slots.findIndex((it, i) => i >= 36 && i <= 44 && it && it.name === name)
   const onTick = () => {
     const e = bot.entity
@@ -202,6 +203,14 @@ function fallGuard (bot, stats, ctl = null) {
     }
     if (e.onGround || e.isInWater) { peak = null; stats.clutch.noBucketAt = 0; return }
     if (peak == null || p.y > peak) peak = p.y
+    // Дракон подбросил вверх или падаем, а ведро вытеснили из хотбара — срочно вернуть в руку ещё в воздухе (w20-l2-sh-dragon s1).
+    if (!equippingWater && (e.velocity.y > 0.45 || peak - p.y > 1.5) && hotbar('water_bucket') < 0) {
+      const wbInv = findItem(bot, /^water_bucket$/)
+      if (wbInv && typeof bot.equip === 'function') {
+        equippingWater = true
+        bot.equip(wbInv, 'hand').catch(() => {}).finally(() => { equippingWater = false })
+      }
+    }
     if (e.velocity.y > -0.25) return
     let gy = null
     for (let y = Math.floor(p.y); y >= Math.floor(p.y) - 48 && y >= -64; y--) {
@@ -211,17 +220,49 @@ function fallGuard (bot, stats, ctl = null) {
       if (isSolid(b)) { gy = y + 1; break }
     }
     if (gy == null) {
-      if (peak - p.y > 4 && !placed) { placed = { t: gameClock.now(), pos: new Vec3(0, -999, 0) }; stats.clutch.void = (stats.clutch.void || 0) + 1 }
+      if (peak - p.y > 4 && !placed) {
+        placed = { t: gameClock.now(), pos: new Vec3(0, -999, 0) }
+        stats.clutch.void = (stats.clutch.void || 0) + 1
+        // Аварийный pearl clutch при падении в бездну: бросок жемчуга вверх-вперёд к центру острова.
+        const ep = hotbar('ender_pearl')
+        if (ep >= 0) {
+          const dx = CENTER.x - p.x; const dz = CENTER.z - p.z
+          const h = Math.hypot(dx, dz)
+          if (h > 1) {
+            try { bot.pathfinder.setGoal(null) } catch {}
+            clearControls(bot)
+            if (bot.quickBarSlot !== ep - 36) bot.setQuickBarSlot(ep - 36)
+            const aimPearl = () => {
+              e.yaw = Math.atan2(-dx, -dz)
+              e.pitch = 0.52 // ~+30° вверх к краю острова
+            }
+            aimPearl()
+            stats.clutch.voidPearl = (stats.clutch.voidPearl || 0) + 1
+            ev('clutchVoidPearl', { x: r1(p.x), y: r1(p.y), z: r1(p.z), dist: r1(h) })
+            afterPositionPacket(bot, () => {
+              const slot = hotbar('ender_pearl')
+              if (slot >= 0 && bot.quickBarSlot !== slot - 36) bot.setQuickBarSlot(slot - 36)
+              aimPearl()
+              bot.activateItem()
+            })
+          }
+        }
+      }
       return
     }
     const fall = peak - gy
-    // Урон падения — fallDistance − 3; до 4 хп терпимо, дальше — спасаться.
-    if (fall < 7 || placed) return
+    // Урон падения — fallDistance − 3; при низком хп (<=12 после удара дракона) спасаемся уже с 5 блоков.
+    const fallMin = (bot.health ?? 20) <= 12 ? 5 : 7
+    if (fall < fallMin) return
+    const canRetryAir = !!placed && placed.pos.y > -900 && (placed.tries || 1) < 4 && gameClock.now() - placed.t >= 35
+    if (placed && !canRetryAir) return
     const wb = hotbar('water_bucket')
     if (wb >= 0) {
-      // Приземлится тело на самую высокую из колонок под хитбоксом (0.6): краем
+      // Приземлится тело на самую высокую из колонок под хитбоксом (0.6) с учётом 0.5/1-тикового горизонтального сноса: краем
       let land = null
-      for (const [ox, oz] of [[0, 0], [-0.3, -0.3], [-0.3, 0.3], [0.3, -0.3], [0.3, 0.3]]) {
+      const vx = e.velocity.x || 0; const vz = e.velocity.z || 0
+      const drift = [[0, 0], [-0.3, -0.3], [-0.3, 0.3], [0.3, -0.3], [0.3, 0.3], [vx * 0.5, vz * 0.5], [vx, vz]]
+      for (const [ox, oz] of drift) {
         const x = Math.floor(p.x + ox); const z = Math.floor(p.z + oz)
         if (land && land.x === x && land.z === z) continue
         for (let y = Math.floor(p.y); y >= gy - 1; y--) {
@@ -232,7 +273,7 @@ function fallGuard (bot, stats, ctl = null) {
       if (!land) land = { x: Math.floor(p.x), z: Math.floor(p.z), top: gy }
       const cx = land.x + 0.5; const cz = land.z + 0.5
       const off = Math.hypot(cx - p.x, cz - p.z)
-      if (off > 0.08) {
+      if (off > 0.08 && !placed) {
         e.yaw = Math.atan2(-(cx - p.x), -(cz - p.z))
         bot.setControlState('forward', true)
         bot.setControlState('sprint', false)
@@ -240,19 +281,6 @@ function fallGuard (bot, stats, ctl = null) {
       } else if (steering) { bot.setControlState('forward', false); steering = false }
       const gyBox = land.top
       const above = p.y - gyBox
-      if (above > 2.75 || above < 0.02) return
-      if (land.x !== Math.floor(p.x) || land.z !== Math.floor(p.z)) stats.clutch.uneven = (stats.clutch.uneven || 0) + 1
-      steering = false
-      // pathfinder в полёте (шли, и крылом подбросило) держит в руке блок
-      try { bot.pathfinder.setGoal(null) } catch {}
-      clearControls(bot)
-      if (bot.quickBarSlot !== wb - 36) bot.setQuickBarSlot(wb - 36)
-      placed = { t: gameClock.now(), pos: new Vec3(land.x, gyBox, land.z) }
-      stats.clutch.water = (stats.clutch.water || 0) + 1
-      stats.clutch.above = r1(above)
-      ev('clutch', { y: r1(p.y), x: r1(p.x), z: r1(p.z), gy: gyBox, land: [land.x, land.z], above: r1(above), vy: r1(e.velocity.y), vx: +e.velocity.x.toFixed(2), vz: +e.velocity.z.toFixed(2), held: bot.heldItem ? bot.heldItem.name : null, fall: r1(fall) })
-      // Взгляд — на верх колонки приземления (центр над ней — прямо вниз), до
-      // пакета позиции этого тика (уйдёт в нём же).
       const aim = () => {
         const eye = e.position.offset(0, EYE, 0)
         const tx = land.x + 0.5 - eye.x; const ty = gyBox - eye.y; const tz = land.z + 0.5 - eye.z
@@ -260,13 +288,36 @@ function fallGuard (bot, stats, ctl = null) {
         if (h < 0.3) { e.pitch = -Math.PI / 2; return }
         e.yaw = Math.atan2(-tx, -tz); e.pitch = Math.atan2(ty, h)
       }
+      // На быстром падении заранее выбираем слот ведра и смотрим вниз за 1–2 тика (above <= 6.0),
+      // НО activateItem() жмём ТОЛЬКО внутри досягаемости клика (above <= 2.86 -> eye..ground <= 4.48 <= 4.50, w34 s2!).
+      if (above > 2.86) {
+        if (!placed && above <= 6.0) {
+          if (bot.quickBarSlot !== wb - 36) bot.setQuickBarSlot(wb - 36)
+          aim()
+        }
+        return
+      }
+      if (above < 0.02) return
+      if (land.x !== Math.floor(p.x) || land.z !== Math.floor(p.z)) stats.clutch.uneven = (stats.clutch.uneven || 0) + 1
+      steering = false
+      // pathfinder в полёте (шли, и крылом подбросило) держит в руке блок
+      try { bot.pathfinder.setGoal(null) } catch {}
+      clearControls(bot)
+      if (bot.quickBarSlot !== wb - 36) bot.setQuickBarSlot(wb - 36)
+      const tries = (placed ? (placed.tries || 1) : 0) + 1
+      placed = { t: gameClock.now(), pos: new Vec3(land.x, gyBox, land.z), tries }
+      stats.clutch.water = (stats.clutch.water || 0) + 1
+      stats.clutch.above = r1(above)
+      ev('clutch', { y: r1(p.y), x: r1(p.x), z: r1(p.z), gy: gyBox, land: [land.x, land.z], above: r1(above), vy: r1(e.velocity.y), vx: +vx.toFixed(2), vz: +vz.toFixed(2), held: bot.heldItem ? bot.heldItem.name : null, fall: r1(fall), try: tries })
+      // Взгляд — на верх колонки приземления (центр над ней — прямо вниз), до
+      // пакета позиции этого тика (уйдёт в нём же).
       aim()
       afterPositionPacket(bot, () => {
         const slot = hotbar('water_bucket')
         if (slot >= 0 && bot.quickBarSlot !== slot - 36) bot.setQuickBarSlot(slot - 36)
         aim()
         bot.activateItem()
-        ev('clutchUse', { y: r1(e.position.y), held: bot.heldItem ? bot.heldItem.name : null })
+        ev('clutchUse', { y: r1(e.position.y), held: bot.heldItem ? bot.heldItem.name : null, try: tries })
         dbg('clutch water', 'fall', fall.toFixed(1), 'above', above.toFixed(2), 'v', e.velocity.y.toFixed(2), 'at', placed && placed.pos.toString(), 'held', bot.heldItem && bot.heldItem.name)
       })
       return
@@ -358,6 +409,12 @@ function cloudReflex (bot, ctl, stats) {
     // Стоим на месте у кроватей (двойная станция) с запасом хп — не лезть на блок:
     // подъём ломает щелчок поверх стенки, а облако — 3 в секунду.
     if (ctl.holdStation && bot.health >= 12) { inSince = 0; return }
+    // Идём к подставке у головы сквозь край огня (perchWalk pa.through) — не ставить столб в 4 бл. от головы,
+    // но при hp < 12 рефлекс включается немедленно (дыхание бьёт 6 хп/с — на hp < 7 блок уже не успевал, w29 s4).
+    if (ctl.perchThrough && bot.health >= 12) { inSince = 0; return }
+    // Над пустотой (мост 1×1 с платформы) или крадучись у края — НИКОГДА не снимать sneak и не прыгать столбом.
+    const sup = supportCell(bot)
+    if (!sup || offIsland(bot, sup) || bot.getControlState?.('sneak')) { inSince = 0; return }
     const me = e.position
     const age = ctl.evading ? 700 : 300
     const c = cloudsOf(bot).find(k => cloudHits(k, me, 0.2) && cloudAgeMs(k) > age)

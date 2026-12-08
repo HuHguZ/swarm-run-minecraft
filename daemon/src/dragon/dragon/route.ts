@@ -2,13 +2,13 @@
 // Бой с драконом (dragonFight) — путь и бой по порядку прежнего тела try: броня и вода, особые режимы (лаборатория,
 // воскрешение, домой), жемчуг и мост к острову, путь к центру, кристаллы, бой и победа. Стадия возвращает отчёт
 // (конец вызова) или ничего (дальше по стадиям).
-import { gameClock, CENTER, clearControls, armor, findItem, supportCell, offIsland, cloudsOf, isSolid, Vec3, pearlHop, starer, envv, digUpThrough, envNum, padOverVoid, runnerOn, sleep } from '../dig-down-to'
+import { gameClock, CENTER, clearControls, armor, findItem, FILLER_RE, supportCell, offIsland, cloudsOf, isSolid, Vec3, pearlHop, starer, envv, hasEndCeiling, digUpThrough, envNum, padOverVoid, runnerOn, sleep } from '../dig-down-to'
 import { clearCrystalKnowledge, bridgeToIsland, burrowTo, noteCrystalClear } from '../bridge-to-island'
-import { r1, inClouds, doing, pickSpot } from '../fall-guard'
+import { r1, inClouds, doing, pickSpot, nearEdge } from '../fall-guard'
 import { waterToHotbar } from '../station-plan'
 import { dragonLab, respawnDragon, takeEgg, goHome, pearlApproach, blindPit, collectXp } from '../blind-pit'
 import { evade, countOf } from '../evade-raw'
-import { walkTo, destroyCrystals, makeDragonFeed, fightDragon } from '../pillar-run'
+import { walkTo, destroyCrystals, mineEndStone, makeDragonFeed, fightDragon, clearOfClouds, canHealNow, hideAndHeal } from '../pillar-run'
 import { type DragonFight } from './state'
 
 export async function dfGear (df: DragonFight) {
@@ -22,10 +22,9 @@ export async function dfGear (df: DragonFight) {
     df.rep.armorRetry = (df.rep.armorRetry || 0) + 1
     await sleep(600)
   }
-  // Вырезанная тыква на голове — эндермены не злятся на взгляд
+  // Вырезанная тыква на голове — эндермены не злятся на взгляд (в Энде приоритетнее шлема, если явно не выключено p.pumpkin === false).
   const pumpkin = findItem(bot, /^carved_pumpkin$/)
-  const headNow = bot.inventory.slots[5]
-  if (pumpkin && (p.pumpkin === true || (!headNow && p.pumpkin !== false))) {
+  if (pumpkin && p.pumpkin !== false) {
     try { await bot.equip(pumpkin, 'head'); df.rep.pumpkin = true } catch (e) { df.rep.pumpkin = `не надел: ${e.message}` }
   }
   df.rep.waterReady = await waterToHotbar(bot)
@@ -90,7 +89,8 @@ export async function dfToCenter (df: DragonFight) {
   const m = bot.entity.position
   if (Math.hypot(m.x - CENTER.x, m.z - CENTER.z) <= 25) return null
   const sup0 = supportCell(bot)
-  if (sup0 && !offIsland(bot, sup0) && Math.hypot(m.x - CENTER.x, m.z - CENTER.z) < 45) return null
+  // Не пропускать выход к центру, если тело стоит на нижнем карнизе острова (y < 54) или у самого обрыва в пустоту (w26 s2: 44,44,2).
+  if (sup0 && !offIsland(bot, sup0) && m.y >= 54 && !nearEdge(bot, m, 3) && Math.hypot(m.x - CENTER.x, m.z - CENTER.z) < 45) return null
   // На ходу (раз в 2 с): бросок к станции стал выгоден — встать и бросить (s23/s24 pp1: платформа под обрывом,
   // с неё не бросить, а пешком к центру 60–70 с).
   let pearlAt = 0
@@ -112,7 +112,7 @@ export async function dfToCenter (df: DragonFight) {
   if (envv('ND_DIGUP') !== '0' && envv('ND_DIGUP_FIRST') !== '0' && !ctl.digUpFirst) {
     const f0 = bot.entity.position.floored()
     let ceil = false
-    for (let k = 2; k <= 7 && !ceil; k++) { const b = bot.blockAt(f0.offset(0, k, 0)); if (b && b.name === 'end_stone') ceil = true }
+    for (let k = 2; k <= 18 && !ceil; k++) { const b = bot.blockAt(f0.offset(0, k, 0)); if (b && b.name === 'end_stone') ceil = true }
     if (ceil) {
       ctl.digUpFirst = true
       doing(ctl, 'to-center:dig-up')
@@ -178,34 +178,77 @@ export async function dfCenter (df: DragonFight) {
   doing(ctl, 'to-center')
   if (df.mode === 'full' || df.mode === 'crystals' || df.mode === 'dragon' || df.mode === 'beds') df.rep.approach = await dfToCenter(df)
   if (ctl.voidStop) { const sv = supportCell(bot); if (sv && offIsland(bot, sv)) return df.report('до центра острова не дошёл: над пустотой, напролом нельзя') }
+  // Если прокопались тоннелем под островом к центру (w18-l2-dragon-e2e s2: y=49 под эндерняком — 57 попыток crystalWait впустую),
+  // выкопаться вертикально на поверхность острова до входа в бой.
+  if (!ctl.aborted && hasEndCeiling(bot)) {
+    doing(ctl, 'to-center:dig-up-surface')
+    const up = await digUpThrough(session, ctl, 24, { anywhere: true })
+    if (ctl.trace) ctl.trace.ev('digUpSurface', up)
+    // Выбрались на поверхность вдали от центра (напр. над платформой у x=92..100) — дойти пешком к фонтану (w19-l2-sh-dragon s4).
+    if (!ctl.aborted && (up.ok || up.up >= 3)) {
+      const mUp = bot.entity.position
+      if (Math.hypot(mUp.x - CENTER.x, mUp.z - CENTER.z) > 30) {
+        doing(ctl, 'to-center')
+        df.rep.approachAfterUp = await dfToCenter(df)
+      }
+    }
+  }
   {
     const m = bot.entity.position
     if (Math.hypot(m.x - CENTER.x, m.z - CENTER.z) < 30) df.rep.timing.center = Math.round((gameClock.now() - df.started) / 100) / 10
   }
-  if (df.mode === 'full' || df.mode === 'crystals') {
-    await destroyCrystals(session, ctl, df.rep, df.stats, { deadline: df.deadline })
-    noteCrystalClear(bot, df.rep.crystals)
-    if (!ctl.aborted && /end/.test(bot.game.dimension) && df.rep.crystals.left === 0) df.rep.timing.crystals = Math.round((gameClock.now() - df.started) / 1000)
+  // Подлечиться под полными сторожами Энда (lookGuard/fallGuard/cloudReflex/fireballAlarm), а не в голом wait между вызовами.
+  if (df.p.recoverFirst && (bot.health ?? 20) < 14 && canHealNow(bot) && !ctl.aborted) {
+    await clearOfClouds(session, ctl, df.stats)
+    await hideAndHeal(session, ctl, df.rep, df.stats, { until: 16 })
     if (ctl.aborted) return df.report()
-    if (df.mode === 'crystals') return df.report(df.rep.crystals.left ? `кристаллов осталось ${df.rep.crystals.left}` : null)
+  }
+  // На острове при нехватке строительных блоков (< 16; при 0 стрел на высокие башни < 36) заранее накопать эндерняка (w25 s4, w28 s2).
+  if (!ctl.aborted && countOf(bot, FILLER_RE) < 16 && findItem(bot, /_pickaxe$/)) {
+    const supNow = supportCell(bot)
+    if (supNow && !offIsland(bot, supNow)) await mineEndStone(session, ctl, 24, df.stats)
+    if (ctl.aborted) return df.report()
+  }
+  if (!ctl.aborted && (df.mode === 'full' || df.mode === 'crystals') && countOf(bot, /arrow$/) === 0 && countOf(bot, FILLER_RE) < 36 && findItem(bot, /_pickaxe$/)) {
+    const supNow = supportCell(bot)
+    if (supNow && !offIsland(bot, supNow)) await mineEndStone(session, ctl, 48, df.stats)
+    if (ctl.aborted) return df.report()
+  }
+  if (df.mode === 'full' || df.mode === 'crystals') {
+    const hasBowArrows = !!findItem(bot, /^bow$/) && countOf(bot, /arrow$/) > 0
+    const canTowerCrystals = (!!findItem(bot, /^water_bucket$/) || !!findItem(bot, /^bucket$/)) && (countOf(bot, FILLER_RE) >= 24 || !!findItem(bot, /_pickaxe$/))
+    if (df.mode === 'full' && !hasBowArrows && !canTowerCrystals) {
+      // Нет ни лука со стрелами, ни ведра/блоков на столб — не застревать, сразу к бою по сидящему (dragon perch-melee).
+      df.rep.crystals.notes.push('без лука/стрел и столба — пропускаю кристаллы, бой на посадке')
+    } else {
+      const rem = Math.max(0, df.deadline - gameClock.now())
+      const crysShare = hasBowArrows ? 0.50 : 0.70
+      const crysDeadline = df.mode === 'full' ? Math.min(df.deadline, gameClock.now() + Math.min(260000, Math.max(60000, Math.floor(rem * crysShare)))) : df.deadline
+      await destroyCrystals(session, ctl, df.rep, df.stats, { deadline: crysDeadline })
+      noteCrystalClear(bot, df.rep.crystals)
+      if (!ctl.aborted && /end/.test(bot.game.dimension) && df.rep.crystals.left === 0) df.rep.timing.crystals = Math.round((gameClock.now() - df.started) / 1000)
+      if (ctl.aborted) return df.report()
+      if (df.mode === 'crystals') return df.report(df.rep.crystals.left ? `кристаллов осталось ${df.rep.crystals.left}` : null)
+    }
   }
 }
 
 export async function dfFight (df: DragonFight) {
   const { bot, ctl, session, p } = df
   if (df.mode === 'beds' && !ctl.feed) { ctl.feed = makeDragonFeed(bot) }
-  // Станция у столба — по умолчанию, если в рюкзаке обсидиан (fightkit end: ≥ 4; станции нужно 2): ND_PILLAR=0 — выкл.,
-  // ND_PILLAR=1 — вкл. и без него. С ней яма для слепого не нужна (pil4/pil5: ND_BEDS_BLIND=0).
-  ctl.pillarMode = df.mode === 'beds' && (process.env.ND_PILLAR === '1' || (process.env.ND_PILLAR !== '0' && (runnerOn() || countOf(bot, /^(obsidian|crying_obsidian)$/) >= 2)))
+  // Станция у столба — по умолчанию, только если реально хватает обсидиана (≥ 2 для pillarPlan / ≥ 4 для runnerPlan):
+  // при 0–1 обсидиана не блокировать кровати 25 неудачными попытками постройки станции.
+  const obsHave = countOf(bot, /^(obsidian|crying_obsidian)$/)
+  ctl.pillarMode = df.mode === 'beds' && (process.env.ND_PILLAR === '1' || (process.env.ND_PILLAR !== '0' && obsHave >= 2))
   if (df.mode === 'beds' && process.env.ND_BEDS_BLIND !== '0' && !ctl.pillarMode) await blindPit(session, ctl, df.stats, df.deadline)
   await fightDragon(session, ctl, df.rep, df.stats, { deadline: df.deadline, perches: p.perches || 0 })
   if (ctl.aborted) return df.report()
   if (!df.rep.dragon.won) {
     return df.report(gameClock.now() >= df.deadline ? 'время вышло — позови mc_dragon ещё раз, продолжит с того места' : (df.rep.dragon.lost || 'дракон жив'))
   }
-  // Победа: опыт, яйцо, домой.
-  await sleep(3000)
-  df.rep.xp = await collectXp(session, ctl, 8000)
+  // Победа: опыт (если нужен), яйцо (если нужно), домой. В спидране any% egg:false, xp:false — сразу в портал.
+  await sleep(p.xp === false && p.egg === false ? 1500 : 3000)
+  if (p.xp !== false) df.rep.xp = await collectXp(session, ctl, 8000)
   if (p.egg !== false) df.rep.egg = await takeEgg(session, ctl, df.rep)
   if (p.home !== false) df.rep.home = await goHome(session, ctl, df.rep)
   return df.report()

@@ -148,21 +148,27 @@ export async function dfArrive (df: DragonFight) {
 
 // Снаряжение: чего не хватает — отказ до первого шага (итог — rep, иначе undefined).
 export function dfKit (df: DragonFight) {
-  const { bot } = df
+  const { bot, p } = df
   const me0 = bot.entity.position
+  // На острове (под ногами не пустота) блоки добываются киркой — повторный вызов в Энде не должен отказывать 0/16.
+  const onIsland = !voidBelow(bot, me0.x, me0.y, me0.z, 60)
   let at = null
   if (Math.hypot(me0.x - CENTER.x, me0.z - CENTER.z) < 40) {
     const cr = crystalsOf(bot).filter(c => c.pillar)
-    at = { crystals: cr.length, caged: cr.filter(c => c.bars > 0).length }
+    at = { crystals: cr.length, caged: cr.filter(c => c.bars > 0).length, island: onIsland }
   }
-  // На острове (под ногами не пустота) блоки добываются киркой — повторный
-  const onIsland = !voidBelow(bot, me0.x, me0.y, me0.z, 60)
-  const need = missing(df.kit, df.mode, crystalKitState(bot, at, onIsland))
+  const state = crystalKitState(bot, at, onIsland)
+  const flexible = p.flexible === true
+  const need = missing(df.kit, df.mode, state, { flexible })
   if (need.length) {
     df.rep.need = need[0]
     df.rep.needAll = need
     df.rep.stopped = `не хватает снаряжения: ${need.map(n => `${n.what} ${n.have}/${n.count}`).join(', ')} — ни шагу не сделал`
     return df.rep
+  }
+  if (flexible) {
+    const strict = missing(df.kit, df.mode, state)
+    if (strict.length) df.rep.degraded = strict
   }
 }
 

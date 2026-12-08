@@ -1,6 +1,6 @@
 'use strict'
 // Бой с драконом (dragon/pillar-run.ts): ходьба в Крае: ведро, движения, путь со сторожем, лечение, уход из облаков, эндермены.
-const { gameClock, Vec3, overlap, playerBox, inflate, Movements, goals, findItem, FILLER_RE, voidBelow, cloudZones, inZone, nearPortal, runnerBowl, cloudsOf, DEBUG, dbg, stepIntoZone, sleep, CENTER, isSolid, yieldTick, stepTo, dragonOf, phaseOf, PHASE, items, build, EYE, SITTING, clearControls, box, fbAlarm, pick, pvp, boxDist, cloudHits, runwayAhead }: typeof import('../dig-down-to') = require('../dig-down-to')
+const { gameClock, Vec3, overlap, playerBox, inflate, Movements, goals, findItem, FILLER_RE, voidBelow, cloudZones, inZone, nearPortal, runnerBowl, cloudsOf, DEBUG, dbg, stepIntoZone, sleep, CENTER, isSolid, yieldTick, stepTo, dragonOf, phaseOf, PHASE, items, build, EYE, SITTING, partsOf, clearControls, box, fbAlarm, pick, pvp, boxDist, cloudHits, runwayAhead }: typeof import('../dig-down-to') = require('../dig-down-to')
 const { inCharge, hunters, doing, inClouds, pickSpot, nearPillar, r1, nearEdge, standY, hasEffect, takeoffBoxes, STAY_R, cloudAgeMs, healRaw, embeddedNow, unembed }: typeof import('../fall-guard') = require('../fall-guard')
 const { dangerAt, evade }: typeof import('../evade-raw') = require('../evade-raw')
 const { makeRubberband, unstick }: typeof import('../crystal-shot-spot') = require('../crystal-shot-spot')
@@ -52,7 +52,7 @@ async function refillBucket (session, ctl, stats) {
   return false
 }
 
-function endMovements (bot, clouds = null, { maxDrop = 3, portal = false, noDig = false, sprint = false, digCost = 1 }: any = {}) {
+function endMovements (bot, clouds = null, { maxDrop = 3, portal = false, noDig = false, sprint = false, digCost = 1, melee = false }: any = {}) {
   const m = new Movements(bot)
   m.canDig = !noDig && !!findItem(bot, /_pickaxe$/)
   m.allowParkour = false
@@ -65,7 +65,16 @@ function endMovements (bot, clouds = null, { maxDrop = 3, portal = false, noDig 
   // Не копать и не ходить к низу острова: fin3-11 — платформа в толще острова (y 49), путь к
   // центру прокопом ушёл вниз до y 36, к нижнему краю, и следующий прокоп открыл пустоту.
   m.exclusionAreasBreak.push(b => (b && b.position && b.position.y < 44 ? Infinity : 0))
-  m.exclusionAreasStep.push(b => (b && b.position && b.position.y < 43 ? Infinity : 0))
+  m.exclusionAreasStep.push(b => {
+    if (!(b && b.position)) return 0
+    if (b.position.y < 43) return Infinity
+    if (!noDig) {
+      const fx = b.position.x + 0.5; const fz = b.position.z + 0.5
+      if (voidBelow(bot, fx, b.position.y, fz, 16)) return Infinity
+      if (b.position.y < 54 && nearEdge(bot, new Vec3(fx, b.position.y, fz), 1)) return 500
+    }
+    return 0
+  })
   // Столб 1×1 у pathfinder'а медленный и срывается (прыжок и установка не в
   // такт): 5 с на блок против 0.6 с на прокоп ступеньки в эндерняке алмазной киркой.
   m.allow1by1towers = false
@@ -90,21 +99,26 @@ function endMovements (bot, clouds = null, { maxDrop = 3, portal = false, noDig 
       return zs.some(z => inZone(z, feet, 1.2)) ? 500 : 0
     })
   }
-  m.exclusionAreasStep.push(b => (b && b.position) ? dragonStepCost(bot, b.position) : 0)
+  m.exclusionAreasStep.push(b => (b && b.position) ? dragonStepCost(bot, b.position, { melee }) : 0)
   if (!portal) m.exclusionAreasStep.push(b => (b && b.position && nearPortal(new Vec3(b.position.x + 0.5, b.position.y, b.position.z + 0.5))) ? 1000 : 0)
   return m
 }
 
 async function walkTo (session, ctl, target, opts: any = {}) {
   let last = null
+  const noCloudsOpt = opts.hazards === 'noclouds' || opts.hazards === 'melee-noclouds'
   for (let attempt = 0; attempt < 4 && !ctl.aborted; attempt++) {
     if (embeddedNow(session.bot)) await unembed(session.bot, ctl)
-    await guard(session, ctl)
+    await guard(session, ctl, { noClouds: noCloudsOpt })
     // Уже в облаке — сперва выйти: noPath отвечает мгновенно, и без этого
     // тело так и стоит в нём, пока вызывающий перебирает цели.
     if (opts.hazards !== false) {
       const bad = hazardNow(session.bot)
-      if (bad && !(opts.hazards === 'noclouds' && /облако/.test(bad.kind))) await evade(session.bot, ctl, opts.stats || ctl.stats || { dodges: {} }, bad)
+      const cloudSafeHp = (session.bot.health ?? 20) >= (canHealNow(session.bot) ? 12 : 6)
+      const noClouds = noCloudsOpt && cloudSafeHp
+      const meleeMode = opts.hazards === 'melee' || opts.hazards === 'melee-noclouds'
+      const skipMelee = meleeMode && !!bad && ((bad.kind === 'голова дракона' && !inDragonHurtBox(session.bot)) || bad.kind === 'от головы' || bad.kind === 'будет облако огня')
+      if (bad && !(noClouds && /облако/.test(bad.kind)) && !skipMelee) await evade(session.bot, ctl, opts.stats || ctl.stats || { dodges: {} }, bad)
     }
     if (opts.stopIf) { const w = opts.stopIf(); if (w) return { ok: false, why: w, stopped: true } }
     last = await walkOnce(session, ctl, target, opts)
@@ -114,7 +128,7 @@ async function walkTo (session, ctl, target, opts: any = {}) {
     if (last.enderman) { attempt--; continue }
     // Облако на пути — рассчитать заново (облака уже в цене шага); цель сама в
     // облаке — вернуть вызывающему.
-    if (last.blocked) { if (cloudZones(session.bot).some(z => inZone(z, target))) return { ok: false, why: 'цель в облаке', cloud: true }; await sleep(150); continue }
+    if (last.blocked) { if (!noCloudsOpt && cloudZones(session.bot).some(z => inZone(z, target))) return { ok: false, why: 'цель в облаке', cloud: true }; await sleep(150); continue }
     // Застрял наверху (мосток над порталом, свой столб): вниз разрешить
     // спрыгнуть глубже — до 8 блоков, это до ~5 хп, а не пустота.
     if (!last.ok && !last.hazard && !last.cloud && !opts.maxDrop && session.bot.entity.position.y - target.y > 3 && session.bot.health > 12) {
@@ -125,14 +139,14 @@ async function walkTo (session, ctl, target, opts: any = {}) {
     await evade(session.bot, ctl, opts.stats || ctl.stats || { dodges: {} }, last.hazard)
     // Цель сама в облаке — возвращаться туда значит снова стоять в нём: пусть
     // вызывающий выберет другое место.
-    if (inClouds(cloudsOf(session.bot), target, 2.5)) return { ok: false, why: 'цель в облаке', cloud: true }
+    if (!noCloudsOpt && inClouds(cloudsOf(session.bot), target, 2.5)) return { ok: false, why: 'цель в облаке', cloud: true }
   }
   return last || { ok: false, why: 'прервано' }
 }
 
 let guarding = false
 
-async function guard (session, ctl) {
+async function guard (session, ctl, { noClouds = false }: any = {}) {
   if (guarding) return
   guarding = true
   try {
@@ -141,19 +155,22 @@ async function guard (session, ctl) {
     const d = dragonOf(bot)
     const ph = d ? phaseOf(bot, d) : null
     const landing = SITTING.has(ph) || ph === PHASE.LANDING || ph === PHASE.APPROACH
-    // Дракон садится — окно дороже эндермена: драться, только если тот уже бьёт.
-    const e = hunters(bot, landing ? 2.5 : 3.5).sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+    // Дракон садится — окно дороже эндермена: драться, только если тот уже бьёт и мы НЕ стоим в фиолетовом облаке дыхания.
+    const e = !inClouds(cloudsOf(bot), bot.entity.position, 0.3)
+      ? hunters(bot, landing ? 2.5 : 3.5).sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+      : null
     if (e) {
       await fightEnderman(session, ctl, stats, e, () => {
         const p2 = phaseOf(bot, dragonOf(bot))
         return !landing && (SITTING.has(p2) || p2 === PHASE.LANDING)
       })
     }
-    // Окно посадки (сидит/садится) дороже еды: уход от облака «с запасом 4» и яблоко на 13 хп
+    // Окно посадки (сидит/садится) дороже еды: уход от облака «с запасом 4» и яблоко на 13 хп.
+    // В режиме noClouds (melee-noclouds подход к подставке) не уводить бота прочь от огня при hp<=14.
     const win = SITTING.has(ph) || ph === PHASE.LANDING
-    if (bot.health <= 14) await clearOfClouds(session, ctl, stats, win ? 1 : 4)
-    if (bot.health <= 7) await hideAndHeal(session, ctl, null, stats, { until: 16 })
-    else if (win ? bot.health <= 10 : (bot.health <= 14 || bot.food < 14)) await heal(session, ctl, null, stats, { hard: bot.health <= 14 })
+    if (bot.health <= 14 && !noClouds) await clearOfClouds(session, ctl, stats, win ? 1 : 4)
+    if (bot.health <= 7 && canHealNow(bot)) await hideAndHeal(session, ctl, null, stats, { until: 16 })
+    else if (canHealNow(bot) && (win ? (bot.health <= 12 || (bot.health <= 15 && (bot.food ?? 20) < 18)) : (bot.health <= 15 || ((bot.health ?? 20) < 19 && (bot.food ?? 20) < 18) || (bot.food ?? 20) <= 14))) await heal(session, ctl, null, stats, { hard: bot.health <= 14 })
   } finally { guarding = false }
 }
 
@@ -163,7 +180,9 @@ async function walkOnce (session, ctl, target, { range = 1, timeoutMs = 30000, x
   if (ctl.aborted) return { ok: false, why: 'прервано' }
   if (ctl.deadline) timeoutMs = Math.max(1000, Math.min(timeoutMs, ctl.deadline - gameClock.now()))
   if (runnerBowl(bot, ctl)) portal = true
-  bot.pathfinder.setMovements(endMovements(bot, hazards === 'noclouds' ? null : () => cloudsOf(bot), { maxDrop, portal, noDig, sprint, digCost }))
+  const noClouds = hazards === 'noclouds' || hazards === 'melee-noclouds'
+  const meleeMode = hazards === 'melee' || hazards === 'melee-noclouds'
+  bot.pathfinder.setMovements(endMovements(bot, noClouds ? null : () => cloudsOf(bot), { maxDrop, portal, noDig, sprint, digCost, melee: meleeMode }))
   const goal = xz ? new goals.GoalNearXZ(target.x, target.z, range) : new goals.GoalNear(target.x, target.y, target.z, range)
   const stop = () => { try { bot.pathfinder.setGoal(null) } catch {} }
   ctl.onAbort.push(stop)
@@ -199,10 +218,12 @@ async function walkOnce (session, ctl, target, { range = 1, timeoutMs = 30000, x
     if (e) { pest = e; stop(); return }
     if (!hazards) return
     const bad = hazardNow(bot)
-    // noclouds — сквозь облако идём сознательно (к подставке у головы), но
-    // от фаербола и головы уходим.
-    if (bad && !(hazards === 'noclouds' && /облако/.test(bad.kind))) { hazard = bad; stop(); return }
-    if (hazards !== 'noclouds' && curPath && curPath.length) {
+    // noclouds — сквозь облако идём сознательно (к подставке у головы), но при падении ХП ниже 12 (или 6 без еды)
+    // обход облаков немедленно возвращается (w29 s4: смерть в облаке на (-9,64,8)); melee — реальную 1.05-коробку головы не пропускаем.
+    const allowCloudThrough = noClouds && (bot.health ?? 20) >= (canHealNow(bot) ? 12 : 6)
+    const skipMelee = meleeMode && !!bad && ((bad.kind === 'голова дракона' && !inDragonHurtBox(bot)) || bad.kind === 'от головы' || bad.kind === 'будет облако огня')
+    if (bad && !(allowCloudThrough && /облако/.test(bad.kind)) && !skipMelee) { hazard = bad; stop(); return }
+    if (!noClouds && curPath && curPath.length) {
       const zs = cloudZones(bot)
       let prev = here
       for (const n of curPath.slice(0, 8)) {
@@ -289,8 +310,22 @@ async function clearOfClouds (session, ctl, stats, margin = 4) {
   return true
 }
 
+const EDIBLE_FALLBACK_RE = /^(cooked_|baked_potato|bread|golden_apple|enchanted_golden_apple|golden_carrot|pumpkin_pie|apple|melon_slice|sweet_berries|carrot|beef|porkchop|chicken|mutton|rabbit|cod|salmon|mushroom_stew|rabbit_stew|suspicious_stew|beetroot_soup|dried_kelp|cookie|glow_berries|honey_bottle|rotten_flesh|chorus_fruit)/
+
+// Может ли тело физически восстановить ХП прямо сейчас (сытость >= 18, регенерация, зелье или любая еда в рюкзаке).
+// Без еды и при food < 18 hideAndHeal не лечит ни на 0.1 хп и лишь запирает бота в яме на 60..400с (w23-l2-sh-dragon s2).
+function canHealNow (bot) {
+  if (!bot) return false
+  if ((bot.food ?? 0) >= 18) return true
+  if (hasEffect(bot, 'regeneration')) return true
+  const inv = bot.inventory?.items?.() || []
+  const foods = bot.registry?.foodsByName
+  return inv.some(i => i && (/potion$/.test(i.name) || (foods ? !!foods[i.name] : EDIBLE_FALLBACK_RE.test(i.name))))
+}
+
 async function hideAndHeal (session, ctl, rep, stats, { until = 16, maxMs = 60000 }: any = {}) {
   const bot = session.bot
+  if (!canHealNow(bot)) return
   // Сперва приземлиться (ведро в падении делает своё): путь в воздухе уносит от воды.
   { const tg = gameClock.now(); while (!ctl.aborted && !bot.entity.onGround && !bot.entity.isInWater && gameClock.now() - tg < 3000) await sleep(50) }
   // Бьёт эндермен — в яму от него не уйти (он лезет следом и бьёт в яме:
@@ -335,7 +370,7 @@ async function hideAndHeal (session, ctl, rep, stats, { until = 16, maxMs = 6000
     hole.lid = !!l.ok
   }
   const t0 = gameClock.now()
-  while (!ctl.aborted && gameClock.now() - t0 < maxMs && bot.health < until) {
+  while (!ctl.aborted && gameClock.now() - t0 < maxMs && bot.health < until && canHealNow(bot)) {
     // Отдых — не глухой: облако, фаербол, коридор взлёта сидящего — уйти.
     const bad = hazardNow(bot)
     if (bad) { await evade(bot, ctl, stats, bad); continue }
@@ -358,14 +393,23 @@ async function hideAndHeal (session, ctl, rep, stats, { until = 16, maxMs = 6000
 
 let zonesCache = { t: 0, z: {} }
 
-function dragonStepCost (bot, pos) {
+function inDragonHurtBox (bot) {
+  const d = dragonOf(bot)
+  if (!d || !bot?.entity?.position) return false
+  const parts = partsOf(bot, d, null)
+  const pb = playerBox(bot.entity.position)
+  return overlap(pb, inflate(parts.head, 1.05)) || overlap(pb, inflate(parts.neck, 1.05)) || overlap(pb, inflate(parts.body, 0.6))
+}
+
+function dragonStepCost (bot, pos, { melee = false }: any = {}) {
   if (gameClock.now() - zonesCache.t > 250) zonesCache = { t: gameClock.now(), z: dragonZones(bot) }
   const z: any = zonesCache.z
   if (z.charge) return inCharge(z.charge, new Vec3(pos.x + 0.5, pos.y, pos.z + 0.5)) ? 200 : 0
   if (!z.parts && !z.wings && !z.landing) return 0
   const feet = new Vec3(pos.x + 0.5, pos.y, pos.z + 0.5)
-  if (dangerAt(bot, feet, { clouds: [], fireballs: [], parts: z.parts, sweep: z.sweep, wings: z.wings, landing: z.landing })) return 200
-  if (z.parts && overlap(playerBox(feet), inflate(z.parts.body, 1))) return 200
+  if (dangerAt(bot, feet, { clouds: [], fireballs: [], parts: melee ? null : z.parts, sweep: z.sweep, wings: z.wings, landing: z.landing })) return 200
+  if (melee && z.parts && (overlap(playerBox(feet), inflate(z.parts.head, 1.05)) || overlap(playerBox(feet), inflate(z.parts.neck, 1.05)))) return 200
+  if (z.parts && overlap(playerBox(feet), inflate(z.parts.body, melee ? 0.6 : 1))) return 200
   return 0
 }
 
@@ -397,7 +441,16 @@ async function fightEnderman (session, ctl, stats, e, stop) {
         ready = gameClock.now() + 100
         continue
       }
-      const w = items.bestWeapon(bot)
+      // Топор без sweep-удара не цепляет соседних нейтральных эндерменов (w24 s2, w30 s2) И убивает 40-хп эндермена
+      // за 3 крита (13.5×3 = 40.5 за 2.5с) вместо 6 критов каменным мечом (3.1с + sweep-агр соседей).
+      const nearbyNeutral = Object.values(bot.entities || {}).some((o: any) =>
+        o && o.id !== en.id && o.name === 'enderman' && o.position && o.position.distanceTo(en.position) < 5.5)
+      const bestW = items.bestWeapon(bot)
+      const strongAxe = findItem(bot, /^(netherite|diamond|iron|stone|copper)_axe$/)
+      const axe = nearbyNeutral
+        ? (strongAxe || findItem(bot, /_axe$/))
+        : (strongAxe && (!bestW || /^(wooden|golden|stone|copper|iron)_sword$/.test(bestW.name)) ? strongAxe : null)
+      const w = axe || bestW
       if (w && (!bot.heldItem || bot.heldItem.name !== w.name)) {
         await bot.equip(w, 'hand').catch(() => {})
         ready = gameClock.now() + pvp.cooldownMs(w)
@@ -434,5 +487,5 @@ async function fightEnderman (session, ctl, stats, e, stop) {
 }
 
 export {
-  refillBucket, endMovements, walkTo, guarding, guard, walkOnce, heal, clearOfClouds, hideAndHeal, zonesCache, dragonStepCost, fightEnderman
+  refillBucket, endMovements, walkTo, guarding, guard, walkOnce, heal, clearOfClouds, canHealNow, hideAndHeal, zonesCache, inDragonHurtBox, dragonStepCost, fightEnderman
 }

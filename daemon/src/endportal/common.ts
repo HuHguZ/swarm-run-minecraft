@@ -40,14 +40,48 @@ function savePlace (session, name, rec, journalText) {
   if (journalText) session.journal.append(name, journalText, new Vec3(rec.x, rec.y ?? 0, rec.z))
 }
 
+function visibleLavaAt (bot, pos) {
+  const b = bot.blockAt(pos)
+  if (!b || b.name !== 'lava') return false
+  const me = bot.entity?.position
+  if (me && Math.hypot(pos.x + 0.5 - me.x, pos.z + 0.5 - me.z) <= 1.8 && Math.abs(pos.y - me.y) <= 2.2) return true
+  try { return seesBlock(bot, b) } catch { return false }
+}
+
+// Цена шага рядом с видимой лавой в коридоре крепости (w18-l2-sh-dragon s4: смерть в лаве на y=41).
+// Прямо в лаву — Infinity; вплотную сбоку — +150 (обходит лаву в коридорах/пещерах, но не запирает мосток портальной комнаты).
+function lavaStepCost (bot, pos) {
+  if (!pos) return 0
+  if (visibleLavaAt(bot, pos) || visibleLavaAt(bot, pos.offset(0, -1, 0))) return Infinity
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    if (visibleLavaAt(bot, pos.offset(dx, 0, dz)) || visibleLavaAt(bot, pos.offset(dx, -1, dz))) return 150
+  }
+  return 0
+}
+
 async function walkTo (bot, ctl, target, range, ms) {
   const guard = stuckGuard(bot, ctl, 10000)
   let timer = null
+  let lavaTimer = null
   try {
     await Promise.race([
       bot.pathfinder.goto(new goals.GoalNear(target.x, target.y, target.z, range)),
       guard.promise,
       new Promise<any>((_resolve, reject) => { timer = gameClock.setTimeout(() => reject(new Error('время вышло')), Math.max(500, ms)) }),
+      new Promise<any>((_resolve, reject) => {
+        lavaTimer = gameClock.setInterval(() => {
+          const e = bot.entity
+          if (!e || !e.position) return
+          if (e.isInLava) { reject(new Error('лава под ногами')); return }
+          const fx = -Math.sin(e.yaw || 0); const fz = -Math.cos(e.yaw || 0)
+          const ahead = new Vec3(Math.floor(e.position.x + fx * 0.9), Math.floor(e.position.y), Math.floor(e.position.z + fz * 0.9))
+          const floorAhead = bot.blockAt(ahead.offset(0, -1, 0))
+          const solidFloor = !!floorAhead && floorAhead.boundingBox === 'block'
+          if (visibleLavaAt(bot, ahead) || (!solidFloor && visibleLavaAt(bot, ahead.offset(0, -1, 0)))) {
+            reject(new Error('лава на пути'))
+          }
+        }, 100)
+      }),
       // Обрыв (nether.guarded: ударили по дороге) — не ждать конца пути.
       new Promise<any>((_resolve, reject) => { if (ctl && Array.isArray(ctl.onAbort)) ctl.onAbort.push(() => reject(new Error('прервано'))) })
     ])
@@ -58,6 +92,7 @@ async function walkTo (bot, ctl, target, range, ms) {
   } finally {
     guard.stop()
     if (timer) gameClock.clearTimeout(timer)
+    if (lavaTimer) gameClock.clearInterval(lavaTimer)
   }
 }
 
@@ -69,12 +104,23 @@ const INFESTED = /^infested_/
 function noInfested (bot) {
   const mv = bot.pathfinder && bot.pathfinder.movements
   const added = []
+  let lavaFn = null
   if (mv && mv.blocksCantBreak) {
     for (const b of ((Object.values(bot.registry.blocksByName) as any[]) as any)) {
       if (INFESTED.test(b.name) && !mv.blocksCantBreak.has(b.id)) { mv.blocksCantBreak.add(b.id); added.push(b.id) }
     }
   }
-  return () => { for (const id of added) { try { mv.blocksCantBreak.delete(id) } catch {} } }
+  if (mv && Array.isArray(mv.exclusionAreasStep)) {
+    lavaFn = b => (b && b.position) ? lavaStepCost(bot, b.position) : 0
+    mv.exclusionAreasStep.push(lavaFn)
+  }
+  return () => {
+    for (const id of added) { try { mv.blocksCantBreak.delete(id) } catch {} }
+    if (lavaFn && mv && Array.isArray(mv.exclusionAreasStep)) {
+      const idx = mv.exclusionAreasStep.indexOf(lavaFn)
+      if (idx >= 0) mv.exclusionAreasStep.splice(idx, 1)
+    }
+  }
 }
 
 // Рамки, которые ВИДНО (луч от глаз): рамку за стеной честно не замечаем.
@@ -89,5 +135,5 @@ function visibleOf (bot, ids, radius, count = 64) {
 }
 
 export {
-  PLACE, ROOM, BRICKS, clamp, honestDescent, look, log, placeOf, savePlace, walkTo, INFESTED, noInfested, visibleOf
+  PLACE, ROOM, BRICKS, clamp, honestDescent, look, log, placeOf, savePlace, visibleLavaAt, lavaStepCost, walkTo, INFESTED, noInfested, visibleOf
 }

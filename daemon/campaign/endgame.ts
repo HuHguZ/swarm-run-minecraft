@@ -98,6 +98,7 @@ function endCoreLack () {
     fillNow() < fillWant() ? `blocks:${fillNow()}/${fillWant()}` : ''
   ].filter(Boolean)
 }
+const canHurtEnd = () => have(/_bed$/) > 0 || (have('bow') && arrowsNow() > 0) || have(/_(sword|axe)$/) > 0
 async function checkEndEntry () {
   if (!END_SEAM || ENDKIT_OFF) return
   // Еда и отдых — до 3 заходов: у комнаты еду рвёт тактика (чешуйницы), один отказ ещё не голод (S5d s5d-N-5: «hunger 17/18» → БЛОКЕР).
@@ -130,7 +131,7 @@ async function checkEndEntry () {
   // 101/108», «47/108» → БЛОКЕР). Стоп — только физически без средства боя: ни кровати, ни лука со стрелами, ни меча/топора.
   // ND_END_GEAR_PRICE=0 — прежний стоп.
   if (lack.length && process.env.ND_END_GEAR_PRICE !== '0') {
-    const canHurt = have(/_bed$/) > 0 || (have('bow') && arrowsNow() > 0) || have(/_(sword|axe)$/) > 0
+    const canHurt = canHurtEnd()
     if (canHurt) {
       if ((state.health ?? 0) < 10) { await rest(); await refresh() }
       log(`РИСК END_SEAM: ${lack.join(', ')} — вхожу (снаряжение — цена: сборов ${endkitRuns}/3, кроватей ${have(/_bed$/)}, стрел ${arrowsNow()}, меч ${have(/_sword$/) ? 'есть' : 'нет'})`)
@@ -163,9 +164,68 @@ const SH_NETHER = process.env.ND_SH_NETHER !== '0'
 const SH_BLIND = process.env.ND_SH_BLIND === '1'
 const SH_NETHER_MIN = 500
 let shNetherTries = 0
+let shNetherTargetKey: string | null = null
+let shNetherBestDist = Infinity
+let shNetherInterrupts = 0
+const shTargetKeyOf = (T: any) => (T && Number.isFinite(T.x) && Number.isFinite(T.z)) ? `${Math.round(T.x)},${Math.round(T.z)}` : null
+function resetEndgameState () {
+  shNetherTries = 0
+  shNetherTargetKey = null
+  shNetherBestDist = Infinity
+  shNetherInterrupts = 0
+  endPrepRefused.clear()
+}
+// Цена пути к крепости: Ад 8:1 против пешком/лодкой поверху (AGENTS.md: выбор по цене, без жёстких ворот).
+function shRouteChoice (o: {
+  pos?: { x: number, z: number } | null
+  stronghold?: { x: number, z: number } | null
+  portal?: { x: number, z: number } | null
+  dimension?: string
+  obsidian?: number
+  hasDiamondPick?: boolean
+  hasIgniter?: boolean
+  hasBoat?: boolean
+  shNether?: boolean
+  canLinkNow?: boolean
+}) {
+  const S = o.stronghold
+  const P = o.pos
+  if (!S || !P || !Number.isFinite(S.x) || !Number.isFinite(S.z)) return { route: 'walk' as const, dist: 0, walkS: 0, netherS: Infinity, reason: 'no_target' }
+  const dist = Math.hypot(S.x - P.x, S.z - P.z)
+  const shNether = o.shNether !== undefined ? o.shNether : SH_NETHER
+  const obs = o.obsidian ?? 0
+  const hasFrame = obs >= 10 || !!o.hasDiamondPick
+  const canNether = shNether && (o.canLinkNow !== false) && !!o.hasIgniter && hasFrame
+  if (o.dimension === 'the_nether') {
+    const nx = Math.floor(S.x / 8); const nz = Math.floor(S.z / 8)
+    const nDist = Math.hypot(nx - P.x, nz - P.z)
+    const netherS = Math.round(nDist / 1.8 + 60 + 20)
+    return { route: canNether ? ('nether' as const) : ('walk' as const), dist: Math.round(nDist), walkS: Infinity, netherS, reason: canNether ? 'in_nether' : 'no_link_kit' }
+  }
+  const walkSpeed = o.hasBoat ? 3.5 : 3.0
+  const walkS = Math.round(dist / walkSpeed)
+  const toPortal = o.portal && Number.isFinite(o.portal.x) && Number.isFinite(o.portal.z) ? Math.hypot(o.portal.x - P.x, o.portal.z - P.z) : 0
+  const takeFrameS = obs >= 10 ? 0 : (o.hasDiamondPick ? 110 : Infinity)
+  const netherS = canNether && Number.isFinite(takeFrameS)
+    ? Math.round(toPortal / walkSpeed + 20 + takeFrameS + (dist / 8) / 1.8 + 60 + 20)
+    : Infinity
+  const useNether = canNether && dist > SH_NETHER_MIN && netherS < walkS * 0.85
+  return {
+    route: useNether ? ('nether' as const) : ('walk' as const),
+    dist: Math.round(dist),
+    walkS,
+    netherS,
+    reason: useNether ? 'cheaper_8to1' : (!canNether ? 'no_link_kit' : dist <= SH_NETHER_MIN ? 'close_enough' : 'walk_cheaper')
+  }
+}
 const atExitTarget = () => process.env.ND_EXIT_LOCAL_RETRY !== '0' && dim() === 'the_nether' && known.stronghold && state.pos &&
   Math.hypot(state.pos.x - Math.floor(known.stronghold.x / 8), state.pos.z - Math.floor(known.stronghold.z / 8)) <= 12
-const canLink = () => pendingExitFrame() || ((shNetherTries < 2 || atExitTarget()) && lighter() && (have('obsidian') >= 10 || have(PICK_DIAMOND) > 0))
+const canLink = () => {
+  const T = known.stronghold
+  const k = (T && Number.isFinite(T.x) && Number.isFinite(T.z)) ? `${Math.round(T.x)},${Math.round(T.z)}` : null
+  const tries = k && typeof shNetherTargetKey !== 'undefined' && shNetherTargetKey && k !== shNetherTargetKey ? 0 : shNetherTries
+  return pendingExitFrame() || ((tries < 2 || atExitTarget()) && lighter() && (have('obsidian') >= 10 || have(PICK_DIAMOND) > 0))
+}
 async function prepareExitSupply (T) {
   await refresh(); await sense()
   const n = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
@@ -262,6 +322,35 @@ async function prepareExitTools (T) {
   log(`набор на выход: обсидиан ${have('obsidian')}/10, огонь ${lighter() ? 'есть' : 'нет'}, удары кирок ${sit.pickLeft || 0}/${want}, палки ${have('stick')}/12, верстак ${have('crafting_table')}; ${ok ? 'готов' : 'нужно пополнить, пешком домой не иду'}`)
   return ok
 }
+async function topUpExitPickaxes (T) {
+  await refresh(); await sense()
+  if (died || sit.foes || !have('crafting_table')) return
+  const N = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
+  const me = state.pos || N
+  const dist = dim() === 'the_nether' ? Math.abs(N.x - me.x) + Math.abs(N.z - me.z) : Math.ceil((Math.abs(T.x - me.x) + Math.abs(T.z - me.z)) / 8)
+  const want = Math.min(650, Math.max(220, Math.ceil(2.2 * dist) + 96))
+  if ((sit.pickLeft || 0) >= want) return
+  const needPicks = Math.min(3, Math.max(0, Math.ceil((want - (sit.pickLeft || 0)) / 131)))
+  if (needPicks <= 0) return
+  if (have(COBBLE) < 3) return
+  const sticksNeed = Math.max(0, 2 * needPicks - have('stick'))
+  const planksNeed = sticksNeed > 0 ? 2 * Math.ceil(sticksNeed / 4) : 0
+  while (have(/_planks$/) < planksNeed && have(LOGS) && !died) {
+    const item = planksFor(); if (!item) break
+    const before = have(/_planks$/)
+    await act('craft', { item, count: 4 }); await refresh()
+    if (have(/_planks$/) <= before) break
+  }
+  if (sticksNeed > 0 && have(/_planks$/) >= 2) {
+    await act('craft', { item: 'stick', count: 4 * Math.ceil(sticksNeed / 4) })
+    await refresh()
+  }
+  for (let i = 0; i < needPicks && !died && have(COBBLE) >= 3 && have('stick') >= 2; i++) {
+    const before = have('stone_pickaxe')
+    await act('craft', { item: 'stone_pickaxe', count: 1 }); await refresh()
+    if (have('stone_pickaxe') <= before) break
+  }
+}
 async function viaNetherTo (T, why) {
   if (EXIT_KIT) {
     await refresh()
@@ -269,81 +358,140 @@ async function viaNetherTo (T, why) {
     const resuming = pendingExitFrame() && exitFrameTarget.x === T.x && exitFrameTarget.z === T.z
     if (!kit.ready && !resuming) { log(`${why}: набор на выход не готов: ${JSON.stringify(kit.need)} — до точки Края не иду`); return false }
     if (!resuming && !(await prepareExitTools(T))) return false
+  } else {
+    // Без строгого EXIT_KIT всё равно докрафтить запасные каменные кирки, если булыжник и палки уже в рюкзаке (w17a-l2-end s4: сломал кирки на полпути).
+    await topUpExitPickaxes(T)
   }
-  shNetherTries++
+  const tKey = shTargetKeyOf(T)
+  if (tKey && tKey !== shNetherTargetKey) { shNetherTargetKey = tKey; shNetherTries = 0; shNetherBestDist = Infinity; shNetherInterrupts = 0 }
   const N = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
+  const distN = () => dim() === 'the_nether' && state.pos ? Math.hypot(state.pos.x - N.x, state.pos.z - N.z) : Infinity
+  const enteredFromOw = dim() === 'overworld'
+  const prevBest = shNetherBestDist
+  let succeeded = false
+  let enteredNetherThisCall = false
   log(`${why}: через Ад к ${T.x},${T.z} — точка Ада ${N.x},${N.z}; обсидиана ${have('obsidian')}, огниво ${lighter() ? 'есть' : 'нет'}`)
-  if (dim() === 'overworld') {
-    if (known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) > 48) {
-      for (let k = 0; k < 4 && !died; k++) { await nightGuard(); if (await goToward(known.portal, 6)) break }
-    }
-    let e = await enterNether()
-    await refresh()
-    // Не дошёл до своего портала в 48 бл. (джунгли: лоза и листва — «stuck» на месте, s5e-A-3 07.10: 1456 бл. поверху и море у
-    // крепости вместо 180 бл. Ада) — ещё раз через goto к раме (копает листву), прежде чем отказаться от пути через Ад.
-    if (dim() === 'overworld' && known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) <= 48 && !died) {
-      log(`${why}: в портал не вошёл (${(e.detail && e.detail.stopped) || e.error || 'нет'}) — ещё раз к раме`)
-      await act('goto', { x: known.portal.x, y: known.portal.y, z: known.portal.z, range: 2, timeoutSeconds: 60 })
-      e = await enterNether()
+  try {
+    if (dim() === 'overworld') {
+      if (known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) > 48) {
+        for (let k = 0; k < 4 && !died; k++) { await nightGuard(); if (await goToward(known.portal, 6)) break }
+      }
+      let e = await enterNether()
       await refresh()
+      // Не дошёл до своего портала в 48 бл. (джунгли: лоза и листва — «stuck» на месте, s5e-A-3 07.10: 1456 бл. поверху и море у
+      // крепости вместо 180 бл. Ада) — ещё раз через goto к раме (копает листву), прежде чем отказаться от пути через Ад.
+      if (dim() === 'overworld' && known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) <= 48 && !died) {
+        log(`${why}: в портал не вошёл (${(e.detail && e.detail.stopped) || e.error || 'нет'}) — ещё раз к раме`)
+        await act('goto', { x: known.portal.x, y: known.portal.y, z: known.portal.z, range: 2, timeoutSeconds: 60 })
+        e = await enterNether()
+        await refresh()
+      }
+      if (!(e.detail && e.detail.went) || dim() !== 'the_nether') { log(`${why}: в Ад не вошёл`); return false }
+      enteredNetherThisCall = true
+      const d0 = distN()
+      if (d0 < shNetherBestDist) shNetherBestDist = d0
     }
-    if (!(e.detail && e.detail.went) || dim() !== 'the_nether') { log(`${why}: в Ад не вошёл`); return false }
-  }
-  if (dim() !== 'the_nether') return false
-  if (have('obsidian') >= 10) {
-    // В 3 бл. от точки Ада, а не в 6: рама в 6–7 бл. — выход наверху в 50–80 бл. от крепости (S5d s5d-p4/p5).
-    // Рама выхода повыше (y 80–112): сервер ставит выход наверху у ближайшей к (8x, y, 8z) годной точки — с рамы на y 23–65
-    // выход попадал в пещеры у крепости (s5d-p5-1: вода и зомби; s5d-N-1: капельник), с высокой — на поверхность. ND_EXIT_HIGH=0 — выкл.
-    await goToward({ x: N.x, z: N.z, ...(process.env.ND_EXIT_HIGH !== '0' ? { ry: 96, rdy: 16 } : {}) }, 3)
-    await refresh()
-    if (died || dim() !== 'the_nether') return false
-    // Сетка не довела, а до точки ≤ 60 бл. (goToward штрекует только дальше 60) — штрек к точке: s5d-H-8 07.10 — «по сетке дальше пути
-    // нет» в 24 бл., link пешком «pathfinder не нашёл» 4.5 игр. мин, потом домой и поверху.
-    const left = state.pos ? Math.hypot(state.pos.x - N.x, state.pos.z - N.z) : 0
-    if (left > 8 && left <= 60) {
-      await act('nether_tunnel', { x: N.x, z: N.z, radius: 4, ironOk: !nextBastion(), timeoutSeconds: Math.round(120 + left * 3) })
+    if (dim() !== 'the_nether') return false
+    if (have('obsidian') >= 10) {
+      // Многоотрезковый ход по Аду: один тупик штрека («нет приближения к цели») не сдаёт 180-блочный путь на 1500-блочный обход поверху.
+      for (let leg = 0; leg < 3 && dim() === 'the_nether' && !died && !strategyInterrupted; leg++) {
+        const left0 = distN()
+        if (left0 < shNetherBestDist) shNetherBestDist = left0
+        if (left0 <= 12) break
+        if (leg === 0) {
+          // В 3 бл. от точки Ада, а не в 6: рама в 6–7 бл. — выход наверху в 50–80 бл. от крепости (S5d s5d-p4/p5).
+          // Рама выхода повыше (y 80–112): сервер ставит выход наверху у ближайшей к (8x, y, 8z) годной точки. ND_EXIT_HIGH=0 — выкл.
+          await goToward({ x: N.x, z: N.z, ...(process.env.ND_EXIT_HIGH !== '0' ? { ry: 96, rdy: 16 } : {}) }, 3)
+          await refresh()
+          if (died || strategyInterrupted || dim() !== 'the_nether') return false
+          const left1 = distN()
+          if (left1 < shNetherBestDist) shNetherBestDist = left1
+          if (left1 <= 12) break
+          if (left1 <= left0 - 16) continue
+        }
+        await topUpExitPickaxes(T)
+        if (died || strategyInterrupted || dim() !== 'the_nether') return false
+        const leftNow = distN()
+        if (leftNow <= 12) break
+        if (leftNow <= 64) {
+          await act('nether_tunnel', { x: N.x, z: N.z, radius: 4, ironOk: !nextBastion(), timeoutSeconds: Math.round(120 + leftNow * 3) })
+        } else if (state.pos) {
+          // Боковой обход кармана/пещеры, на котором встал прямой штрек (±24 бл. поперёк вектора на цель на плече 64 бл.).
+          const dx = N.x - state.pos.x; const dz = N.z - state.pos.z
+          const d = Math.hypot(dx, dz) || 1
+          const step = Math.min(64, d)
+          const side = leg % 2 === 1 ? 1 : -1
+          const wp = { x: Math.round(state.pos.x + (dx / d) * step - (dz / d) * 24 * side), z: Math.round(state.pos.z + (dz / d) * step + (dx / d) * 24 * side) }
+          log(`${why}: прямой штрек встал (${Math.round(leftNow)} бл.) — обходной штрек через ${wp.x},${wp.z}`)
+          await act('nether_tunnel', { x: wp.x, z: wp.z, radius: 5, ironOk: !nextBastion(), timeoutSeconds: 210 })
+        }
+        await refresh()
+        if (died || strategyInterrupted || dim() !== 'the_nether') return false
+        const leftAfter = distN()
+        if (leftAfter < shNetherBestDist) shNetherBestDist = leftAfter
+        if (leftAfter <= 24) break
+        if (leftAfter > leftNow - 10) break
+      }
+    }
+    // Точка выхода у бастиона (S5e 07.10, честно — по видимому: блоки бастиона в памяти глаз в 32 бл., брут видим/слышим): рама там —
+    // бруты (s5d-R-3/T-3, s5e-M-3/G-3 на сиде −7145914149339214824: «slain by Piglin Brute»). Отойти от центра увиденного бастиона на
+    // 40 бл. (в Аду; наверху это ~320 бл. дальше от крепости — дешевле смерти) и раму ставить там. ND_EXIT_BASTION=0 — прежнее.
+    let TT = T
+    if (dim() === 'the_nether' && process.env.ND_EXIT_BASTION !== '0' && state.pos && !died) {
+      const sb = await act('perceive', { mode: 'seen', re: '^(gilded_blackstone|polished_blackstone_bricks|cracked_polished_blackstone_bricks|chiseled_polished_blackstone|polished_blackstone_brick_(slab|stairs|wall))$', max: 40, maxDist: 32 })
+      const en = await act('perceive', { mode: 'entities', radius: 24 })
+      const seen = (sb.detail && sb.detail.seen) || []
+      const brutes = ((en.detail && en.detail.entities) || []).filter(e => e && /piglin_brute/.test(e.name || ''))
+      if (seen.length >= 3 || brutes.length) {
+        const pts = seen.length ? seen : brutes.map(e => e.pos || e.lastPos).filter(Boolean)
+        const C = pts.length ? { x: pts.reduce((s, q) => s + q.x, 0) / pts.length, z: pts.reduce((s, q) => s + q.z, 0) / pts.length } : state.pos
+        const N0 = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
+        let dx = N0.x - C.x; let dz = N0.z - C.z
+        const L = Math.hypot(dx, dz)
+        if (L < 1) { dx = -(T.z / 8 - state.pos.z); dz = T.x / 8 - state.pos.x }
+        const n = Math.hypot(dx, dz) || 1
+        const N2 = { x: Math.round(C.x + dx / n * 40), z: Math.round(C.z + dz / n * 40) }
+        log(`${why}: у точки выхода бастион (блоков ${seen.length}, брутов ${brutes.length}) — рама в 40 бл. от него: точка Ада ${N2.x},${N2.z}`)
+        await goToward({ x: N2.x, z: N2.z }, 3)
+        await refresh()
+        if (died || dim() !== 'the_nether') return false
+        TT = { x: N2.x * 8 + 4, z: N2.z * 8 + 4 }
+      }
+    }
+    for (let k = 0; k < 2 && dim() === 'the_nether' && !died && !strategyInterrupted; k++) {
+      const obsBefore = have('obsidian')
+      const t = await act('stronghold', { mode: 'travel', x: TT.x, z: TT.z, go: false, timeoutSeconds: 420 })
       await refresh()
-      if (died || dim() !== 'the_nether') return false
+      const td = t.detail || {}
+      if (dim() === 'the_nether' && have('obsidian') < obsBefore && (td.build || td.link)) setExitFrameTarget({ ...TT })
+      if (dim() === 'overworld') setExitFrameTarget(null)
+      log(`${why}: travel — ${dim() === 'overworld' ? 'вышел наверх' : 'ещё в Аду'}${td.stopped ? ': ' + td.stopped : ''}`)
+    }
+    await readMemory()
+    succeeded = dim() === 'overworld' && !!state.pos && Math.hypot(T.x - state.pos.x, T.z - state.pos.z) <= (TT === T ? 320 : 480)
+    return succeeded
+  } finally {
+    // Прерывание тактикой/тайм-аутом стратегии или реальное приближение к цели по Аду не сжигает лимит shNetherTries (w17a-l2-end s1..s4).
+    if (succeeded) {
+      shNetherInterrupts = 0
+    } else if (!died) {
+      const nowD = distN()
+      const linkProgressed = enteredNetherThisCall || (Number.isFinite(nowD) && nowD <= prevBest - 12)
+      if (Number.isFinite(nowD) && nowD < shNetherBestDist) shNetherBestDist = nowD
+      if (linkProgressed) {
+        shNetherInterrupts = 0
+      } else if (strategyInterrupted) {
+        shNetherInterrupts++
+        if (shNetherInterrupts >= 4) { shNetherTries++; shNetherInterrupts = 0 }
+      } else if (enteredFromOw && dim() === 'overworld') {
+        shNetherTries++
+      } else if (dim() === 'the_nether') {
+        shNetherTries++
+      }
     }
   }
-  // Точка выхода у бастиона (S5e 07.10, честно — по видимому: блоки бастиона в памяти глаз в 32 бл., брут видим/слышим): рама там —
-  // бруты (s5d-R-3/T-3, s5e-M-3/G-3 на сиде −7145914149339214824: «slain by Piglin Brute»). Отойти от центра увиденного бастиона на
-  // 40 бл. (в Аду; наверху это ~320 бл. дальше от крепости — дешевле смерти) и раму ставить там. ND_EXIT_BASTION=0 — прежнее.
-  let TT = T
-  if (dim() === 'the_nether' && process.env.ND_EXIT_BASTION !== '0' && state.pos && !died) {
-    const sb = await act('perceive', { mode: 'seen', re: '^(gilded_blackstone|polished_blackstone_bricks|cracked_polished_blackstone_bricks|chiseled_polished_blackstone|polished_blackstone_brick_(slab|stairs|wall))$', max: 40, maxDist: 32 })
-    const en = await act('perceive', { mode: 'entities', radius: 24 })
-    const seen = (sb.detail && sb.detail.seen) || []
-    const brutes = ((en.detail && en.detail.entities) || []).filter(e => e && /piglin_brute/.test(e.name || ''))
-    if (seen.length >= 3 || brutes.length) {
-      const pts = seen.length ? seen : brutes.map(e => e.pos || e.lastPos).filter(Boolean)
-      const C = pts.length ? { x: pts.reduce((s, q) => s + q.x, 0) / pts.length, z: pts.reduce((s, q) => s + q.z, 0) / pts.length } : state.pos
-      const N0 = { x: Math.floor(T.x / 8), z: Math.floor(T.z / 8) }
-      let dx = N0.x - C.x; let dz = N0.z - C.z
-      const L = Math.hypot(dx, dz)
-      if (L < 1) { dx = -(T.z / 8 - state.pos.z); dz = T.x / 8 - state.pos.x }
-      const n = Math.hypot(dx, dz) || 1
-      const N2 = { x: Math.round(C.x + dx / n * 40), z: Math.round(C.z + dz / n * 40) }
-      log(`${why}: у точки выхода бастион (блоков ${seen.length}, брутов ${brutes.length}) — рама в 40 бл. от него: точка Ада ${N2.x},${N2.z}`)
-      await goToward({ x: N2.x, z: N2.z }, 3)
-      await refresh()
-      if (died || dim() !== 'the_nether') return false
-      TT = { x: N2.x * 8 + 4, z: N2.z * 8 + 4 }
-    }
-  }
-  for (let k = 0; k < 2 && dim() === 'the_nether' && !died; k++) {
-    const obsBefore = have('obsidian')
-    const t = await act('stronghold', { mode: 'travel', x: TT.x, z: TT.z, go: false, timeoutSeconds: 420 })
-    await refresh()
-    const td = t.detail || {}
-    if (dim() === 'the_nether' && have('obsidian') < obsBefore && (td.build || td.link)) setExitFrameTarget({ ...TT })
-    if (dim() === 'overworld') setExitFrameTarget(null)
-    log(`${why}: travel — ${dim() === 'overworld' ? 'вышел наверх' : 'ещё в Аду'}${td.stopped ? ': ' + td.stopped : ''}`)
-  }
-  await readMemory()
-  return dim() === 'overworld' && !!state.pos && Math.hypot(T.x - state.pos.x, T.z - state.pos.z) <= (TT === T ? 160 : 480)
 }
 
 export { OBSIDIAN_END, obsidianEnd, ARROWS_END, BUCKETS_END, fillNow, fillWant, waterWant, ENDKIT_OFF, END_SEAM,
-  endPrepRelevant, endPrepOffer, pricedEndPrep, checkEndEntry, endkitPending, SH_NETHER, SH_BLIND, SH_NETHER_MIN,
-  canLink, viaNetherTo }
+  endPrepRelevant, endPrepOffer, pricedEndPrep, canHurtEnd, checkEndEntry, endkitPending, SH_NETHER, SH_BLIND, SH_NETHER_MIN,
+  shRouteChoice, canLink, viaNetherTo, resetEndgameState }

@@ -2,34 +2,78 @@
 // Бой с драконом (fightDragon) — шаги оборота: опасность и эндермены, здоровье, запасы (вода, эндерняк), станция
 // кроватей у фонтана, бой без станции (меч сидящему, кристаллы, место у портала, стрелы, ожидание).
 import {
-  gameClock, findItem, FILLER_RE, sleep, CENTER, stepTo, dragonOf, phaseOf, PHASE, digDownTo, SITTING
+  gameClock, findItem, FILLER_RE, sleep, CENTER, stepTo, dragonOf, phaseOf, PHASE, digDownTo, SITTING, overlap, playerBox, inflate
 } from '../dig-down-to'
 import { hunters, doing, pickSpot, nearPillar, overCloud, crystalsOf, nearEdge } from '../fall-guard'
 import { dangerAt, countOf, evade, lookAtSafe } from '../evade-raw'
 import { waterToHotbar, onSpike, getDown, onOwnPillar, tidy, bedHere, rangedShot, chooseStation } from '../station-plan'
-import { headPoint } from '../pillar-plan'
+import { headPoint, stationBedPlaced } from '../pillar-plan'
 import { sitRec, blindKnown, hazardNow } from './sight-zones'
-import { refillBucket, walkTo, heal, clearOfClouds, hideAndHeal, fightEnderman } from './walk'
+import { refillBucket, walkTo, heal, clearOfClouds, canHealNow, hideAndHeal, fightEnderman } from './walk'
 import { perchAttack } from './perch'
 import { destroyCrystals, mineEndStone } from './crystals'
 import { type Fight, type FightTick, type Turn } from './fight-state'
 import { stationStep } from './station'
 
+// На добивании мечом без кроватей во время посадки не уводить бота по ложным сработкам:
+// «будет облако огня» (прогноз до дыхания — perchAttack поставит подставку выше CLOUD_SLAB=0.5)
+// и «голова дракона» на буфере HURT_PAD=1.5 вне реальной 1.05 коробки (w20 s1: 301 увод, w24 s2: 0 урона за 12м).
+function isSwordPerchFalseHazard (bot: any, ph: any, me: any, ctx: any, bad: any): boolean {
+  if (!bad || countOf(bot, /_bed$/) >= 1 || !SITTING.has(ph)) return false
+  const hp = bot.health ?? 20
+  if (hp < (canHealNow(bot) ? 12 : 5)) return false
+  if (bad.kind === 'будет облако огня') return true
+  if (bad.kind === 'голова дракона' && ctx && ctx.parts &&
+      !overlap(playerBox(me), inflate(ctx.parts.head, 1.05)) &&
+      !overlap(playerBox(me), inflate(ctx.parts.neck, 1.05))) return true
+  return false
+}
+
+// Срочное выживание ПЕРЕД fightPillar/fightBedsPlan: смертельные облако/фаербол (dangerAt) и критическое хп ≤ 7 не должны
+// голодать из-за входов в чашу столба или цикла посадки. Исключение — только активное окно готовой кровати на посадке.
+export async function fightCriticalSurvive (fx: Fight, t: FightTick): Promise<Turn> {
+  const { session, ctl, rep, stats, bot } = fx
+  const { ph, ctx } = t
+  const me = t.me = bot.entity.position
+  const window = t.window = SITTING.has(ph) || ph === PHASE.LANDING || ph === PHASE.TAKEOFF
+  const readyBedWindow = (window && !!fx.st && !!bedHere(bot, fx.st)) ||
+    (!!ctl.bedsOnly && !!(ctl.pillar && ctl.pillar.built) && ph === PHASE.LANDING &&
+      (countOf(bot, /_bed$/) > 0 || !!stationBedPlaced(bot, ctl)))
+  const bad = dangerAt(bot, me, ctx)
+  if (bad && !isSwordPerchFalseHazard(bot, ph, me, ctx, bad)) {
+    const lethal = /облако|фаербол/.test(String(bad.kind || ''))
+    if (!readyBedWindow || lethal || (bot.health ?? 20) < 12) {
+      await evade(bot, ctl, stats, { ...bad, ctx })
+      return 'next'
+    }
+  }
+  const perched = t.perched = overCloud(bot)
+  if ((bot.health ?? 20) <= 7 && !perched && canHealNow(bot) && !(readyBedWindow && ph === PHASE.LANDING && (bot.health ?? 20) >= 6)) {
+    await hideAndHeal(session, ctl, rep, stats, { until: 16 })
+    return 'next'
+  }
+}
+
 export async function fightSurvive (fx: Fight, t: FightTick): Promise<Turn> {
   const { session, ctl, rep, stats, bot } = fx
   const { ph, ctx } = t
   const me = t.me = bot.entity.position
-  // 1. Опасность под ногами — отойти.
+  // 1. Опасность под ногами — отойти (кроме ложных сработок мечом на посадке).
   const bad = dangerAt(bot, me, ctx)
-  if (bad) { await evade(bot, ctl, stats, { ...bad, ctx }); return 'next' }
+  if (bad && !isSwordPerchFalseHazard(bot, ph, me, ctx, bad)) { await evade(bot, ctl, stats, { ...bad, ctx }); return 'next' }
   // 2. Злой эндермен (бил нас) — отбиться; посадку не бросать ради него,
-  // если кровать у головы уже ждёт.
+  // если кровать у головы уже ждёт или на посадке мечом эндермен не вплотную (perchHitPest отобьётся с подставки).
   const angry = hunters(bot, 3.5).sort((a: any, b: any) => a.position.distanceTo(me) - b.position.distanceTo(me))[0]
   const window = t.window = SITTING.has(ph) || ph === PHASE.LANDING || ph === PHASE.TAKEOFF
-  if (angry && !(window && fx.st && bedHere(bot, fx.st))) {
+  const swordPerchSkipEnderman = !fx.st && countOf(bot, /_bed$/) < 1 && SITTING.has(ph) &&
+    (bot.health ?? 20) >= (canHealNow(bot) ? 10 : 6) && !!angry && angry.position.distanceTo(me) >= 2.4
+  if (angry && !(window && fx.st && bedHere(bot, fx.st)) && !swordPerchSkipEnderman) {
     await fightEnderman(session, ctl, stats, angry, () => {
       const p2 = phaseOf(bot, dragonOf(bot))
-      return !!fx.st && (p2 === PHASE.LANDING || SITTING.has(p2)) && bedHere(bot, fx.st)
+      if (!!fx.st && (p2 === PHASE.LANDING || SITTING.has(p2)) && bedHere(bot, fx.st)) return true
+      if (!fx.st && countOf(bot, /_bed$/) < 1 && (p2 === PHASE.ROARING || p2 === PHASE.FLAMING) &&
+          (bot.health ?? 20) >= (canHealNow(bot) ? 12 : 7) && angry.position.distanceTo(bot.entity.position) > 3.5) return true
+      return false
     })
     await sleep(50)
     return 'next'
@@ -50,9 +94,11 @@ export async function fightSurvive (fx: Fight, t: FightTick): Promise<Turn> {
       return 'next'
     }
   }
-  if (bot.health <= 7 && !window && !perched) { await hideAndHeal(session, ctl, rep, stats, { until: 16 }); return 'next' }
+  if (bot.health <= 7 && !window && !perched && canHealNow(bot)) { await hideAndHeal(session, ctl, rep, stats, { until: 16 }); return 'next' }
   if (bot.health <= 14 && !window && !perched) await clearOfClouds(session, ctl, stats)
-  if ((bot.health <= 14 || bot.food < 16) && !(busy && bot.health > 8)) await heal(session, ctl, rep, stats, { hard: bot.health <= 14 })
+  const swordSitHold = countOf(bot, /_bed$/) < 1 && SITTING.has(ph) && (bot.health ?? 20) >= 14 && (bot.food ?? 20) >= 18
+  const needEat = bot.health <= 15 || ((bot.health ?? 20) < 19 && (bot.food ?? 20) < 18) || (bot.food ?? 20) <= 14
+  if (canHealNow(bot) && needEat && !(busy && bot.health > 8) && !swordSitHold) await heal(session, ctl, rep, stats, { hard: bot.health <= 14 })
 }
 
 export async function fightSupplies (fx: Fight, t: FightTick): Promise<Turn> {
@@ -130,23 +176,36 @@ export async function fightFlying (fx: Fight, t: FightTick): Promise<Turn> {
   // 5. Без станции: сидит — к голове с мечом (только видящий, см. perchAttack).
   if (!stationed && SITTING.has(ph)) { await perchAttack(session, ctl, rep, stats, track); await sleep(50); return 'next' }
   // Кристалл на обелиске ещё жив (не сбили в начале) — снова за ним, пока
-  // дракон летает: иначе он лечит дракона на 2 хп/с (d5-17, d5-22).
-  if (!window && !perched && gameClock.now() >= fx.crystalRetry && crystalsOf(bot).some(c => c.pillar)) {
+  // дракон летает: иначе он лечит дракона на 2 хп/с (d5-17, d5-22). Повторять, только если есть чем сбить.
+  const crystalsLeft = crystalsOf(bot).filter(c => c.pillar)
+  const hasBowArrows = !!findItem(bot, /^bow$/) && countOf(bot, /arrow$/) > 0
+  const hasPick = !!findItem(bot, /_pickaxe$/)
+  const hasWater = !!findItem(bot, /^water_bucket$/) || !!findItem(bot, /^bucket$/)
+  const canTower = hasWater && (countOf(bot, FILLER_RE) >= 24 || hasPick)
+  const dragonHpNow = t.hp ?? 200
+  const canBreakAnyCrystal = dragonHpNow > 40 && crystalsLeft.some(c => c.bars > 0 ? (hasPick && hasWater && (hasBowArrows || canTower)) : (hasBowArrows || canTower))
+  if (!window && !perched && gameClock.now() >= fx.crystalRetry && canBreakAnyCrystal) {
     fx.crystalRetry = gameClock.now() + 60000
     stats.crystalRetry = (stats.crystalRetry || 0) + 1
-    if (ctl.trace) ctl.trace.ev('crystalRetry', { left: crystalsOf(bot).filter(c => c.pillar).length })
-    await destroyCrystals(session, ctl, rep, stats, { deadline: Math.min(deadline, gameClock.now() + 150000) })
+    if (ctl.trace) ctl.trace.ev('crystalRetry', { left: crystalsLeft.length })
+    await destroyCrystals(session, ctl, rep, stats, { deadline: Math.min(deadline, gameClock.now() + (hasBowArrows ? 150000 : 210000)) })
     return 'next'
   }
-  // 6. Летает: без станции — держаться у портала в 10–16 блоках.
+  // 6. Летает: без станции — при чистом мече (0 кроватей, 0 стрел) держимся на кольце 14.8–16.2:
+  // строго снаружи круга посадки (landing r=14.5 — 0 лишних evade!) и строго внутри STAY_R (16.5 — 0 keepInScan!).
   const fromC = Math.hypot(me.x - CENTER.x, me.z - CENTER.z)
+  const swordRing = countOf(bot, /_bed$/) < 1 && countOf(bot, /arrow$/) === 0
+  const rMinWait = swordRing ? 14.8 : 9
+  const rMaxWait = swordRing ? 16.2 : 14
+  const outOfBand = swordRing ? (fromC > 17.5 || fromC < 14.2) : (fromC > 18 || fromC < 7)
   // Садится, сидит, взлетает — не возвращаться к фонтану (там его крылья и
   // коридор взлёта): отошли от них — там и стоять до конца посадки.
-  if (!stationed && !window && !perched && (fromC > 18 || fromC < 7 || nearEdge(bot, me, 2))) {
-    const spot = pickSpot(bot, CENTER, { rMin: 9, rMax: 14, avoid: f => nearPillar(bot, f, 2) })
+  if (!stationed && !window && !perched && (outOfBand || nearEdge(bot, me, 2))) {
+    const spot = pickSpot(bot, CENTER, { rMin: rMinWait, rMax: rMaxWait, avoid: f => nearPillar(bot, f, 2) })
     doing(ctl, 'fight:reposition')
     if (spot) {
-      if (spot.feet.distanceTo(me) > 8) await walkTo(session, ctl, spot.feet, { range: 1, timeoutMs: 12000 })
+      const fromBowl = fromC < 5
+      if (spot.feet.distanceTo(me) > 8 || fromBowl) await walkTo(session, ctl, spot.feet, { range: 1, timeoutMs: 12000, portal: fromBowl })
       else await stepTo(bot, ctl, spot.feet, { ms: 2500, stopAt: 0.5 })
     } else await sleep(200)
     return 'next'
@@ -163,8 +222,8 @@ export async function fightFlying (fx: Fight, t: FightTick): Promise<Turn> {
       return 'next'
     }
   }
-  // Пока ждём — смотреть на дракона (но не в глаза эндерменам) и есть.
-  if (bot.food < 18 && !window) await tidy(session, ctl, rep, stats)
+  // Пока ждём — смотреть на дракона (но не в глаза эндерменам) и есть только при нужде (не сжигать отбивную на hp=20 food=17).
+  if ((((bot.health ?? 20) < 19 && bot.food < 18) || bot.food <= 14) && !window) await tidy(session, ctl, rep, stats)
   await lookAtSafe(bot, parts.bodyC)
   await sleep(100)
 }

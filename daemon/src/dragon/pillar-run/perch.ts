@@ -1,12 +1,12 @@
 'use strict'
 // Бой с драконом (dragon/pillar-run.ts): насест: кровать в голову, уход спереди, подход к насесту, удар по голове.
 // perchAttack — оркестр насеста: состояние — объект pa (PerchAttack), фазы до удара и шаги цикла удара — ниже.
-import { gameClock, Vec3, overlap, playerBox, inflate, findItem, FILLER_RE, cloudsOf, DEBUG, dbg, sleep, CENTER, isSolid, yieldTick, stepTo, dragonOf, phaseOf, PHASE, items, build, EYE, SITTING, partsOf, clearControls, PHASE_RU, hpOf, fireballsOf, pvp, BREATH_R, boxDist, PART, cloudHits, HEAD_AHEAD, BREATH_AHEAD, zonesOf } from '../dig-down-to'
+import { gameClock, Vec3, overlap, playerBox, inflate, findItem, FILLER_RE, cloudsOf, DEBUG, dbg, sleep, CENTER, isSolid, yieldTick, stepTo, dragonOf, phaseOf, PHASE, items, build, EYE, SITTING, partsOf, clearControls, PHASE_RU, hpOf, fireballsOf, pvp, BREATH_R, boxDist, PART, cloudHits, HEAD_AHEAD, BREATH_AHEAD, zonesOf, pick } from '../dig-down-to'
 import { hunters, doing, inClouds, pickSpot, nearPillar, r1, podiumTop, HOLE_TOP, duckPlan, duck, breathOf, standY, hasEffect, sight, takeoffBoxes, STAY_R, awayFromHead, hitBy, straightWalkable, usePotion } from '../fall-guard'
 import { dangerAt, countOf, evade, noteNear, sneakPlace, lookAtSafe, segPoint2, SCAN_RANGE, bedPlan, takeoffSidestep } from '../evade-raw'
-import { meleeSpot } from '../pillar-plan'
-import { sitRec, sightKey, sitState, blindKnown, takeoffOnHit, hazardNow } from './sight-zones'
-import { walkTo, heal } from './walk'
+import { meleeSpot, bowlMeleeSpot } from '../pillar-plan'
+import { sitRec, sightKey, sitState, blindKnown, takeoffOnHit, hazardNow, noteSitDamage } from './sight-zones'
+import { walkTo, heal, canHealNow } from './walk'
 
 
 async function bedBlast (session, ctl, rep, stats, track) {
@@ -223,6 +223,7 @@ interface PerchAttack {
   d: any
   parts: any
   rec: any
+  bowl: any
   spot: any
   through: boolean
   perch: any
@@ -236,6 +237,258 @@ interface PerchAttack {
   lastSwing: number
   lastHp: number
   t0: number
+}
+
+// 1.21.11 урон по телу дракона: dmg/4 + min(dmg, 1). Меч (1.6/с) даёт значительно больший DPS по телу, чем топор (0.8-1.0/с):
+// stone_sword 3.60 DPS vs stone_axe 2.60 DPS, iron_sword 4.00 DPS vs iron_axe 2.93 DPS.
+const BODY_WEAPON_STATS: Record<string, [number, number]> = {
+  netherite_sword: [8, 1.6], diamond_sword: [7, 1.6], iron_sword: [6, 1.6],
+  stone_sword: [5, 1.6], copper_sword: [5, 1.6], golden_sword: [4, 1.6], wooden_sword: [4, 1.6],
+  netherite_axe: [10, 1.0], diamond_axe: [9, 1.0], iron_axe: [9, 0.9],
+  stone_axe: [9, 0.8], copper_axe: [9, 0.8], golden_axe: [7, 1.0], wooden_axe: [7, 0.8],
+  trident: [9, 1.1]
+}
+
+function bestBodyWeapon (bot) {
+  const carried = bot.inventory?.items?.() || []
+  const off = bot.inventory?.slots?.[45]
+  const all = off ? carried.concat(off) : carried
+  let best = null
+  let bestDps = 0
+  for (const it of all) {
+    if (!it || !it.name) continue
+    const st = BODY_WEAPON_STATS[it.name]
+    if (!st) continue
+    const dps = (st[0] / 4 + Math.min(st[0], 1)) * st[1]
+    if (dps > bestDps + 1e-6) { best = it; bestDps = dps }
+  }
+  return best || items.bestWeapon(bot)
+}
+
+function bodyCooldownMs (item) {
+  if (item && /_sword$/.test(item.name)) return 575
+  return Math.max(525, pvp.cooldownMs(item) - 50)
+}
+
+// Безопасное добивание сидящего видящего дракона из бедроковой чаши фонтана (y = P - 4):
+// 0 урона дыханием (облако в 6.5..11 бл. впереди), 0 урона крыльями на взлёте (max.y = P - 2.2 <= Y - 2.0),
+// пробиваем строго > 50 HP за одну посадку (~13-14с stone_sword), принудительно сбрасывая sittingDamageReceived = 0.
+async function bowlPerchAttack (pa: PerchAttack): Promise<void> {
+  const { bot, ctl, session, stats, track } = pa
+  const bowl = pa.bowl
+  pa.perch = { at: Math.round(hpOf(bot, pa.d) ?? 0), hits: 0, dmg: 0, head: 0, body: 0, bowl: true }
+  stats.perches.push(pa.perch)
+  doing(ctl, 'perch:bowl-approach')
+  const standing = () => {
+    const dd = dragonOf(bot)
+    if (!dd) return false
+    const p = phaseOf(bot, dd)
+    return SITTING.has(p)
+  }
+  const nearHead = () => {
+    const dd = dragonOf(bot)
+    if (!dd) return false
+    const pp = partsOf(bot, dd, track)
+    const pb = playerBox(bot.entity.position)
+    return overlap(pb, inflate(pp.head, 1.35)) || overlap(pb, inflate(pp.neck, 1.35))
+  }
+  const holdTakeoffInBowl = async () => {
+    clearControls(bot)
+    bot.setControlState('sneak', true)
+    try {
+      const tWait = gameClock.now()
+      while (!ctl.aborted && gameClock.now() - tWait < 3000) {
+        const dd = dragonOf(bot)
+        if (!dd || phaseOf(bot, dd) !== PHASE.TAKEOFF) break
+        if (dd.position.y > bowl.P + 5 || Math.hypot(dd.position.x - CENTER.x, dd.position.z - CENTER.z) > 14) break
+        if (inClouds(cloudsOf(bot), bot.entity.position, 0.5) || fireballsOf(bot).some(f => f.ticks < 25)) break
+        await sleep(50)
+      }
+    } finally {
+      bot.setControlState('sneak', false)
+    }
+  }
+  const handleAbortApproach = async (why: string) => {
+    pa.perch.why = why
+    const dd = dragonOf(bot)
+    if (!dd) return
+    const p = phaseOf(bot, dd)
+    if (p === PHASE.TAKEOFF) {
+      const meNow = bot.entity.position
+      if (Math.hypot(meNow.x - CENTER.x, meNow.z - CENTER.z) <= 3.0 && meNow.y <= bowl.P - 3.5) {
+        await holdTakeoffInBowl()
+      } else if (Math.hypot(meNow.x - CENTER.x, meNow.z - CENTER.z) < 8) {
+        await takeoffSidestep(bot, ctl, dd, 'взлёт на подходе к чаше')
+      }
+      return
+    }
+    if (nearHead()) {
+      const pp = partsOf(bot, dd, track)
+      await stepTo(bot, ctl, awayFromHead(dd, pp, bot.entity.position, 3.5), { ms: 900, stopAt: 0.4 }).catch(() => {})
+    }
+  }
+  const stopApproach = () => !standing() ? 'уже взлетел' : nearHead() ? 'голова рядом' : null
+  const me0 = bot.entity.position
+  const atBowl = () => Math.hypot(bot.entity.position.x - bowl.feet.x, bot.entity.position.z - bowl.feet.z) <= 0.65 &&
+    Math.abs(bot.entity.position.y - bowl.feet.y) <= 0.45
+  if (!atBowl()) {
+    // На 4-м огне посадка вот-вот кончится взлётом — не лезть через обод чаши под крылья.
+    if (pa.rec && pa.rec.flames >= 4) { pa.perch.why = 'четвёртый огонь — не вхожу'; return }
+    // Заход в чашу строго с ТЫЛА/СБОКУ от морды и облака дыхания (along <= 0), с полным HURT_PAD (hazards: true),
+    // чтобы ни один диагональный шаг не срезал через шею дракона (w31 s4).
+    const rx = me0.x - pa.d.position.x; const rz = me0.z - pa.d.position.z
+    const dist0 = Math.hypot(rx, rz)
+    const ang = dist0 > 0.1 ? Math.acos(Math.max(-1, Math.min(1, (rx * pa.parts.dir.x + rz * pa.parts.dir.z) / dist0))) : Math.PI
+    if (ang < 1.35 && dist0 > 4.5) {
+      const side = Math.sign(rx * pa.parts.dir.z - rz * pa.parts.dir.x) || 1
+      const pickWp = (perpK: number, dirK: number) => {
+        for (const s2 of [side, -side]) {
+          const px = pa.parts.dir.z * s2; const pz = -pa.parts.dir.x * s2
+          const tx = pa.d.position.x + px * perpK + pa.parts.dir.x * dirK
+          const tz = pa.d.position.z + pz * perpK + pa.parts.dir.z * dirK
+          const wy = standY(bot, tx, tz, bowl.feet.y, 4, 6)
+          if (wy == null) continue
+          const cand = new Vec3(tx, wy, tz)
+          if (inClouds(cloudsOf(bot), cand, 1.0) || nearPillar(bot, cand, 1.5)) continue
+          return cand
+        }
+        return null
+      }
+      // Если стоим прямо перед мордой (ang < 0.7) — сперва обогнуть край облака, затем выйти в тыл/бок (dir=-1.5).
+      const wps = ang < 0.7 ? [pickWp(9.5, 8.5), pickWp(8.5, -1.5)] : [pickWp(8.5, -1.5)]
+      for (const wp of wps) {
+        if (!wp) continue
+        await walkTo(session, ctl, wp, { range: 2.0, timeoutMs: 4000, sprint: true, hazards: true, stopIf: stopApproach })
+        if (!standing()) { await handleAbortApproach('уже взлетел'); return }
+        if (nearHead()) { await handleAbortApproach('шея рядом'); return }
+      }
+    }
+    if (!atBowl()) {
+      const w = await walkTo(session, ctl, bowl.feet, { range: 0.45, timeoutMs: 6500, sprint: true, portal: true, hazards: true, stopIf: stopApproach })
+      if (!standing()) { await handleAbortApproach('уже взлетел'); return }
+      if (nearHead()) { await handleAbortApproach('шея рядом'); return }
+      if (!atBowl()) {
+        await stepTo(bot, ctl, bowl.feet, { ms: 900, sprint: false, stopAt: 0.2, portal: true, clouds: true, stop: () => !standing() || nearHead() })
+      }
+      if (!atBowl() && (!w.ok || Math.hypot(bot.entity.position.x - bowl.feet.x, bot.entity.position.z - bowl.feet.z) > 1.0 || bot.entity.position.y > bowl.P - 3.5)) {
+        await handleAbortApproach(w.why || 'не дошёл до чаши')
+        return
+      }
+    }
+  }
+  clearControls(bot)
+  pa.perch.reached = true
+  doing(ctl, 'perch:bowl-melee')
+  const weapon = bestBodyWeapon(bot)
+  const alreadyHeld = !!(weapon && bot.heldItem && bot.heldItem.name === weapon.name)
+  if (weapon && !alreadyHeld) await bot.equip(weapon, 'hand').catch(() => {})
+  let nextReady = gameClock.now() + (alreadyHeld ? 0 : bodyCooldownMs(weapon))
+  let lastHp = hpOf(bot, pa.d)
+  const t0 = gameClock.now()
+  while (!ctl.aborted && gameClock.now() - t0 < 45000) {
+    await yieldTick()
+    pa.d = track.tick()
+    if (!pa.d) break
+    const ph = phaseOf(bot, pa.d)
+    const hp = hpOf(bot, pa.d)
+    if (hp != null && lastHp != null && hp < lastHp) {
+      const lost = lastHp - hp
+      pa.perch.dmg += lost
+      stats.dmg += lost
+      if (sitRec && sitRec.id === pa.d.id && !sitRec.ended) sitRec.dmg = (sitRec.dmg || 0) + lost
+      lastHp = hp
+    }
+    noteSitDamage(bot, pa.d, ph)
+    if (hp != null && hp <= 0) { pa.perch.left = 'убит'; break }
+    if (ph === PHASE.DYING) { pa.perch.left = 'умирает'; break }
+    if (ph === PHASE.TAKEOFF) {
+      // Приседаем на дне чаши (feet.y = P - 4, max.y = P - 2.50 <= wing.min.y), не вылезая на обод под крылья!
+      pa.perch.left = 'взлёт — переждал в чаше'
+      await holdTakeoffInBowl()
+      break
+    }
+    if (!SITTING.has(ph)) { pa.perch.left = `фаза ${PHASE_RU[ph] ?? ph}`; break }
+    const rc = sitState(pa.d, ph, gameClock.now())
+    if (rc) noteNear(rc, pa.d, bot, gameClock.now())
+    const feet = bot.entity.position
+    const bad = dangerAt(bot, feet, { clouds: cloudsOf(bot), fireballs: fireballsOf(bot).filter(f => f.ticks < 30), parts: null, breath: null })
+    if (bad) { pa.perch.left = bad.kind; break }
+    const hitAt = hitBy.get(pa.d.id)
+    if (hitAt && hitAt > t0) {
+      pa.perch.left = 'ударил дракон'
+      if (rc) rc.hitBack = gameClock.now()
+      break
+    }
+    const minBowlHp = canHealNow(bot) ? 10 : 4
+    if (bot.health <= minBowlHp) { pa.perch.left = `мало хп (${Math.round(bot.health)})`; break }
+    pa.parts = partsOf(bot, pa.d, track)
+    const pbNow = playerBox(feet)
+    if (overlap(pbNow, inflate(pa.parts.head, 1.05)) || overlap(pbNow, inflate(pa.parts.neck, 1.05))) {
+      pa.perch.left = 'голова/шея вплотную'
+      break
+    }
+    // Возвращаться в клетку чаши при подъёме (feet.y > P - 3.4) ТОЛЬКО если стоим на земле (обод),
+    // иначе собственный прыжок к высокому body (d.y >= P + 0.62) мгновенно обрывал удар (w31 s4)!
+    if (Math.hypot(feet.x - bowl.feet.x, feet.z - bowl.feet.z) > 0.7 || (bot.entity.onGround && feet.y > bowl.P - 3.4)) {
+      clearControls(bot)
+      await stepTo(bot, ctl, bowl.feet, { ms: 700, sprint: false, stopAt: 0.2, portal: true, clouds: true, stop: () => !standing() || nearHead() })
+      continue
+    }
+    const pest: any = hunters(bot, 3.2)[0]
+    if (pest && gameClock.now() >= nextReady) {
+      const axe = findItem(bot, /^(stone|iron|diamond|netherite)_axe$/)
+      if (axe && (!bot.heldItem || bot.heldItem.name !== axe.name)) {
+        await bot.equip(axe, 'hand').catch(() => {})
+        nextReady = gameClock.now() + pvp.cooldownMs(axe)
+        await sleep(25)
+        continue
+      }
+      await bot.lookAt(pest.position.offset(0, 1.3, 0), true).catch(() => {})
+      bot.attack(pest)
+      pa.perch.pests = (pa.perch.pests || 0) + 1
+      nextReady = gameClock.now() + pvp.cooldownMs(bot.heldItem)
+      await sleep(25)
+      continue
+    }
+    const eye = feet.offset(0, EYE, 0)
+    const reach = boxDist(eye, pa.parts.body)
+    const ax = Math.max(pa.parts.body.min.x + 0.25, Math.min(eye.x, pa.parts.body.max.x - 0.25))
+    const ay = pa.parts.body.min.y + 0.1
+    const az = Math.max(pa.parts.body.min.z + 0.25, Math.min(eye.z, pa.parts.body.max.z - 0.25))
+    const aim = new Vec3(ax, ay, az)
+    await lookAtSafe(bot, aim)
+    const now = gameClock.now()
+    const standingReach = boxDist(new Vec3(feet.x, bowl.feet.y + EYE, feet.z), pa.parts.body)
+    const needJump = standingReach > 2.99 && boxDist(new Vec3(feet.x, bowl.feet.y + EYE + 1.0, feet.z), pa.parts.body) <= 2.99
+    if (needJump && now >= nextReady - 250 && bot.entity.onGround && SITTING.has(ph)) bot.setControlState('jump', true)
+    else bot.setControlState('jump', false)
+    // При прыжке бьём ТОЛЬКО на спуске ниже коробки крыльев (feet.y + 1.8 <= d.y - 2.02),
+    // чтобы даже удар, запускающий TAKEOFF (>50 HP), не поймал нас в воздухе под крыльями!
+    const safeSwingHeight = !needJump || bot.entity.onGround ||
+      (((bot.entity.velocity && bot.entity.velocity.y) ?? 0) <= 0 && feet.y + 1.8 <= pa.d.position.y - 2.02)
+    if (now >= nextReady && reach <= 2.99 && safeSwingHeight) {
+      const w = bestBodyWeapon(bot)
+      if (w && (!bot.heldItem || bot.heldItem.name !== w.name)) {
+        await bot.equip(w, 'hand').catch(() => {})
+        nextReady = gameClock.now() + bodyCooldownMs(w)
+        await sleep(20)
+        continue
+      }
+      const dv = aim.minus(eye)
+      const len = dv.norm()
+      const blocked = len > 1e-4 && pick.blockOnRay(bot, eye, dv.scaled(1 / len), Math.min(len, 3.0))
+      if (!blocked) {
+        bot.attack({ id: pa.d.id + PART.body })
+        pa.perch.hits++
+        pa.perch.body++
+        stats.melee++
+        nextReady = now + bodyCooldownMs(bot.heldItem)
+      }
+    }
+    await sleep(15)
+  }
+  clearControls(bot)
+  pa.perch.hpAfter = pa.d ? Math.round(hpOf(bot, pa.d) ?? 0) : 0
 }
 
 // Значения одного оборота цикла удара (прежние const тела while, нужные нескольким шагам).
@@ -276,9 +529,11 @@ async function perchSeen (pa: PerchAttack): Promise<Turn> {
     await keepInScan(session, ctl, stats, pa.d, pa.parts)
     return 'stop'
   }
+  pa.bowl = !(ctl.beds && countOf(bot, /_bed$/) > 0) && !blindKnown(pa.rec) ? bowlMeleeSpot(bot, pa.d, pa.parts) : null
+  const inBowlNow = !!(pa.bowl && Math.hypot(bot.entity.position.x - CENTER.x, bot.entity.position.z - CENTER.z) <= 3.0 && bot.entity.position.y <= pa.bowl.P - 3.3)
   {
     const phNow = phaseOf(bot, pa.d)
-    if (pa.rec && phNow === PHASE.SCANNING && (pa.rec.roared || !blindKnown(pa.rec))) {
+    if (!inBowlNow && pa.rec && phNow === PHASE.SCANNING && (pa.rec.roared || !blindKnown(pa.rec))) {
       doing(ctl, 'perch:scan')
       const bad = hazardNow(bot, { parts: pa.parts })
       if (bad) await evade(bot, ctl, stats, bad)
@@ -293,7 +548,10 @@ async function perchSeen (pa: PerchAttack): Promise<Turn> {
   }
   // Нырнули до взлёта слепого — сидеть в яме до конца посадки.
   if (pa.rec && pa.rec.ducked) { doing(ctl, 'perch:ducked'); await lookAtSafe(bot, pa.parts.headC); await sleep(150); return 'stop' }
-  if (pa.rec && (pa.rec.flames >= 4 || (pa.rec.dmg || 0) >= 44 || pa.rec.hitBack)) {
+  // На добивании (hp <= 45 и хп бота >= 12) или в бедроковой чаше (pa.bowl) порог 44 урона за посадку не обрывает бой — добиваем до смерти или штатного взлёта.
+  const hpSeen = hpOf(bot, pa.d)
+  const lethalSeen = hpSeen != null && hpSeen <= 45 && bot.health >= 12
+  if (pa.rec && (pa.rec.hitBack || (!pa.bowl && (pa.rec.flames >= 4 || (!lethalSeen && (pa.rec.dmg || 0) >= 44))))) {
     await leaveFront(session, ctl, stats, pa.d, pa.rec)
     return 'stop'
   }
@@ -306,15 +564,21 @@ async function perchHealBeds (pa: PerchAttack): Promise<Turn> {
       bot.entity.position.distanceTo(pa.d.position) > HEAD_AHEAD + 3) {
     await heal(session, ctl, rep, stats, { hard: true })
   }
-  if (bot.health < 12) {
-    await heal(session, ctl, rep, stats, { hard: true })
-    if (bot.health < 10) { stats.skippedPerch = (stats.skippedPerch || 0) + 1; await sleep(300); return 'stop' }
+  const canHeal = canHealNow(bot)
+  if (canHeal && (bot.health < 15 || (bot.health < 18 && (bot.food ?? 20) < 18))) {
+    await heal(session, ctl, rep, stats, { hard: bot.health < 13 })
+    if (bot.health < 11) { stats.skippedPerch = (stats.skippedPerch || 0) + 1; await sleep(300); return 'stop' }
+  } else if (!canHeal && bot.health < 4) {
+    stats.skippedPerch = (stats.skippedPerch || 0) + 1; await sleep(300); return 'stop'
   }
   // Удар может поднять его на взлёт (накопленный сидячий урон у 50), а у головы
-  // мы в коридоре взлёта: голова и крылья — до 11 хп. Только с запасом хп.
-  if (takeoffOnHit() && bot.health < 16) {
-    await heal(session, ctl, rep, stats, { hard: true })
-    if (bot.health < 16) { stats.skippedPerch = (stats.skippedPerch || 0) + 1; await sleep(300); return 'stop' }
+  // мы в коридоре взлёта: голова и крылья — до 11 хп. Только с запасом хп (на добивании ≤ 24 хп порог ниже: дракон умрёт раньше взлёта).
+  // Без еды и при сытости < 18 ждать лечения бесполезно (w23-l2-sh-dragon s2): атакуем посадку при hp >= 5.
+  const hpNowH = hpOf(bot, pa.d)
+  const takeoffMinHp = !canHeal ? 5 : (hpNowH != null && hpNowH <= 24 ? 12 : 16)
+  if (!pa.bowl && takeoffOnHit() && bot.health < takeoffMinHp) {
+    if (canHeal) await heal(session, ctl, rep, stats, { hard: true })
+    if (bot.health < takeoffMinHp) { stats.skippedPerch = (stats.skippedPerch || 0) + 1; await sleep(300); return 'stop' }
   }
   // Кровати с собой — сперва они (урон сразу, у головы не стоять). Не вышло
   // трижды подряд без единого взрыва — дальше только меч.
@@ -335,13 +599,27 @@ async function perchHealBeds (pa: PerchAttack): Promise<Turn> {
 
 async function perchSpot (pa: PerchAttack): Promise<Turn> {
   const { bot, ctl, stats } = pa
-  pa.spot = meleeSpot(bot, pa.d, pa.parts, { blind: blindKnown(pa.rec) })
+  // Бедроковая чаша фонтана (видящий, 0 кроватей): бьём body с y = P - 4 без урона от облака дыхания и без расхода еды/блоков.
+  if (pa.bowl && !(ctl.beds && countOf(bot, /_bed$/) > 0)) {
+    await bowlPerchAttack(pa)
+    return 'stop'
+  }
+  const allClouds = cloudsOf(bot)
+  // Собственное сидячее облако огня перед мордой определяем по горизонтали XZ (высота подиума P=64..65 даёт dy=4..5,
+  // из-за чего 3D distanceTo > BREATH_AHEAD+3 ошибочно считало дыхание дракона фаерболом — w24-l2-sh-dragon s2).
+  const isSittingFlame = (c: any) =>
+    c.r >= BREATH_R - 0.5 &&
+    Math.hypot(c.pos.x - pa.parts.headC.x, c.pos.z - pa.parts.headC.z) <= BREATH_AHEAD + 3.5 &&
+    Math.abs(c.pos.y - pa.parts.headC.y) <= 8
+  const flame = allClouds.find(isSittingFlame) || null
+  const phSpot = phaseOf(bot, pa.d)
+  pa.spot = meleeSpot(bot, pa.d, pa.parts, { blind: blindKnown(pa.rec), flame, wideCone: phSpot === PHASE.ROARING || phSpot === PHASE.FLAMING })
   if (!pa.spot) { stats.noSpot++; return 'stop' }
-  // Облака фаерболов у фонтана (живут 30 с, растут до 7) — к голове сквозь
+  // Облака фаерболов (не сидячий огонь): отказываем только если сама точка удара в чужом облаке фаербола.
+  // НЕ проверяем straightWalkable при пустом fb или через чашу портала — perchWalk умеет обходить фонтан через viaFront/walkTo.
   {
-    const fb = cloudsOf(bot).filter(c => c.r < BREATH_R - 0.3 || c.pos.distanceTo(pa.parts.headC) > BREATH_AHEAD + 3)
-    const me1 = bot.entity.position
-    if (inClouds(fb, pa.spot.ground, 1) || !straightWalkable(bot, me1, pa.spot.ground, zonesOf(fb))) {
+    const fb = allClouds.filter(c => !isSittingFlame(c))
+    if (fb.length > 0 && inClouds(fb, pa.spot.ground, 0.8)) {
       stats.perchCloudy = (stats.perchCloudy || 0) + 1
       doing(ctl, 'perch:cloudy')
       const bad = hazardNow(bot)
@@ -350,26 +628,34 @@ async function perchSpot (pa: PerchAttack): Promise<Turn> {
       return 'stop'
     }
   }
-  // Огонь уже лежит — к голове идти сквозь него (подставка ставится на месте,
+  // Огонь уже лежит — к голове идти сквозь край облака и сразу на подставку (CLOUD_SLAB=0.5):
+  // пробежать 3–5 бл. стоит 0–3 хп и даёт 44–50 урона по дракону, тогда как ожидание 10с × 4 = 0 урона за всю посадку (w24 s2).
   const onSpot = Math.hypot(bot.entity.position.x - pa.spot.ground.x, bot.entity.position.z - pa.spot.ground.z) < 0.8 && bot.entity.position.y >= pa.spot.feet.y - 0.01
-  const flame = cloudsOf(bot).find(c => c.pos.distanceTo(pa.parts.headC) < BREATH_AHEAD + 3 && c.r >= BREATH_R - 0.5)
   pa.through = false
-  if (flame && !onSpot && Math.hypot(pa.spot.ground.x - flame.pos.x, pa.spot.ground.z - flame.pos.z) < flame.r + 1) {
-    // Облако огня живёт 10 с, а огонь повторяется каждые ~13 с: ждать его
-    const brave = (bot.health >= 19 || (hasEffect(bot, 'absorption') && bot.health >= 16)) && !(ctl.beds && countOf(bot, /_bed$/) > 0) &&
-      bot.entity.position.distanceTo(pa.spot.ground) < 9 && countOf(bot, FILLER_RE) >= pa.spot.lift
+  const spotInBreath = (flame && Math.hypot(pa.spot.ground.x - flame.pos.x, pa.spot.ground.z - flame.pos.z) < flame.r + 1) ||
+    (phSpot === PHASE.ROARING && pa.spot.breath && Math.hypot(pa.spot.ground.x - pa.spot.breath.pos.x, pa.spot.ground.z - pa.spot.breath.pos.z) < pa.spot.breath.r + 1)
+  if (!onSpot && spotInBreath) {
+    const hpSpot = hpOf(bot, pa.d)
+    const canHeal = canHealNow(bot)
+    const foodOk = (bot.food ?? 20) >= 18
+    const braveMinHp = !canHeal ? 7 : (hpSpot != null && hpSpot <= 45 ? (foodOk ? 12 : 15) : (foodOk ? 14 : 16))
+    const brave = (bot.health >= braveMinHp || (hasEffect(bot, 'absorption') && bot.health >= Math.min(11, braveMinHp))) && !(ctl.beds && countOf(bot, /_bed$/) > 0) &&
+      bot.entity.position.distanceTo(pa.spot.ground) < 24 && countOf(bot, FILLER_RE) >= pa.spot.lift
     if (!brave) {
-      stats.waitedFlame = (stats.waitedFlame || 0) + 1
-      await sleep(300)
-      return 'stop'
+      if (flame) {
+        stats.waitedFlame = (stats.waitedFlame || 0) + 1
+        await sleep(300)
+        return 'stop'
+      }
+    } else {
+      pa.through = true
     }
-    pa.through = true
   }
   pa.perch = { at: Math.round(hpOf(bot, pa.d)), hits: 0, dmg: 0, head: 0, body: 0 }
   doing(ctl, 'perch:approach')
   if (pa.through) pa.perch.throughFlame = true
   stats.perches.push(pa.perch)
-  pa.hz = pa.through ? 'noclouds' : true
+  pa.hz = pa.through ? 'melee-noclouds' : 'melee'
 }
 
 async function perchWalk (pa: PerchAttack): Promise<Turn> {
@@ -378,16 +664,29 @@ async function perchWalk (pa: PerchAttack): Promise<Turn> {
   // pathfinder (между ботом и головой часто чаша портала и столб).
   pa.me = bot.entity.position
   pa.standing = () => SITTING.has(phaseOf(bot, dragonOf(bot))) || phaseOf(bot, dragonOf(bot)) === PHASE.LANDING
-  // Шаг к подставке — не в голову и не в шею: пока идём, дракон доворачивает
+  // Шаг к подставке — не в голову и не в шею: реальная серверная коробка урона inflate(..., 1.0),
+  // meleeSpot держит meleePad=1.15 — порог 1.08 ниже meleePad, чтобы не срывать подход к своей же точке.
   pa.nearHead = () => {
     const dd = dragonOf(bot)
     if (!dd) return false
     const pp = partsOf(bot, dd, track)
     const pb = playerBox(bot.entity.position)
-    return overlap(pb, inflate(pp.head, 1.4)) || overlap(pb, inflate(pp.neck, 1.4))
+    return overlap(pb, inflate(pp.head, 1.08)) || overlap(pb, inflate(pp.neck, 1.08))
   }
+  const cloudMinHp = canHealNow(bot) ? 12 : 6
+  let inCloudSince = 0
+  const cloudTooLong = () => {
+    const inC = inClouds(cloudsOf(bot), bot.entity.position, 0.2)
+    if (!inC) { inCloudSince = 0; return false }
+    if (!inCloudSince) inCloudSince = gameClock.now()
+    return gameClock.now() - inCloudSince > 1600
+  }
+  const stopAir = () => !pa.standing() ? 'уже взлетел' : pa.nearHead() ? 'голова рядом' : (pa.through && bot.health < cloudMinHp) ? 'мало хп в облаке' : (pa.through && cloudTooLong()) ? 'застрял в облаке' : null
   // Сбоку к голове не подходить — её дуга (см. dangerAt, sweep): сначала выйти
   // на ось морды подальше, потом шагнуть к ней спереди.
+  // ВАЖНО (w29 s4: смерть от дыхания у (-9,64,8), r=12.1 — ровно HEAD_AHEAD+5!):
+  // viaFront НИКОГДА не идёт с 'melee-noclouds' и заглушённым cloudReflex: если точка front в облаке,
+  // пропускаем viaFront и идём с обходом облаков прямо к краю pa.spot.ground.
   {
     const rx = pa.me.x - pa.d.position.x; const rz = pa.me.z - pa.d.position.z
     const h = Math.hypot(rx, rz)
@@ -396,38 +695,73 @@ async function perchWalk (pa: PerchAttack): Promise<Turn> {
     if (!blindKnown(pa.rec) && (ang > 0.45 || h < HEAD_AHEAD)) {
       const front = pa.d.position.offset(pa.parts.dir.x * (HEAD_AHEAD + 5), 0, pa.parts.dir.z * (HEAD_AHEAD + 5))
       const fy = standY(bot, front.x, front.z, pa.spot.ground.y, 4, 6)
-      if (fy != null) {
+      if (fy != null && !inClouds(cloudsOf(bot), new Vec3(front.x, fy, front.z), 1.0)) {
         pa.perch.viaFront = true
-        await walkTo(session, ctl, new Vec3(front.x, fy, front.z), { range: 1.5, timeoutMs: 8000, hazards: pa.hz })
+        await walkTo(session, ctl, new Vec3(front.x, fy, front.z), { range: 1.5, timeoutMs: 6000, sprint: true, hazards: 'melee', stopIf: stopAir })
+        if (!pa.standing()) { pa.perch.why = 'уже взлетел'; return 'stop' }
+        if (pa.nearHead()) { pa.perch.why = 'шея довернулась к нам'; await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 3), { ms: 900, stopAt: 0.4 }); return 'stop' }
         pa.me = bot.entity.position
       }
     }
   }
-  if (Math.hypot(pa.me.x - pa.spot.ground.x, pa.me.z - pa.spot.ground.z) > 0.6) {
-    let r: any = pa.me.distanceTo(pa.spot.ground) < 5 ? await stepTo(bot, ctl, pa.spot.ground, { ms: 2000, stopAt: 0.25, sprint: false, clouds: !pa.through, stop: () => !pa.standing() || pa.nearHead() || (!pa.through && !!inClouds(cloudsOf(bot), bot.entity.position, 0.3)) }) : { ok: false }
-    if (pa.nearHead()) { pa.perch.why = 'шея довернулась к нам'; await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 3), { ms: 900, stopAt: 0.4 }); return 'stop' }
-    if (!r.ok && pa.standing()) r = await walkTo(session, ctl, pa.spot.ground, { range: 0, timeoutMs: 9000, hazards: pa.hz })
-    if (!r.ok && Math.hypot(bot.entity.position.x - pa.spot.ground.x, bot.entity.position.z - pa.spot.ground.z) > 0.8) { pa.perch.why = r.why; return 'stop' }
-    await stepTo(bot, ctl, pa.spot.ground, { ms: 800, sprint: false, stopAt: 0.12, stop: pa.nearHead, clouds: !pa.through })
+  const bailCloudIfUnsafe = async (why: string) => {
+    ctl.perchThrough = false
+    pa.perch.why = why
+    const c = inClouds(cloudsOf(bot), bot.entity.position, 0.4)
+    if (c) await evade(bot, ctl, pa.stats, { kind: 'облако', c }).catch(() => {})
+    return 'stop' as Turn
+  }
+  // Во время короткого финального рывка к подставке у головы (pa.through) глушим cloudReflex,
+  // только пока хватает ХП (>= cloudMinHp) и не застряли в облаке (> 1.6 с).
+  if (pa.through && bot.health >= cloudMinHp) ctl.perchThrough = true
+  try {
+    if (Math.hypot(pa.me.x - pa.spot.ground.x, pa.me.z - pa.spot.ground.z) > 0.6) {
+      const dist0 = pa.me.distanceTo(pa.spot.ground)
+      const directOk = dist0 < 5 || (dist0 < 8 && Math.abs(pa.me.y - pa.spot.ground.y) < 1.5 && straightWalkable(bot, pa.me, pa.spot.ground, pa.through ? [] : zonesOf(cloudsOf(bot))))
+      let r: any = directOk ? await stepTo(bot, ctl, pa.spot.ground, { ms: 2000, stopAt: 0.25, sprint: dist0 > 2.5, clouds: !pa.through, stop: () => !pa.standing() || pa.nearHead() || (pa.through ? (bot.health < cloudMinHp || cloudTooLong()) : !!inClouds(cloudsOf(bot), bot.entity.position, 0.3)) }) : { ok: false }
+      if (!pa.standing()) { pa.perch.why = 'уже взлетел'; return 'stop' }
+      if (pa.nearHead()) { pa.perch.why = 'шея довернулась к нам'; await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 3), { ms: 900, stopAt: 0.4 }); return 'stop' }
+      if (pa.through && (bot.health < cloudMinHp || cloudTooLong())) return await bailCloudIfUnsafe('выход из облака на подходе')
+      if (!r.ok && pa.standing()) r = await walkTo(session, ctl, pa.spot.ground, { range: 0.45, timeoutMs: 6500, sprint: true, hazards: pa.hz, stopIf: stopAir })
+      if (!pa.standing()) { pa.perch.why = 'уже взлетел'; return 'stop' }
+      if (pa.nearHead()) { pa.perch.why = 'шея довернулась к нам'; await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 3), { ms: 900, stopAt: 0.4 }); return 'stop' }
+      if (pa.through && (bot.health < cloudMinHp || cloudTooLong() || /облак/.test(String(r.why || '')))) return await bailCloudIfUnsafe(r.why || 'выход из облака на подходе')
+      if (!r.ok && Math.hypot(bot.entity.position.x - pa.spot.ground.x, bot.entity.position.z - pa.spot.ground.z) > 0.8) { pa.perch.why = r.why; return 'stop' }
+      if (Math.hypot(bot.entity.position.x - pa.spot.ground.x, bot.entity.position.z - pa.spot.ground.z) > 0.25) {
+        await stepTo(bot, ctl, pa.spot.ground, { ms: 550, sprint: false, stopAt: 0.15, stop: () => !pa.standing() || pa.nearHead() || (pa.through && bot.health < cloudMinHp), clouds: !pa.through })
+      }
+    }
+    if (!pa.standing()) { pa.perch.why = 'уже взлетел'; return 'stop' }
+    if (pa.through && bot.health < cloudMinHp) return await bailCloudIfUnsafe('мало хп в облаке')
+  } finally {
+    ctl.perchThrough = false
   }
 }
 
-async function perchMount (pa: PerchAttack): Promise<void> {
+async function perchMount (pa: PerchAttack): Promise<Turn> {
   const { bot, ctl } = pa
   pa.perch.reached = true
   doing(ctl, 'perch:melee')
-  // Блок (или два) под себя — стоять над облаком огня.
+  // Блок (или два) под себя — стоять над облаком огня (или достать высокую голову, если meleeSpot выбрал lift > 0).
   pa.blindNow = () => blindKnown(pa.rec)
-  for (let tries = 0; tries < 2 && !pa.blindNow() && countOf(bot, FILLER_RE) >= pa.spot.lift && Math.floor(bot.entity.position.y + 0.01) < pa.spot.feet.y; tries++) {
+  for (let tries = 0; tries < 2 && pa.spot.lift > 0 && countOf(bot, FILLER_RE) >= pa.spot.lift && Math.floor(bot.entity.position.y + 0.01) < pa.spot.feet.y; tries++) {
     const t = await build.towerUp(bot, ctl, Math.max(1, pa.spot.feet.y - Math.floor(bot.entity.position.y + 0.01)))
     pa.perch.pedestal = (pa.perch.pedestal || 0) + t.placed
   }
-  // Подставка не встала: пока дракон дышит, облако ляжет прямо под ноги — стоять
-  // рядом с головой можно только до огня.
+  // Подставка не встала, а стоим прямо в облаке дыхания — немедленно уйти (6 урона/с магией!).
   pa.perch.low = Math.floor(bot.entity.position.y + 0.01) < pa.spot.feet.y
+  if (pa.perch.low) {
+    const c = inClouds(cloudsOf(bot), bot.entity.position, 0.3)
+    if (c) {
+      pa.perch.left = 'подставка не встала в облаке'
+      await evade(bot, ctl, pa.stats, { kind: 'облако', c }).catch(() => {})
+      return 'stop'
+    }
+  }
   pa.weapon = items.bestWeapon(bot)
-  if (pa.weapon) await bot.equip(pa.weapon, 'hand').catch(() => {})
-  pa.nextReady = gameClock.now() + 100
+  const alreadyHeld = !!(pa.weapon && bot.heldItem && bot.heldItem.name === pa.weapon.name)
+  if (pa.weapon && !alreadyHeld) await bot.equip(pa.weapon, 'hand').catch(() => {})
+  pa.nextReady = gameClock.now() + (alreadyHeld ? 0 : 100)
   pa.lastSwing = 0
   pa.lastHp = hpOf(bot, pa.d)
   pa.t0 = gameClock.now()
@@ -443,6 +777,7 @@ async function perchHitTrack (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
   if (!SITTING.has(tk.ph)) {
     // Взлёт от нашего удара (сидячий урон перевалил за 50 — он копится на все
     if (tk.ph === PHASE.TAKEOFF) { pa.perch.left = 'взлёт — вбок'; await takeoffSidestep(bot, ctl, pa.d, 'взлёт от удара') }
+    else pa.perch.left = `фаза ${PHASE_RU[tk.ph] ?? tk.ph}`
     return 'stop'
   }
   tk.rc = sitState(pa.d, tk.ph, gameClock.now())
@@ -450,10 +785,18 @@ async function perchHitTrack (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
   if (pa.perch.low && !pa.blindNow() && (tk.ph === PHASE.ROARING || tk.ph === PHASE.FLAMING)) { pa.perch.left = 'огонь, подставки нет'; if (tk.rc) tk.rc.noPedestal = gameClock.now(); return 'stop' }
   // Видящий снова высматривает — голова пойдёт по дуге: отойти до рёва.
   if (tk.ph === PHASE.SCANNING && tk.rc && tk.rc.roared) { pa.perch.left = 'высматривает — отойти'; await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 3), { ms: 900, stopAt: 0.4 }); return 'stop' }
-  // Четвёртый огонь или ≥ 44 за посадку — уходить от морды до взлёта.
-  if (tk.rc && (tk.rc.flames >= 4 || (tk.rc.dmg || 0) >= 44)) { pa.perch.left = tk.rc.flames >= 4 ? 'четвёртый огонь' : 'снято 44'; return 'stop' }
-  // Слепой взлетит на ~4.6 с — к 3.4 с нырнуть (или уйти, если не копается).
-  if (tk.rc && !tk.rc.roared && gameClock.now() - tk.rc.t0 > 3400) {
+  // Четвёртый огонь, ≥ 44 за посадку или накопленный sitAcc у взлёта (>50) при малом хп — отойти от морды ДО взлёта.
+  const hpTk = hpOf(bot, pa.d)
+  const lethalTk = hpTk != null && hpTk <= 45 && bot.health >= (canHealNow(bot) ? 14 : 8)
+  const riskyTakeoff = pa.perch.hits > 0 && takeoffOnHit() && bot.health < (canHealNow(bot) ? 16 : 6)
+  if (tk.rc && (tk.rc.flames >= 4 || (!lethalTk && ((tk.rc.dmg || 0) >= 44 || riskyTakeoff)))) {
+    pa.perch.left = tk.rc.flames >= 4 ? 'четвёртый огонь' : (riskyTakeoff ? 'взлёт на следующем ударе' : 'снято 44')
+    clearControls(bot)
+    await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, bot.entity.position, 4), { ms: 900, stopAt: 0.4 })
+    return 'stop'
+  }
+  // Слепой взлетит на ~4.95 с (99 тиков) — к 4.0 с нырнуть (ранний порог 3.4 с срывал удары сразу после подхода, w17c s1/s3/s4).
+  if (tk.rc && !tk.rc.roared && gameClock.now() - tk.rc.t0 > 4000) {
     clearControls(bot)
     const F = Math.floor(pa.d.position.y - HOLE_TOP - 0.15)
     pa.perch.ducked = duckPlan(bot, F) ? await duck(bot, ctl, F) : false
@@ -469,8 +812,9 @@ async function perchHitGuard (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
   pa.parts = partsOf(bot, pa.d, track)
   tk.feet = bot.entity.position
   const eye = tk.feet.offset(0, EYE, 0)
-  // Облако уже под ногами или голова наехала — сойти.
-  const ctx = { clouds: cloudsOf(bot), fireballs: fireballsOf(bot).filter(f => f.ticks < 30), parts: pa.parts, breath: null }
+  // Облако уже под ногами или фаербол — сойти. parts здесь null, т.к. dangerAt проверяет HURT_PAD=1.5 прямо на границе
+  // meleeSpot и срывал посадку на 1-м тике до удара (w17c s2: 26 заходов и 15 урона); голову/шею проверяет блок ниже (1.05 + hitBy).
+  const ctx = { clouds: cloudsOf(bot), fireballs: fireballsOf(bot).filter(f => f.ticks < 30), parts: null, breath: null }
   const bad = dangerAt(bot, tk.feet, ctx)
   if (bad) { pa.perch.left = bad.kind; return 'stop' }
   // Ударил сам дракон (голова, шея — наша оценка их коробок разошлась с
@@ -482,11 +826,17 @@ async function perchHitGuard (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
     await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, tk.feet, 4), { ms: 1200, stopAt: 0.4 })
     return 'stop'
   }
+  const minMeleeHp = canHealNow(bot) ? 12 : 4
+  if (bot.health <= minMeleeHp) {
+    pa.perch.left = `мало хп (${Math.round(bot.health)})`
+    clearControls(bot)
+    await stepTo(bot, ctl, awayFromHead(pa.d, pa.parts, tk.feet, 4), { ms: 1200, stopAt: 0.4 })
+    return 'stop'
+  }
   tk.reach = boxDist(eye, pa.parts.head)
-  // Дракон довернул голову — раздутые голова и шея уже рядом: отступить
-  // сразу, по оси морды назад, и выбрать место заново.
+  // Дракон довернул голову — реальная серверная коробка урона inflate(..., 1.0) вплотную (1.05): отступить и переставиться.
   const pbNow = playerBox(tk.feet)
-  if (overlap(pbNow, inflate(pa.parts.head, 1.2)) || overlap(pbNow, inflate(pa.parts.neck, 1.2))) {
+  if (overlap(pbNow, inflate(pa.parts.head, 1.05)) || overlap(pbNow, inflate(pa.parts.neck, 1.05))) {
     pa.perch.backed = (pa.perch.backed || 0) + 1
     clearControls(bot)
     const back = awayFromHead(pa.d, pa.parts, tk.feet, 3)
@@ -502,17 +852,19 @@ async function perchHitMove (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
     pa.perch.dbgAt = gameClock.now()
     dbg('perch', 'phase', PHASE_RU[tk.ph], 'head', pa.parts.headC.toString(), 'me', tk.feet.toString(), 'reach', tk.reach.toFixed(2), 'hp', hpOf(bot, pa.d), 'yaw', pa.d.yaw.toFixed(2))
   }
-  if (tk.reach > 3.4) {
-    // Дракон повернулся: переставиться.
+  // Закрыть мёртвую зону 3.0..3.4 (w17b-l2-dragon-e2e): раньше perchHitMove не двигался до 3.4, а perchHitSwing бил только <= 3.0.
+  const jumpHelps = tk.reach > 3.0 && boxDist(tk.feet.offset(0, EYE + 1.0, 0), pa.parts.head) <= 2.95
+  if (tk.reach > 2.95 && !jumpHelps) {
+    // Дракон повернулся или мы стоим чуть дальше 3.0: переставиться.
     pa.perch.moved = (pa.perch.moved || 0) + 1
     if (pa.perch.moved > 3) return 'stop'
-    const again = meleeSpot(bot, pa.d, pa.parts)
+    const again = meleeSpot(bot, pa.d, pa.parts, { blind: pa.blindNow() })
     if (!again) return 'stop'
     // Голова ушла далеко (довернулся) — не бегать за ней вокруг дракона сквозь
     if (Math.hypot(again.ground.x - tk.feet.x, again.ground.z - tk.feet.z) > 3 || inClouds(cloudsOf(bot), again.ground, 1)) { pa.perch.left = 'голова ушла далеко'; return 'stop' }
     clearControls(bot)
-    await stepTo(bot, ctl, again.ground, { ms: 2500, stopAt: 0.2, stop: () => (hitBy.get(pa.d.id) || 0) > pa.t0 })
-    if (countOf(bot, FILLER_RE) > 0) await build.towerUp(bot, ctl, 1)
+    await stepTo(bot, ctl, again.ground, { ms: 2500, stopAt: 0.2, stop: () => !pa.standing() || pa.nearHead() || (hitBy.get(pa.d.id) || 0) > pa.t0 })
+    if (again.lift > 0 && countOf(bot, FILLER_RE) > 0 && Math.floor(bot.entity.position.y + 0.01) < again.feet.y) await build.towerUp(bot, ctl, 1)
     return 'next'
   }
 }
@@ -536,7 +888,9 @@ async function perchHitSwing (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
   const { bot, stats } = pa
   await lookAtSafe(bot, pa.parts.headC)
   // Крита по дракону НЕТ: Player.canCriticalAttack требует, чтобы цель была
-  // LivingEntity, а часть дракона — EnderDragonPart (сверено по байткоду;
+  // LivingEntity, а часть дракона — EnderDragonPart (сверено по байткоду 1.21.11).
+  // Лишний прыжок на 1-блоковой подставке выносит reach за 3.0 и ломает серию ударов — прыгаем только если
+  // стоим низко и прыжок реально приближает глаза к голове (≤ 2.95).
   const now = gameClock.now()
   const hp = hpOf(bot, pa.d)
   if (hp != null && pa.lastHp != null && hp < pa.lastHp) {
@@ -546,10 +900,11 @@ async function perchHitSwing (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
     if (sitRec && sitRec.id === pa.d.id && !sitRec.ended) sitRec.dmg = (sitRec.dmg || 0) + lost
     pa.lastHp = hp
   }
-  if (now >= pa.nextReady - 350 && bot.entity.onGround) bot.setControlState('jump', true)
+  const needJumpReach = tk.reach > 3.0 && boxDist(tk.feet.offset(0, EYE + 1.0, 0), pa.parts.head) <= 2.95
+  if (needJumpReach && now >= pa.nextReady - 250 && bot.entity.onGround) bot.setControlState('jump', true)
   else bot.setControlState('jump', false)
   const airborne = !bot.entity.onGround
-  if (now >= pa.nextReady && (airborne || now >= pa.nextReady + 300)) {
+  if (now >= pa.nextReady && (!needJumpReach || airborne || now >= pa.nextReady + 250)) {
     // Столб под ноги (переставились) берёт в руку булыжник — и удар
     const w = items.bestWeapon(bot)
     if (w && (!bot.heldItem || bot.heldItem.name !== w.name)) {
@@ -558,11 +913,17 @@ async function perchHitSwing (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
       await sleep(50)
       return 'next'
     }
-    if (tk.reach <= 3.0) {
-      bot.attack({ id: pa.d.id + PART.head })
+    const eye = tk.feet.offset(0, EYE, 0)
+    const partId = tk.reach <= 3.0
+      ? PART.head
+      : (hp != null && hp <= 10 && pa.parts.neck && boxDist(eye, pa.parts.neck) <= 3.0)
+          ? PART.neck
+          : (hp != null && hp <= 10 && pa.parts.body && boxDist(eye, pa.parts.body) <= 3.0 ? PART.body : null)
+    if (partId != null) {
+      bot.attack({ id: pa.d.id + partId })
       pa.perch.hits++
       stats.melee++
-      pa.nextReady = now + pvp.cooldownMs(bot.heldItem)
+      pa.nextReady = now + (bot.heldItem && /_sword$/.test(bot.heldItem.name) ? 625 : pvp.cooldownMs(bot.heldItem))
       // Урон головой или телом — по тому, на сколько упало здоровье.
       const before = hpOf(bot, pa.d)
       gameClock.setTimeout(() => {
@@ -578,7 +939,7 @@ async function perchHitSwing (pa: PerchAttack, tk: PerchTick): Promise<Turn> {
       pa.lastSwing = now
     }
   }
-  await sleep(50)
+  await sleep(20)
 }
 // Порядок фаз до удара и шагов цикла удара — порядок прежнего тела perchAttack.
 const PERCH_PHASES: ((pa: PerchAttack) => Promise<Turn | void>)[] = [perchSeen, perchHealBeds, perchSpot, perchWalk, perchMount]
@@ -601,5 +962,5 @@ async function perchAttack (session, ctl, rep, stats, track) {
 }
 
 export {
-  bedBlast, leaveFront, perchFar, perchApproach, keepInScan, perchAttack
+  bedBlast, leaveFront, perchFar, perchApproach, keepInScan, perchAttack, bestBodyWeapon, bodyCooldownMs
 }

@@ -1,5 +1,5 @@
-import { hitBy, r1, doing, angryEndermen, fastTower, nearEdge, inClouds } from './fall-guard'
-import { gameClock, FILLER_RE, items, findItem, EYE, ENDERMAN_EYE, dragonOf, phaseOf, hpOf, PHASE_RU, cloudsOf, fbSpawn, fbLineHit, fbTicksTo, metaOf, KIT, BEDS_KIT, Vec3, isSolid, lookSafe, sleep, CENTER, stepTo, yieldTick, CLOUD_SLAB, isAirish, build, fillerItem, FIREBALL_SNAP, supportCell, clearControls, PHASE, cloudBorn, overlap, inflate } from './dig-down-to'
+import { hitBy, r1, doing, angryEndermen, fastTower, nearEdge, inClouds, dragonVel } from './fall-guard'
+import { gameClock, FILLER_RE, items, findItem, EYE, ENDERMAN_EYE, dragonOf, phaseOf, hpOf, PHASE_RU, cloudsOf, fbSpawn, fbLineHit, fbTicksTo, metaOf, KIT, BEDS_KIT, Vec3, isSolid, lookSafe, sleep, CENTER, stepTo, yieldTick, CLOUD_SLAB, isAirish, build, fillerItem, FIREBALL_SNAP, supportCell, offIsland, clearControls, PHASE, cloudBorn, overlap, inflate, hasEndCeiling, digUpThrough } from './dig-down-to'
 import { countOf, evade, blastReaches, virtualBot, exposure, tsClickPoint, dragonSeen, bedDamage, predParts } from './evade-raw'
 import { DAMAGE_TYPES, r3, readVarIntAt, tsPlan, stationWorld, blastDestroyed } from './ts-plan'
 import { fightEnderman, hazardNow, walkTo } from './pillar-run'
@@ -175,21 +175,33 @@ function crystalKitState (bot, at, onIsland) {
       return { crystals: 0, caged: 0, island: true }
     }
   }
-  return at || (onIsland ? { crystals: 10, caged: 2, island: true } : null)
+  return at ? { ...at, island: !!(at.island || onIsland) } : (onIsland ? { crystals: 10, caged: 2, island: true } : null)
 }
 
-function missing (kit, mode, at = null) {
+function hasDragonDamage (kit) {
+  return !!(kit && (kit.beds > 0 || kit.weapon || (kit.bow > 0 && kit.arrows > 0) || (kit.pickaxe && kit.blocks > 0)))
+}
+
+function missing (kit, mode, at = null, opts: any = {}) {
   const need = []
+  const flexible = !!opts.flexible
+  const onIsland = !!(at && at.island)
   const full = mode === 'full' || mode === 'crystals'
   const arrows = at ? Math.min(KIT.arrows, 3 * at.crystals + 4) : KIT.arrows
   // У центра без клеток блоки нужны только станции кроватей; без кроватей —
   const blocks = at ? Math.min(KIT.blocks, (kit.pickaxe ? 0 : 24 * at.caged) + (kit.beds && !kit.pickaxe ? 8 : 0)) : (kit.pickaxe ? 44 : KIT.blocks)
-  if (full && !kit.bow && (!at || at.crystals > 0)) need.push({ what: 'bow', count: 1, have: 0 })
-  if (full && kit.arrows < arrows && (!at || at.crystals > 0)) need.push({ what: 'arrow', count: arrows, have: kit.arrows })
-  if (full && kit.blocks < blocks) need.push({ what: 'cobblestone', count: blocks, have: kit.blocks })
-  if (mode === 'dragon' && kit.blocks < 16) need.push({ what: 'cobblestone', count: 16, have: kit.blocks })
-  if ((full || mode === 'dragon') && !kit.weapon) need.push({ what: 'diamond_sword', count: 1, have: 0 })
-  if (full && !kit.pickaxe) need.push({ what: 'iron_pickaxe', count: 1, have: 0 })
+  // В Энде с киркой и мечом/кроватями или при flexible: никогда не стопорить бой впустую (выхода из Энда нет).
+  if (flexible && hasDragonDamage(kit)) {
+    if (!onIsland && kit.blocks < 1 && !kit.beds) need.push({ what: 'cobblestone', count: 16, have: 0 })
+    return need
+  }
+  const canMeleeFull = mode === 'full' && !kit.bow && (!!kit.weapon || kit.beds > 0)
+  if (full && !kit.bow && !canMeleeFull && (!at || at.crystals > 0)) need.push({ what: 'bow', count: 1, have: 0 })
+  if (full && !canMeleeFull && kit.arrows < arrows && (!at || at.crystals > 0)) need.push({ what: 'arrow', count: arrows, have: kit.arrows })
+  if (full && !canMeleeFull && kit.blocks < blocks) need.push({ what: 'cobblestone', count: blocks, have: kit.blocks })
+  if (mode === 'dragon' && kit.blocks < 16 && !(kit.pickaxe && onIsland)) need.push({ what: 'cobblestone', count: 16, have: kit.blocks })
+  if ((full || mode === 'dragon') && !kit.weapon && !(kit.bow && kit.arrows > 0) && !kit.beds) need.push({ what: 'diamond_sword', count: 1, have: 0 })
+  if (full && !canMeleeFull && !kit.pickaxe) need.push({ what: 'iron_pickaxe', count: 1, have: 0 })
   // Еда — только на вход: уже на острове (бой идёт) отказ за еду оставлял тело
   if ((full || mode === 'dragon') && kit.food < KIT.food && !at) need.push({ what: 'cooked_beef', count: KIT.food, have: kit.food })
   // Только кровати: кровати, блоки (мост с платформы; у центра — заслоны и
@@ -210,6 +222,26 @@ async function equipName (bot, re) {
   if (!it) return null
   if (!bot.heldItem || bot.heldItem.type !== it.type) await bot.equip(it, 'hand').catch(() => {})
   return it
+}
+
+// Угроза от дракона на обсидиановой платформе (100,49,0) и мосту 1×1 над пустотой (w33 s2: сброс с платформы на 7-й с):
+// не строиться вверх и не выходить на мост, пока дракон таранит, рядом (<36 бл.) или летит прямо в нашу сторону (<54 бл.).
+function dragonBridgeThreat (bot) {
+  const d = dragonOf(bot)
+  if (!d || !d.position || !bot?.entity?.position) return null
+  const ph = phaseOf(bot, d)
+  if (ph === PHASE.CHARGING) return 'таран дракона'
+  const me = bot.entity.position
+  const dist = d.position.distanceTo(me)
+  if (dist < 36) return 'дракон у платформы'
+  if (dist < 54) {
+    const v = dragonVel(d, gameClock.now())
+    if (v) {
+      const closing = ((me.x - d.position.x) * v.x + (me.y - d.position.y) * v.y + (me.z - d.position.z) * v.z) / Math.max(dist, 0.1)
+      if (closing > 0.25) return 'дракон летит к мосту'
+    }
+  }
+  return null
 }
 
 async function bridgeToIsland (session, ctl, rep) {
@@ -233,18 +265,25 @@ async function bridgeToIsland (session, ctl, rep) {
     }
     const inner = platformInner(bot)
     if (inner && Math.hypot(inner.x - bot.entity.position.x, inner.z - bot.entity.position.z) > 0.3) await stepTo(bot, ctl, inner, { ms: 2500, sprint: false, stopAt: 0.2 })
+    // Ждать в центре обсидиановой платформы 5×5 (крадучись), пока дракон не улетит подальше от x=100 (w33 s2).
+    const tPlat = gameClock.now()
+    while (!ctl.aborted && (dragonBridgeThreat(bot) || hazardNow(bot)) && gameClock.now() - tPlat < 25000) {
+      bot.setControlState('sneak', true)
+      out.platformWaitMs = (out.platformWaitMs || 0) + 200
+      await sleep(200)
+    }
   }
   const p1 = bot.entity.position
   const under1 = bot.blockAt(p1.floored().offset(0, -1, 0))
   // rise: false — мост на уровне платформы, как раньше (опыт: при медленном подходе дракон
   // чаще «слепой» — первая проверка видимости застаёт нас за обелиском на склоне).
-  if (!ctl.noRise && under1 && under1.name === 'obsidian' && platformInner(bot, 0)) {
+  if (!ctl.noRise && under1 && under1.name === 'obsidian' && platformInner(bot, 0) && !dragonBridgeThreat(bot)) {
     const edge = islandEdgeTop(bot, p1, d)
     const rise = edge ? edge.top - Math.floor(p1.y + 0.01) : 0
     out.edge = edge
     if (rise >= 1 && rise <= 10 && countOf(bot, FILLER_RE) >= rise + edge.k + 6) {
       doing(ctl, 'bridge:rise')
-      const t = await fastTower(bot, ctl, edge.top, { maxMs: 12000, abortIf: () => angryEndermen(bot, 3).length ? 'эндермен рядом' : null })
+      const t = await fastTower(bot, ctl, edge.top, { maxMs: 12000, abortIf: () => dragonBridgeThreat(bot) || (hazardNow(bot) || {}).kind || (angryEndermen(bot, 3).length ? 'эндермен рядом' : null) })
       out.rise = { want: rise, ok: t.ok, placed: t.placed, why: t.why || null }
       if (ctl.trace) ctl.trace.ev('bridgeRise', out.rise)
       doing(ctl, 'bridge')
@@ -264,8 +303,29 @@ async function bridgeToIsland (session, ctl, rep) {
       }
       return false
     })
-    // Мост дальше — на блок выше: над облаком (его коробка — полблока от его
-    if (blocking && bot.entity.onGround && countOf(bot, FILLER_RE) > 0 && isAirish(bot.blockAt(me0.floored().offset(0, 2, 0)))) {
+    // Безопасный шаг назад по мосту на 1 блок шириной: крадучись (sneak=true) по клеткам опоры, никогда не снимать sneak над пустотой.
+    const retreatAlongBridge = async (stepsBack, stopDistFrom = null, minDist = 0) => {
+      const origin = bot.entity.position.floored()
+      const path = []
+      for (let k = 1; k <= stepsBack; k++) {
+        const q = origin.offset(-d.x * k, -1, -d.z * k)
+        const b = bot.blockAt(q)
+        if (!b || !isSolid(b)) break
+        path.push(q)
+        if (stopDistFrom && Math.hypot(q.x + 0.5 - stopDistFrom.x, q.z + 0.5 - stopDistFrom.z) > minDist) break
+      }
+      if (!path.length) return false
+      bot.setControlState('sneak', true)
+      for (const q of path) {
+        if (ctl.aborted) break
+        await stepOnto(bot, ctl, q.x, q.z)
+      }
+      return true
+    }
+    // Мост дальше — на блок выше только над островом: над пустотой прыжковый столб на мосту 1×1 смертелен.
+    const supNow = supportCell(bot)
+    const overVoidNow = !supNow || offIsland(bot, supNow)
+    if (blocking && !overVoidNow && bot.entity.onGround && countOf(bot, FILLER_RE) > 0 && isAirish(bot.blockAt(me0.floored().offset(0, 2, 0)))) {
       out.overCloud = (out.overCloud || 0) + 1
       bot.setControlState('sneak', true)
       const t = await build.towerUp(bot, ctl, 1, { item: fillerItem(bot) })
@@ -275,41 +335,40 @@ async function bridgeToIsland (session, ctl, rep) {
       const tw = gameClock.now()
       i--
       const need = blocking.r + 3
-      let back = null
-      for (let k = 0; k <= 16; k++) {
-        const q = me0.floored().offset(-d.x * k, -1, -d.z * k)
-        const b = bot.blockAt(q)
-        if (!b || !isSolid(b)) break
-        back = q
-        if (Math.hypot(q.x + 0.5 - blocking.pos.x, q.z + 0.5 - blocking.pos.z) > need) break
-      }
-      if (back && Math.hypot(me0.x - back.x - 0.5, me0.z - back.z - 0.5) > 0.4) {
-        bot.setControlState('sneak', false)
-        await stepTo(bot, ctl, new Vec3(back.x + 0.5, back.y + 1, back.z + 0.5), { ms: 3000, stopAt: 0.25, portal: true })
-      }
+      await retreatAlongBridge(16, blocking.pos, need)
       await sleep(500)
       out.waitMs = (out.waitMs || 0) + (gameClock.now() - tw)
       continue
     }
     const bad = hazardNow(bot)
-    if (bad) {
+    const dThreat = !bad && overVoidNow ? dragonBridgeThreat(bot) : null
+    if (bad || (dThreat && (out.waitMs || 0) < 35000)) {
       out.dodged = (out.dodged || 0) + 1
-      const me = bot.entity.position
-      if (bad.f) {
+      if (bad && bad.f) {
         const land = bad.f.ground || bad.f.at
-        let back = null
-        for (let k = 1; k <= 8; k++) {
-          const q = me.floored().offset(-d.x * k, -1, -d.z * k)
-          const b = bot.blockAt(q)
-          if (!b || !isSolid(b)) break
-          back = q
-          if (land && Math.hypot(q.x + 0.5 - land.x, q.z + 0.5 - land.z) > FIREBALL_SNAP + 2) break
-        }
-        if (back) {
+        const retreated = await retreatAlongBridge(8, land, FIREBALL_SNAP + 2)
+        if (retreated) {
           stats.dodges.фаербол = (stats.dodges.фаербол || 0) + 1
-          bot.setControlState('sneak', false)
-          await stepTo(bot, ctl, new Vec3(back.x + 0.5, back.y + 1, back.z + 0.5), { ms: 2500, stopAt: 0.25, portal: true })
           await sleep(300)
+          continue
+        }
+      } else {
+        // Пикирование / таран / крыло / облако / подлёт дракона над пустотой — немедленно отойти крадучись к платформе/краю острова.
+        const tw = gameClock.now()
+        const retreated = await retreatAlongBridge(12)
+        bot.setControlState('sneak', true)
+        if (retreated) {
+          const k = (bad && bad.kind) || dThreat || 'угроза'
+          stats.dodges[k] = (stats.dodges[k] || 0) + 1
+          await sleep(350)
+          out.waitMs = (out.waitMs || 0) + (gameClock.now() - tw)
+          if (dThreat) i--
+          continue
+        }
+        if (dThreat) {
+          await sleep(300)
+          out.waitMs = (out.waitMs || 0) + (gameClock.now() - tw)
+          i--
           continue
         }
       }
@@ -330,20 +389,47 @@ async function bridgeToIsland (session, ctl, rep) {
     const feetN = bot.blockAt(new Vec3(nx, fy + 1, nz))
     const headN = bot.blockAt(new Vec3(nx, fy + 2, nz))
     if (!floorN || !feetN) { out.stopped = 'мир впереди не прогружен'; break }
-    // Стена впереди — это остров (или его край): дальше pathfinder, он умеет
-    // подниматься и прокапывать.
-    if (isSolid(feetN)) { out.land = 'стена острова'; break }
-    // Земля внизу в пределах безопасного прыжка — остров.
+    // Стена впереди — это остров (или его край): стоя над пустотой, pathfinder с noDig не пробьётся внутрь —
+    // залезть на уступ или пробить проём 1×2 в стену эндерняка и шагнуть на твёрдый остров (w17a-l2-dragon-e2e s3).
+    if (isSolid(feetN)) {
+      const aboveFeet = bot.blockAt(new Vec3(nx, fy + 2, nz))
+      const aboveHead = bot.blockAt(new Vec3(nx, fy + 3, nz))
+      const overMe = bot.blockAt(new Vec3(cell.x, fy + 3, cell.z))
+      if (feetN.name === 'end_stone' && isAirish(aboveFeet) && isAirish(aboveHead) && isAirish(overMe)) {
+        await stepTo(bot, ctl, new Vec3(nx + 0.5, fy + 2, nz + 0.5), { ms: 2000, stopAt: 0.35, sprint: false }).catch(() => {})
+      } else if (feetN.name === 'end_stone' && (headN && (isAirish(headN) || headN.name === 'end_stone'))) {
+        bot.setControlState('sneak', true)
+        try {
+          if (isSolid(headN)) { await items.equipBestTool(bot, headN); await build.withTimeout(bot.dig(headN, true), 4000) }
+          if (isSolid(bot.blockAt(feetN.position))) { await items.equipBestTool(bot, feetN); await build.withTimeout(bot.dig(feetN, true), 4000) }
+        } catch {}
+        if (isAirish(bot.blockAt(new Vec3(nx, fy + 1, nz))) && isAirish(bot.blockAt(new Vec3(nx, fy + 2, nz))) && isSolid(bot.blockAt(new Vec3(nx, fy, nz)))) {
+          await stepOnto(bot, ctl, nx, nz)
+          out.steps++
+        }
+      }
+      out.land = 'стена острова'
+      break
+    }
+    // Земля внизу в пределах безопасного прыжка — остров: шагнуть на неё, а не останавливаться над пустотой.
     let landBelow = null
     for (let k = 0; k <= 3; k++) {
       const b = bot.blockAt(new Vec3(nx, fy - k, nz))
       if (isSolid(b)) { landBelow = k; break }
     }
     if (landBelow !== null && landBelow > 0) {
-      // Земля ниже на landBelow — это остров, если это эндерняк толщиной больше
       const gyN = fy - landBelow
       const top = bot.blockAt(new Vec3(nx, gyN, nz)); const under = bot.blockAt(new Vec3(nx, gyN - 1, nz))
-      if (top && top.name === 'end_stone' && isSolid(under)) { out.land = `земля ниже на ${landBelow}`; break }
+      // Не сходить с моста на нижний карниз острова у пустоты (y < 50 или край в 2 бл. — w26-l2-sh-dragon s2: y=44 -> пустота).
+      if (top && top.name === 'end_stone' && isSolid(under) && gyN + 1 >= 50 && !nearEdge(bot, new Vec3(nx + 0.5, gyN + 1, nz + 0.5), 2)) {
+        if (isAirish(feetN) && isAirish(headN)) {
+          bot.setControlState('sneak', false)
+          await stepTo(bot, ctl, new Vec3(nx + 0.5, gyN + 1, nz + 0.5), { ms: 2000, stopAt: 0.35, sprint: false }).catch(() => {})
+          out.steps++
+        }
+        out.land = `земля ниже на ${landBelow}`
+        break
+      }
     }
     if (landBelow === 0) {
       // Под следующей клеткой твёрдое: если это наш же мост или платформа —
@@ -363,10 +449,17 @@ async function bridgeToIsland (session, ctl, rep) {
     }
     if (!isAirish(headN) || !isAirish(feetN)) { out.stopped = 'впереди не пройти'; break }
     bot.setControlState('sneak', true)
+    if (!bot.entity.onGround) {
+      const tAir = gameClock.now()
+      while (!ctl.aborted && !bot.entity.onGround && gameClock.now() - tAir < 400) await sleep(50)
+      if (!bot.entity.onGround || bot.entity.position.y < fy) { out.stopped = 'сбило с моста в воздух'; break }
+    }
     const r = await build.placeBlockAt(bot, new Vec3(nx, fy, nz), { steady: true, timeoutMs: 3000 })
     if (!r.ok) {
-      // Ещё раз, подойдя к самому краю (крадучись с края не падаем).
-      await creepToEdge(bot, ctl, d)
+      if (!bot.entity.onGround || bot.entity.position.y < fy) { out.stopped = 'сбило с моста при постановке'; break }
+      // Подойти крадучись за край опоры (>0.58 от центра), чтобы боковая грань стала геометрически видимой (w17a-l2-dragon-e2e s2/s3).
+      await creepToEdge(bot, ctl, d, sup || cell.offset(0, -1, 0))
+      if (!bot.entity.onGround || bot.entity.position.y < fy) { out.stopped = 'сбило с моста у края'; break }
       const r2 = await build.placeBlockAt(bot, new Vec3(nx, fy, nz), { steady: true, timeoutMs: 3000 })
       if (!r2.ok) { out.stopped = `мост: блок не встал — ${r2.reason}`; break }
     }
@@ -414,23 +507,52 @@ function islandEdgeTop (bot, p0, d, range = 45) {
   return null
 }
 
-async function creepToEdge (bot, ctl, d) {
+async function creepToEdge (bot, ctl, d, sup = null) {
+  const base = sup || supportCell(bot) || bot.entity.position.floored().offset(0, -1, 0)
+  const cx = base.x + 0.5; const cz = base.z + 0.5
   const yaw = Math.atan2(-d.x, -d.z)
   await lookSafe(bot, yaw, -1.2)
   bot.setControlState('sneak', true)
   bot.setControlState('forward', true)
-  await sleep(350)
-  bot.setControlState('forward', false)
+  const t0 = gameClock.now()
+  let bestProj = -Infinity
+  let stallAt = t0
+  try {
+    // Скорость крадучись ~1.3 бл/с: от центра (0.5) до свеса за грань (>1.08, проекция >= 0.58) нужно ~600-900 мс (прежние 350 мс не доходили до края).
+    while (!ctl.aborted && gameClock.now() - t0 < 1400) {
+      const p = bot.entity.position
+      if (p.y < base.y + 0.85) break
+      const proj = (p.x - cx) * d.x + (p.z - cz) * d.z
+      if (proj >= 0.62) break
+      if (proj > bestProj + 0.01) { bestProj = proj; stallAt = gameClock.now() }
+      else if (gameClock.now() - stallAt >= 250 && proj >= 0.45) break
+      await sleep(50)
+    }
+  } finally {
+    bot.setControlState('forward', false)
+  }
 }
 
 async function burrowTo (session, ctl, target, { near = 18, steps = 140 }: any = {}) {
   const bot = session.bot
   const out: any = { steps: 0, dug: 0, placed: 0 }
+  // Под потолком острова выгоднее выйти вертикально наверх (10–15 блоков), чем рыть 80 бл. по горизонтали (w19-l2-sh-dragon s4).
+  if (!ctl.aborted && hasEndCeiling(bot)) {
+    const up = await digUpThrough(session, ctl, 24, { anywhere: true })
+    out.up = up
+    if (up.ok || up.up >= 3) {
+      const pUp = bot.entity.position
+      if (Math.hypot(target.x - pUp.x, target.z - pUp.z) < near) { out.arrived = true; clearControls(bot); return out }
+      const w = await walkTo(session, ctl, target, { range: near - 2, xz: true, timeoutMs: 25000, sprint: true })
+      if (w.ok) { out.arrived = true; out.walked = true; clearControls(bot); return out }
+    }
+  }
   const digAt = async (pos) => {
     const b = bot.blockAt(pos)
     if (!b || b.boundingBox === 'empty') return true
     if (/bedrock|obsidian|end_portal|iron_bars/.test(b.name)) { out.wall = `${b.name} ${pos.x},${pos.y},${pos.z}`; return false }
-    try { await items.equipBestTool(bot, b); await build.withTimeout(bot.dig(b, true), 6000); out.dug++; return true } catch (e) { out.wall = `${b.name} ${pos.x},${pos.y},${pos.z}: ${e.message}`; return false }
+    const digMs = findItem(bot, /_pickaxe$/) ? 6000 : 19000
+    try { await items.equipBestTool(bot, b); await build.withTimeout(bot.dig(b, true), digMs); out.dug++; return true } catch (e) { bot.stopDigging?.(); out.wall = `${b.name} ${pos.x},${pos.y},${pos.z}: ${e.message}`; return false }
   }
   for (let i = 0; i < steps && !ctl.aborted; i++) {
     await yieldTick()
@@ -657,7 +779,7 @@ const blindTried = new Set()
 
 export {
   hitTracker, TRACE_DIR, makeTrace, kitOf, clearedCrystals, clearCrystalKnowledge, noteCrystalClear,
-  crystalKitState, missing, equipName, bridgeToIsland, platformInner, islandEdgeTop, creepToEdge, burrowTo,
+  crystalKitState, missing, equipName, dragonBridgeThreat, bridgeToIsland, platformInner, islandEdgeTop, creepToEdge, burrowTo,
   strafeThreat, juke, spawnVelocityRaw, fireballTracker, tsAddStation,
   tsAPlan, blindTried
 }

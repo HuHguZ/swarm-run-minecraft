@@ -81,6 +81,7 @@ function bedsLayout (bot, d, parts, { headAt = null, stayAt = null, brave = fals
         if (fills.includes(null)) { no('пол'); continue }
         // Каждую досыпку — на «мире как будет» (после предыдущих): вторая (под
         // изножьем) за первой часто не видна (b4/b5: «пол не встал» ×20).
+        // И сам заслон W (после установки кровати) должен иметь видимую опору, иначе кровать встанет без заслона (w18 s1/s3).
         {
           const ex = new Map()
           let hidden = false
@@ -89,6 +90,11 @@ function bedsLayout (bot, d, parts, { headAt = null, stayAt = null, brave = fals
             ex.set(`${f.x},${f.y},${f.z}`, 'block')
           }
           if (hidden) { no('досыпку не видно'); continue }
+          if (!wallUp) {
+            ex.set(`${F.x},${y},${F.z}`, 'bed')
+            ex.set(`${H.x},${y},${H.z}`, 'bed')
+            if (!fillPlaceable(virtualBot(bot, ex), new Vec3(W.x, y, W.z), feet.offset(0, SNEAK_EYE, 0))) { no('заслон не встанет'); continue }
+          }
         }
         if (!lift && !solidOk(at(B.x, y - 1, B.z))) { no('пол под нами'); continue }
         // Кровать не в коробках дракона (checkWalls снёс бы её без взрыва).
