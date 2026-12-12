@@ -39,7 +39,9 @@ async function bruteDefense (session, ctl, st, forced = null) {
   if (!forced && inOwnTunnel(bot, st.sealedState) && !mobs(bot, 'piglin_brute', 12).some(e => seesMob(bot, e))) return false
   // Видит нас в своём штреке (пролом) — заложиться, а не столб.
   if (!forced && inOwnTunnel(bot, st.sealedState)) {
-    const seer: any = mobs(bot, 'piglin_brute', 12).find(e => seesMob(bot, e))
+    // У одного проёма бывает несколько брутов. Дальний за щелью не должен
+    // скрыть ближнего от проверки дистанции и выбора направления отхода.
+    const seer: any = mobs(bot, 'piglin_brute', 12).sort((a, b) => a.position.distanceTo(me0) - b.position.distanceTo(me0)).find(e => seesMob(bot, e))
     // Ход закрыт (пробоев нет), брут виден сквозь щель/неполный блок — пути к нам у него нет, и закладывать нечего.
     if (seer && process.env.ND_BRUTE_HUNKER !== '0' && seer.position.distanceTo(bot.entity.position) > 3.5 && !(require('.././sealed') as typeof import('.././sealed')).exposure(bot, st.sealedState.own).length) return false
     if (seer && await hunker(session, ctl, st, 'брут видит в штреке', seer)) return true
@@ -205,7 +207,7 @@ async function hunker (session, ctl, st, why, attacker = null): Promise<boolean>
   let r = st.fastSafe ? { n: 0, left: [], risky: ['до заделки'] } : await seal()
   let stepped = false
   // Враг в соседней клетке (заложить нельзя) — шаг вглубь своего штрека, прочь от него, и заложиться снова.
-  const foe = attacker || foesNear(bot, 4).sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+  const foe = attacker || foesNear(bot, 4).filter(e => seesMob(bot, e)).sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
   if (r.risky.length && foe && foe.position.distanceTo(bot.entity.position) < 3.5) {
     const f = bot.entity.position.floored()
     const opts = []
@@ -237,11 +239,15 @@ async function hunker (session, ctl, st, why, attacker = null): Promise<boolean>
   // за 4 с, 20 → 0) — не сидеть: бой с ближним (обычный пиглин — 16 хп, три удара железным мечом).
   let hp0 = bot.health ?? 20
   while (!ctl.aborted && gameClock.now() - t0 < 25000) {
-    if (!foesNear(bot, 10).length && gameClock.now() - t0 > 4000) break
+    if (gameClock.now() - t0 > 4000 && !foesNear(bot, 10).some(e => seesMob(bot, e))) break
     const hp = bot.health ?? 20
     const inside: any = foesNear(bot, 2.2).find(e => seesMob(bot, e))
     if (inside || hp <= hp0 - 3) {
       log('штрек: бьют в кармане — бой', { foe: inside ? inside.name : null, hp: Math.round(hp), was: Math.round(hp0) })
+      // W120/s24: в кармане остался видимый брут, а вызывающий код после false
+      // возобновил копку до первого удара. Передаём самого врага, чтобы
+      // bruteDefense сразу выбрал укрытие без повторного входа в hunker.
+      if (inside?.name === 'piglin_brute' && hp > 0) return bruteDefense(session, ctl, st, inside)
       if (inside?.name === 'piglin') {
         if (!S.exposed && !r.risky.length) {
           // Hitting from a closed pocket is cheaper than pathfinding to a
@@ -358,7 +364,8 @@ async function answerAttack (session, ctl, st, closePiglin = null): Promise<bool
     // Брут ближе 9 бл., а ход вскрыт — заложиться до удара по умолчанию (ND_BRUTE_HUNKER=0 — выкл.).
     const S = st.sealedState
     if (process.env.ND_BRUTE_HUNKER !== '0' && S && S.exposed && gameClock.now() - (st.bruteHunkAt || 0) > 8000 && inOwnTunnel(bot, S)) {
-      const b: any = mobs(bot, 'piglin_brute', 9).sort((x: any, y: any) => x.position.distanceTo(bot.entity.position) - y.position.distanceTo(bot.entity.position))[0]
+      // W129/s2: незакрытая клетка у тела не доказывает, что находящийся за стеной брут видит ход.
+      const b: any = mobs(bot, 'piglin_brute', 9).sort((x: any, y: any) => x.position.distanceTo(bot.entity.position) - y.position.distanceTo(bot.entity.position)).find(e => seesMob(bot, e))
       if (b) {
         st.bruteHunkAt = gameClock.now()
         st.preHunkers = (st.preHunkers || 0) + 1

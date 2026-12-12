@@ -77,6 +77,31 @@ test('W59-1: cook() refuses smelting under fire/foes/threat or in Nether with co
 //        TACTICAL / interrupted without retrying smelt a 2nd time under fire!
 // ============================================================================
 
+test('W130/s5: тесный рюкзак сохраняет лишнюю деревянную кирку до плавки железа', async () => {
+  const calls: any[] = []
+  const ctx = campaignVm(`
+    state = { dimension: 'overworld', health: 20, food: 20, pos: { x: 181, y: 63, z: 42 },
+      inventory: { furnace: 1, raw_iron: 2, wooden_pickaxe: 1, stone_pickaxe: 2, stick: 2 } };
+    sit = { foes: 0, onFire: false, inLava: false, free: 2 };
+    died = false; strategyInterrupted = false;
+    refresh = sense = async () => {};
+    log = () => {};
+    act = async (m, p) => {
+      testCalls.push({ m, p });
+      if (m === 'pack' && p.also.includes('wooden_pickaxe:0')) delete state.inventory.wooden_pickaxe;
+      if (m === 'smelt') {
+        delete state.inventory.wooden_pickaxe;
+        state.inventory.raw_iron--; state.inventory.iron_ingot = 1;
+      }
+      return { status: 'done', detail: {} };
+    };
+    module.exports = { smeltAll };
+  `, { globals: { testCalls: calls } })
+  await ctx.module.exports.smeltAll('raw_iron', 'iron_ingot')
+  assert.ok(calls.some(c => c.m === 'pack'))
+  assert.deepEqual(calls.filter(c => c.m === 'smelt').map(c => [c.p.fuel, c.p.count]), [['wooden_pickaxe', 1]])
+})
+
 test('W59-2: smeltAll() refuses unsafe smelt and breaks immediately on TACTICAL interrupt without retry', async () => {
   const calls: Array<{ m: string; p: any }> = []
   const ctx = campaignVm(`

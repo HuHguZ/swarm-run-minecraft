@@ -13,6 +13,7 @@ import { FOOD_STOCK } from './stages/table'
 import { barterFlow, deferBastionMining, bastionBlocked, nextBastion, netherRetryState, netherFailureName, netherFailureState,
   overworldFailureState } from './nether-plan'
 import { act } from './act'
+import { routeSkills } from './route-wiring'
 import { recoverGuard } from './guards'
 import { netherArrival, changeNetherCause } from './nether-trip'
 import { loopChores } from './loop/chores'
@@ -145,6 +146,13 @@ async function runCampaign () {
         process.exitCode = 2
         break
         }
+      }
+      // W131/s1: бюджет деревни истёк в бою. Поиск корабля снял бота со столба
+      // до следующего routeStep. Завершаем оборону и заново оцениваем обстановку.
+      if (!died && dim() === 'overworld' && routeSkills.hasGolemEncounter()) {
+        try { await routeSkills.resumeGolemEncounter() }
+        catch (e) { if (e.stopCampaign) throw e; log(`оборона от голема: ${e.message}`) }
+        continue
       }
       const turnStart = gameClock.now()
       await loopChores(loop)

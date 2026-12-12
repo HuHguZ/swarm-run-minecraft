@@ -5,7 +5,7 @@ import { call } from './rpc'
 import { manualControl, strategyInterrupted, state, sit, died, known, lavaSourceKnown, knownWater, setHeardLava,
   setStage } from './state'
 import { log } from './log'
-import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_IRON, portalFar, portalBuckets, shieldOn, lighter } from './queries'
+import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_STONE, PICK_IRON, portalFar, portalBuckets, shieldOn, lighter } from './queries'
 import { sense, refresh, readMemory } from './observe'
 import { READY, netherFoodNeed, near3, lavaApproachSeconds, stageRun, foodReturnOffer } from './stages/table'
 import { act } from './act'
@@ -249,9 +249,15 @@ async function nightWorkStepInner () {
   const foodOffer = known.foodReturnSeconds && netherOwes ? foodReturnOffer() : null
   if (foodOffer?.repeat > 0) add('food-supply', foodOffer.forage, 'FindFood',
     () => JSON.stringify([state.pos, known.foodReturnSeconds, state.food]), () => stageRun('food')())
-  if (known.portal && netherOwes && READY.nether() && portalFar() < 96) add('enter',
-    portalFar() / 2.5 + Math.abs((known.portal.y ?? y()) - y()) * 2.5 + 10, null,
-    () => JSON.stringify([known.portal, state.dimension]), async () => {
+  if (known.portal && netherOwes && READY.nether() && portalFar() < 96) {
+    const cause = () => JSON.stringify([known.portal, state.dimension])
+    // W121/s17: из ночного укрытия можно сближаться с глубокой рамой лестницей, не выходя на поверхность.
+    const depth = y() - known.portal.y - 1
+    if (sit.night && !sit.surface && depth > 2 && nightWorkFailures.get('enter')?.why?.startsWith('NIGHT_RISK') &&
+        nightWorkBlocked('enter', cause()) && have(PICK_STONE)) {
+      add('down:portal', Math.min(8, depth) * 3.25, 'EnterNether', cause, () => nightWorkPath(known.portal))
+    }
+    add('enter', portalFar() / 2.5 + Math.abs((known.portal.y ?? y()) - y()) * 2.5 + 10, null, cause, async () => {
       if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit()
       if (died || strategyInterrupted) return { status: 'interrupted' }
       const entry = await enterNether(true)
@@ -263,6 +269,7 @@ async function nightWorkStepInner () {
       }
       return entry
     }, foodOffer?.repeat || 0)
+  }
   const castJob = () => add('cast', 120, 'LavaPoolPortal',
     nightWorkCastCause, async () => {
       // The caster opens visible windows, resumes its own frame and validates reachable sources.
@@ -293,9 +300,9 @@ async function nightWorkStepInner () {
       const alreadyCorridor = (w.walls ?? 0) >= 3 && w.roof === true && !sit.foes && !hasStationary && (state.health ?? 20) >= 16
       if (!w.sealed && (dark || sit.foes) && !alreadyCorridor) add('cover', w.coverSeconds || 3, null,
         () => JSON.stringify(w), () => act('shelter', { mode: 'box' }))
-      const saveSticksForIronPick = !have(PICK_IRON) && have('iron_ingot') + have('raw_iron') >= 3 &&
-        have(LOGS) === 0 && have(/_planks$/) < 2 && have('stick') <= 2
-      if (dark && !have('torch') && have(/^(coal|charcoal)$/) >= 2 && !saveSticksForIronPick) add('torches', 1.6, null,
+      const needPick = have('iron_ingot') + have('raw_iron') >= 3 || (process.env.ND_OW_TORCH_MATERIALS === '1' && have('stone_pickaxe') === 1)
+      const saveSticksForPick = needPick && !have(PICK_IRON) && !have(LOGS) && have(/_planks$/) < 2 && have('stick') <= 2
+      if (dark && !have('torch') && have(/^(coal|charcoal)$/) >= 2 && !saveSticksForPick) add('torches', 1.6, null,
         () => nightWorkItems(/^(coal|charcoal|stick|torch)$|_planks$|_log$/), () => torches())
       if (dark && have('torch')) add('light', .8, null, () => JSON.stringify(w) + have('torch'),
         () => act('shelter', { mode: 'light' }))
@@ -308,7 +315,8 @@ async function nightWorkStepInner () {
     if (have(RAW)) add('cook', 10 * have(RAW), null, () => nightWorkItems(RAW) + fuel() + have('furnace') + have(COBBLE),
       () => cook({ reserveHunger: netherFoodNeed() * 6 }))
     if (have('iron_ingot') < ironNeed && have('raw_iron')) add('smelt', 10 * Math.min(have('raw_iron'), ironNeed - have('iron_ingot')), null,
-      () => JSON.stringify([ironNeed, have('raw_iron'), have('iron_ingot'), fuel(), have('furnace'), have(COBBLE)]),
+      () => JSON.stringify([ironNeed, have('raw_iron'), have('iron_ingot'), fuel(), have('furnace'), have(COBBLE),
+        have('crafting_table'), have('wooden_pickaxe') && have(PICK_STONE) ? 1 : 0]),
       () => smeltAll('raw_iron', 'iron_ingot', { max: ironNeed - have('iron_ingot'), fetchCoal: false }))
     if ((!kit && (have('iron_ingot') >= 3 && have(/bucket$/) < portalBuckets() || !lighter() && have('flint') && have('iron_ingot'))) ||
         (known.portal && ironNeed && have('iron_ingot') >= ironNeed)) add('craft', 20, null,
@@ -458,7 +466,15 @@ async function nightWorkStepInner () {
     if (job.refused) { reasons.push(`${job.id}: ${job.refused}`); continue }
     if (nightWorkSafe && job.extra > job.seconds) { reasons.push(`${job.id}: NIGHT_RISK ${Math.round(job.extra)} с > выигрыш ${Math.round(job.seconds)} с`); continue }
     setStage('nightWork')
-    const before = JSON.stringify([state.inventory, state.health, state.food, known.lava, known.portal, dim()]), at = { ...state.pos }
+    // W130/s5: уборка перед печью и поднятый обратно мусор меняют порядок слотов.
+    // Плавка должна принести металл или подготовить печь, освещение — изменить свет.
+    const outcome = () => {
+      const items = job.id === 'smelt' ? nightWorkItems(/^(iron_ingot|furnace|crafting_table)$/)
+        : job.id === 'light' ? sit.work?.block
+          : Object.entries(state.inventory || {}).sort()
+      return JSON.stringify([items, state.health, state.food, known.lava, known.portal, dim()])
+    }
+    const before = outcome(), at = { ...state.pos }
     const bagBefore = { ...(state.inventory || {}) }
     log(`ночная работа: ${job.id}, цена ≈ ${Math.round(job.price)} с`)
     let r
@@ -470,13 +486,15 @@ async function nightWorkStepInner () {
     if (r?.status === 'interrupted' || died || strategyInterrupted) return { progress: false }
     if (process.env.ND_NIGHT_WATER_ROUTE_MEMORY === '1' && job.id !== 'water' && (r?.detail?.dug || 0) > 0) nightWaterRoutes.clear()
     await refresh(); await sense()
+    // W127/s27: пока закрывали укрытие, снова оказались в воде. Остальные работы оценены на суше.
+    if (sit.inWater && !died) { await leaveWater(); return { progress: false } }
     // ND_NIGHT_OWN_TUNNEL=1 (owC7-01): штрек/спуск, не вскрывший ни блока и не давший ни предмета, прошёл по своему же ходу —
     // это не работа; иначе north/south по одному 16-бл. штреку «двигали тело» всю ночь (10 игр. мин с 2 слитками из 4).
     // Отказ — в клетке старта: оттуда это направление пусто, из другой клетки оно снова по цене.
     const ownLeg = process.env.ND_NIGHT_OWN_TUNNEL === '1' && /^(tunnel:|down:)/.test(job.id) && Number(r?.detail?.dug) === 0 &&
       !Object.entries(state.inventory || {}).some(([k, v]) => Number(v) > (Number(bagBefore[k]) || 0))
     const coverFail = job.id === 'cover' && /не удалось закрыться/.test(String(r?.detail?.stopped || ''))
-    const progress = !ownLeg && !coverFail && (before !== JSON.stringify([state.inventory, state.health, state.food, known.lava, known.portal, dim()]) ||
+    const progress = !ownLeg && !coverFail && (before !== outcome() ||
       Math.hypot(at.x - state.pos.x, at.y - state.pos.y, at.z - state.pos.z) >= 1 || (r?.detail?.dug || 0) > 0)
     const why = String(r?.detail?.stopped || r?.error || (ownLeg ? 'свой ход: новых блоков 0' : !progress ? 'без прогресса' : ''))
     if (why) {
@@ -516,7 +534,7 @@ async function nightWorkStepInner () {
   if (sit.surface) return null
   if (!nightWorkSafe) await act('refuge', { minHp: 20, maxSeconds: 60, stayIn: true, why })
   if (!died) await act('wait', { seconds: 5 }) // observation polling, never re-admits a refused job
-  return { progress: false }
+  return { progress: false, stationaryOnly: !!sit.work?.sealed && jobs.every(job => stationary.test(job.id)) }
 }
 
 export { nightWorkEnabled, nightWorkHere, nightWorkStep }

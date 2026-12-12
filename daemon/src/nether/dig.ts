@@ -52,7 +52,7 @@ async function inReach (session, ctl, cell) {
   return eyes(bot).distanceTo(centre(cell)) <= REACH + 0.5
 }
 
-async function clearCells (session, ctl, cells) {
+async function clearCells (session, ctl, cells, avoidGold?: (block: any) => boolean) {
   const bot = session.bot
   let dug = 0
   const pending = cells.slice()
@@ -86,6 +86,8 @@ async function clearCells (session, ctl, cells) {
     if (problem && !byHand) return { dug, stopped: problem }
     try {
       await equipBestTool(bot, b)
+      // Во время смены инструмента мог появиться звук или открыться обзор на пиглина.
+      if (avoidGold?.(b)) return { dug, stopped: `${b.name} в забое (пиглины рядом)` }
       // 20s and not 8: the same wrapper mining.js uses. Nothing here is
       // obsidian, but gravel refilling the slot and a dropped swing both cost
       // whole seconds, and a wrapper that fires early leaves a half-cleared hole.
@@ -112,6 +114,7 @@ async function clearCells (session, ctl, cells) {
 // Ответ в форме endportal.tunnelUnder: { ok, dug, moved, placed, lava, why, bricks }.
 const HEAT = /lava|water/
 const BRICK = /^nether_brick/
+const BORE_GOLD = /^(nether_gold_ore|gilded_blackstone|gold_block|raw_gold_block|gold_ore|deepslate_gold_ore)$/
 async function bore (session, ctl, target, { deadline = gameClock.now() + 60000, maxSteps = 24, minY = null, maxY = null, throughBricks = false }: any = {}) {
   const bot = session.bot
   const mcData = session.mcData
@@ -228,6 +231,16 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
     }
     let stepped = false
     let why = null
+    // W129/s2: прямой штрек после обхода бастиона может вскрыть руду даже в золотой броне.
+    // На прямой вторая ось нулевая. При угрозе пробуем обе боковые клетки с обычными проверками пола и лавы.
+    const avoidGold = b => {
+      if (!b || !BORE_GOLD.test(b.name) || !(require('../nether-cover') as typeof import('../nether-cover')).piglinsNearHonest(bot)) return false
+      if (axes.length === 2 && (!ddx || !ddz)) {
+        if (ddx) axes.push([0, 1], [0, -1])
+        else axes.push([1, 0], [-1, 0])
+      }
+      return true
+    }
     for (const [sx, sz] of axes) {
       if (stepped) break
       if (!sx && !sz) continue
@@ -245,6 +258,7 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
         // Разведке кирпич — ответ; дороге домой — просто стена (прогон 12:
         // из коридора крепости штрек «находил» её на каждом шаге и не шёл).
         if (brick && !throughBricks) return out(true, { bricks: { name: brick.name, at: xyz(brick.position) } })
+        if (cells.some(c => avoidGold(readSeen(c)))) { why = 'золото в забое (пиглины рядом)'; continue }
         const beforeExit = await bruteStep(feet)
         if (beforeExit) return out(false, { why: 'память брута: закрытый обход', bruteExit: beforeExit })
         let err = null
@@ -264,8 +278,9 @@ async function bore (session, ctl, target, { deadline = gameClock.now() + 60000,
             // Кирпич с чешуйницей не ломать: выпущенная зовёт соседних (ферма,
             // штрек к комнате крепости A — «slain by Silverfish»).
             if (/^infested_/.test(b.name)) { err = `${b.name} — там чешуйница`; break }
-            const cut = await clearCells(session, ctl, [c])
+            const cut = await clearCells(session, ctl, [c], avoidGold)
             dug += cut.dug
+            if (cut.dug && BORE_GOLD.test(b.name)) bot._ndGoldBreakAt = gameClock.now()
             if (lavaNav.on(session) && await lavaNav.sealOpened(session, ctl, cells)) {
               lava++
               lavaNav.rewind(session)

@@ -72,9 +72,21 @@ export function backtrack(s: Body): Vec3[] {
   while (route.length && !dry(bot, route.at(-1)!)) route.pop()
   return route
 }
+const DIRS4 = [[1, 0], [-1, 0], [0, 1], [0, -1]]
+// W137/s15: the first dry footprint flooded from the side. Clear the entire exposed
+// tile, including the trailing edge of the body, while a dry retreat remains.
+function exposedToFlow(bot: Bot, p: Vec3): boolean {
+  const D: typeof import('./endportal-descent') = require('./endportal-descent')
+  const box = bodyBox(bot, p)
+  for (let x = Math.floor(box.minX); x < box.maxX; x++) for (let z = Math.floor(box.minZ); z < box.maxZ; z++)
+    for (let y = Math.floor(box.minY); y < box.maxY; y++) {
+      const cell = new Vec3(x, y, z)
+      if (DIRS4.some(([dx, dz]) => D.seen(bot, cell.offset(dx, 0, dz))?.name === 'lava')) return true
+    }
+  return false
+}
 // Следа нет (стоял, его стёрла прошлая попытка) — шаг в соседнюю сухую клетку прочь от видимой лавы рядом, без лавы над
 // клеткой (лавопад сверху): dbg36-3818 — тело 1.5 с стояло под стекающей лавой, след пуст, «запасные» потом не спасли.
-const DIRS4 = [[1, 0], [-1, 0], [0, 1], [0, -1]]
 export function stepAway(bot: Bot): Vec3[] {
   const f = bot.entity.position.floored(), lava: Vec3[] = []
   for (let dx = -3; dx <= 3; dx++) for (let dy = -1; dy <= 4; dy++) for (let dz = -3; dz <= 3; dz++)
@@ -116,12 +128,15 @@ export function rewind(s: Body): boolean {
     try {
       while (!rescue.aborted && on(s) && trace(s)===st && b.health>0 && clock.now()<deadline && i<route.length) {
         const p=b.entity.position, target=route[i]
-        if (!wet(b) && b.entity.onGround && dry(b,p) && p.distanceTo(begin)>=.6) {
+        const reached = Math.hypot(p.x-target.x,p.z-target.z)<.12 && Math.abs(p.y-target.y)<1.25
+        const next = route[reached ? i + 1 : i]
+        if (!wet(b) && b.entity.onGround && dry(b,p) && p.distanceTo(begin)>=.6 &&
+          (!next || !dry(b, next) || !exposedToFlow(b, p))) {
           b.clearControlStates()
-          await sealOpened(s,rescue,[begin.floored(),begin.floored().offset(0,1,0)])
+          await sealOpened(s,rescue,[begin.floored(),begin.floored().offset(0,1,0),p.floored(),p.floored().offset(0,1,0)])
           return { ok:true, method:'dry trail reached' }
         }
-        if (Math.hypot(p.x-target.x,p.z-target.z)<.12 && Math.abs(p.y-target.y)<1.25) { i++; continue }
+        if (reached) { i++; continue }
         // A new block update can close a recorded corridor while the worker awaits look().
         if (!clearLeg(b,p,target)) break
         const steer=steerTo(b,b.entity,target,false)

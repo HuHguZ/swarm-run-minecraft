@@ -45,11 +45,13 @@ test('W78-1a: iron stage breaks out of (16,58,0) trap via unstuck + tunnel up(4)
     descend = async () => {
       const n = nextDesc();
       if (n === 1) throw new Error('не смог отойти от воды — спуск здесь прекращаю');
+      if (state.pos.x === 16 && state.pos.z === 0) throw new Error('повторный спуск в тот же колодец');
       state.pos.y = 16;
       state.inventory.raw_iron = 8;
     };
     act = async (m, p) => {
       testCalls.push({ m, p });
+      if (m === 'goto' && p?.unstuck) { state.pos.x = p.x; state.pos.z = p.z }
       if (m === 'tunnel' && p?.direction === 'up') {
         state.pos.y += 4;
         return { status: 'done', detail: { walked: 4 } };
@@ -63,13 +65,48 @@ test('W78-1a: iron stage breaks out of (16,58,0) trap via unstuck + tunnel up(4)
   `, { globals: { testCalls: calls, nextDesc: () => ++descendCalls } })
 
   await ctx.module.exports.runIron()
-  assert.equal(calls.some(c => c.m === 'unstuck'), true, 'must try unstuck when lateral tunnel moves 0 bl.')
+  assert.ok(calls.some(c => c.m === 'unstuck' && c.p.x === 24 && c.p.z === 0), 'unstuck needs the direction of the blocked leg')
   assert.equal(calls.some(c => c.m === 'tunnel' && c.p?.direction === 'up' && c.p?.length === 4), true,
     'must climb 4 bl. up via tunnel up when unstuck alone does not move from pit')
   assert.ok(descendCalls >= 2, 'must re-descend cleanly after escaping pit')
 })
 
-test('W78-1b: loopNight tries one physical unstuck on repeated 0-move nightWorkStep stalls at 0 foes', async () => {
+test('W137/s14: failed wet shaft, stairs and vertical-only lift cannot trigger a second descent in the same column', async () => {
+  const calls = []
+  const ctx = campaignVm(`
+    state = { dimension:'overworld', health:20, food:18, pos:{x:14,y:61,z:-1}, armor:{}, tactics:{threatLevel:0},
+      inventory:{stone_pickaxe:2, cobblestone:32, oak_log:6, coal:4, crafting_table:1} }
+    sit = { surface:true, night:false, inWater:false, foes:0, pickLeft:200 }
+    died = false; log = () => {}
+    sense = refresh = readMemory = lightUp = recoverGuard = unclutter = spares = mineSeenAll = smeltAll = spendIron = torches = lumber = reserve = async () => {}
+    fastIronAnchor = earlyFlint = ensurePick = async () => true
+    mobInTheWay = async () => false
+    awayFrom = async () => ({status:'failed'})
+    act = async (m, p) => {
+      testCalls.push({m,p})
+      if (m === 'tunnel' && p.direction === 'down') {
+        state.pos.y=58
+        return {status:'done', detail:{stopped:'вода на 14,56,-1 (снизу)', dryAt:{x:32,y:70,z:7}}}
+      }
+      if (m === 'goto') return { status:p.unstuck ? 'done' : 'failed', detail:{stopped:'застрял'} }
+      if (m === 'tunnel' && p.direction === 'up') state.pos.y=61
+      return { status:'done', detail:{ walked:0, stopped:m === 'dig_down' ? 'не смог шагнуть на ступеньку' : 'не смог шагнуть' } }
+    }
+    module.exports = {runIron: () => STAGES.find(s => s.name === 'iron').run(true)}
+  `, { env: { ND_OW_SHAFT_DESCENT:'1' }, globals: { testCalls: calls } })
+  await ctx.module.exports.runIron()
+  await ctx.module.exports.runIron()
+  assert.equal(calls.filter(c => c.m === 'tunnel' && c.p.direction === 'down').length, 1)
+  assert.equal(calls.filter(c => c.m === 'dig_down').length, 1)
+  assert.equal(calls.filter(c => c.m === 'goto' && c.p.x === 32).length, 1)
+  assert.ok(calls.some(c => c.m === 'goto' && c.p.unstuck))
+  const attempts = calls.filter(c => c.m === 'unstuck')
+  assert.equal(new Set(attempts.map(c => c.p.x + ',' + c.p.z)).size, 4)
+})
+
+for (const stationaryOnly of [true, false]) test(stationaryOnly
+  ? 'W128/s30: repeated stationary rejections do not break a sealed shelter'
+  : 'W78-1b: loopNight tries one physical unstuck on repeated 0-move nightWorkStep stalls at 0 foes', async () => {
   const calls: Array<{ m: string; p: any }> = []
   let nowMs = 500_000
   const ctx = campaignVm(`
@@ -89,7 +126,7 @@ test('W78-1b: loopNight tries one physical unstuck on repeated 0-move nightWorkS
     log = () => {};
     sense = async () => {};
     refresh = async () => {};
-    nightWorkStep = async () => ({ progress: false });
+    nightWorkStep = async () => ({ progress: false, stationaryOnly: ${stationaryOnly} });
     act = async (m, p) => { testCalls.push({ m, p }); return { status: 'done', detail: {} }; };
     module.exports = { loopNight };
   `, {
@@ -101,7 +138,7 @@ test('W78-1b: loopNight tries one physical unstuck on repeated 0-move nightWorkS
   const loop = { lastProgressAt: 0 }
   await ctx.module.exports.loopNight(loop)
   await ctx.module.exports.loopNight(loop)
-  assert.equal(calls.filter(c => c.m === 'unstuck').length, 1, 'must try unstuck once on 2nd 0-ms nightWorkStep stall')
+  assert.equal(calls.filter(c => c.m === 'unstuck').length, stationaryOnly ? 0 : 1)
 
   // 3rd stall at same cell must NOT spam unstuck again
   calls.length = 0

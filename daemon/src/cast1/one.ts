@@ -7,7 +7,7 @@ import { sleep, xyz } from '../movement'
 import {
   OneCast, climb, cnt, digOne, dropPlan, dumpLava, fill, goG, hazard, late, placeOne, regainWater, strayWater, syncH, topLeft, tr
 } from './kit'
-import { C, PLACE1, cells, fluid, geomOf1, isAirB, keyOf, solid, sourceState1 } from './geometry'
+import { C, FILLER, PLACE1, cells, fluid, geomOf1, isAirB, keyOf, solid, sourceState1 } from './geometry'
 import { lavaBodyOpen, materialNeed1, plan1, pourInto, shoreFirst } from './plan'
 import { castCell, shiftPillar } from './cell'
 
@@ -130,7 +130,16 @@ async function oneBarriers (ox: OneCast) {
     if (late(ox)) break
     const threat = hazard(ox, ox.bot.entity.position)
     if (threat) return { ...report, code: 'CAST_UNSAFE', hazard: threat, built: false, stopped: `CAST_UNSAFE: ${threat.name}` }
-    if (!(await placeOne(ox, q)) && q.y <= g.origin.y - 1) return dropPlan(ox, { ...report, built: false, stopped: `перемычка ${q.x},${q.y},${q.z} не встала — вода уйдёт` })
+    if (await placeOne(ox, q) || q.y > g.origin.y - 1) continue
+    // У дальней перемычки боковая грань соседнего блока видна только со смещением вдоль берега.
+    const side = q.equals(g.B(1, -1)) ? 1 : q.equals(g.B(0, -1)) ? -1 : 0
+    if (side && !ox.noBlocks && !late(ox) && await goG(ox, side)) {
+      await C().centreOn(ox.bot, ox.ctl, g.G(side, 0))
+      const placed = !late(ox) && !hazard(ox, ox.bot.entity.position) && await placeOne(ox, q)
+      if (late(ox) || !(await goG(ox, 0))) return { ...report, built: false, stopped: 'не вернулся на берег после перемычки' }
+      if (placed) continue
+    }
+    return dropPlan(ox, { ...report, built: false, stopped: `перемычка ${q.x},${q.y},${q.z} не встала — вода уйдёт` })
   }
 }
 
@@ -226,12 +235,14 @@ async function oneCells (ox: OneCast) {
     // Лавы со столба нет — столб на соседнюю клетку берега (S8b 07.10: рамы 8/10–9/10 «лавы со столба не достать» — треть
     // таймаутов литья; верх рамы достаётся и из G(±1), а лава под ним — новые клетки озера). ND_CAST1_SHIFT=0 — выкл.
     while (!r.ok && r.fatal && /со столба|в досягаемости нет/.test(r.why) && !late(ox) && await shiftPillar(ox, t.h)) r = await castCell(ox, t)
-    // У последней перекладины есть боковая грань готового обсидиана. На блок ниже черпак достаёт дальше по озеру.
-    if (!r.ok && r.fatal && /со столба/.test(r.why) && t.top && topLeft(ox) === 1 && !late(ox)) {
+    // На блок ниже черпак достаёт дальше. Для первой перекладины нужна боковая грань над левой стойкой.
+    if (!r.ok && r.fatal && /со столба/.test(r.why) && t.h > 0 && !late(ox) && !hazard(ox, bot.entity.position)) {
+      const lower = t.top && topLeft(ox) > 1 ? { ...t, lava: [[g.at(-1, 3), g.u]] } : t
+      if (lower !== t && !(await placeOne(ox, g.at(-1, 3)))) { stopped = r.why; break }
       if (ox.h > 1) await C().descend(bot, ctl, ox.pc.y + 1, report)
       syncH(ox)
-      if (ox.h === 1) r = await castCell(ox, t)
-      while (!r.ok && (!r.fatal || /со столба/.test(r.why)) && !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, 1)) r = await castCell(ox, t)
+      if (ox.h === 1) r = await castCell(ox, lower)
+      while (!r.ok && (!r.fatal || /со столба/.test(r.why)) && !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, 1)) r = await castCell(ox, lower)
     }
     tr(ox, `${t.c.x},${t.c.y},${t.c.z}: ${r.ok ? `obsidian${r.dbg ? ` (${r.dbg})` : ''}` : r.why}`)
     if (!wet) { const sw = strayWater(ox); if (sw.length) { wet = true; tr(ox, `вода вне жёлоба: ${sw.slice(0, 6).join(' ')}${sw.length > 6 ? ` …всего ${sw.length}` : ''}`) } }
@@ -259,6 +270,13 @@ async function oneFinish (ox: OneCast, stopped) {
   const frame = [g.at(0, -1), g.at(1, -1), g.at(-1, 0), g.at(-1, 1), g.at(-1, 2), g.at(2, 0), g.at(2, 1), g.at(2, 2), g.at(0, 3), g.at(1, 3)]
   const done = frame.filter(q => (bot.blockAt(q) || {}).name === 'obsidian').length
   const built = done === 10
+  // После спуска видны и нижние подпорки. Даже один оставшийся блок скрывает готовую раму от frameAt.
+  if (built && !stopped) {
+    for (const j of [2, 1, 0]) for (const i of [0, 1]) {
+      const q = g.at(i, j)
+      if (!late(ox) && FILLER.includes(bot.blockAt(q)?.name)) await digOne(ox, q)
+    }
+  }
   if (process.env.ND_OW_KIT_FRAME !== '0' && !built && !ctl.aborted && /лавы со столба не достать|лавы в досягаемости нет/.test(stopped || '')) {
     const current = sourceState1(bot, plan)
     if (current.short) session.castOneSourceFailure = { plan, key: current.key, report: { built: false, frame: current.frame, stopped } }

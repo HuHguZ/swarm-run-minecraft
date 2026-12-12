@@ -67,6 +67,20 @@ test('flag on: two sticks and coal preserve eight output; wood conversion still 
     assert.equal(f.inv.torch, 8); assert.deepEqual(f.failed, [])
   }
 })
+test('W120/s23: one torch batch leaves the two sticks needed to replace the only stone pick', async () => {
+  const f = fixture({ coal: 3, stick: 3, stone_pickaxe: 1, wooden_pickaxe: 1, crafting_table: 1 })
+  await f.run(); await f.run()
+  assert.deepEqual(f.calls, [{ item: 'torch', count: 4 }])
+  assert.equal(f.inv.stick, 2)
+})
+test('W120: make eight torches if wood can replace the sticks or there is a spare pick', async () => {
+  for (const extra of [{ oak_log: 1 }, { oak_planks: 2 }, { stone_pickaxe: 2 }, { iron_pickaxe: 1 }]) {
+    const f = fixture({ coal: 3, stick: 2, stone_pickaxe: 1, ...extra })
+    await f.run()
+    assert.equal(f.inv.torch, 8)
+    assert.deepEqual(f.failed, [])
+  }
+})
 test('off/absent retain legacy impossible RPC and single-coal refusal', async () => {
   for (const flag of ['0', undefined]) {
     const f = fixture({ coal: 17, oak_planks: 1 }, flag); await f.run()

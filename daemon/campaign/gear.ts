@@ -11,12 +11,12 @@ let earlyShieldFailed = null
 async function earlyShield () {
   if (process.env.ND_OW_SHIELD === '0' || earlyShieldBusy || died || fighting || resting || strategyInterrupted || state.connected === false || state.playPolicy?.mode === 'free' || dim() !== 'overworld' || have('iron_ingot') < 1 || shieldOn()) return false
   const quote = () => require('../src/ow-shield').price({ inventory: state.inventory, shield: shieldOn(), hp: state.health ?? 20,
-    night: !!sit.night, surface: sit.surface !== false, kitIron: 3 * Math.max(0, portalBuckets() - have(/bucket$/)) + (lighter() ? 0 : 1) +
-      (process.env.ND_OW_KIT_PICK === '1' && !known.portal && !have(PICK_IRON) ? 3 : 0),
+    night: !!sit.night, surface: sit.surface !== false, kitIron: (known.portal ? 0 : 3 * Math.max(0, portalBuckets() - have(/bucket$/)) + (lighter() ? 0 : 1)) +
+      (process.env.ND_OW_KIT_PICK === '1' && !have(PICK_IRON) ? 3 : 0),
     exposedDps: (sit.fight?.order || []).reduce((n, f) => n + (f.dps || 0), 0),
     // ND_OW_SHIELD_KIT=1: слиток набора портала на щит — замена железа не 66 с, а заход за жилой (owC2-09: щит из слитка огнива на
     // 12-й мин ночью, огниво только на 31-й). 600 с — цена отсрочки портала, не запрет щита из лишнего железа.
-    ...((process.env.ND_OW_SHIELD_KIT === '1' || process.env.ND_OW_FAST_KIT === '1') && !known.portal ? { ironS: 600 } : {}) })
+    ...(process.env.ND_OW_SHIELD_KIT === '1' || process.env.ND_OW_FAST_KIT === '1' ? { ironS: 600 } : {}) })
   if (!quote().take) return false
   await refresh(); await sense()
   const p = quote(), cause = JSON.stringify([state.pos && [Math.floor(state.pos.x), Math.floor(state.pos.y), Math.floor(state.pos.z)],
@@ -65,8 +65,12 @@ async function spendIron () {
   ]
   for (const [item, cost, want] of (plan as any)) {
     await refresh()
-    const keep = (item !== 'flint_and_steel' && !lighter() ? 1 : 0) +
+    let keep = (item !== 'flint_and_steel' && !lighter() ? 1 : 0) +
       (!known.portal && item !== 'bucket' ? 3 * Math.max(0, portalBuckets() - have(/bucket$/)) : 0)
+    if (process.env.ND_OW_KIT_PICK === '1' && !have(PICK_IRON)) {
+      if (known.portal) keep = item === 'iron_pickaxe' ? 0 : 3
+      else if (!['bucket', 'flint_and_steel', 'iron_pickaxe'].includes(item) && have('iron_ingot') >= keep + 3) keep += 3
+    }
     if (!want() || have('iron_ingot') < cost + keep) continue
     if (ARMOR_POINTS[item]) {
       const g = gearWorth(item, { inBag: true })

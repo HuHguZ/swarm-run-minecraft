@@ -186,6 +186,7 @@ async function barterAtSite (bx: BastionRun) {
       const avoidSite = bx.rec && Number.isFinite(bx.rec.x) && Number.isFinite(bx.rec.z) ? { x: bx.rec.x, z: bx.rec.z, r: 20 } : undefined
       const sk: any = await seek(session, ctl, {
         pearls: Math.max(1, p.pearls ?? 12),
+        fromBarterCover: true,
         keep,
         timeoutSeconds: Math.min(240, leftSec),
         ...(avoidSite ? { avoid: avoidSite } : {})

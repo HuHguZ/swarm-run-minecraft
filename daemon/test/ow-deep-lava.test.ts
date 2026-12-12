@@ -89,6 +89,44 @@ test('P sound uses only a direction, remembered/hidden lava never authorizes cas
   assert.ok(s.at().y >= -54)
   assert.ok(s.calls.filter(c => c.method === 'tunnel').every(c => c.params.direction !== 'down'))
 })
+
+for (const mode of ['visible', 'occluded', 'stale']) test(`W130/s5: recheck the walked tunnel after passing lava, ${mode}`, async () => {
+  let time = 0, portal = false, legs = 0, casts = 0
+  let at = { x: -8, y: -54, z: -6 }
+  const views: any[] = []
+  const lava = { x: -12, y: -55, z: -7 }
+  await runDeepLava({
+    now: () => time, stopped: () => false, position: () => at, portal: () => portal,
+    water: () => true, prepare: async () => {}, hear: true,
+    act: async (method, p) => {
+      time += 100
+      if (method === 'portal') return { detail: { heard: [{ dir: 'west', below: true, flat: 6 }] } }
+      if (method === 'observe' && legs) {
+        const visible = mode === 'visible' && at.x === -12
+        return { detail: { blocks: [{ name: 'lava', nearest: lava, remembered: !visible, ago: mode === 'stale' ? 120 : 8 }] } }
+      }
+      if (method === 'tunnel') {
+        if (++legs > 1) return { status: 'interrupted' }
+        time += 22000
+        at = { ...at, x: -16 }
+        return { detail: { walked: 8, dug: 14 } }
+      }
+      if (method === 'goto') {
+        views.push(p)
+        at = { x: Number(p.x), y: Number(p.y), z: Number(p.z) }
+      }
+      return { status: 'done' }
+    },
+    cast: async () => { casts++; portal = true; return { status: 'done' } }
+  }, 600)
+  assert.equal(views.length, mode === 'stale' ? 0 : 1)
+  if (views.length) {
+    const { x, y, z, walkOnly } = views[0]
+    assert.deepEqual({ x, y, z, walkOnly }, { x: -12, y: -54, z: -6, walkOnly: true })
+  }
+  assert.equal(casts, mode === 'visible' ? 1 : 0)
+  if (portal) assert.equal(legs, 1)
+})
 for (const method of ['observe', 'portal', 'dig_down']) test(`P interruption at ${method} ends the route`, async () => {
   const s = stand({ interrupt: method })
   assert.equal(await runDeepLava(s.port, 600), 'прервано')

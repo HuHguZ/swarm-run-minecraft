@@ -91,7 +91,7 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
       },
       './tower-scan': {
         digBooth: async () => { boothCalls++; return null },
-        mergeTrades: (a: any, b: any) => ({ ...(a || {}), ...b }),
+        mergeTrades: require('../src/bastion/tower-scan').mergeTrades,
         exitTunnel: async () => ({ ok: false, why: 'blocked' })
       },
       './booth-trade': {
@@ -152,6 +152,8 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
     assert.equal(seekCalls, 1, 'must fall back to pearls/seek when both pit and booth fail with 63 gold + gold armor')
     assert.equal(st.pitTrade.spent, 36, 'seek trades must be merged into st.pitTrade')
     assert.equal(st.pitTrade.pearls, 4)
+    assert.equal(st.traded, 36)
+    assert.equal(st.gained.ender_pearl, 4)
   } finally {
     if (prevOpen === undefined) delete process.env.ND_BARTER_OPEN_SITE
     else process.env.ND_BARTER_OPEN_SITE = prevOpen
@@ -159,6 +161,20 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
     else process.env.ND_BARTER_SEEK = prevSeek
     if (prevBooth === undefined) delete process.env.ND_BARTER_WALL_BOOTH
     else process.env.ND_BARTER_WALL_BOOTH = prevBooth
+  }
+})
+
+test('W132/s8: первый торг через seek без ямы и повторный обмен сохраняют все сделки', () => {
+  const { mergeTrades } = require('../src/bastion/tower-scan')
+  const receipt = { spent: 26, pearls: 6, gained: { ender_pearl: 6 }, seconds: 180 }
+  for (const empty of [null, undefined]) {
+    const first = mergeTrades(empty, receipt)
+    assert.deepEqual(first, receipt)
+    const next = mergeTrades(first, { spent: 5, pearls: 2, gained: { ender_pearl: 2 }, seconds: 32 })
+    assert.equal(next.spent, 31)
+    assert.equal(next.pearls, 8)
+    assert.equal(next.gained.ender_pearl, 8)
+    assert.equal(first.spent, 26)
   }
 })
 

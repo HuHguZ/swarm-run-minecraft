@@ -1,7 +1,7 @@
 'use strict'
 // Ночь до портала (nightHold): работа внизу (night-work-step), литьё у лавы, за водой, в Ад через портал, нора и коробка
 // поверху, ожидание в закрытом. Рассвет внизу — наверх своей лестницей.
-import { died, state, sit, known, nightHeld, lavaSourceKnown, nearEmptySkySurvey, setNightHeld, setStage, skyLavaSeen, setLavaSourceKnown, knownWater, setSkyLookAt, setSkyLavaSeen } from '../state'
+import { died, state, sit, known, nightHeld, lavaSourceKnown, nearEmptySkySurvey, setDangerZone, setNightHeld, setStage, skyLavaSeen, setLavaSourceKnown, knownWater, setSkyLookAt, setSkyLavaSeen } from '../state'
 import { log } from '../log'
 import { have, dim, PICK_STONE, portalFar, portalBuckets, todNow, lighter, FOOD, RAW } from '../queries'
 import { sense, refresh } from '../observe'
@@ -11,6 +11,7 @@ import { leaveWater, waitDugOut, answerThreat } from '../danger'
 import { toSurface } from '../underground'
 import { structureValue, lavaLookout } from '../scout'
 import { enterNether } from '../nether-trip'
+import { netherSupply, netherSupplyState } from '../nether-plan'
 import { nightWorkEnabled, nightWorkHere, nightWorkStep } from '../night-work-step'
 import type { CampaignTurn, TurnFlow } from './turn'
 import * as gameClock from '../../src/game-clock'
@@ -131,6 +132,25 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     }
     if (!died) await act('wait', { seconds: noBlocks && (sit.foes ?? 0) === 0 ? 45 : 20 })
     return 'continue'
+  }
+  // W123/s8: сытость 13 сама по себе не даёт запаса на лечение. На спокойной поверхности
+  // оставляем графу выбор между едой и первым входом. У глубокого портала сохраняем быстрый вход.
+  const priceFirstEntry = () => !died && state.playPolicy?.mode === 'speedrun' && known.portal && !known.netherPortal &&
+    !known.endPortal && dim() === 'overworld' && near3(known.portal, 24) && sit.surface && !sit.foes &&
+    !sit.inWater && !sit.buried && !have(FOOD) && !have(RAW)
+  if ((sit.night || sit.dusk || nightHeld) && priceFirstEntry()) {
+    if (nightHeld) setNightHeld(false)
+    return
+  }
+  // После возврата за припасами граф сравнивает рубку, еду и повторный вход до ночного сокращения пути.
+  // В сумерках nightHold уже действует, а цена возврата за едой ещё нужна графу.
+  if (!died && (sit.night || nightHeld || (sit.dusk && known.foodReturnSeconds)) && known.portal && known.netherPortal && !known.endPortal &&
+      dim() === 'overworld' && !sit.foes && !sit.inWater && !sit.buried) {
+    const supply = netherSupplyState()
+    if (known.foodReturnSeconds || (!netherSupply.netherToolsReady(supply) && !netherSupply.hasWoodForNetherPick(supply))) {
+      if (nightHeld) setNightHeld(false)
+      return
+    }
   }
   // Ночь до портала без брони (nightHold): работа под землёй той же цепочкой этапа iron (лесенкой к y 16, штреки: железо на
   // броню и щит, уголь, гравий); пережидать нельзя (правило пользователя), поверху — смерть (обе смерти cl-e 14.10 — ночью
@@ -258,6 +278,14 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
         log(`ночь, набор и вода есть, лава видена у ${known.lava.x},${known.lava.y},${known.lava.z} — литьё`)
         try { await stageRun('cast')() } catch (e) { if (e.stopCampaign) throw e; log(`ночное литьё внизу: ${e.message}`) }
         await refresh()
+        if (known.portal && !died) {
+          await sense() // литьё могло вывести из норы на поверхность
+          if (priceFirstEntry()) {
+            setNightHeld(false)
+            log('ночь: портал отлит на поверхности, запас еды пуст — граф оценит охоту и вход')
+            return
+          }
+        }
         const fedNightCast = (typeof FOOD !== 'undefined' && have(FOOD) > 0) ||
           (typeof RAW !== 'undefined' && have(RAW) > 0) ||
           ((state.health ?? 20) >= 16 && (state.food ?? 20) >= 13)
@@ -475,7 +503,8 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
               // W78 (w77-l3-fullrun slot-1: 140m stuck at (16,58,0) with all 4 tunnels returning "не смог шагнуть"):
               // try one physical unstuck at this cell when foes===0 before sleeping 15s!
               const nwCellKey = state.pos ? `${Math.round(state.pos.x)},${Math.round(state.pos.y)},${Math.round(state.pos.z)}` : ''
-              if (streak === threshold && (sit.foes ?? 0) === 0 && (state.health ?? 20) >= 12 &&
+              // W128/s30: отказы еды и крафта внутри укрытия не говорят о застревании в проходе.
+              if (!worked.stationaryOnly && streak === threshold && (sit.foes ?? 0) === 0 && (state.health ?? 20) >= 12 &&
                   nwCellKey && (loopNight as any)._nwUnstuckKey !== nwCellKey) {
                 ;(loopNight as any)._nwUnstuckKey = nwCellKey
                 log(`ночная работа: ${streak} пустых шагов без сдвига на ${nwCellKey} — пробую unstuck`)
@@ -536,8 +565,13 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     // сухое место для лестницы (cl-u 14.10: смерть через минуту после темноты, у воды). Нора не копается — коробка.
     if (sit.surface) {
       setStage('-')
+      const exposed = sit.foes > 0 && state.pos && { ...state.pos }
       const hole = await act('shelter', { mode: 'enter', depth: 3 })
       await sense()
+      // W130/s6: крыша отрезала видимость, но выход прямо под мобом остался опасным.
+      if (exposed && !died && !sit.surface && sit.work?.sealed && state.pos?.y < exposed.y) {
+        setDangerZone({ ...exposed, until: gameClock.now() + 300000, why: 'враги над норой', exitAttempt: 0 })
+      }
       // Нора с открытым боком у воды заливается: из воды — и коробку (cl-y 14.10).
       if (sit.inWater && !died) { await leaveWater(); await sense() }
       if (!sit.surface && !died && !sit.inWater && /ПОТОЛОК ОТКРЫТ/.test(String(hole.detail?.note || ''))) {

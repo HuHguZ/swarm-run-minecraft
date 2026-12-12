@@ -28,7 +28,7 @@ const KINDS = {
 // bag rather than by raw burn value: coal is dug for exactly this job, planks
 // and logs are the wood the tools are made of, a blaze rod is brewing stock.
 // `keep` is the reserve we refuse to burn, so smelting can never eat the last
-// of a crafting material — and nothing here is a tool, a bed or armour.
+// of a crafting material. Tools are never selected automatically.
 const FUELS = [
   { name: 'coal', items: 8 },
   { name: 'charcoal', items: 8 },
@@ -39,6 +39,8 @@ const FUELS = [
   { name: 'stick', items: 0.5, keep: 16 },
   { name: 'bamboo', items: 0.25 },
   { name: 'blaze_rod', items: 12, keep: 2 },
+  // 1.21.11 FuelValues.vanillaBurnTimes: 200 ticks. smeltAll requests this only with a better pick in hand.
+  { name: 'wooden_pickaxe', items: 1, onlyIfAsked: true },
   // 100 items per bucket and we still never reach for it unasked: the empty
   // bucket stays behind in the fuel slot and jams the next load.
   { name: 'lava_bucket', items: 100, onlyIfAsked: true }

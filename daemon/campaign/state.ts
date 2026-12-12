@@ -24,6 +24,7 @@ let died = false
 let lostBag = null
 let lostAt = null
 let resting = false
+let returningFromNether = false
 let fighting = false
 // Место нападения из воды (утопленник с трезубцем): разведка туда не ходит 5 игр. мин. cl-o 14.10: тактика отбегала на 1–7 бл.,
 // этап литья звал ту же разведку вдоль берега — пять попаданий, смерть днём на 26-й мин (утопленники: 6 смертей из 30 прогонов).
@@ -133,6 +134,7 @@ function setDied (v: typeof died) { return (died = v) }
 function setLostBag (v: typeof lostBag) { return (lostBag = v) }
 function setLostAt (v: typeof lostAt) { return (lostAt = v) }
 function setResting (v: typeof resting) { return (resting = v) }
+function setReturningFromNether (v: boolean) { returningFromNether = v }
 function setFighting (v: typeof fighting) { return (fighting = v) }
 function setDangerZone (v: typeof dangerZone) { return (dangerZone = v) }
 function setDetached (v: typeof detached) { return (detached = v) }
@@ -187,7 +189,7 @@ function setHomeForGearState (v: typeof homeForGearState) { return (homeForGearS
 function setEndkitRuns (v: typeof endkitRuns) { return (endkitRuns = v) }
 
 export { T0, stage, manualControl, strategyExecuting, strategyInterrupted, strategyTail, tacticalRevision, state, sit,
-  memorySnapshot, refugeSeenAt, lastRefuge, hunting, restIdleUntil, died, lostBag, lostAt, resting, fighting,
+  memorySnapshot, refugeSeenAt, lastRefuge, hunting, restIdleUntil, died, lostBag, lostAt, resting, fighting, returningFromNether,
   dangerZone, detached, known, heading, descendLava, stairEntrance, fightGearWanted, netherExplored,
   netherViewRevision, foodHuntEmpty, foodSpentMs, quickHuntAt, nightHeld, waterSearchFailedView, waterSearchView,
   castSurfaceFailed, deepLava, skyLavaSeen, naturalTried, skyLookAt, lavaSourceKnown, emptySkySurveys, addEmptySkySurvey, nearEmptySkySurvey, clearEmptySkySurveys, heardLava, surfaceShaft,
@@ -202,7 +204,7 @@ export { T0, stage, manualControl, strategyExecuting, strategyInterrupted, strat
   setHomeForGearState, setHunting, setHuntWool, setIronChestTried, setKnownWater, setLastBastionGoldLeft,
   setLastRefuge, setLavaSourceKnown, setLostAt, setLostBag, setManualControl, setMemorySnapshot, setNaturalTried,
   setNetherExplored, setNetherSearchFailure, setNetherViewRevision, setNightHeld, setQuickHuntAt, setRefugeSeenAt,
-  setRestIdleUntil, setResting, setRouteDeadline, setRouteEntered, setRouteFrame, setRouteHealing, setRouteSleeping,
+  setRestIdleUntil, setResting, setReturningFromNether, setRouteDeadline, setRouteEntered, setRouteFrame, setRouteHealing, setRouteSleeping,
   setRouteStepNow, setRouteStructureSeconds, setShaftWaterSeen, setSit, setSkyLavaSeen, setSkyLookAt, setStage,
   setStairEntrance, setState, setStrategyExecuting, setStrategyInterrupted, setStrategyTail, setSupplyBlockedAt,
   setSupplyBlockedState, setSurfaceShaft, setTacticalRevision, setWantBeds, setWaterDeepFailAt,

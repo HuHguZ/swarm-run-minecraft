@@ -12,6 +12,8 @@ import * as HF from '../hyp-focus'
 const GOLD_ARMOR_RE = /\bgolden_(helmet|chestplate|leggings|boots)\b/
 const BASTION_CLUTTER_RE = /^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|chiseled_polished_blackstone|polished_blackstone|basalt|polished_basalt|smooth_basalt|soul_sand|soul_soil|crimson_roots|warped_roots|weeping_vines|twisting_vines|nether_wart_block|warped_wart_block|crimson_fungus|warped_fungus|quartz|wildflowers|lily_of_the_valley|leaf_litter|magma_block|nether_bricks|nether_brick_fence|nether_brick|bone_meal|rotten_flesh|string_unused)$/
 const BASTION_FILLER_RE = /^(netherrack|cobblestone|cobbled_deepslate|blackstone)$/
+// Обломки построек занимают отдельные ячейки и не служат сплошной стеной штрека.
+const BASTION_TRIM_RE = /_(?:stairs|slab|wall|fence|fence_gate)$/
 
 // W35 (w34-l3-fullrun slot-2@69m: добыл 3 gold_block при забитом 36/36 рюкзаке → 0 поднято; w34-l25-ne-run slot-2: 328 кирпича):
 // освободить >= minFree слотов от строительного/пещерного хлама перед копкой золота и лутом сундуков, сохраняя >=64 блоков стройки и все ценности.
@@ -20,7 +22,7 @@ export async function freeBastionBag (bot: any, minFree = 3): Promise<number> {
   if (bot.inventory.emptySlotCount() >= minFree) return 0
   const items: any[] = bot.inventory.items() || []
   const hasLighter = items.some((i: any) => /^(flint_and_steel|fire_charge|flint)$/.test(i.name))
-  const clutter = items.filter((i: any) => BASTION_CLUTTER_RE.test(i.name) || (hasLighter && i.name === 'gravel'))
+  const clutter = items.filter((i: any) => BASTION_CLUTTER_RE.test(i.name) || BASTION_TRIM_RE.test(i.name) || (hasLighter && i.name === 'gravel'))
   let dropped = 0
   for (const it of clutter) {
     if (bot.inventory.emptySlotCount() >= minFree) break
@@ -51,14 +53,17 @@ export async function sgVitals (sg: SealedRun): Promise<Turn> {
   if (await answerAttack(session, ctl, st)) { if (gameClock.now() - ta < 50) await gameClock.sleep(250); return 'next' }
   // Штрек вскрыт, а брут/хоглин уже в 6 бл. (или злой/недавно раздражённый пиглин в 10 бл.: W46 w45-l2-bastion s1@2.3м
   // после 4 золотых блоков получил 15 урона от пиглинов в проломе!) — заложиться до удара.
-  const angryPiglinAtBreach = S.exposed && ((st.lastBreak && gameClock.now() - st.lastBreak < 33000 && mobs(bot, 'piglin', 10).length > 0) ||
-    mobs(bot, 'piglin', 10).some((e: any) => !!(e && (e.aggressive || (require('../take-gold-block') as typeof import('../take-gold-block')).aggressive(bot, e)))))
-  if (S.exposed && inOwnTunnel(bot, S) && (foesNear(bot, 6).some((e : any) => FOES_RE.test(e.name || '')) || angryPiglinAtBreach) && await hunker(session, ctl, st, angryPiglinAtBreach ? 'злой пиглин у пролома' : 'враг у пролома')) return 'next'
+  const angryPiglinAtBreach = S.exposed && mobs(bot, 'piglin', 10).some(e => seesMob(bot, e) &&
+    ((st.lastBreak && gameClock.now() - st.lastBreak < 33000) || e.aggressive || (require('../take-gold-block') as typeof import('../take-gold-block')).aggressive(bot, e)))
+  if (S.exposed && inOwnTunnel(bot, S) && (foesNear(bot, 6).some(e => FOES_RE.test(e.name || '') && seesMob(bot, e)) || angryPiglinAtBreach) && await hunker(session, ctl, st, angryPiglinAtBreach ? 'злой пиглин у пролома' : 'враг у пролома')) return 'next'
   // W50 (w49-l2-bastion s1@4.9м (-97,41,42): 4 злых пиглина снесли 15 хп за 1.5с при открытом проломе, пока sgVitals ждал hp<8):
   if (S.exposed && (bot.health ?? 20) < 14 && await hunker(session, ctl, st, 'урон в открытом штреке — закрываюсь')) return 'next'
   // ND_BASTION_HYP_FOCUS: на открытом (план и подход к входу штрека) брут идёт к нам — столб/коробка сейчас, а не после удара:
   // nbf52-5974 — брут виден 10 с, шёл с 12 бл., тело планировало штреки с поверхности конюшен; 12.9 + 9.1, смерть на 2.4 мин.
-  if (HF.on() && (!inOwnTunnel(bot, S) || S.exposed) && mobs(bot, 'piglin_brute', 16).some(e => seesMob(bot, e)) && await bruteDefense(session, ctl, st)) return 'next'
+  // W120/s24: геометрически закрытый ход может делить карман с брутом.
+  // Вблизи проверяем луч даже внутри своего хода (та же граница, что в bruteDefense).
+  const bruteRange = HF.on() && (!inOwnTunnel(bot, S) || S.exposed) ? 16 : 3.5
+  if (mobs(bot, 'piglin_brute', bruteRange).some(e => seesMob(bot, e)) && await bruteDefense(session, ctl, st)) return 'next'
   // W64 (w63-l25-ne-run s1@31.5м (-106,35,45): добыл 5 gold_block, но продолжил копать 6-й до hp4 → TACTICAL → 6 тиков смерть от пиглина в ne_burrow!):
   // при hp<13 во время копки золота/злости пиглинов сразу укрываемся и отхиливаемся; если hp<11 — закрываемся и выходим до нового вскрытия.
   const goldMiningActive = st.blocks > 0 || !!(st.lastBreak && gameClock.now() - st.lastBreak < 35000) || mobs(bot, 'piglin', 12).length > 0
@@ -122,7 +127,9 @@ export async function sgGuard (sg: SealedRun): Promise<Turn> {
   {
     const TN: typeof import('../../tunnel') = require('../../tunnel')
     if (TN.lowPicks(bot) === 0) {
-      const made = await TN.restockPicks(session, ctl, 3).catch(() => 0)
+      const made = await TN.restockPicks(session, ctl, 3, {
+        onCraftError: (item, why) => log('штрек: не пополнил кирки', { item, why })
+      }).catch(e => { log('штрек: не пополнил кирки', { why: e.message }); return 0 })
       log('штрек: каменные кирки', { made })
       // W31 (w30-l25-ne-run s1@21m: внутри бастиона с oak_planks×8 + crafting_table×1 и 0 булыжника сломалась последняя
       // stone_pickaxe → выход из бастиона без золота!): если камня в рюкзаке нет, но есть доски/палки, крафтим

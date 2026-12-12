@@ -8,6 +8,26 @@ import { REPO_ROOT } from '../src/paths'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
 describe('Wave 32 Nether: live barter junk cleanup (36/36 full bag fix) & s1/s3 tails', () => {
+  it('W129/s2: direct barter avoids discarded stacks and rechecks reserves between pickups', async t => {
+    const { pickUp } = require('../src/pearls/common') as typeof import('../src/pearls/common')
+    const drops = require('../src/drops')
+    const bag = [{ name: 'blackstone', count: 64 }, { name: 'fire_charge', count: 1 }, { name: 'spectral_arrow', count: 32 }]
+    const bot = { inventory: { items: () => bag } }
+    t.mock.method(drops, 'collect', async (_bot, _ctl, opts) => {
+      const wants = (name: string) => opts.match({}, { name })
+      for (const name of ['quartz', 'gravel', 'nether_brick', 'basalt', 'polished_blackstone_bricks', 'netherrack', 'blackstone', 'spectral_arrow']) {
+        assert.equal(wants(name), false, name)
+      }
+      for (const name of ['ender_pearl', 'potion', 'splash_potion', 'obsidian', 'gold_block', 'gold_ingot', 'iron_nugget']) {
+        assert.equal(wants(name), true, name)
+      }
+      bag.length = 0
+      for (const name of ['gravel', 'netherrack', 'blackstone', 'spectral_arrow']) assert.equal(wants(name), true, name)
+      return 1
+    })
+    assert.equal(await pickUp(bot, {}, 8, 4000, 'barter'), 1)
+  })
+
   it('W95: collects and retains enough bartered iron nuggets to replace the harvesting pick', async () => {
     const { dropBarterJunk, isBarterJunkItem }: typeof import('../src/pearls/common') = require('../src/pearls/common')
     const bag = [{ name: 'iron_ingot', count: 2 }, { name: 'iron_nugget', count: 8 }, { name: 'quartz', count: 3 }]

@@ -7,7 +7,7 @@ import * as armorMod from '../armor'
 import * as itemsMod from '../items'
 import { seenChestPartner } from '../chest-lid'
 import { raceOpen } from '../containers/window'
-import { sleep, dimOf, flat, v3, keyOf, withTimeout } from './common'
+import { sleep, dimOf, flat, v3, keyOf, withTimeout, villageFoodNeeded } from './common'
 import { CONTAINER_NAMES, KINDS, STRUCTURE_PLACES } from './kinds'
 import { lootedSet, markLooted } from './memory'
 import { decide, merge, bagCounts, bagGain, withGain } from './worth'
@@ -257,7 +257,11 @@ async function lootAll (session, ctl, rec, out, p) {
   // Сундуков не видно, а «пирог» F3 считает их в прорисовке (сундук без клетки) — обход: 4 точки вокруг центра постройки,
   // глаза смотрят по ходу (S8d, аудит S10 №11). Бочку «пирог» не видит. ND_STRUCT_EYES=0 — без обхода. Шаблон узнан —
   // обход не нужен: где сундуки, известно.
-  if (!rec.stay && !list0.length && !planned.length && process.env.ND_STRUCT_EYES !== '0') {
+  // Как в HANDLERS.village: в распознанных домах сундуков нет. Не обходить площадь по одному
+  // сигналу «пирога» из соседних чанков, когда есть сено и надо пополнить запас еды.
+  const villageHay = rec.kind === 'village' && rec.tf?.extra?.houses >= 3 && rec.tf.extra.hay > 0 &&
+    p.food !== false && !p.chestsOnly && villageFoodNeeded(bot) > 0
+  if (!rec.stay && !list0.length && !planned.length && !villageHay && process.env.ND_STRUCT_EYES !== '0') {
     let pieN = 0
     try { const pp = (require('../perception/senses') as typeof import('../perception/senses')).pie(bot, { range: Math.min(96, bot.entity.position.distanceTo(v3(center)) + R) }); pieN = (pp && pp.byType && (pp.byType.chest || 0)) || 0 } catch {}
     const ring = Math.max(6, Math.min(R, 14))
@@ -294,7 +298,17 @@ async function lootAll (session, ctl, rec, out, p) {
   }
   // Сундуки шаблона, которых не видно (в трюме, под песком, в доме, в камере): ближний первым — довести до вида
   // (digToSee: копать то, что на луче к клетке), увидел сундук — открыть; на клетке не сундук — вариант не тот, мимо.
-  let todo = planned.filter(c => (!rec.stay || hereOnly(c)) && !lootedSet(session).has(keyOf(c)) && !lootedSet(session).has(`miss:${keyOf(c)}`))
+  // W121/s19: на месте карты корабля видна терракота. Сундуки той же опровергнутой модели
+  // не оставлять в плане на следующий заход. Сама их клетка ещё не проверена.
+  const rejected = new Set<number>()
+  const possible = c => !Array.isArray(c.hyps) || c.hyps.some(h => !rejected.has(h))
+  const reject = c => {
+    if (!Array.isArray(c.hyps)) return
+    for (const h of c.hyps) rejected.add(h)
+    rec.tf.chests = rec.tf.chests.filter(possible)
+  }
+  for (const c of planned) if (done.has(`miss:${keyOf(c)}`)) reject(c)
+  let todo = planned.filter(c => possible(c) && (!rec.stay || hereOnly(c)) && !lootedSet(session).has(keyOf(c)) && !done.has(`miss:${keyOf(c)}`))
   while (todo.length && !ctl.aborted) {
     if ((bot.health ?? 20) < 8) { out.lines.push(`⚠ ${Math.round(bot.health)} хп — сундуки шаблона потом`); break }
     const me = bot.entity.position
@@ -312,7 +326,8 @@ async function lootAll (session, ctl, rec, out, p) {
         const got = rec.stay ? hereOnly(c) : c.wet && (swimming(bot) || headWet(bot)) ? await diveToChest(session, sub, c, { ms: 40000 }) : await digToSee(session, sub, c, { ms: c.wet ? 40000 : 60000, wet: c.wet })
         if (!got) return { miss: 'не вскрыл' }
         const b = bot.blockAt(v3(c))
-        if (!b || !/^(chest|trapped_chest|barrel)$/.test(b.name)) return { miss: `на клетке ${b ? b.name : '—'}` }
+        if (!b) return { miss: 'не вижу клетку' }
+        if (!/^(chest|trapped_chest|barrel)$/.test(b.name)) return { miss: `на клетке ${b.name}` }
         try {
           return await takeOnce(session, sub, c, { kind: rec.kind, visibleOnly: true, stay: !!rec.stay })
         } catch (e) {
@@ -330,7 +345,8 @@ async function lootAll (session, ctl, rec, out, p) {
         if (r && /на клетке/.test(r.miss)) {
           markLooted(session, `miss:${keyOf(c)}`)
           // На клетке не сундук — её гипотезы неверны: их клетки, которых нет у других гипотез, не копать.
-          if (Array.isArray(c.hyps)) todo = todo.filter(q => !Array.isArray(q.hyps) || q.hyps.some(h => !c.hyps.includes(h)))
+          reject(c)
+          todo = todo.filter(possible)
         }
         out.chests.push({ at: xyz(c), planned: true, error: (r && r.miss) || 'прервано', sec })
         out.lines.push(`⚠ сундук шаблона ${c.x},${c.y},${c.z} (${c.table}): ${(r && r.miss) || 'прервано'} за ${sec} с`)

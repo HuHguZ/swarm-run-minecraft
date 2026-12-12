@@ -8,6 +8,18 @@ import { transformSync } from 'esbuild'
 import { functionSource, transpiledSource } from './source-fixture'
 import { cjsContext } from './cjs-context'
 import { campaign as campaignFixture } from './campaign-fixture'
+import { speedrunRegistry } from '../src/core/speedrun'
+import { emptyWorld } from '../src/core/world-state'
+
+test('spending the last boards on the first pick completes wood and enables stone', () => {
+  const registry = speedrunRegistry()
+  const wood = registry.get('AcquireWood')!
+  const before = emptyWorld()
+  const after = { ...before, inventory: { crafting_table: 1, wooden_pickaxe: 1, stick: 2 } }
+  assert.equal(wood.successCondition(before, after), true)
+  assert.equal(wood.successCondition(after, after), false)
+  assert.equal(registry.get('AcquireStoneTools')!.preconditions(after), true)
+})
 
 const campaign = path.join(__dirname, '../campaign.js')
 function fixture() {

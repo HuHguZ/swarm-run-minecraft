@@ -39,7 +39,7 @@ const DEFAULTS: Record<string, string> = {
   ND_GRAPH_TOOLS_PRICE: '1', ND_GRAPH_HP_PRICE: '1', ND_GRAPH_BARTER_FR: '1', ND_GRAPH_END_ORDER: '1', ND_GRAPH_RISK_PER_DONE: '1',
   ND_NE_HOME_PRICE: '1', ND_NE_TOOLS_SOFT: '1', ND_BAST_GOLD_ON: '1',
   ND_OW_SHAFT_HOME: '1', ND_OW_NIGHT_TRIP: '1', ND_OW_DAWN_STAY_DOWN: '1',
-  ND_OW_FAST: '1', ND_OW_FAST_KIT: '1', ND_OW_FOOD_VISIBLE: '1',
+  ND_OW_FAST: '1', ND_OW_FAST_KIT: '1', ND_OW_FOOD_VISIBLE: '1', ND_OW_STARTER: '1',
   ND_OW_GRAVEL_EARLY: '1', ND_OW_FLINT_BELOW: '1', ND_OW_IRON_LOOK: '1',
   ND_IRON_VISIBLE_LEGS: '1', ND_IRON_STALE_LEDGER: '1', ND_OW_TABLE_WOOD: '1',
   ND_OW_DEEP_LAVA: '1', ND_OW_DEEP_SHAFT: '1', ND_NIGHT_CLOSE_LOW_FIRST: '1', ND_NIGHT_OWN_TUNNEL: '1',
@@ -52,6 +52,8 @@ const DEFAULTS: Record<string, string> = {
 // blz — s21/blz/flags-F.txt (третий заход: «вход → ≥ 6 стержней → наверху» 6/55, все на −2642). По одному флаги не доказаны —
 // это конфигурация, в которой Ад вообще проходил; потоки развязывают их по ходу.
 const NETHER: Record<string, string> = {
+  // W129/s3: после возврата за едой при 9 хп и сытости 13 ожидание не лечит.
+  ND_HEAL_WORLD_STATE: '1',
   ND_BASTION_SURFACE_ENTRY: '1', ND_BASTION_OBSERVED_ENTRY: '1', ND_BASTION_ENTRY_ON: '1', ND_BRUTE_GUARD: '1',
   ND_BASTION_TOOLS_PRICE: '1', ND_MAGMA_ESCAPE: '1', ND_SEALED_FLUID_GUARD: '1', ND_BASTION_LEVEL_PROBE: '1',
   ND_COVER_MOUTH_GUARD: '1', ND_BASTION_GOLD_EVIDENCE: '1', ND_BASTION_BLIND_TOWER: '1', ND_SEALED_BREACH: '1',

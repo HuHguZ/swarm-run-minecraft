@@ -68,7 +68,7 @@ test('known missing mining supplies block bastion excavation while carried gold 
   const bastion = registry.get('BastionBarter')!
   const goal = (world: WorldState) => amount(world, 'pearls') >= 12
   assert.equal(bastion.preconditions(state), false)
-  assert.deepEqual(plan(registry, state, goal).steps.map(step => step.id), ['AcquireNetherTools', 'BastionBarter'])
+  assert.deepEqual(plan(registry, state, goal).steps.map(step => step.id), ['AcquireNetherTools', 'BastionBarter', 'HuntEndermen'])
   state.resources.gold = 62
   assert.equal(bastion.preconditions(state), true, 'existing nearby gold can be traded without the next excavation reserve')
   assert.equal(plan(registry, state, goal).steps[0]?.id, 'PiglinBarter')
@@ -231,7 +231,7 @@ test('known unexhausted bastions precede blaze farming until pearls or fire resi
   const registry = speedrunRegistry()
   assert.equal(registry.get('GetBlazeRods')!.preconditions(world), false)
   const route = plan(registry, world, s => amount(s, 'pearls') >= 12 && amount(s, 'rods') >= 6)
-  assert.deepEqual(route.steps.map(s => s.id), ['BastionBarter', 'GetBlazeRods'])
+  assert.deepEqual(route.steps.map(s => s.id), ['BastionBarter', 'GetBlazeRods', 'HuntEndermen'])
   world.facts.blaze_allowed = fact(true, 'observed', 0)
   assert.equal(registry.get('GetBlazeRods')!.preconditions(world), true)
 })
@@ -311,6 +311,17 @@ test('partial healing is useful progress and retains a snapshot before mutable o
   environment.state.health = 4
   const director = new StrategicDirector(new StrategyRegistry().register(strategy), environment, { goal: s => s.health >= 12 })
   assert.equal((await director.tick()).outcome, 'PARTIAL')
+})
+test('a long simulated hunt advances by one pearl at its unit price before replanning', async () => {
+  const state = emptyWorld()
+  state.dimension = 'the_nether'
+  state.resources.pearls = 8
+  const registry = speedrunRegistry({ eyes: 12 })
+  const environment = new SimEnvironment(registry, { deterministic: true, state })
+  const director = new StrategicDirector(registry, environment, { goal: s => amount(s, 'pearls') >= 12 })
+  assert.equal((await director.run(registry.get('HuntEndermen')!)).outcome, 'PARTIAL')
+  assert.equal((await environment.observe()).resources.pearls, 9)
+  assert.equal(environment.now(), 900000)
 })
 test('same director completes a full abstract graph and telemetry calibrates sampled skill times', async () => {
   const models = calibrate([{ level: 'stage', stage: 'wood', sec: 10, ok: true }, { level: 'stage', stage: 'wood', sec: 20, ok: false, death: true }])

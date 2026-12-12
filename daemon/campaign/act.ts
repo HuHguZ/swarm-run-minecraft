@@ -2,10 +2,11 @@
 // act — вызов навыка демона с отходом, ночной защитой и телеметрией.
 import { OW_DEEP } from './flags'
 import { call } from './rpc'
-import { stage, strategyExecuting, strategyInterrupted, state, sit, hunting, restIdleUntil, died, resting, fighting,
+import { stage, strategyExecuting, strategyInterrupted, state, sit, hunting, restIdleUntil, died, resting, fighting, returningFromNether,
   dangerZone, stairEntrance, known, netherExplored, netherViewRevision, lavaSourceKnown, addEmptySkySurvey, knownWater, routeSleeping, routeDeadline,
   routeStepNow, setFighting, setKnownWater, setLavaSourceKnown, setManualControl, setNetherExplored,
-  setNetherViewRevision, setRouteEntered, setRouteSleeping, setStairEntrance } from './state'
+  setNetherViewRevision, setRouteEntered, setRouteSleeping, setStairEntrance,
+  bastionIngotsTraded, setBastionIngotsTraded, setBarterZero } from './state'
 import { telemetry, telParams, seamSnapshot, log } from './log'
 import { have, y, dim, RAW, FOOD, todNow } from './queries'
 import { acceptResult, sense, refresh, lavaBad, shoreDistance, stopLava } from './observe'
@@ -104,10 +105,12 @@ async function act (method, params: any = {}, again = 0) {
     (method === 'golem' && params.angry === true && process.env.ND_ROUTE_GOLEM_FREE === '1') ||
     (method === 'goto' && params.retreat === true)
   const deepBudget = stage === 'cast' && process.env.ND_OW_DEEP_LAVA === '1'
+  const netherBudget = strategyExecuting && (method === 'bastion' || method === 'fortress') && params.timeoutSeconds && dim() === 'the_nether'
   // stage проверяется первым: песочницы тестов act() без routeDeadline (campaign-eat-receipt, night-recovery).
-  if ((deepBudget || (stage === 'route' && process.env.ND_ROUTE_DEADLINE !== '0')) && routeDeadline && !routeSafety) {
+  if ((netherBudget || deepBudget || (stage === 'route' && process.env.ND_ROUTE_DEADLINE !== '0')) && routeDeadline && !routeSafety) {
     const left = Math.floor((routeDeadline - gameClock.now()) / 1000)
-    if (left < 1) throw Object.assign(new Error(`ROUTE_BUDGET: шаг вышел за бюджет (${method})`), { routeBudget: true })
+    const minSeconds = netherBudget ? (method === 'bastion' ? 30 : 20) : 1
+    if (left < minSeconds) throw Object.assign(new Error(`ROUTE_BUDGET: шаг вышел за бюджет (${method})`), { routeBudget: true })
     params = { ...params, timeoutSeconds: Math.min(params.timeoutSeconds ?? left, left) }
   }
   if (process.env.ND_ROUTE === '1' && process.env.ND_ROUTE_SAFE !== '0' && stage === 'route' && !resting && !fighting && !hunting && dim() === 'overworld') {
@@ -139,7 +142,7 @@ async function act (method, params: any = {}, again = 0) {
   if (method === 'stronghold' && params.mode === 'fill' && params.enter) seamSnapshot('before-end')
   let r
   const dimBefore = state.dimension || 'overworld'
-  const pearlTrial = method === 'pearls' && process.env.ND_EM_PRICE_RECEIPTS === '1' ? { at: gameClock.now(), pearls: have('ender_pearl') } : null
+  const pearlTrial = method === 'pearls' && params.mode !== 'seek' && params.mode !== 'barter' && process.env.ND_EM_PRICE_RECEIPTS === '1' ? { at: gameClock.now(), pearls: have('ender_pearl') } : null
   const tel = telemetry.on() ? { t0: gameClock.now(), wallT0: gameClock.wall.now(), before: telemetry.snapshot(state, sit) } : null
   try {
     r = await call(method, params)
@@ -212,7 +215,17 @@ async function act (method, params: any = {}, again = 0) {
   log(`${method} ${JSON.stringify(params)} → ${r.status} hp${hpDisp} еда${state.food ?? '?'} ${p} ${bits.join(' | ')}`)
   if (died && stage !== '-' && method !== 'stop') throw new Error('умер — этап прерван, следующий шаг выбираю после возрождения')
   // The tactical body keeps protecting us; return its interruption before legacy recovery takes over.
-  if (strategyExecuting && strategyInterrupted) throw Object.assign(new Error('STRATEGY_INTERRUPTED: обстановка изменилась, нужно наблюдение и новый план'), { strategyInterrupted: true })
+  if (strategyExecuting && strategyInterrupted) {
+    // W130/s5: при прерывании ответ не дойдёт до вызывающего счётчика.
+    // Берём только подтверждённые сделки. Пропавшие из сумки слитки их не доказывают.
+    const traded = method === 'pearls' && params.mode === 'seek' ? d.spent
+      : method === 'bastion' && params.mode === 'barter' ? d.ingotsTraded : 0
+    if (Number.isSafeInteger(traded) && traded > 0) {
+      setBastionIngotsTraded(bastionIngotsTraded + traded)
+      setBarterZero(0)
+    }
+    throw Object.assign(new Error('STRATEGY_INTERRUPTED: обстановка изменилась, нужно наблюдение и новый план'), { strategyInterrupted: true })
+  }
   const cut = !wallEmergency && !REFUGE_PASS.has(method) && method !== 'refuge' && ((r.by && r.by.type === 'emergency') || state.busy === 'refuge')
   if (cut) {
     const ref = await awaitRefuge(r.by && r.by.type === 'emergency' ? (r.by.why || r.by.from || '') : '')
@@ -304,7 +317,8 @@ async function act (method, params: any = {}, again = 0) {
   const endTransit = (stage === 'dragon' || stage === 'stronghold') && (dim() === 'the_end' || !!known.endPortal)
   if (!endTransit && !safeNight && !resting && !fighting && method !== 'wait' && (state.health ?? 20) < 10 && !died &&
     (gameClock.now() > restIdleUntil || have(FOOD) || have(RAW))) await rest()
-  if (!endTransit && !safeNight && !died && !resting && !fighting && !hunting && stage !== '-' && stage !== 'food' && weakAndHungry()) {
+  // Возврат за едой уже выполняется. Дать ему закончить переход, сохранив реакцию на урон и угрозы выше.
+  if (!endTransit && !safeNight && !died && !resting && !fighting && !hunting && !returningFromNether && stage !== '-' && stage !== 'food' && weakAndHungry()) {
     throw new Error(`хп ${Math.round(state.health ?? 0)} и еды нет — бросаю «${stage}», сначала еда`)
   }
   return r

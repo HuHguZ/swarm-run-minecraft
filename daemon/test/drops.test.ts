@@ -148,6 +148,33 @@ function fakeBot (w) {
   return bot
 }
 
+test('W131/s2: a pearl above the foxhole needs pickup height even when the horizontal path has ended', async () => {
+  const { stepLying } = require('../src/pearls/foxhole/steps') as typeof import('../src/pearls/foxhole/steps')
+  const base = world()
+  const bot = fakeBot((x, y, z) => x === 1 && y === 153 && z === 0
+    ? { name: 'netherrack', shapes: FULL, boundingBox: 'block' } : base(x, y, z))
+  const inventory = []
+  bot.inventory = { items: () => inventory }
+  const pearl = { id: 9377, name: 'item', position: new Vec3(1.5, 154, .5), onGround: true,
+    getDroppedItem: () => ({ name: 'ender_pearl', count: 1 }) }
+  bot.entities[pearl.id] = pearl
+  const reach = goal => {
+    if (!goal || goal.isEnd({ x: 0, y: 151, z: 0 })) return
+    assert.ok(goal.isEnd({ x: 1, y: 154, z: 0 }))
+    bot.entity.position = pearl.position.clone()
+    inventory.push(pearl.getDroppedItem())
+    bot.emit('playerCollect', bot.entity, pearl)
+    delete bot.entities[pearl.id]
+  }
+  bot.pathfinder.goto = async goal => reach(goal)
+  bot.pathfinder.setGoal = reach
+  try {
+    await stepLying({ bot, ctl: { aborted: false, onAbort: [] }, fox: { P: new Vec3(0, 151, 0) },
+      endermen: () => [], isPearl: it => it.id === pearl.id, skipped: () => false, skip: new Map() } as any)
+    assert.deepEqual(inventory, [pearl.getDroppedItem()])
+  } finally { clearInterval(bot.ticker) }
+})
+
 test('подбор идёт туда, где брошенное ляжет, а не туда, откуда его бросили', async () => {
   const w = world()
   const bot = fakeBot(w)

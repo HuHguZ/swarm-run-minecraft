@@ -1,7 +1,7 @@
 'use strict'
 // Этапы Ада: prep, bastion, nether.
 import { OW_DEEP } from '../flags'
-import { strategyInterrupted, state, sit, memorySnapshot, died, fighting, setFighting, known, bastionDry, bastionGoldDug,
+import { strategyInterrupted, routeDeadline, state, sit, memorySnapshot, died, fighting, setFighting, known, bastionDry, bastionGoldDug,
   bastionIngotsTraded, ironChestTried, barterZero, bastionSearchRuns, bastionSearchSeconds, blazeDugInAt, netherSearchFailure,
   setBarterRetryPending, setBarterZero, setBastionDry, setBastionGoldDug, setBastionIngotsTraded,
   setBastionSearchRuns, setBastionSearchSeconds, setBlazeDugInAt, setBlazeDugInPos, setHuntWool, setIronChestTried,
@@ -16,7 +16,7 @@ import { EXIT_KIT, obsShort, eyesWant, barterFlow, deferBastionMining, nextBasti
   netherFailureState, bastionPriceChoice, netherSupply, netherSupplyState, chestApproachReady } from '../nether-plan'
 import { act } from '../act'
 import { answerThreat, hurtCause, hurtSource } from '../danger'
-import { nightGuard, recoverGuard, baseDeposit } from '../guards'
+import { nightGuard, recoverGuard, baseDeposit, rest } from '../guards'
 import { netherVia, goToward } from '../travel'
 import { ensureTable, craft, sticks, sticksReserve, spares, netherFillers, lumber, mineSeenAll, smeltAll } from '../kit'
 import { makeBed, cook } from '../food'
@@ -274,8 +274,8 @@ async function craftNetherStonePick () {
   }
   return !!ok
 }
-async function descendBastionLedge(depth: number, timeoutSeconds: number) {
-  const params = { mode: 'stairs', depth, maxFallHp: 0, timeoutSeconds }
+async function descendBastionLedge(depth: number, timeoutSeconds: number, startDirection?: string) {
+  const params = { mode: 'stairs', depth, maxFallHp: 0, timeoutSeconds, ...(startDirection ? { direction: startDirection } : {}) }
   const first = await act('dig_down', params).catch(() => null)
   const direction = first?.detail?.ledge?.other
   const left = depth - (Number(first?.detail?.steps) || 0)
@@ -715,19 +715,28 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       const stairDirs = ['north', 'east', 'south', 'west']
       const dir = stairDirs[(bs.ceilingDescends - 1) % 4]
       log(`${b.key}: высоко над бастионом (y=${Math.round(state.pos.y)} против ${Math.round(b.y ?? 64)}, Δy=${dyAbove}) — спускаюсь лестницей на ${stepDepth} бл. (${dir}, ${bs.ceilingDescends}/3)`)
-      await act('dig_down', { mode: 'stairs', depth: stepDepth, direction: dir, maxFallHp: 0, timeoutSeconds: 120 }).catch(() => null)
+      await descendBastionLedge(stepDepth, 120, dir)
       await refresh()
       if (died || dim() !== 'the_nether') return
     }
     const far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
     const beforeApproach = state.pos ? { ...state.pos } : null
     const beforeApproachHp = state.health ?? 20
+    const goldBefore = have('gold_ingot') + 9 * have('gold_block')
     const r = await act('bastion', { x: b.x, y: b.y, z: b.z, vantage: b.vantage, knownGold: b.gold, knownChests: b.chests, starts: b.starts,
       ...(carriedTrade ? { mode: 'barter' } : {}), timeoutSeconds: carriedTrade ? 540 : process.env.ND_GOLD_FAST_SAFE === '1' ? 720 : 1200 + Math.min(600, Math.round(far)), tripSeconds: far > 200 ? Math.min(480, Math.round(far / 1.3)) : 0, pearls: Math.max(0, eyesWant() - have('ender_eye')), fireRes: process.env.ND_BASTION_PRICE === '1' ? 0 : 3, ...(process.env.ND_SH_NETHER === '1' ? { obsidian: 10 } : {}), ...(EXIT_KIT ? { exit: false } : {}), sealed: !bs.openNext, ...(process.env.ND_SEALED_BREACH === '1' ? { breach: true } : {}), ...(process.env.ND_GOLD_FAST_SAFE === '1' ? { fastSafe: true } : {}) })
     const d = r.detail || {}
     if (/торг — на открытом \(seek\)/.test(String(d.stopped || ''))) bastionWantsSeek = true
     setLastBastionGoldLeft(Math.max(0, Number(d.knownGoldLeft ?? d.predLeft) || 0))
-    setBastionGoldDug(bastionGoldDug + (Number(d.goldBlocksDug) || 0))
+    // W129/s2: восемь разбитых блоков остались на полу. В граф идёт только
+    // подтверждённая добыча, включая слитки, уже переданные в том же заходе.
+    const dugGold = Number(d.goldBlocksDug) || 0
+    const recoveredGold = Number.isFinite(d.bag?.gold_ingot) && Number.isFinite(d.bag?.gold_block)
+      ? Math.max(0, d.bag.gold_ingot + 9 * d.bag.gold_block + (Number(d.ingotsTraded) || 0) - goldBefore)
+      : 9 * dugGold
+    const retainedBlocks = Math.min(dugGold, Math.floor(recoveredGold / 9))
+    setBastionGoldDug(bastionGoldDug + retainedBlocks)
+    if (retainedBlocks < dugGold) log(`${b.key}: подтверждено золотых блоков ${retainedBlocks}/${dugGold} с учётом обмена`)
     setBastionIngotsTraded(bastionIngotsTraded + (Number(d.ingotsTraded) || 0))
     if ((Number(d.ingotsTraded) || 0) > 0) { bs.tradedHere = true; setBarterZero(0) }
     if (d.supplyNeeded) await sense()
@@ -735,7 +744,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       await defendInterruptedBastion(r, beforeApproachHp)
       // W35 (w34-l25-ne-run slot-2: 5× подряд «обзор бастиона прерван | TACTICAL» на крыше y=80 → 29 мин на одном месте):
       // после 4 прерываний подряд с 0 добычи — сдвинуться/спуститься закрытым штреком (y<=56) или отдать ход графу.
-      if (typeof bs === 'object' && bs && (Number(d.goldBlocksDug) || 0) === 0 && (Number(d.ingotsTraded) || 0) === 0) {
+      if (typeof bs === 'object' && bs && !recoveredGold && (Number(d.ingotsTraded) || 0) === 0) {
         bs.tacStreak = (bs.tacStreak || 0) + 1
         // W49 (w48-l25-ne-run s3@34..60м: 3× срыва подряд на (-77,68,22) жгли 26 мин без перехода к FindFortress!):
         if (bs.tacStreak >= 3 && !known.fortress && typeof deferBastionMining === 'function' && typeof rodsWanted === 'function' && rodsWanted()) {
@@ -866,7 +875,8 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       break
     }
     log(`${b.key}: золотых блоков ${d.goldBlocksDug ?? '?'}, слитков пиглинам ${d.ingotsTraded ?? '?'}, в рюкзаке ${JSON.stringify(d.bag || {})}${d.stopped ? ' — ' + d.stopped : ''}`)
-    const got = d.goldBlocksDug > 0 || d.ingotsTraded > 0 || (Array.isArray(d.chests) && d.chests.some(c => c && Object.values(c.took || {}).some((n : any) => n > 0)))
+    // Случайная добыча из сундука (например, магмовый крем) не компенсирует потерю всей жилы.
+    const got = recoveredGold > 0 || d.ingotsTraded > 0 || (!dugGold && Array.isArray(d.chests) && d.chests.some(c => c && Object.values(c.took || {}).some((n : any) => n > 0)))
     if (got) bs.anyGain = true
     const prevBastionDry = bastionDry
     const prevBsDry = bs.dry || 0
@@ -886,7 +896,8 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       : 0
     const prevNoGain = bs.noGain || 0
     const prevTotalNoGain = bs.totalNoGain || 0
-    const tunnelProgress = got || (hasPredGold && (approached || dugInTunnel >= 6 || movedInBastion >= 3))
+    // Движение по штреку имеет смысл до жилы. Если её уже сломали, результат определяет подбор.
+    const tunnelProgress = got || (!dugGold && hasPredGold && (approached || dugInTunnel >= 6 || movedInBastion >= 3))
     bs.noGain = tunnelProgress ? 0 : (bs.noGain || 0) + 1
     bs.totalNoGain = got ? 0 : (bs.totalNoGain || 0) + (tunnelProgress ? 0 : 1)
     // W68 (w67-l3 s4@26м): реальное сближение издалека (>40 бл., +23 бл. к units score:17) вслепую — не засчитывать в bs.noGain.
@@ -1061,7 +1072,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
     await refresh()
   }
 })
-defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), async () => {
+defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), async (searchOnly = false) => {
   if (bastionPearlsPending()) {
     log(`к крепости пока не иду: жемчуга ${pearlsNow()}/${eyesWant()}, сперва бартер имеющегося золота и известные бастионы`)
     return
@@ -1094,14 +1105,16 @@ defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), asy
     }
   }
   // W63 (w62-l3-fullrun s3@114..123м: пошёл в fortress mode=spawner с 0 еды, без золотой брони и hp6 → 3× прервано пиглином у портала → DIED):
-  // если в Аду без золотой брони и есть золото на ботинки — надеть сразу; при 0 еды и hp<12 — не лезть в крепость, уступить графу на пополнение.
+  // Если есть золото на ботинки — надеть сразу. При малом здоровье сначала восстановиться.
   if (!goldOn() && dim() === 'the_nether' && !died && (have('gold_ingot') + Math.floor(have('gold_nugget') / 9)) >= 4) {
     await goldUp()
     await refresh()
   }
   if (have(FOOD) === 0 && (state.health ?? 20) < 12 && dim() === 'the_nether' && !died) {
-    log(`крепость: 0 еды и хп ${Math.round(state.health ?? 0)} (<12) — сначала пополнение еды/здоровья`)
-    return
+    log(`крепость: 0 готовой еды и хп ${Math.round(state.health ?? 0)} — восстановление перед подходом`)
+    await rest()
+    await refresh()
+    if (died || strategyInterrupted || dim() !== 'the_nether' || (state.health ?? 20) < 12) return
   }
   let zeroMoveFortress = 0
   for (let i = 0; i < 6 && !known.fortress; i++) {
@@ -1132,6 +1145,9 @@ defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), asy
     const beforeFortPos = state.pos ? { ...state.pos } : null
     const f = await callFortress({ timeoutSeconds: 300, ...(SCOUT_HIGH ? { high: true } : {}) })
     if (f.detail && f.detail.found) { known.fortress = f.detail.fortress || true; break }
+    // W125/s17: act('fortress') требует минимум 20 с. Если ещё один поиск уже не помещается,
+    // отдаём графу пройденный участок до сортировки рюкзака и крафта запасной кирки.
+    if (routeDeadline && routeDeadline - gameClock.now() < 20000) return
     if (f.code === 'BASTION_SEARCH_SUPPLY' || /BASTION_SEARCH_SUPPLY/.test(String(f.error || ''))) {
       if (await craftNetherStonePick()) continue
       break
@@ -1167,6 +1183,7 @@ defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), asy
       throw new Error(`крепость: поиск исчерпан на месте (${fStop.slice(0, 80) || 'нет продвижения'}) — пауза до смены обстановки`)
     }
   }
+  if (searchOnly) return
   for (let i = 0; i < 3 && rodsWanted() && known.fortress; i++) {
     await recoverGuard()
     if (died || dim() !== 'the_nether') return
@@ -1267,23 +1284,9 @@ defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), asy
       if (f.detail && f.detail.found) { known.fortress = f.detail.fortress || true; i--; continue }
       break
     }
-    if (!atSpawner && needsView) {
-      await readMemory()
-      if (!died && dim() === 'the_nether' && netherSearchFailure.observed !== netherRetryState(netherSearchFailure.origin)) { i--; continue }
-      const advHops = Array.isArray(s.detail?.hops) ? s.detail.hops : []
-      const handover = advHops.some((h: any) => h && h.handover)
-      netherSearchFailure.advanceFails = (netherSearchFailure.advanceFails || 0) + 1
-      if (s.detail?.frontierExhausted === true) {
-        netherSearchFailure.exhausted = true
-      } else if (handover || netherSearchFailure.advanceFails >= 2) {
-        // W40 (w39-l25-ne-run slot-4 seq 67..91: 23× advance по 0.1с при hp12 handover): сбрасываем needsView, чтобы не крутиться!
-        setNetherSearchFailure(null)
-      } else if (s.status === 'interrupted' || s.code === 'TACTICAL') {
-        // W47: при тактическом срыве advance под огнём сразу сбрасываем needsView!
-        setNetherSearchFailure(null)
-      }
-      return
-    }
+    if (died || dim() !== 'the_nether') return
+    // advance тоже вызывает tour: спавнер попадает в память, а видимые ифриты — только в этот ответ.
+    if (!atSpawner && needsView) await readMemory()
     // Не «дошёл», но спавнер в 24 бл. (ифриты уже бьют: s1-post01b 06.10 — 15 бл. над спавнером, подход рвала тактика,
     // кампания шла домой и умерла) — бой отсюда: blaze сам ищет точку боя и стреляет из лука.
     const spAt = (s.detail && s.detail.spawner) || memorySnapshot?.places?.['спавнер блейзов'] || null
@@ -1298,9 +1301,28 @@ defStage('nether', () => !!known.portal && rodsWanted() && !blazeFrPaused(), asy
     const budget = process.env.ND_BLZ_FR_BUDGET === '1' && fireResNow() <= 1 && !state.fireResistance
     // W35 + W36 (w34-l3-fullrun slot-2@102m; w35-l25-ne-run slot-4): без найденного спавнера вступать в бой
     // с бродячими ифритами только при наличии FR или >=2 еды; при >=4 еды расширяем дистанцию до 32 бл., чтобы не уходить с 0 стержней.
-    const strayFoodOrFr = fireResReady() || have(FOOD) >= 2
+    // Если еда кончилась в пути, применяем к ближней группе тот же вариант боя из коробки,
+    // что и перед обходом. Хп и сытость берём после хода.
+    const closeGroup = bzSeen?.nearest <= 12 || (bzSeen?.seen >= 2 && bzSeen.nearest <= 20)
+    const strayFoodOrFr = fireResReady() || have(FOOD) >= 2 || (closeGroup && (state.health ?? 20) >= 16 && (state.food ?? 20) >= 16)
     const strayMaxDist = fireResReady() || have(FOOD) >= 4 ? 32 : 24
     const blazesNear = process.env.ND_BLAZE_SEEN !== '0' && (strayFoodOrFr || seenBlazeEngage) && !!(bzSeen && bzSeen.seen > 0 && bzSeen.nearest <= strayMaxDist && !isolatedRangedBlaze(state.fireResistance, bzSeen.seen, bzSeen.nearest) && (!budget || bzSeen.nearest <= 16 || bzSeen.seen >= 2))
+    if (!atSpawner && needsView && ((!spNear && !blazesNear) || s.status === 'interrupted' || s.code === 'TACTICAL')) {
+      if (netherSearchFailure.observed !== netherRetryState(netherSearchFailure.origin)) { i--; continue }
+      const advHops = Array.isArray(s.detail?.hops) ? s.detail.hops : []
+      const handover = advHops.some((h: any) => h && h.handover)
+      netherSearchFailure.advanceFails = (netherSearchFailure.advanceFails || 0) + 1
+      if (s.detail?.frontierExhausted === true) {
+        netherSearchFailure.exhausted = true
+      } else if (handover || netherSearchFailure.advanceFails >= 2) {
+        // W40 (w39-l25-ne-run slot-4 seq 67..91: 23× advance по 0.1с при hp12 handover): сбрасываем needsView, чтобы не крутиться!
+        setNetherSearchFailure(null)
+      } else if (s.status === 'interrupted' || s.code === 'TACTICAL') {
+        // W47: при тактическом срыве advance под огнём сразу сбрасываем needsView!
+        setNetherSearchFailure(null)
+      }
+      return
+    }
     if (!(s.detail && (s.detail.reached || s.detail.approachByBlaze)) && !spNear && !blazesNear) {
       if (process.env.ND_FORTRESS_FRONTIER !== '0') setNetherSearchFailure({ observed: netherRetryState(), origin: state.pos && { ...state.pos }, exhausted: false })
       log(`к спавнеру не дошёл: ${String((s.detail && s.detail.stopped) || s.error || '').slice(0, 120)}`); break

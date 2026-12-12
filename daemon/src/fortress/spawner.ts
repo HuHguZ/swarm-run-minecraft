@@ -272,6 +272,11 @@ async function swLegs (sb: SpawnerWalk) {
     return got[0] || null
   }
   let legStalls = 0
+  // W123/s9: при прерывании до конца отрезка следующий вызов снова вскрывал тот же выход к хоглину.
+  const resume = session._ndFortressApproach
+  if (approachTarget && resume && resume.x === approachTarget.x && resume.z === approachTarget.z &&
+      bot.entity.position.distanceTo(resume.from) < 0.8) legStalls = resume.next
+  session._ndFortressApproach = null
   // W51 (w50-l25-ne-run slot-2 seq 27: swLegs burned 328.9s/332s reaching 29 bl. from fortress, starving swTour):
   // when close enough for swTour (flat <= 80) on a timed call (>=180s), reserve up to 120s (35%) so swTour always runs!
   const legsStartMs = gameClock.now()
@@ -297,11 +302,15 @@ async function swLegs (sb: SpawnerWalk) {
       tx = Math.round(me.x + (-uz) * 24 * sign)
       tz = Math.round(me.z + ux * 24 * sign)
     }
+    if (flat > 80 && process.env.ND_FORTRESS_FRONTIER !== '0') {
+      session._ndFortressApproach = { x: approachTarget.x, z: approachTarget.z, from: before, next: (legStalls + 1) % 3 }
+    }
     let w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false })
-    if (flat > 80 && legStalls === 0 && !w.ok && !w.fought && bot.entity.position.distanceTo(before) < 0.8 && !ctl.aborted && gameClock.now() < deadline) {
+    if (flat > 80 && legStalls === 0 && !w.ok && !w.fought && !w.covered && bot.entity.position.distanceTo(before) < 0.8 && !ctl.aborted && gameClock.now() < deadline) {
       bot._ndCoverStall = null
       w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false, cover: true })
     }
+    if (!ctl.aborted) session._ndFortressApproach = null
     sb.legs.push({ ok: !!w.ok, at: xyz(bot.entity.position), error: w.ok ? undefined : w.error })
     if (w.fought && (bot.health ?? 0) < 10) return { found: false, reached: false, stopped: `бой по дороге к крепости, хп ${Math.round(bot.health ?? 0)}`, legs: sb.legs }
     sb.sp = sb.spawnerNear()

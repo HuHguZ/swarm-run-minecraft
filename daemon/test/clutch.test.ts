@@ -281,6 +281,24 @@ test('shared fall steering rescues into observed existing water without a bucket
   } finally { guard.stop() }
 })
 
+for (const vz of [.05, .07]) test(`W130/s5: block clutch steers clear of lava on contact and during braking (vz=${vz})`, () => {
+  const m = model(p => p.x === 13 && p.y === 65 && p.z === 69 ? 'lava'
+    : p.x === 13 && p.y === 64 && p.z === 67 ? 'stone' : 'air')
+  const s = state(new Vec3(13.3, 65.92, 68.6), new Vec3(0, -.153, vz))
+  const plan = m.api.plan({ state: s, world: m.world, blockCount: 1 })
+  assert.ok(plan)
+  assert.ok(plan.cell.equals(new Vec3(13, 64, 68)))
+  m.world.set(plan.cell, 'cobblestone')
+  s.yaw = plan.yaw
+  for (let t = 0; t < plan.landTick + 10; t++) {
+    s.control = { ...(t < plan.landTick ? plan.control : IDLE) }
+    m.physics.simulatePlayer(s, m.world)
+    assert.ok(!s.isInLava, `lava on tick ${t + 1}, contact at ${plan.landTick}`)
+  }
+  assert.ok(s.onGround)
+  assert.equal(s.pos.y, 65)
+})
+
 test('existing clutch forecast exposes a fresh lava top without a second simulation owner and clears on spawn', () => {
   const m = model(p => p.y === 0 ? 'lava' : p.y < 0 ? 'stone' : 'air')
   let now = 250

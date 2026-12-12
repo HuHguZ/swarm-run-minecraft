@@ -9,6 +9,7 @@ import { act } from '../act'
 import { call } from '../rpc'
 import { craft, sticks } from '../kit'
 import { quickHunt, cook } from '../food'
+import { routeCookedHunger } from '../route-wiring'
 import { dayLavaActive, earlyLavaLookout, lavaLookout, skyLavaLook, lootSeenStructures } from '../scout'
 import type { CampaignTurn } from './turn'
 import * as gameClock from '../../src/game-clock'
@@ -23,7 +24,7 @@ async function loopChores (loop: CampaignTurn): Promise<void> {
   const { cooling } = loop
   // Use a calm stop before the next expedition or return leg. W106 carried six potatoes,
   // two coal and stone for a furnace while the planner priced its ready meals at zero.
-  if (dim() === 'the_nether' && !died && have(RAW) && have(FOOD) < 3 &&
+  if (dim() === 'the_nether' && !died && have(RAW) && routeCookedHunger() < netherFoodNeed() * 6 &&
       !sit.onFire && !sit.inLava && !sit.foes && (state.tactics?.threatLevel ?? 0) < 1 &&
       (have('furnace') || have(COBBLE) >= 8) &&
       have(/^(coal|charcoal|lava_bucket)$|^(?!crimson_|warped_).*_(log|planks)$/)) {

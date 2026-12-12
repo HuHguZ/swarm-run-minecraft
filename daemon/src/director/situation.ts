@@ -4,6 +4,7 @@ import * as gameClock from '../game-clock'
 import { AsyncLocalStorage } from 'async_hooks'
 import * as assess from '../assess'
 import * as bedtime from '../bedtime'
+import { inWater } from '../movement/water'
 
 // Чьё намерение: контекст «это директор» тянется через все await шага, а
 // вызовы мозга по WebSocket приходят без него (session.runIntent смотрит сюда).
@@ -64,7 +65,7 @@ export function situation (d) {
     oxygen: typeof bot.oxygenLevel === 'number' ? bot.oxygenLevel : 20,
     inLava: !!(here && here.name === 'lava') || !!(head && head.name === 'lava'),
     onFire: (flags & 0x01) !== 0,
-    inWater: !!e.isInWater,
+    inWater: inWater(bot),
     y: e.position.y,
     surface: !roofed,
     night: isNight(bot),

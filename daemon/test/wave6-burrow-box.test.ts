@@ -46,6 +46,22 @@ function makeNetherWorld (fill: (x: number, y: number, z: number) => string) {
   return bot
 }
 
+test('W129: a visible tunnel face can be opened from the current floor before the adjacent stair floor is visible', () => {
+  const bot = makeNetherWorld((x, y, z) => {
+    if (x === 1 && z === 1 && (y === 47 || y === 48)) return 'air'
+    if (x === 0 && z === 1) return 'bedrock'
+    if (x === 1 && z === 0) return 'gold_block'
+    return 'netherrack'
+  })
+  const F = bot.entity.position.floored()
+  const D = require('../src/endportal-descent') as typeof import('../src/endportal-descent')
+  assert.equal(D.seen(bot, F.offset(1, -1, 0)), null)
+  assert.equal(safeStairDir(bot, F, [1, 0], {}), true)
+  assert.equal(safeStairDir(bot, F, [-1, 0], {}), false)
+  assert.equal(safeStairDir(bot, F, [0, -1], {}), false)
+  assert.equal(safeStairDir(bot, F, [1, 0], { mouthSet: new Set(['2,47,1']) }), false)
+})
+
 test('W6-1a: safeStairDir & onNarrowLedge reject 1-block shelf / narrow Nether cliff over y=30 lava sea', async () => {
   // Slot 3 geometry: narrow 1-block-wide netherrack ridge at y=46 (x=1..2, z=1) over open air y=31..45 and lava at y=30.
   const bot = makeNetherWorld((x, y, z) => {

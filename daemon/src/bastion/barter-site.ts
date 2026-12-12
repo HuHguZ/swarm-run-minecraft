@@ -159,7 +159,8 @@ async function prepareBarterCover (session, ctl, st, until) {
   try { bot.pathfinder.setGoal(null) } catch {}
   bot.clearControlStates()
   const own = new Set([SL.keyV(feet), SL.keyV(head)])
-  const S = { own, filled: new Set(), exposed: true, entry: xyz(feet), dug: 0, moves: 0,
+  // W125/s16: укрытие после неудачного поиска замуруем. У штрека остаётся прежний вход.
+  const S = { own, filled: new Set(), exposed: true, entry: st.sealedState?.entry ?? xyz(feet), dug: 0, moves: 0,
     fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
   const protectedNow = () => current() && CM.protectedGeometry(bot.entity.position, own, SL.exposure(bot, own), air, firm)
   let n = 0

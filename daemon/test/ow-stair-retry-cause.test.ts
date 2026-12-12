@@ -28,8 +28,28 @@ function fixture(flag: string | undefined, move: boolean | number = false, world
     } }
   vm.runInNewContext((field >= 0 && field < start ? source.slice(field, start) : '') +
     source.slice(start, end) + '\nmodule.exports = toSurface', context)
-  return { run: () => context.module.exports(1), state, entrance, calls }
+  return { run: () => context.module.exports(1), state, entrance, calls, context }
 }
+
+test('W130/s5: keep a successful climb away from blocked stairs, retry after moving closer', async () => {
+  const f = fixture('1')
+  Object.assign(f.entrance, { x: 20, y: 63, z: 19 })
+  f.state.pos = { x: -12, y: -54, z: 0 }
+  f.context.process.env.ND_OW_BURIAL_STEP = '1'
+  f.context.state.health = 7
+  f.context.act = async method => {
+    f.calls.push(method)
+    if (method === 'goto') return { status: 'done', detail: { code: 'ROUTE_BLOCKED' } }
+    if (f.state.pos.y === -54) f.state.pos = { x: -30, y: -36, z: 0 }
+    return { status: 'done', detail: { out: false } }
+  }
+  await f.run()
+  await f.run()
+  assert.deepEqual(f.calls, ['goto', 'surface', 'surface'])
+  f.state.pos = { x: 4, y: -35, z: 2 }
+  await f.run()
+  assert.deepEqual(f.calls.slice(-2), ['goto', 'surface'])
+})
 
 test('L: a confirmed unchanged stair origin skips its repeated goto and reaches the native climb fallback', async () => {
   const f = fixture('1')

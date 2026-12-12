@@ -5,7 +5,7 @@ import { call, sleep } from './rpc'
 import { state, sit, restIdleUntil, died, lostBag, lostAt, resting, fighting, known, routeHealing, blazeDugInAt,
   blazeDugInPos, setDetached, setDied, setFighting, setRestIdleUntil, setResting } from './state'
 import { log } from './log'
-import { have, y, dim, RAW, FOOD, planksFor, portalFar } from './queries'
+import { have, y, dim, RAW, FOOD, planksFor, portalFar, hungerOnlyCook } from './queries'
 import { sense, refresh, readMemory } from './observe'
 import { canWorkAtNight } from './stages/table'
 import { act } from './act'
@@ -86,7 +86,7 @@ async function rest (minHp = 16) {
       setRestIdleUntil(gameClock.now() + 60000)
       return
     }
-    if (have(RAW) && !sit.foes && !sit.onFire && !sit.inLava && (state.tactics?.threatLevel ?? 0) < 1 &&
+    if (have(RAW) && !sit.foes && !sit.onFire && !sit.inLava && ((state.tactics?.threatLevel ?? 0) < 1 || hungerOnlyCook()) &&
         !(dim() === 'the_nether' && (have(FOOD) >= 4 || (state.health ?? 20) < 12)) &&
         !(routeHealing && process.env.ND_ROUTE_ENTERHEAL !== '0')) await cook()
     if ((have(FOOD) || have(RAW)) && (state.food ?? 20) < 20) await act('eat')

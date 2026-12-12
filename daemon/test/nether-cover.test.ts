@@ -137,6 +137,10 @@ test('a vertical probe waits for each landing before digging the next floor bloc
   const bot = W.bot
   bot.entity.onGround = true
   const descent = require('../src/endportal-descent')
+  // Изолируем ожидание приземления. Вертикальная копка разрешена только с видимой второй опорой.
+  const seen = descent.seen
+  t.mock.method(descent, 'seen', (b, cell) => cell.equals(b.entity.position.floored().offset(0, -2, 0))
+    ? b.blockAt(cell) : seen(b, cell))
   t.mock.method(descent, 'digCell', async (_bot, _data, cell) => {
     assert.ok(bot.entity.onGround)
     W.set(cell, 'air')
@@ -149,5 +153,6 @@ test('a vertical probe waits for each landing before digging the next floor bloc
   const bore = require('../src/nether-cover').closedBore
   const result = await bore({ bot }, { aborted: false }, { x: 0, z: 0 }, { descendFirst: 3, maxSteps: 0 })
   assert.equal(result.down, 3)
+  assert.equal(descent.digCell.mock.callCount(), 3)
   assert.equal(bot.entity.position.y, 57)
 })

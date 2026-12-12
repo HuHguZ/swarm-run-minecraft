@@ -33,13 +33,14 @@ function templateFit (session, rec, out = null) {
   const t0 = Date.now()
   if (rec.kind === 'village') {
     const houses = F.fitHouses(bot, center, { radius: R, biome: F.villageBiome(bot, center) })
-    for (const h of houses) chests.push(...h.chests.map(c => ({ ...c, from: h.name })))
+    // У каждого дома свой локальный вариант №0. Отказ у одного дома не опровергает остальные.
+    for (const h of houses) chests.push(...h.chests.map(c => ({ ...c, from: h.name, hyps: undefined })))
     name = houses.map(h => h.name.split('/').pop()).join(', ') || null
     // Кровати и сено узнанных домов — по их шаблонам (цена деревни — не по среднему; ферма 14.10, cs-7: «+2 с — иду», 146 с, ничего).
     let beds = 0
-    let hay = 0
-    for (const h of houses) { beds += templateCells(h, /_bed$/).length / 2; hay += templateCells(h, /^hay_block$/).length }
-    extra = { houses: houses.length, beds: Math.floor(beds), hay }
+    const hayAt = []
+    for (const h of houses) { beds += templateCells(h, /_bed$/).length / 2; hayAt.push(...templateCells(h, /^hay_block$/)) }
+    extra = { houses: houses.length, beds: Math.floor(beds), hay: hayAt.length, hayAt }
   } else {
     // Под водой или на пляже — по биому места (океан — затонувший, пляж — на мели: has_structure/shipwreck(_beached)).
     const biome = (() => { try { return biomeName(bot, bot.entity.position.floored()) || '' } catch { return '' } })()
@@ -66,10 +67,10 @@ function templateFit (session, rec, out = null) {
   // Узнан раньше (с лучшего места подхода: под водой видно на ~20 бл.) — то узнавание и берём.
   if (!name && rec.fit && rec.fit.name) {
     if (out) out.lines.push(`▸ шаблон: ${rec.fit.name} — узнан раньше (отсюда не видно, ${ms} мс)`)
-    return { name: rec.fit.name, chests: (rec.fit.chests || []).map(([x, y, z, table, p, wet]) => ({ x, y, z, table, p, wet: !!wet, basement: y === null })), extra: rec.fit.extra || {}, old: true }
+    return { name: rec.fit.name, chests: (rec.fit.chests || []).map(([x, y, z, table, p, wet, hyps]) => ({ x, y, z, table, p, wet: !!wet, basement: y === null, hyps })), extra: rec.fit.extra || {}, old: true }
   }
   if (out) out.lines.push(name ? `▸ шаблон: ${name} (сундуков по шаблону ${chests.length}, ${ms} мс)` : `▸ шаблон не узнан (${ms} мс)`)
-  if (name) patchRec(session, rec, r => { r.fit = { name, chests: chests.map(c => [c.x, c.y, c.z, c.table, c.p, c.wet ? 1 : 0]), extra, t: gameClock.now() } })
+  if (name) patchRec(session, rec, r => { r.fit = { name, chests: chests.map(c => [c.x, c.y, c.z, c.table, c.p, c.wet ? 1 : 0, c.hyps]), extra, t: gameClock.now() } })
   return name ? { chests, name, extra } : null
 }
 // Клетки шаблона гипотезы с именем блока по re → мир.

@@ -224,6 +224,10 @@ async function tunnelAwayBody (detail: any = null) {
   for (const dir of dirs) {
     const t = await act('tunnel', { direction: dir, length: 10, torchEvery: 0, timeoutSeconds: 60 })
     if (died) return true
+    // W133/s11: act мог сам отступить и поставить новую коробку за 56 блоков.
+    // Следующее направление рассчитано ещё для прежнего укрытия.
+    if (t.mobAnswered || (state.health ?? hp) < hp ||
+        (pos && state.pos && Math.hypot(state.pos.x - pos.x, state.pos.y - pos.y, state.pos.z - pos.z) >= 5)) return true
     if (((t.detail && t.detail.walked) || 0) >= 5) return true
     if (t.status === 'interrupted' || t.code === 'TACTICAL') {
       if (sealedLowHp && !sit.inWater) await act('wait', { seconds: 8 })
@@ -682,6 +686,10 @@ const MOB_BLOCKED = /дойдёт до меня|блоках (впереди|п�
 async function mobInTheWay (r) {
   const why = String((r && r.detail && r.detail.stopped) || '')
   if (died || !MOB_BLOCKED.test(why)) return false
+  // Отказ штрека из закрытой клетки: эта стена ещё цела. tunnelAway проверит другой
+  // выход, а реальный урон по-прежнему обработает act.
+  if (r.detail?.threat?.rockBetween && r.detail.threat.inPath && tunnelingAway &&
+      sit.work?.sealed && !r.detail.walked && !r.detail.dug) return false
   if (r.mobAnswered) return true
   r.mobAnswered = true
   log(`моб мешает работе — отвечаю: ${why.slice(0, 80)}`)

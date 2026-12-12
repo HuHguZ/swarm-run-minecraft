@@ -89,7 +89,7 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
   }
   const onLavaCliff = bot?.entity?.position && lavaCliffEdge(bot, { x: tx, z: tz })
   const coverNeeded = () => cover || onLavaCliff || (!goldOn && (!canOpen || piglinsAround(bot) || fortressNear(session) || (!lowPick && !openTerrain && piglinLand(bot)))) || bastionNear(session, bot.entity.position, 48) || seenMobThreat()
-  const runCoveredLeg = async () => {
+  const runCoveredLeg = async (target = { x: tx, z: tz }) => {
     const here = (() => { const p = bot.entity.position; return `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}` })()
     const stall = bot._ndCoverStall
     if (process.env.ND_GRAPH2_COVER_STALL === '1' && stall?.key === here && stall.n >= 2 && !strictCover) {
@@ -100,7 +100,7 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
       return { ok: false, error: `закрытый штрек: ${stall.n} раз без шага с этой клетки — не копаю`, covered: true }
     }
     await keepPicks(session, ctl)
-    const d0 = Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
+    const d0 = Math.hypot(target.x - bot.entity.position.x, target.z - bot.entity.position.z)
     // ND_BASTION_SEARCH_RESERVE=1: preserve the gold-harvesting pick during covered search, as tunnelTo already does.
     const filter0 = bot._ndToolFilter
     const reserve0 = bot._ndBastionSearchReserve
@@ -134,7 +134,7 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
           }
         }
       }
-      c = await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session, ctl, { x: tx, z: tz }, {
+      c = await (require('../nether-cover') as typeof import('../nether-cover')).closedBore(session, ctl, target, {
         deadline: Math.min(deadline, gameClock.now() + 60000), maxSteps: 24, onOpen, stop, goldOk: () => !piglinsAround(bot), minY: 40,
         ...(descendFirst ? { descendFirst } : {})
       })
@@ -168,11 +168,12 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
     const goldNow = (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).goldWorn(bot)
     const cause = cover ? 'явно' : strictCover ? 'strict' : !goldNow && (!openWalk() || piglinsAround(bot) || fortressNear(session) || piglinLand(bot)) ? (openTerrain ? 'обход преграды' : !openWalk() ? 'без золота' : piglinsAround(bot) ? 'пиглины' : fortressNear(session) ? 'крепость' : 'биом пиглинов')
       : bastionNear(session, bot.entity.position, 48) ? 'бастион' : 'бруты/хоглины'
-    log('закрытый штрек', { cause, to: { x: tx, z: tz }, ok: c.ok, moved: c.moved, dug: c.dug, placed: c.placed, mouths: c.mouths, corridor: c.corridor || undefined, gold: c.gold || undefined, down: c.down || undefined, unsealed: c.unsealed || undefined, why: c.why, at: c.at, view: c.view ? { seen: c.view.seen, bastion: !!c.view.bastion } : undefined })
+    log('закрытый штрек', { cause, to: target, ok: c.ok, moved: c.moved, dug: c.dug, placed: c.placed, mouths: c.mouths, corridor: c.corridor || undefined, gold: c.gold || undefined, down: c.down || undefined, unsealed: c.unsealed || undefined, why: c.why, at: c.at, view: c.view ? { seen: c.view.seen, bastion: !!c.view.bastion } : undefined })
+    if (c.danger) return { ok: false, error: c.danger, bored: c.dug, covered: true, view: c.view }
     // Руда из стен штрека — «золото по пути»: как хватит на 4 слитка, сразу ботинки (верстак — из рюкзака, в штреке).
     if (c.gold && !ctl.aborted) { try { if (await (require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')).armGold(session, ctl)) log('золото из стен штрека: броня надета', {}) } catch {} }
     // Успех — по пройденному к цели (Codex q9: шаги туда-сюда у устья — не продвижение).
-    const gain = d0 - Math.hypot(tx - bot.entity.position.x, tz - bot.entity.position.z)
+    const gain = d0 - Math.hypot(target.x - bot.entity.position.x, target.z - bot.entity.position.z)
     if (!c.ok && !c.moved && !c.dug && !ctl.aborted) await new Promise(r => gameClock.setTimeout(r, 1000))
     if (c.ok || gain >= 8 || (c.view && stop && stop(c.view))) return { ok: true, bored: c.dug, covered: true, view: c.view }
     if (ctl.aborted) return { ok: false, error: 'прервано' }
@@ -205,9 +206,23 @@ async function legTo (session, ctl, tx, tz, deadline, { onOpen = null, stop = nu
           a -= side * Math.PI / 8
         }
       }
-      const w = await nether.guarded(session, ctl, sub => walkLeg(session.bot, sub, Math.round(wx), Math.round(wz), deadline))
+      // W129/s2: после бартера потеряли 14 жемчужин. Золотая броня не снимает уже начавшуюся атаку.
+      // С грузом и запасом кирок проходим тот же обход в толще, если у бастиона слышны или видны пиглины.
+      const via = { x: Math.round(wx), z: Math.round(wz) }
+      const protectDetour = async () => {
+        if (process.env.ND_NE_COVER === '0') return null
+        const NC = require('../nether-cover') as typeof import('../nether-cover')
+        const carrying = bot.inventory?.items?.().some(i => /^(ender_pearl|ender_eye|blaze_rod|blaze_powder)$/.test(i.name))
+        if (NC.mouthThreat(bot) || (carrying && !lowPick && NC.piglinsNearHonest(bot))) return runCoveredLeg(via)
+        return null
+      }
+      const protectedFirst = await protectDetour()
+      if (protectedFirst) return protectedFirst
+      const w = await nether.guarded(session, ctl, sub => walkLeg(session.bot, sub, via.x, via.z, deadline))
       log('обход бастиона поверху', { bastion: { x: B.x, z: B.z }, dB: Math.round(dB), to: T0, via: { x: Math.round(wx), z: Math.round(wz) }, ok: w.ok, error: w.ok ? undefined : w.error })
       if (w.fought || w.ok || ctl.aborted || gameClock.now() > deadline) return w
+      const protectedAfterWalk = await protectDetour()
+      if (protectedAfterWalk) return protectedAfterWalk
       // Поверху не прошёл (bz13-s18-1: «застрял … за 8 с» в 16 из 20 обходов) — прямым открытым штреком к той же точке обхода: 2 взмаха
       // на шаг и только в толще, без заделки устьев закрытого (closedBore там же копал 25–70 блоков на отрезок и кружил).
       const b = await nether.bore(session, ctl, { x: Math.round(wx), z: Math.round(wz) }, { deadline: Math.min(deadline, gameClock.now() + 30000), maxSteps: 16, minY: 40 })

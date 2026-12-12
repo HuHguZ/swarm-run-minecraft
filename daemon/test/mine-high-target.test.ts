@@ -45,8 +45,22 @@ function fixture({ wall = false, height = 69 }: any = {}) {
       diffItems: (_before, after) => after, missingHarvestTool: () => null, equipBestTool: async () => {} }
       : name === './sight' ? { visibleOf: (_bot, _ids, _radius, { skip }) => !skip(target.position) ? [target] : [] } : realRequire(name) }
   vm.runInNewContext(code, cjsContext(context), { filename: file })
-  return { bot, paths, dug, mine: () => context.module.exports.mine({ bot, mcData: {}, cfg: { fairPlay: true } },
-    { aborted: false, onAbort: [] }, { block: 'any_log', count: 1, collect: false }) }
+  return { bot, paths, dug, target, mine: (block = 'any_log') => context.module.exports.mine({ bot, mcData: {}, cfg: { fairPlay: true } },
+    { aborted: false, onAbort: [] }, { block, count: 1, collect: false }) }
+}
+
+for (const x of [147.54, 148.2, 148.5]) {
+  test(`W138/s11: recheck the gravel under the body after the approach ends at x=${x}`, async () => {
+    const f = fixture()
+    f.target.name = 'gravel'
+    f.target.position = new Vec3(147, 12, -1)
+    f.bot.entity.position = new Vec3(152.5, 15, -2.5)
+    f.bot.pathfinder.goto = async () => { f.bot.entity.position = new Vec3(x, 13, -.44) }
+    if (x < 148.3) {
+      await assert.rejects(f.mine('gravel'), /не вижу|под ногами/)
+      assert.equal(f.dug.length, 0)
+    } else assert.equal((await f.mine('gravel')).dug, 1)
+  })
 }
 
 test('mine reaches an upper trunk from the ground using the actual visible face and native AStar', async () => {

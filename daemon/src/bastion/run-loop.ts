@@ -408,6 +408,16 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
     // W60 + W61 (w59/w60-l2-bastion s2@(9,69,91): на y=64..78 1-й зонд копал ВНИЗ до y=56..61, сжигая кирки до подъёма на y=86!):
     // на y=64..78 (уже на уровне валов бастиона) 1-й зонд сначала идёт горизонтально в стену без спуска вниз.
     const effectiveDescendNow = st.probes <= 1 && bot.entity.position.y >= 72 && bot.entity.position.y <= 78 ? 0 : probeDescendNow
+    // W130/s5: после закрытия последнего проёма негде поставить верстак.
+    // До зонда оценим два блока на шаг и тот же запас на выход и бартер, что в sgGuard.
+    const uses = TN.lowUses(bot)
+    if (uses > 0 && uses < 2 * effectiveProbeSteps + 28 && TN.pickBudget(bot, session.mcData).craftable > 0) {
+      const made = await TN.restockPicks(session, ctl, 1, {
+        onCraftError: (item, why) => log('бастион: не пополнил кирку перед зондом', { item, why, uses })
+      })
+      if (made) log('бастион: запас кирок перед зондом', { uses, made, left: TN.lowUses(bot) })
+      if (ctl.aborted) return 'stop'
+    }
     let r: any = await NC.closedBore(session, ctl, { x: aim.x, z: aim.z }, {
       approachWall: true,
       deadline: Math.min(deadline - 20000, gameClock.now() + 50000), maxSteps: effectiveProbeSteps,

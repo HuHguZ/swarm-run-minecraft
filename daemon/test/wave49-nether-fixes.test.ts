@@ -8,7 +8,8 @@ import { REPO_ROOT } from '../src/paths'
 describe('Wave 49 Nether: barter 50-ingot seek resilience, y>=62 ceiling descent & perpendicular bore, bastion-to-fortress handoff', () => {
   it('W49-1: pearls/seek.ts caps unreachable heard retries (heardFails<2), bores toward close heard piglins, and lures across ledge before skipping; nether.ts keeps trading >=18 ingots', () => {
     const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
-    assert.match(seekSrc, /const heard = heardFails < 2 \? all\.find\(e => e\.name === 'piglin' && !e\.seen && e\.heard\) : null/)
+    assert.match(seekSrc, /heardFails < 2 \? all\.find\(e => e\.name === 'piglin' && !e\.seen && e\.heard\) : null/)
+    assert.match(seekSrc, /if \(heard\) \{ if \(r\.ok\) heardFails = 0; else heardFails\+\+ \}/)
     assert.match(seekSrc, /const heardCloseBlocked = !!heard && !r\.ok && Math\.hypot\(to\.x - me\.x, to\.z - me\.z\) <= 14/)
     assert.match(seekSrc, /if \(process\.env\.ND_SEEK_LURE !== '0' && trader && trader\.dist <= 15 && gold\(bot\) > keep/)
 

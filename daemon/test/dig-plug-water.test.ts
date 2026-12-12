@@ -48,6 +48,24 @@ async function run(f, stairs) {
   return stairs ? digStairs(f.session, f.ctl, { depth: 1, direction: 'east', torchEvery: 0 })
     : tunnel(f.session, f.ctl, { length: 1, direction: 'east', torchEvery: 0 })
 }
+test('W127/s26: low-health detour below water can cross solid rock but stops on damage or an opening', async () => {
+  for (const mode of ['ordinary', 'detour', 'damage', 'cave']) {
+    const f = body()
+    f.bot.health = 4
+    const dig = f.bot.dig
+    if (mode === 'damage') f.bot.dig = async b => { await dig(b); f.bot.health -= 0.5 }
+    if (mode === 'cave') f.world.set('1,42,0', 'air')
+    const r: any = await tunnel(f.session, f.ctl, { direction: 'east', length: 1, torchEvery: 0, allowLowHp: mode !== 'ordinary' })
+    assert.equal(r.walked, mode === 'detour' ? 1 : 0, mode)
+    if (mode === 'ordinary') assert.equal(f.dug.length, 0)
+    if (mode === 'damage') assert.equal(f.dug.length, 1)
+    if (mode === 'cave') {
+      assert.equal(f.world.get('1,41,0'), 'cobblestone', 'seal the opening before an overhead flow reaches our head')
+      assert.equal(f.world.get('1,40,0'), 'cobblestone')
+    }
+  }
+})
+
 for (const stairs of [true, false]) {
   test(`K ${stairs ? 'stairs' : 'tunnel'}: flag off preserves pre-cut water refusal`, () => flag(undefined, async () => {
     const f = body(); f.world.set('2,41,0', 'water')

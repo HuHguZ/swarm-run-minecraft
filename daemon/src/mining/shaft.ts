@@ -196,6 +196,16 @@ async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY =
   const from = xyz(bot.entity.position)
   const startY = bot.entity.position.y
   const startHp = bot.health ?? 20
+  // W136/s10: гравий только что снял почти всё здоровье. Перед повторным
+  // вскрытием той же колонны один раз предлагаем штатный боковой штрек.
+  const burial = bot._ndBuriedColumn
+  if (burial) {
+    delete bot._ndBuriedColumn
+    const here = bot.entity.position.floored()
+    if (allowLowHp && bot.game?.dimension === 'overworld' && burial.equals(here.offset(0, 1, 0))) {
+      return { from, to: from, climbed: 0, stopped: 'сверху сыплется блок — после завала меняю место подъёма' }
+    }
+  }
   let stopped = null
   const guard = () => {
     const m = hostilesWithin(bot, MOB_RADIUS).find(e => { try { const r = reachOf(bot, e); return r && r.reaches } catch { return false } })
@@ -214,6 +224,9 @@ async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY =
     if (!allowLowHp && rawHp <= LOW_HEALTH) { stopped = `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0} — подъём бросаю`; break }
     if (allowLowHp && (rawHp <= 0 || rawHp < startHp)) { stopped = `хп ${rawHp > 0 ? Math.ceil(rawHp) : 0} после урона — подъём бросаю`; break }
     if (allowLowHp && guard()) { stopped = 'рядом враг — подъём бросаю'; break }
+    // W127/s25: при выходе к еде не тратим ещё 24 блока на столб над поверхностью.
+    if (allowLowHp && toY === null && bot.game?.dimension === 'overworld' &&
+        (require('../survival/surface-body') as typeof import('../survival/surface-body')).surfaceExit(bot)) break
     const r = await build.digUp(bot, ctl, { blocks: 1, mcData, tower: true, guard })
     if (bot.entity.position.y - y < 0.5) { stopped = r.stopped || 'выше не поднимаюсь'; break }
   }

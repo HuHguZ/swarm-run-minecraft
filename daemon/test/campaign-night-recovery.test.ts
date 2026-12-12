@@ -22,7 +22,7 @@ function fixture({ night = true, mode = 'speedrun', hp = 1, food = 10, raw = 0, 
     sit: { night, foes: 0 }, process: { env: {} }, stage: 'MineIron', known: {}, FOOD: /cooked_/, RAW: /mutton/,
     have: (re: RegExp) => re.test('mutton') ? raw : 0, dim: () => 'overworld', nightHold: () => hold,
     REFUGE_PASS: new Set(), refugeRunning: () => false, strategyExecuting: false, strategyInterrupted: false,
-    died: false, fighting: false, resting: false, hunting: false, restIdleUntil: Infinity,
+    died: false, fighting: false, resting: false, hunting: false, returningFromNether: false, restIdleUntil: Infinity,
     telemetry: { on: () => false }, gameClock: { now: () => 1000 }, acceptResult: () => {},
     E2E: false, routeEntered: false, OW_DEEP: false, SELF_GUARDED: new Set(), mobInTheWay: async () => false,
     log: () => {}, rest: async () => {}, stopLava: async () => null, call: async (method: string) => {

@@ -84,6 +84,22 @@ test('R6: failed carried smelting cannot start new daytime mining or poll the sa
   assert.equal(f.calls.filter(c => c.method === 'smelt').length, 1)
   assert.equal(f.calls.some(c => /dig_down|tunnel|mine_seen|refuge|wait/.test(c.method)), false)
 })
+test('W130/s5: перестановка рюкзака и подбор старой кирки не означают, что плавка удалась', async () => {
+  const f = carriedKit({ ND_IRON_FINISH_HERE: '1' })
+  f.ctx.smeltAll = async () => {
+    f.calls.push({ method: 'smelt' })
+    delete f.inventory.flint
+    f.inventory.flint = 1
+    f.inventory.wooden_pickaxe = 1
+  }
+  assert.equal((await f.ctx.work()).progress, false)
+  await f.ctx.work()
+  assert.equal(f.calls.filter(c => c.method === 'smelt').length, 1)
+  f.inventory.coal++
+  await f.ctx.work()
+  assert.equal(f.calls.filter(c => c.method === 'smelt').length, 2)
+})
+
 test('R6: a carried dawn kit preserves C8 cover and lighting before smelting', async () => {
   const f = carriedKit({ ND_IRON_FINISH_HERE: '1', ND_NIGHT_WORK_SAFE: '1' })
   f.ctx.sit.work = { sealed: false, floor: true, walls: 2, roof: true, block: 0, sky: 0, coverSeconds: .66 }
@@ -114,6 +130,14 @@ test('at the deep lava band the next leg is horizontal, never below the world', 
   await f.ctx.work()
   assert.equal(f.calls.some(c => c.method === 'dig_down'), false)
   assert.ok(f.calls.some(c => c.method === 'tunnel' && c.params.length === 16))
+})
+
+test('W127/s27: when the next observation is wet, abandon the rest of the night jobs', async () => {
+  const f = fixture(); delete f.inventory.water_bucket; f.inventory.bucket = 1
+  f.ctx.sense = async () => { if (f.calls.some(c => c.method === 'kitWaterHere')) f.ctx.sit.inWater = true }
+  await f.ctx.work()
+  assert.equal(f.calls.at(-1)?.method, 'leaveWater')
+  assert.equal(f.calls.some(c => c.method === 'tunnel'), false)
 })
 
 test('an empty water kit tries local water and searches its current band, not -54', async () => {
@@ -211,6 +235,23 @@ test('portal is an immediate alternative to overnight mining when ready', async 
   assert.equal(f.calls.some(c => c.method === 'dig_down'), false)
 })
 
+test('W121/s17: after a refused night entry, descend under cover towards the deep portal', async () => {
+  const f = fixture()
+  f.ctx.state.pos = { x: 105, y: 62, z: -78 }
+  f.ctx.known.portal = { x: 63, y: -54, z: -26 }
+  f.ctx.enterNether = async () => {
+    f.calls.push({ method: 'enterNether' })
+    return { status: 'interrupted', detail: { nightFarPortal: true } }
+  }
+  await f.ctx.work()
+  await f.ctx.work()
+  assert.equal(f.calls.filter(c => c.method === 'enterNether').length, 1)
+  const path = f.calls.find(c => c.method === 'dig_down')
+  assert.equal(path?.params.direction, 'south')
+  assert.equal(path?.params.depth, 8)
+  assert.equal(path?.params.maxFallHp, 0)
+})
+
 test('a portal is not a night job once the Nether owes nothing (end: enter/LeaveNether ping-pong at night)', async () => {
   const f = fixture(); f.ctx.known.portal = { x: 3, y: 16, z: 0 }
   Object.assign(f.inventory, { ender_eye: 12 })
@@ -247,6 +288,20 @@ function safeFixture() {
   f.ctx.sit.fight = { order: [] }
   return f
 }
+test('W128/s30: rejected crafting in a sealed shelter reports only stationary work', async () => {
+  const f = safeFixture()
+  delete f.inventory.water_bucket
+  f.inventory.iron_ingot = 4
+  f.inventory.stick = 1
+  f.ctx.state.pos.y = 67
+  f.ctx.sit.pickLeft = 10
+  f.ctx.spendIron = async () => { f.calls.push({ method: 'spendIron' }) }
+  const result = await f.ctx.work()
+  assert.ok(f.calls.some(c => c.method === 'spendIron'))
+  assert.equal(result.progress, false)
+  assert.equal(result.stationaryOnly, true)
+  assert.equal((await f.ctx.work()).stationaryOnly, true)
+})
 test('C8: no useful work waits in place without calling moving refuge, even at full hp', async () => {
   const f = safeFixture()
   f.ctx.act = async (method, params) => { f.calls.push({ method, params }); return { detail: /dig_down|tunnel/.test(method) ? { stopped: 'бедрок' } : {} } }
@@ -304,6 +359,18 @@ test('C8: carried fuel makes torches before another dark leg; carried torches ar
   await f.ctx.work()
   assert.equal(f.calls.at(-1).method, 'shelter')
   assert.equal(f.calls.at(-1).params.mode, 'light')
+})
+
+test('W120: night work can spend the last two sticks on light only if they can be replaced', async () => {
+  for (const wood of [{}, { oak_planks: 2 }, { oak_log: 1 }]) {
+    const f = safeFixture()
+    f.ctx.process.env.ND_OW_TORCH_MATERIALS = '1'
+    Object.assign(f.inventory, { coal: 2, stick: 2 }, wood)
+    let crafted = false
+    f.ctx.torches = async () => { crafted = true; f.inventory.torch = 8 }
+    await f.ctx.work()
+    assert.equal(crafted, Object.keys(wood).length > 0)
+  }
 })
 
 test('dawn keeps only nearby feasible portal work, not an unfinished blind deep descent', () => {

@@ -126,6 +126,28 @@ test('gravel over gravel at the head: a side step before digging into the fallin
   assert.ok(f.bot.entity.position.x >= 1)
 })
 
+test('W136/s10: после завала колодец к еде сначала переносится из опасной колонны', async t => {
+  const f = fixture({ head: 'gravel', above: 'stone', hp: 3, side: false })
+  const bot = f.bot
+  bot.game = { dimension: 'overworld' }
+  await f.run()
+  assert.ok(bot.health > 0)
+  let attempts = 0
+  t.mock.method(require('../src/build'), 'digUp', async () => {
+    attempts++
+    bot.entity.position = bot.entity.position.offset(0, 1, 0)
+    return { dug: 1 }
+  })
+  const climb = () => require('../src/mining/shaft').shaftUp({ bot, mcData: bot.registry }, { aborted: false },
+    { allowLowHp: true, length: 1, toY: 72 })
+  const first = await climb()
+  assert.match(String(first.stopped), /сыплется/)
+  assert.equal(attempts, 0)
+  bot.entity.position = bot.entity.position.offset(8, 0, 0)
+  assert.equal((await climb()).climbed, 1)
+  assert.equal(attempts, 1)
+})
+
 test('a glider under a ceiling is not buried; standing and actual flying-body intrusions remain buried', () => {
   const f = fixture({ head: 'stone' })
   f.bot.entity.type = 'player'

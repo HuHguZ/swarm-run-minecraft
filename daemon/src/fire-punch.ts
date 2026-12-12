@@ -11,7 +11,7 @@ const REACH = 4.5
 
 function fireToPunch (bot) {
   const me = bot.entity?.position
-  if (!me || bot.targetDigBlock || !((bot.health ?? 20) > 0)) return null
+  if (!me || bot._ndSteppingOffFire || bot.targetDigBlock || !((bot.health ?? 20) > 0)) return null
   const eye = eyeOf(bot)
   const goal = bot.pathfinder?.goal
   const v = bot.entity.velocity || { x: 0, z: 0 }
@@ -64,7 +64,7 @@ function hookFirePunch (session, bot) {
     const d = need.point.minus(eyeOf(bot))
     bot.look = mute
     look.call(bot, Math.atan2(-d.x, -d.z), Math.atan2(d.y, Math.hypot(d.x, d.z)), true).then(() => bot.waitForTicks(1)).then(() => {
-      if (!FIRE.test(bot.blockAt(at)?.name || '')) return
+      if (bot._ndSteppingOffFire || !FIRE.test(bot.blockAt(at)?.name || '')) return
       if (!aimedAt(bot, at)) {
         if (Date.now() - missAt > 2000) { missAt = Date.now(); console.log(`[fire-punch] огонь ${at} — прицел перебит`) }
         return

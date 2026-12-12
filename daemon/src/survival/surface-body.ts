@@ -291,6 +291,10 @@ const arrived = (c: Climb) => {
   // Дно оврага тоже видит небо и имеет две открытые стороны. Автовыход идёт
   // до ранее наблюдённого местного яруса, переданного вызывающим в targetY.
   if (c.recover && wantY !== null) return feet.y >= wantY
+  return surfaceExit(bot, feet, top) || (wantY !== null && feet.y >= wantY)
+}
+
+export function surfaceExit (bot, feet = bot.entity.position.floored(), top = worldTop(bot)) {
   if (pitCheck(bot, feet, top).out) return true
   // Небо над головой и не меньше двух открытых сторон (пусто и на уровне ног,
   if (openSky(bot, feet, top)) {
@@ -302,7 +306,7 @@ const arrived = (c: Climb) => {
     }
     if (open >= 2) return true
   }
-  return wantY !== null && feet.y >= wantY
+  return false
 }
 
 const stillScenery = (c: Climb, e) => {

@@ -1,7 +1,7 @@
 'use strict'
 // Переходы: отход от точки, путь к цели поверху, возврат из Ада.
 import { EYES_NEED } from './flags'
-import { stage, tacticalRevision, state, sit, hunting, died, known, heading, setHeading } from './state'
+import { stage, tacticalRevision, state, sit, hunting, died, known, heading, setHeading, returningFromNether, setReturningFromNether } from './state'
 import { log } from './log'
 import { have, dim, portalFar, nearBastion, fillerCount, goldOn, lighter, pearlsNow } from './queries'
 import { sense, refresh } from './observe'
@@ -80,24 +80,61 @@ function netherVia (from, to) {
   return i < j ? P.slice(i, j + 1) : P.slice(j, i + 1).reverse()
 }
 
+// W122/s12: на краю пещеры повторная лестница по текущему взгляду и колодец
+// под ногами оба попадали в пустоту. Пробуем другие стороны только после
+// отказа у уступа. Направление задают координаты портала и результат хода,
+// без подсказок о скрытых блоках под соседними клетками.
+async function homePortalStairs (home, depth: number) {
+  const revision = tacticalRevision
+  const { x, y, z } = state.pos
+  const sides: [string, number][] = [['east', home.x - x], ['west', x - home.x], ['south', home.z - z], ['north', z - home.z]]
+  let step
+  for (const [direction, toward] of sides.sort((a, b) => b[1] - a[1])) {
+    // Уводящую от рамы сторону проверяем одной ступенью, затем выбираем путь заново.
+    const length = toward < 0 ? 1 : Math.min(depth, Math.max(4, Math.round(toward)))
+    step = await act('dig_down', { mode: 'stairs', direction, depth: length, torchEvery: 0, maxFallHp: 0, timeoutSeconds: 90 })
+    await refresh()
+    if (step.status !== 'done' || !step.detail?.ledge || died || dim() !== 'the_nether' || tacticalRevision !== revision ||
+        sit.inLava || sit.onFire || !state.pos || state.pos.y !== y || state.pos.x !== x || state.pos.z !== z) break
+  }
+  return step
+}
+
 let bastionWalkRefusals = 0
 let netherDetourState: { x: number; y: number; z: number; tx: number; tz: number; offset: number } | null = null
-async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = null, report?: { bruteAt?: { x: number; y: number; z: number } }) {
+interface TravelReport { bruteAt?: { x: number; y: number; z: number }; home?: boolean; interrupted?: boolean }
+async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = null, report?: TravelReport) {
   const fromWorld = dim()
   const fromRevision = tacticalRevision
   const receipt = fromWorld === 'the_nether' && process.env.ND_BASTION_WALK_RECEIPT === '1'
   const site = fromWorld === 'the_nether' ? nextBastion() : null
   const approachingBastion = site && Math.hypot(site.x - p.x, site.z - p.z) < 16
+  // W131/s2: на пути домой единственную кирку запрещал закрытый штрек,
+  // а последующий обход тратил её на открытом склоне. С запасной сохраняем резерв.
+  const ironOk = () => !nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant()) ||
+    (!!report?.home && have(/^(iron|diamond|netherite)_pickaxe$/) > 0 && !have(/^(wooden|stone|golden)_pickaxe$/))
   // F3/body position is the receipt. A completed RPC may still report "не дошёл".
   const distanceTo = target => state.pos ? Math.hypot(target.x - state.pos.x,
     receipt && typeof target.y === 'number' ? target.y - state.pos.y : 0, target.z - state.pos.z) : Infinity
-  const interrupted = r => tacticalRevision !== fromRevision || r.status === 'interrupted' || r.code === 'TACTICAL' ||
-    /^(tactical|damage|low_health|emergency)$/.test(r.by?.type || '')
+  const frameDistance = () => report?.home && fromWorld === 'the_nether' && state.pos && Number.isFinite(p.y)
+    ? Math.hypot(p.x - state.pos.x, p.y - state.pos.y, p.z - state.pos.z) : Infinity
+  const interrupted = r => {
+    const stop = tacticalRevision !== fromRevision || r.status === 'interrupted' || r.code === 'TACTICAL' ||
+      /^(tactical|damage|low_health|emergency)$/.test(r.by?.type || '')
+    if (stop && report) report.interrupted = true
+    return stop
+  }
+  const stairs = async (depth: number) => {
+    if (report?.home) return homePortalStairs(p, depth)
+    const st = await act('dig_down', { mode: 'stairs', depth, torchEvery: 0, maxFallHp: 0, timeoutSeconds: 90 })
+    await refresh()
+    return st
+  }
   if (fromWorld === 'the_nether' && process.env.ND_NE_ROUTE === '1' && state.pos && Math.hypot(p.x - state.pos.x, p.z - state.pos.z) > range + 2 && !died) {
     const far = Math.hypot(p.x - state.pos.x, p.z - state.pos.z)
     const yKnown = typeof p.y === 'number'
     // p.ry/p.rdy — высота цели только для хода по сетке (точка выхода у крепости, S5d), штрек без сетки её не берёт.
-    const r = await act('ne_route', { x: p.x, y: typeof p.ry === 'number' ? p.ry : yKnown ? p.y : 64, z: p.z, r: Math.max(range, 3), dy: typeof p.rdy === 'number' ? p.rdy : yKnown ? 4 : 50, frKeep, ironOk: !nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant()), ...(nearBastion(state.pos, 120) ? { zoneExpo: 14 } : {}), timeoutSeconds: Math.min(1200, Math.round(120 + far * 2.5)) })
+    const r = await act('ne_route', { x: p.x, y: typeof p.ry === 'number' ? p.ry : yKnown ? p.y : 64, z: p.z, r: Math.max(range, 3), dy: typeof p.rdy === 'number' ? p.rdy : yKnown ? 4 : 50, frKeep, ironOk: ironOk(), ...(nearBastion(state.pos, 120) ? { zoneExpo: 14 } : {}), timeoutSeconds: Math.min(1200, Math.round(120 + far * 2.5)) })
     await refresh()
     if (died || dim() !== fromWorld) return false
     if (interrupted(r)) { log('переход прерван — возвращаю управление для нового наблюдения'); return false }
@@ -111,7 +148,7 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
     const far = distanceTo(p)
     const via = netherVia(state.pos, p)
     const knownFloor = receipt && Number.isFinite(p.y)
-    const tArgs = () => ({ x: p.x, y: p.y, z: p.z, radius: Math.max(range, knownFloor ? 1 : 5), ...(knownFloor ? { matchY: true } : {}), ...(approachingBastion ? { approachWall: true } : {}), ...(via.length ? { via } : {}), ironOk: !nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant()), timeoutSeconds: Math.min(via.length ? 2700 : 1800, Math.round(120 + far * (via.length ? 3 : 1.6))) })
+    const tArgs = () => ({ x: p.x, y: p.y, z: p.z, radius: Math.max(range, knownFloor ? 1 : 5), ...(knownFloor ? { matchY: true } : {}), ...(approachingBastion ? { approachWall: true } : {}), ...(via.length ? { via } : {}), ironOk: ironOk(), timeoutSeconds: Math.min(via.length ? 2700 : 1800, Math.round(120 + far * (via.length ? 3 : 1.6))) })
     let t = await act('nether_tunnel', tArgs())
     await refresh()
     if (died || dim() !== fromWorld) return false
@@ -152,7 +189,7 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
       }
       const sideTarget = { x: Math.round(originPos.x + px * 24), y: Math.round(originPos.y), z: Math.round(originPos.z + pz * 24) }
       log(`штрек упёрся в проём (${stopWhy}) — обходной закрытый штрек на 24 бл. к ${sideTarget.x},${sideTarget.z}`)
-      const sideRes = await act('nether_tunnel', { x: sideTarget.x, y: sideTarget.y, z: sideTarget.z, radius: 4, ironOk: !nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant()), timeoutSeconds: 180 })
+      const sideRes = await act('nether_tunnel', { x: sideTarget.x, y: sideTarget.y, z: sideTarget.z, radius: 4, ironOk: ironOk(), timeoutSeconds: 180 })
       await refresh()
       if (died || dim() !== fromWorld) return false
       if (interrupted(sideRes)) { log('обходной штрек прерван — возвращаю управление для нового наблюдения'); return false }
@@ -238,10 +275,9 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
       const beforeY = state.pos.y
       const downAmt = Math.min(16, Math.max(4, Math.round(state.pos.y - p.y - 2)))
       log(`цель в Аду ниже на ${Math.round(state.pos.y - p.y)} бл. (гориз. ${Math.round(far)} бл.) — безопасный спуск ступенями`)
-      const st = await act('dig_down', { mode: 'stairs', depth: downAmt, torchEvery: 0, maxFallHp: 0, timeoutSeconds: 90 })
-      await refresh()
+      const st = await stairs(downAmt)
       if (died || dim() !== fromWorld || interrupted(st)) return false
-      if (state.pos.y < beforeY - 1) { turn = 0; continue }
+      if (state.pos.y < beforeY - (report?.home ? 0 : 1)) { turn = 0; continue }
       const sh = await act('tunnel', { direction: 'down', length: Math.min(24, downAmt), timeoutSeconds: 90 })
       await refresh()
       if (died || dim() !== fromWorld || interrupted(sh)) return false
@@ -250,7 +286,13 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
     // В Аду — без быстрого спуска со скалы (S1d s1d-G21-2: descent «ledges → no_ledge, down 25» — в лавовое море, смерть).
     const beforeDistance = receipt ? distanceTo(p) : 0
     const keepSurface = dim() === 'overworld' && (typeof p.y !== 'number' || (sit.surface && p.y >= 55))
-    const gotoTimeout = fromWorld === 'the_nether' && (!have(/_pickaxe$/) || turn >= 2) ? 45 : 120
+    // W128/s29: в радиусе поиска рамы (nether/enter) обычному пути даём одну попытку
+    // по цене перехода. Оставляем проверку выхода из укрытия и памяти о брутах в goto.
+    const homeDistance = frameDistance()
+    const nearFrame = homeDistance <= 16 && !sit.inLava && !sit.onFire && (state.tactics?.threatLevel ?? 0) < 2
+    const gotoTimeout = nearFrame
+      ? Math.ceil(require('../src/campaign/nether-pause').exitChoice({ homeDistance, obsidian: have('obsidian'), lighter: !!lighter() }).walkSeconds)
+      : fromWorld === 'the_nether' && (!have(/_pickaxe$/) || turn >= 2) ? 45 : 120
     const r = await act('goto', { x: leg.x, ...(direct && typeof p.y === 'number' ? { y: p.y } : {}), z: leg.z, range: direct ? range : Math.min(range, 8), timeoutSeconds: gotoTimeout, ...(dim() === 'the_nether' ? { descent: false, ...(approachingBastion ? { ironOk: false } : {}) } : keepSurface ? { surface: true } : {}) })
     if (report && r.code === 'BRUTE_MEMORY_REPLAN' && state.pos) report.bruteAt = { ...state.pos }
     if (interrupted(r)) {
@@ -258,6 +300,11 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
         netherDetourState = { x: state.pos.x, y: state.pos.y, z: state.pos.z, tx: p.x, tz: p.z, offset: (turn + 1) % detour.length }
       }
       log('ход прерван — возвращаю управление для нового наблюдения'); return false
+    }
+    if (nearFrame) {
+      await refresh()
+      if (died || dim() !== fromWorld || tacticalRevision !== fromRevision || report?.bruteAt) return false
+      if (frameDistance() <= 16) return frameDistance() <= range + 2
     }
     if (receipt) {
       await refresh()
@@ -288,7 +335,7 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
           const baseHeading = Math.atan2(p.z - trapPos.z, p.x - trapPos.x)
           if (!have(/_pickaxe$/)) {
             const canBuildLocalExit = have('obsidian') >= 10 && typeof lighter === 'function' && !!lighter()
-            const deadEndWall = movedFromAnchor >= 2 || /netherrack голыми руками|dig-flag|застрял на air у netherrack/i.test(String(r.error || r.detail?.stopped || ''))
+            const deadEndWall = movedFromAnchor >= 2 || /голыми руками не ломается|dig-flag|застрял на air у netherrack/i.test(String(r.error || r.detail?.stopped || ''))
             if (!canBuildLocalExit && deadEndWall) {
               log(`ход по Аду без кирки упёрся в тупик (${Math.round(curGoalDist)} бл. до цели) — выхожу назад/вбок из тупика`)
               for (const angOff of [Math.PI, 2.35, -2.35, Math.PI / 2, -Math.PI / 2]) {
@@ -321,10 +368,9 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
             const beforeY = state.pos.y
             const downAmt = Math.min(16, Math.max(4, Math.round(state.pos.y - p.y - 2)))
             log(`ход по Аду застрял на Δy=+${Math.round(state.pos.y - p.y)} бл. — спускаюсь ступенями к уровню цели`)
-            const st = await act('dig_down', { mode: 'stairs', depth: downAmt, torchEvery: 0, maxFallHp: 0, timeoutSeconds: 90 })
-            await refresh()
+            const st = await stairs(downAmt)
             if (died || dim() !== fromWorld || interrupted(st)) return false
-            if (state.pos.y < beforeY - 1) {
+            if (state.pos.y < beforeY - (report?.home ? 0 : 1)) {
               netherGoalStalls = 0
               netherZeroStalls = 0
               netherAnchor = { x: state.pos.x, y: state.pos.y, z: state.pos.z }
@@ -338,7 +384,7 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
               y: typeof p.y === 'number' ? p.y : Math.round(state.pos.y),
               z: p.z,
               radius: Math.max(4, range),
-              ironOk: typeof nextBastion === 'function' ? (!nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant())) : true,
+              ironOk: ironOk(),
               timeoutSeconds: 120
             })
             await refresh()
@@ -374,7 +420,12 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
         }
       }
     }
-    if (turn >= detour.length) return false
+    if (turn >= detour.length) {
+      // W125/s17: с предпоследнего угла до конца списка всего два отказа.
+      // Счётчик трёх отказов не успевает обновить курсор, и следующие вызовы повторяют ту же пару.
+      if (fromWorld === 'the_nether') netherDetourState = null
+      return false
+    }
   }
   return false
 }
@@ -429,6 +480,12 @@ async function leaveBlazeFire () {
 }
 async function returnFromNether () {
   if (dim() !== 'the_nether') return dim() === 'overworld'
+  // act → rest может снова запросить возврат между двумя шагами уже начатого пути.
+  if (returningFromNether) return false
+  setReturningFromNether(true)
+  try { return await walkHomeFromNether() } finally { setReturningFromNether(false) }
+}
+async function walkHomeFromNether () {
   await unclutter()
   await leaveBlazeFire()
   if (died || dim() !== 'the_nether') return !died && dim() === 'overworld'
@@ -443,15 +500,17 @@ async function returnFromNether () {
   if (!known.netherPortal && home) log(`«портал (ад)» в памяти нет — иду к ${home.x},${home.z} (портал верхнего мира / 8)`)
   // S1e: далеко до своего портала, а обсидиан и огниво при себе — новый портал на месте дешевле пешего хода по Аду (цена, nether-pause.exitChoice).
   if (home && state.pos && process.env.ND_EXIT_LOCAL !== '0') {
-    const ch = require('../src/campaign/nether-pause').exitChoice({ homeDistance: Math.hypot(home.x - state.pos.x, home.z - state.pos.z), obsidian: have('obsidian'), lighter: !!lighter() })
+    const dy = Number.isFinite(home.y) && Number.isFinite(state.pos.y) ? home.y - state.pos.y : 0
+    const ch = require('../src/campaign/nether-pause').exitChoice({ homeDistance: Math.hypot(home.x - state.pos.x, dy, home.z - state.pos.z), obsidian: have('obsidian'), lighter: !!lighter() })
     log(`выход: ${ch.why}`)
     if (ch.build) {
       if (await buildLocalExitPortal()) return true
       log('новый портал на месте не вывел — к своему')
     }
   }
+  // Без кирки закрытый штрек недоступен. Своим путём можно вернуться за инструментом и до первой добычи.
   if (process.env.ND_BLZ_RETRACE === '1' && known.netherPortal && state.pos &&
-      have(/^(blaze_rod|blaze_powder|ender_pearl|ender_eye)$/) > 0 && Math.hypot(home.x - state.pos.x, home.z - state.pos.z) > 16) {
+      (!have(/_pickaxe$/) || have(/^(blaze_rod|blaze_powder|ender_pearl|ender_eye)$/) > 0) && Math.hypot(home.x - state.pos.x, home.z - state.pos.z) > 16) {
     let remaining = Infinity
     while (!died && dim() === 'the_nether') {
       const trail = await act('fortress', { mode: 'retrace', timeoutSeconds: 150 })
@@ -464,9 +523,11 @@ async function returnFromNether () {
       remaining = d.remaining
     }
   }
-  const approach: { bruteAt?: { x: number; y: number; z: number } } = {}
+  const approach: TravelReport = { home: true }
+  const walkRevision = tacticalRevision
   const reached = home ? await goToward(home, 4, 1, null, approach) : true
   if (dim() !== 'the_nether') return dim() === 'overworld'
+  if (died || approach.interrupted || tacticalRevision !== walkRevision) return false
   // W34 (#316, w33-l3-fullrun slot-1@114m): if bot is standing directly above the Nether portal
   // (horiz <= 16, botY - portalY > 12), descend in controlled lava/void-safe stages before portal enter!
   if (home && typeof home.y === 'number' && state.pos && !died && !sit.inLava && !sit.onFire &&
@@ -475,13 +536,14 @@ async function returnFromNether () {
     for (let step = 0; step < 4 && !died && dim() === 'the_nether' && state.pos && state.pos.y - home.y > 10; step++) {
       const beforeY = state.pos.y
       const down = Math.min(16, Math.max(4, Math.round(state.pos.y - home.y - 2)))
-      const st = await act('dig_down', { mode: 'stairs', depth: down, torchEvery: 0, maxFallHp: 0, timeoutSeconds: 90 })
-      await refresh()
-      if (died || dim() !== 'the_nether' || (st && (st.status === 'interrupted' || st.code === 'TACTICAL'))) break
-      if (state.pos.y < beforeY - 1) continue
+      const st = await homePortalStairs(home, down)
+      if (dim() !== 'the_nether') return dim() === 'overworld'
+      if (died || tacticalRevision !== walkRevision || st.status === 'interrupted' || st.code === 'TACTICAL') return false
+      if (state.pos.y < beforeY) continue
       const sh = await act('tunnel', { direction: 'down', length: Math.min(24, down), timeoutSeconds: 90 })
       await refresh()
-      if (died || dim() !== 'the_nether' || (sh && (sh.status === 'interrupted' || sh.code === 'TACTICAL'))) break
+      if (dim() !== 'the_nether') return dim() === 'overworld'
+      if (died || tacticalRevision !== walkRevision || sh.status === 'interrupted' || sh.code === 'TACTICAL') return false
       if (state.pos.y >= beforeY - 1) break
     }
     if (dim() !== 'the_nether') return dim() === 'overworld'
@@ -494,7 +556,7 @@ async function returnFromNether () {
   // portal action would otherwise repeat that same exposed walk with no such receipt.
   const heldByBrute = approach.bruteAt && state.pos && Math.hypot(state.pos.x - approach.bruteAt.x,
     state.pos.y - approach.bruteAt.y, state.pos.z - approach.bruteAt.z) <= 12
-  if (!reached && homeNear && !died && !heldByBrute && (state.tactics?.threatLevel ?? 0) < 2) {
+  if (!reached && homeNear && !died && !heldByBrute && !sit.inLava && !sit.onFire && (state.tactics?.threatLevel ?? 0) < 2) {
     log('ход к порталу не довёл — подход самого портала (ступенями к раме)')
     await act('portal', { mode: 'enter', timeoutSeconds: 180 })
     return dim() === 'overworld'

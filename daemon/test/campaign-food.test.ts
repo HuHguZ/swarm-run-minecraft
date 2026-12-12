@@ -4,6 +4,68 @@ import test = require('node:test')
 import assert = require('node:assert/strict')
 import * as pack from '../src/pack'
 import { campaign } from './campaign-fixture'
+import { threatLevel } from '../src/tactics/state'
+
+for (const mode of ['mutton', 'porkchop', 'hostile', 'night', 'no fuel', 'no table', 'projectile']) {
+  test(`W137/s15: cooking before low-health recovery when the only tactical alert is hunger (${mode})`, async () => {
+    const raw = mode === 'porkchop' ? mode : 'mutton'
+    const inv: Record<string, number> = { cobblestone: 358, crafting_table: mode === 'no table' ? 0 : 1,
+      coal: mode === 'no fuel' ? 0 : 4, [raw]: raw === 'mutton' ? 2 : 3 }
+    const tactical = { hungry: true, edible: true, food: raw === 'mutton' ? 14 : 15, health: raw === 'mutton' ? 5 : 8,
+      enemies: mode === 'hostile' ? [{ threatening: true, distance: 7 }] : [], incomingProjectiles: mode === 'projectile' ? 1 : 0 }
+    const level = threatLevel(tactical as any)
+    assert.equal(level, mode === 'projectile' ? 2 : 1)
+    const state = { health: tactical.health, food: tactical.food, dimension: 'overworld', pos: { x: -73, y: 64, z: -136 },
+      inventory: inv, playPolicy: { mode: 'speedrun' }, tactics: { threatLevel: level, state: tactical } }
+    const calls: string[] = []
+    const c = campaign(state, { surface: true, foes: 0, night: mode === 'night', free: 8 }, (method, p) => {
+      calls.push(method)
+      if (method === 'smelt') {
+        assert.equal(p.item, 'cooked_' + raw)
+        inv[p.item] = inv[raw]; inv[raw] = 0
+      }
+      if (method === 'eat') { state.food = 20; state.health = 16 }
+      return {}
+    })
+    await c.rest()
+    assert.deepEqual(calls, mode === raw ? ['smelt', 'eat'] : ['eat'])
+  })
+}
+
+for (const fuel of ['none', 'coal', 'lava_bucket', 'oak_planks', 'partial']) {
+  test(`W135/s13: one local wood order for the hunt's table and cooking (${fuel})`, async () => {
+    const inv: Record<string, number> = { cobblestone: 53, stone_pickaxe: 3, iron_sword: 1 }
+    if (fuel !== 'none' && fuel !== 'partial') inv[fuel] = fuel === 'oak_planks' ? 3 : 1
+    const state = { health: 20, food: 14, dimension: 'overworld', pos: { x: 135, y: 68, z: 77 },
+      inventory: inv, playPolicy: { mode: 'speedrun' } }
+    const cuts: number[] = []
+    let hunted = false
+    const c = campaign(state, { surface: true, foes: 0, night: false, free: 8 }, (method, p) => {
+      if (method === 'observe' && !hunted) return { entities: [{ name: 'sheep', dist: 4 }] }
+      if (method === 'fight' && !hunted) { hunted = true; inv.mutton = 4; inv.white_wool = 3 }
+      if (method === 'mine' && p.block === 'any_log') {
+        cuts.push(p.count)
+        inv.oak_log = fuel === 'partial' ? 1 : p.count
+        return { dug: inv.oak_log }
+      }
+      if (method === 'craft' && p.item === 'oak_planks' && inv.oak_log) { inv.oak_log--; inv.oak_planks = (inv.oak_planks || 0) + 4 }
+      if (method === 'craft' && p.item === 'crafting_table' && inv.oak_planks >= 4) { inv.oak_planks -= 4; inv.crafting_table = 1 }
+      if (method === 'craft' && p.item === 'white_bed' && inv.oak_planks >= 3) { inv.oak_planks -= 3; inv.white_bed = 1 }
+      if (method === 'smelt' && p.item === 'cooked_mutton') {
+        const key = p.fuel || 'coal'
+        const cost = key === 'oak_planks' ? 3 : 1
+        assert.ok(inv[key] >= cost)
+        inv[key] -= cost; inv.cooked_mutton = 4; inv.mutton = 0
+      }
+      return {}
+    }, { env: { ND_OW_TABLE_WOOD: '1', ND_OW_PREP_NEAR: '1', ND_ENTRY_SUPPLIES: '1', ND_OW_PREP_FOOD: '2' } })
+    c.known.portal = { x: 23, y: 64, z: 13 }
+    c.hooks({ toSurface: async () => true, recoverGuard: async () => {} })
+    await c.runStage('food')
+    assert.deepEqual(cuts, [fuel === 'none' || fuel === 'partial' ? 2 : 1])
+    assert.equal(inv.cooked_mutton || 0, fuel === 'partial' ? 0 : 4)
+  })
+}
 
 test('R5 kd2: five cooked porkchops need neither eight stock units nor a bed before entry', async () => {
   for (const enabled of [false, true]) {
@@ -17,6 +79,24 @@ test('R5 kd2: five cooked porkchops need neither eight stock units nor a bed bef
     if (enabled) { await c.runStage('prep'); assert.ok(!calls.some(method => ['explore', 'goto', 'fight', 'mine'].includes(method)), calls.join(',')) }
   }
 })
+test('W123/s8: an empty pack on a calm day gets new views before the portal kit, without a blind fourth walk', async () => {
+  for (const found of [false, true]) {
+    const state: any = { health: 20, food: 16, dimension: 'overworld', pos: { x: 52, y: 67, z: -44 },
+      inventory: { stone_pickaxe: 1, stone_sword: 1 }, playPolicy: { mode: 'speedrun' } }
+    let walks = 0
+    const c = campaign(state, { surface: true, foes: 0, night: false }, (method, p) => {
+      if (method === 'goto') { walks++; state.pos.x = p.x; state.pos.z = p.z }
+      if (method === 'observe' && walks === 3 && found) return { entities: [{ name: 'pig', dist: 6 }] }
+      if (method === 'fight') state.inventory.cooked_porkchop = 8
+      return {}
+    }, { env: { ND_OW_FOOD_VISIBLE: '1', ND_ENTRY_SUPPLIES: '1' } })
+    c.hooks({ toSurface: async () => true, recoverGuard: async () => {} })
+    await c.runStage('food')
+    assert.equal(walks, 3)
+    assert.equal(state.inventory.cooked_porkchop || 0, found ? 8 : 0)
+  }
+})
+
 test('R5: a manually retried food stage does not hunt wool when entry food already suffices', async () => {
   const state: any = { health: 20, food: 20, dimension: 'overworld', pos: { x: 0, y: 64, z: 0 }, inventory: { cooked_porkchop: 5, stone_pickaxe: 1, flint_and_steel: 1 } }
   const calls: string[] = []
@@ -100,6 +180,35 @@ test('R6: early iron checks its seen vein within 16 blocks; default keeps 32', a
     assert.equal(f.state.inventory.bucket, 1); assert.equal(f.state.inventory.flint_and_steel, 1)
   }
 })
+test('W125/s17: MineBastionIron collects the remembered cave vein before leaving Y34 and resumes at Y16', async () => {
+  const inventory: any = { stone_pickaxe: 1, water_bucket: 1, oak_log: 8, oak_planks: 8, stick: 8, cobblestone: 64,
+    furnace: 1, crafting_table: 1, coal: 4, torch: 16, bread: 18 }
+  const pos = { x: 54, y: 31, z: 52 }
+  const state = { dimension: 'overworld', health: 20, food: 20, pos, inventory }
+  const legs = [], rememberedAt = []
+  const c = campaign(state, { surface: false, night: false, foes: 0, pickLeft: 200 }, (method, p) => {
+    if (method === 'tunnel') {
+      if (p.direction === 'down' && pos.y === 31) return { stopped: 'пустота (пещера)' }
+      if (p.direction === 'down') { pos.y -= p.length; return { descended: p.length } }
+      if (p.direction === 'up') { pos.y += p.length; return { walked: p.length } }
+      if (!inventory.raw_iron) { inventory.raw_iron = 1; pos.z += p.length }
+      else { legs.push([pos.y, p.length]); inventory.raw_iron++ }
+      return { walked: p.length, dug: 2 * p.length }
+    }
+    if (method === 'mine_seen' && p.limit) return { spots: inventory.raw_iron === 1
+      ? [{ name: 'iron_ore', fromMe: 34 - pos.y + 3, at: { x: 55, y: 34, z: 54 } }] : [] }
+    if (method === 'mine_seen' && p.at) { rememberedAt.push(pos.y); pos.y = p.at.y; inventory.raw_iron++ }
+    if (method === 'smelt') { inventory.raw_iron -= p.count; inventory.iron_ingot = p.count }
+    if (method === 'craft' && p.item === 'iron_pickaxe') { inventory.iron_ingot -= 3; inventory.iron_pickaxe = 1 }
+    return {}
+  }, { env: { ND_OW_SHAFT_DESCENT: '1', ND_IRON_VISIBLE_LEGS: '1', ND_OW_KIT_PICK: '1', ND_OW_IRON_SNAKE: '1' } })
+  c.known.portal = { x: 24, y: 64, z: 41 }
+  c.hooks({ spares: async () => {}, ensurePick: async () => true, recoverGuard: async () => {} })
+  await c.runStage('iron', true)
+  assert.deepEqual(rememberedAt, [34])
+  assert.deepEqual(legs, [[16, 16]])
+  assert.equal(inventory.iron_pickaxe, 1)
+})
 test('R6: shorter iron legs preserve the original maximum search distance', async () => {
   for (const enabled of [false, true]) {
     const f = earlyIronFixture({ ND_IRON_VISIBLE_LEGS: enabled ? '1' : '0' }, { collect: false })
@@ -128,6 +237,34 @@ test('R6: the staircase collects an actually remembered vein between spatial por
   assert.equal(state.pos.y, 52, 'the inventory goal, not y16, ends this descent')
   assert.deepEqual(calls.filter(c => c.method === 'dig_down').map(c => c.p.depth), [12])
   assert.equal(calls.filter(c => c.method === 'mine_seen' && c.p.at).length, 1)
+})
+for (const sticks of [1, 2]) test(`W120/s23: after the stone pick breaks with ${sticks} stick(s), resume only with a replacement`, async () => {
+  const state: any = { health: 20, food: 20, dimension: 'overworld', pos: { x: 179, y: 35, z: 180 },
+    inventory: { wooden_pickaxe: 1, stone_pickaxe: 1, crafting_table: 1, stick: sticks, cobblestone: 64 } }
+  const sit = { surface: false, night: true, foes: 0, pickLeft: 110 }
+  const calls: string[] = []
+  const c = campaign(state, sit, (method, p) => {
+    if (['tunnel', 'dig_down', 'mine', 'craft'].includes(method)) calls.push(method)
+    if (method === 'craft') {
+      assert.equal(p.item, 'stone_pickaxe')
+      state.inventory.stick -= 2
+      state.inventory.stone_pickaxe = 1
+      sit.pickLeft += 131
+    }
+    if (method === 'tunnel') {
+      assert.equal(state.inventory.stone_pickaxe, 1)
+      if (state.pos.y === 24) { state.pos.y = 16; return { descended: 8 } }
+      state.pos.y = 24
+      delete state.inventory.stone_pickaxe
+      sit.pickLeft = 30
+      return { descended: 11, stopped: 'для iron_ore нужна кирка получше' }
+    }
+    return {}
+  }, { env: { ND_OW_SHAFT_DESCENT: '1', ND_OW_SHAFT: '1' } })
+  c.hooks({ recoverGuard: async () => {} })
+  const stop = await c.descend(16, { ironLook: () => 8 })
+  assert.equal(stop, sticks === 1 ? 'needStonePick' : undefined)
+  assert.deepEqual(calls, sticks === 1 ? ['tunnel'] : ['tunnel', 'craft', 'tunnel'])
 })
 test('R6: a verified stale ore row advances to the next remembered vein without repeating that row', async () => {
   for (const enabled of [false, true]) {
@@ -667,6 +804,38 @@ test('сырое железо без угля плавится досками с
   assert.equal(state.inventory.iron_ingot, 6)
 })
 
+
+test('W122/s11: a worn wooden pick gets one local log instead of repeating a blocked stair and leaving the area', async () => {
+  const inv: any = { wooden_pickaxe: 1, oak_planks: 2, stick: 2, crafting_table: 1 }
+  const state = { health: 20, food: 20, dimension: 'overworld', pos: { x: 16, y: 64, z: 37 }, inventory: inv }
+  const calls: string[] = []
+  const c = campaign(state, { surface: true, night: false, foes: 0, pickLeft: 41 }, (method, p) => {
+    if (method === 'mine' && p.block === 'any_log') {
+      calls.push('log')
+      assert.equal(p.count, 1)
+      assert.equal(p.dry, true)
+      inv.oak_log = 1
+      return { dug: 1 }
+    }
+    if (method === 'dig_down') {
+      calls.push('stairs')
+      if (inv.wooden_pickaxe === 1) return { stopped: 'У кирки осталось ~41 удар, а дальше нужно ~5 и ещё 40 на дорогу назад' }
+      inv.cobblestone = 5
+      return { steps: 3 }
+    }
+    if (method === 'craft') {
+      calls.push(p.item)
+      if (p.item === 'oak_planks') { inv.oak_log--; inv.oak_planks += 4 }
+      if (p.item === 'wooden_pickaxe') { inv.wooden_pickaxe++; inv.oak_planks -= 3; inv.stick -= 2 }
+      if (p.item === 'stick') { inv.oak_planks -= 2; inv.stick += 4 }
+    }
+    if (method === 'explore' || method === 'goto') calls.push(method)
+    return {}
+  }, { env: { ND_OW_FAST: '1' } })
+  c.hooks({ recoverGuard: async () => {} })
+  await c.runStage('stone')
+  assert.deepEqual(calls, ['stairs', 'log', 'oak_planks', 'wooden_pickaxe', 'stairs', 'stick', 'stone_pickaxe', 'stone_sword'])
+})
 
 test('neP-2: impossible sticks and pick recipes send no RPC; newly carried wood reopens the same recipe', async () => {
   const state: any = { health: 20, food: 20, dimension: 'the_nether', pos: { x: -71, y: 76, z: 79 },

@@ -82,6 +82,27 @@ function makeFortressVm (opts: {
 //        (w50-l25-ne-run slot-2 seq 27 burned 328.9s/332s in swLegs with 0 tour hops)
 // ============================================================================
 
+test('W123: an interrupted covered approach tries both flanks from the same spot, then resets after moving', async () => {
+  const f = makeFortressVm({
+    pos: new Vec3(38, 51, 29),
+    requireHook: (name, orig) => name.endsWith('/perception/eyes') ? { locate: () => [] } : orig(name),
+    extraCode: `
+      globalThis.goals = [];
+      legTo = async (session, ctl, x, z) => {
+        globalThis.goals.push([x, z]);
+        ctl.aborted = true;
+        return { ok: false, covered: true };
+      };
+      module.exports.approach = (session) => swLegs({ session, bot: fixtureBot, ctl: { aborted: false }, deadline: Infinity, legs: [] });
+    `
+  })
+  f.session.journal.state.places['крепость (ад)'] = { x: 134, y: 66, z: 29, dimension: 'the_nether' }
+  for (let n = 0; n < 3; n++) await f.mod.approach(f.session)
+  f.bot.entity.position.x += 8
+  await f.mod.approach(f.session)
+  assert.deepEqual(Array.from(f.context.goals, p => Array.from(p as number[])), [[62, 29], [38, 53], [38, 5], [70, 29]])
+})
+
 test('W51-1: swLegs hands off to swTour with reserved budget instead of burning full deadline at <=80 bl.', async () => {
   let fakeNow = 1_000_000
   const deadline = fakeNow + 332_000
@@ -209,4 +230,30 @@ test('W51-3: tour() takes far-brick leap after 3 frontier hops by default and bl
   assert.ok(r.hops.some((h: any) => h.far), 'must trigger far-brick leap by default after 4 frontier steps')
   assert.ok(vmObj.context.farTargets.includes(40), 'first tries farthest brick from portal (x=40)')
   assert.ok(vmObj.context.farTargets.includes(-35), 'after blacklisting unreachable x=40, switches to next far brick (x=-35)')
+})
+
+test('W106/s25: a sideways climb at z=31 does not justify another dig toward the same span at z=94', async () => {
+  const cells = new Map<string, string>()
+  for (let x = -24; x <= -5; x++) cells.set(`${x},47,31`, 'netherrack')
+  const f = makeFortressVm({
+    pos: new Vec3(-17, 48, 31), cells, env: { ND_BLZ_SEEK2: '1' },
+    extraCode: `
+      const V = require('vec3').Vec3;
+      look = () => ({ seen: 2, seenList: [new V(-13, 54, 94), new V(-17, 54, 94)] });
+      keepBlocks = async () => null;
+      spawnerHint = () => null;
+      climbTo = async () => {
+        fixtureBot.entity.position = new V(-13, 50, 31);
+        return { ok: false, error: 'cannot place floor' };
+      };
+      climbWalk = async (_s, _c, top) => {
+        fixtureBot.entity.position = top.offset(.5, 1, .5);
+        return { ok: true };
+      };
+    `
+  })
+  f.session.journal.state.places['портал (ад)'] = { x: -40, y: 64, z: 0, dimension: 'the_nether' }
+  const r = await f.mod.tour(f.session, { aborted: false }, { deadline: Infinity, hops: 2, pie: true })
+  assert.ok(r.hops[0].far && r.hops[0].moved >= 4 && r.hops[0].gain < 2)
+  assert.ok(r.hops[1].frontier && r.hops[1].ok, 'use a visible foothold before retrying the same span')
 })

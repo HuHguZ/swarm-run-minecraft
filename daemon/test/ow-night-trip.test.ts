@@ -20,7 +20,7 @@ function fixture () {
     sit: { night: true, surface: true, foes: 0 }, process: { env: {} }, stage: 'water', known: {},
     weakAndHungry: () => false, telParams: (_m: string, p: any) => p, seamSnapshot: () => null, have: () => 0, dim: () => 'overworld', y: () => 70, nightHold: () => true, castNear: () => false,
     REFUGE_PASS: new Set(), refugeRunning: () => false, strategyExecuting: false, strategyInterrupted: false,
-    died: false, fighting: false, resting: false, hunting: false, restIdleUntil: Infinity,
+    died: false, fighting: false, resting: false, hunting: false, returningFromNether: false, restIdleUntil: Infinity,
     telemetry: { on: () => false }, gameClock: { now: () => 1000 }, acceptResult: () => {}, earlyShield: async () => {},
     awayFromDanger: () => null, E2E: false, routeEntered: false, OW_DEEP: false, SELF_GUARDED: new Set(), mobInTheWay: async () => false,
     log: () => {}, rest: async () => {}, stopLava: async () => null,

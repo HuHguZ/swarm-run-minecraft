@@ -9,6 +9,21 @@ import * as vm from 'node:vm'
 import { createRequire } from 'node:module'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
+test('W131/s2: a 1.21.11 wooden pickaxe can mix two oak planks with one warped plank', () => {
+  const { tableRecipes } = require('../src/actions/craft')
+  const mc = require('minecraft-data')('1.21.11')
+  const { Recipe } = require('prismarine-recipe')(mc)
+  const stock = { oak_planks: 2, warped_planks: 1, stick: 7, oak_sapling: 1, warped_wart_block: 7 }
+  const bot = { version: '1.21.11', recipesFor: () => [], recipesAll: (itemId: number) => Recipe.find(itemId, null),
+    inventory: { items: () => Object.entries(stock).map(([name, count]) => ({ name, count, type: mc.itemsByName[name].id })) } }
+  const [recipe] = tableRecipes(bot, mc, 'wooden_pickaxe', {})
+  assert.deepEqual(recipe.inShape[0].map(cell => mc.items[cell.id].name).sort(), ['oak_planks', 'oak_planks', 'warped_planks'])
+  assert.deepEqual(Object.fromEntries(recipe.delta.map(cell => [mc.items[cell.id].name, cell.count])),
+    { oak_planks: -2, warped_planks: -1, stick: -2, wooden_pickaxe: 1 })
+  stock.warped_planks = 0
+  assert.deepEqual(tableRecipes(bot, mc, 'wooden_pickaxe', {}), [])
+})
+
 test('a 1.21.11 table uses two blackstone and one cobbled deepslate for a stone pickaxe', () => {
   const { tableRecipes } = require('../src/actions/craft')
   const mc = require('minecraft-data')('1.21.11')

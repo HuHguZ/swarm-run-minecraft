@@ -70,12 +70,36 @@ async function reclaimTable (session, ctl, table) {
   // not come — walking is what cost eleven levels of altitude last time.
   // W4-4b: collect ONLY crafting_table drops near `at` so reclaimTable never walks onto a
   // pack-tidy trash pile and scoops up discarded worn pickaxes/clutter during crafting!
+  // W122/s15 и W121/s18: верстак упал с уступа, и крафт увёл тело на 5 блоков
+  // вниз. Радиус drops.collect отсчитывается и от движущегося тела. Для
+  // возврата верстака учитываем ещё обратный подъём и видимую воду.
+  const origin = bot.entity.position.clone()
+  let declined = false
   const collectTableDrop = async (radius: number, timeoutMs: number, appearMs: number, waitMs: number) => {
     const drops: typeof import('../drops') = require('../drops')
+    const { waterApproachCost }: typeof import('../movement') = require('../movement')
+    const { Vec3 }: typeof import('vec3') = require('vec3')
     const match = (_e: any, stack: any) => !stack || stack.name === 'crafting_table'
-    const canContinue = () => countOf(bot, 'crafting_table') <= before
+    let target = null
+    const affordable = p => {
+      if (drops.inPickup(bot.entity.position, p)) return true
+      const down = Math.max(0, origin.y - p.y)
+      const travel = Math.hypot(p.x - origin.x, p.z - origin.z) + Math.abs(p.y - origin.y) + down
+      if (travel + waterApproachCost(bot, p) <= radius) return true
+      declined = true
+      return false
+    }
+    const onStack = it => {
+      target = null
+      if (!affordable(new Vec3(it.rest.x, it.rest.y, it.rest.z))) return 'skip'
+      target = it.e
+      declined = false
+      return 'go'
+    }
+    const canContinue = () => countOf(bot, 'crafting_table') <= before &&
+      (!target || affordable(drops.restOf(bot, target)))
     try {
-      await withTimeout(drops.collect(bot, ctl, { radius, timeoutMs, appearMs, from: at, match, canContinue }), waitMs)
+      await withTimeout(drops.collect(bot, ctl, { radius, timeoutMs, appearMs, from: at, match, onStack, canContinue }), waitMs)
     } catch {}
     try { bot.pathfinder.setGoal(null) } catch {}
   }
@@ -107,7 +131,9 @@ async function reclaimTable (session, ctl, table) {
     drops: drops.slice(0, 6),
     note: standing
       ? `верстак не сломался — стоит на ${xyz(at).x},${xyz(at).y},${xyz(at).z}`
-      : `верстак сломал, но подобрать не успел — рядом: ${drops.slice(0, 4).join(', ') || 'ничего'}`
+      : declined
+        ? 'верстак сломал, подбор отложил из-за расстояния, спуска или воды'
+        : `верстак сломал, но подобрать не успел — рядом: ${drops.slice(0, 4).join(', ') || 'ничего'}`
   }
 }
 
@@ -274,13 +300,14 @@ function affordableCrafts (bot, recipe) {
   return Number.isFinite(n) ? n : 1
 }
 
-// Vanilla accepts any #stone_tool_materials in each head cell. minecraft-data only enumerates uniform heads.
+// 1.21.11: каждый X в рецепте кирки независимо принимает любой материал своего тега.
 export function tableRecipes (bot, mcData, name, table) {
   const id = mcData.itemsByName[name].id
   const recipes = bot.recipesFor(id, null, 1, table)
-  if (recipes.length || bot.version !== '1.21.11' || name !== 'stone_pickaxe') return recipes
+  if (recipes.length || bot.version !== '1.21.11' || (name !== 'stone_pickaxe' && name !== 'wooden_pickaxe')) return recipes
   if (countOf(bot, 'stick') < 2) return []
-  const materials = (require('../conversions/registry') as typeof import('../conversions/registry')).ingredientItems('#minecraft:stone_tool_materials')
+  const tag = name === 'wooden_pickaxe' ? '#minecraft:wooden_tool_materials' : '#minecraft:stone_tool_materials'
+  const materials = (require('../conversions/registry') as typeof import('../conversions/registry')).ingredientItems(tag)
   const head = []
   const used = []
   for (const material of materials) {

@@ -34,16 +34,20 @@ const feetCell = bot => {
 }
 const bodyOf = F => [F, F.offset(0, 1, 0)]
 const lavaBelow = bot => { try { return (require('./cast') as typeof import('./cast')).hearLava(bot, { radius: 20 }).some(h => h.below && h.flat <= 8) } catch { return false } }
-// Honest visible-block check: never dig through a 1-block shelf over air/lava or step sideways along a narrow cliff edge.
+const stairObstacle = (bot, name: string) => STOP.test(name) || BAD_FLOOR.test(name) || (GUARDED_GOLD.test(name) && piglinsNearHonest(bot))
+// Разрешение вскрыть ступень со старого пола. Сам шаг отдельно проверяет judgeStep после каждого вскрытия.
 function safeStairDir (bot, F, d, out) {
   const [dx, dz] = d
-  const stepBlock = D.seen(bot, F.offset(dx, -1, dz))
-  if (!stepBlock || stepBlock.boundingBox !== 'block' || BAD_FLOOR.test(stepBlock.name) || LIQUID.test(stepBlock.name)) return false
-  if (out?.mouthSet && out.mouthSet.has(key(F.offset(dx, 0, dz)))) return false
+  const N = F.offset(dx, 0, dz)
+  if (out?.mouthSet?.has(key(N))) return false
+  const stepBlock = D.seen(bot, N.offset(0, -1, 0))
+  if (stepBlock && (stepBlock.boundingBox !== 'block' || stairObstacle(bot, stepBlock.name))) return false
+  const face = bodyOf(N).map(p => D.seen(bot, p))
+  if (face.some(b => b && (LIQUID.test(b.name) || stairObstacle(bot, b.name)))) return false
+  if (!stepBlock && !face.some(b => b?.boundingBox === 'block')) return false
   // If the block under the stair step is visibly air/liquid, it is a confirmed 1-block shelf over a drop/lava.
   const underStep = D.seen(bot, F.offset(dx, -2, dz))
-  if (underStep && (airish(underStep) || LIQUID.test(underStep.name))) return false
-  const N = F.offset(dx, 0, dz)
+  if (underStep && (underStep.boundingBox !== 'block' || BAD_FLOOR.test(underStep.name))) return false
   const dropHazard = (x: number, z: number) => {
     const b1 = D.seen(bot, N.offset(x, -1, z))
     if (!b1 || (!airish(b1) && !LIQUID.test(b1.name))) return false
@@ -325,7 +329,7 @@ async function closedStep (session, ctl, d, opts, out) {
       for (const q of sides) { if (await D.placeAt(bot, q)) out.placed++; else { ok = false; break } }
       const pocketCorridor = await sealLavaPocket(); if (pocketCorridor) return pocketCorridor
       const moveCtl = { get aborted () { return ctl.aborted || lavaStepUnsafe() || (lavaNav.on(session) && lavaNav.hazard(session)) || ((process.env.ND_COVER_MOUTH_GUARD === '1' || process.env.ND_BRUTE_MEMORY === '1') && !!mouthThreat(bot)) } }
-      const moved=ok&&await D.walkInto(bot,moveCtl,N,0)
+      const moved=ok&&await D.walkInto(bot,moveCtl,N,0,true)
       const fluid = await breach(); if (fluid) return fluid
       const danger=await closeThreat(session,ctl,F,N,out)
       if(danger)return danger
@@ -355,9 +359,16 @@ async function closedStep (session, ctl, d, opts, out) {
   }
   // W15-3a: финальная проверка кармана лавы прямо перед шагом в N.
   const pocketWalk = await sealLavaPocket(); if (pocketWalk) return pocketWalk
+  // W128/s29: отсутствие видимого проёма ещё не подтверждает пол. После
+  // закладки ещё раз смотрим на опору, а шаг завершаем в центре на той же высоте.
+  const support = D.seen(bot, floor)
+  if (support?.boundingBox !== 'block' || BAD_FLOOR.test(support.name)) {
+    if (!ctl.aborted) await refill()
+    return { why: 'пол забоя не подтверждён' }
+  }
   // Не шагнул (угол, низкий потолок) — забой заложить: открытый проём у тела следующий старт считал «открытым» (d8-7-1).
   const moveCtl = { get aborted () { return ctl.aborted || lavaStepUnsafe() || (lavaNav.on(session) && lavaNav.hazard(session)) || ((process.env.ND_COVER_MOUTH_GUARD === '1' || process.env.ND_BRUTE_MEMORY === '1') && !!mouthThreat(bot)) } }
-  const moved=await D.walkInto(bot,moveCtl,N,0)
+  const moved=await D.walkInto(bot,moveCtl,N,0,true)
   const movedFluid = await breach(); if (movedFluid) return movedFluid
   const afterMove=await closeThreat(session,ctl,F,N,out)
   if(afterMove)return afterMove
@@ -404,10 +415,11 @@ async function descend (session, ctl, n, d, out, minY) {
     // Ступень проваливается до 3 бл. (видимое дно) — запас к minY; лава слышна ниже рядом — не вниз (d2-7-1: спуски до y 31, лава).
     if (feetCell(bot).y - 4 < minY) { out.downWhy = `ниже ${minY} не иду`; break }
     if (lavaBelow(bot)) { out.downWhy = 'лава слышна ниже'; break }
-    // Ступень — только в видимый твёрдый пол рядом без обрыва/полки толщиной 1 блок над пустотой или лавой.
+    // Если соседний пол пока скрыт стеной, открываем её по одному блоку. За стеной тоже может быть золото.
     const F = feetCell(bot)
     const only = d => safeStairDir(bot, F, d, out)
-    const r = await D.stairStep(session, ctl, k, { careful: true, noDrop: true, early: true, only, ...stairGuard(session,ctl,out) })
+    const bricks = { test: (name: string) => stairObstacle(bot, name) }
+    const r = await D.stairStep(session, ctl, k, { careful: true, noDrop: true, early: true, only, bricks, ...stairGuard(session,ctl,out) })
     out.dug += r.dug || 0
     out.placed += r.placed || 0
     if(r.danger){out.danger=r.why;out.downWhy=r.why;break}
@@ -438,8 +450,10 @@ async function digDownInPlace (session, ctl, depth, out, minY) {
     }
     if (GUARDED_GOLD.test(below.name) && piglinsNearHonest(bot)) { out.downWhy = `${below.name} под ногами (пиглины рядом)`; break }
     const below2 = D.seen(bot, F.offset(0, -2, 0))
-    if (below2 && (airish(below2) || LIQUID.test(below2.name) || BAD_FLOOR.test(below2.name))) {
-      out.downWhy = `под полом ${below2.name}`
+    // Убирать единственную опору над неизвестным провалом нельзя. В этом
+    // случае closedBore пробует боковую ступень, оставаясь на прежнем полу.
+    if (!below2 || below2.boundingBox !== 'block' || LIQUID.test(below2.name) || BAD_FLOOR.test(below2.name)) {
+      out.downWhy = below2 ? `под полом ${below2.name}` : 'опора под полом не видна'
       break
     }
     const r = await D.digCell(bot, session.mcData, F.offset(0, -1, 0))
@@ -517,7 +531,10 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
   // W12-1a: выход из закрытой коробки под гастом — сперва вниз под линию огня (внутри клетки, не проламывая ту же стену к гасту).
   if (descendFirst > 0 && !ctl.aborted) {
     const went = await digDownInPlace(session, ctl, descendFirst, out, minY)
-    if (!went && !out.danger) await descend(session, ctl, descendFirst, toward()[0] || [1, 0], out, minY)
+    if (went < descendFirst && !out.danger && !ctl.aborted) {
+      delete out.downWhy
+      await descend(session, ctl, descendFirst - went, toward()[0] || [1, 0], out, minY)
+    }
     if (out.danger) return done(false, out.danger)
     visited.add(key(feetCell(bot)))
   }

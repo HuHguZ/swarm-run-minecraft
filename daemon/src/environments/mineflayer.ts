@@ -2,6 +2,7 @@ import type { Environment, EnvironmentEvent, ExecutionResult, SkillCommand } fro
 import { emptyWorld, fact, type Dimension, type Fact, type Position, type WorldState } from '../core/world-state'
 import { foodUnits, foodPoints } from '../play-policy'
 import { overworldPauseCause } from '../campaign/overworld-pause'
+import { WOOD_AND_PLANKS } from '../campaign/wood'
 
 export interface Observation {
   state: Record<string, unknown>
@@ -38,7 +39,7 @@ export function worldFromObservation(observation: Observation, now: number): Wor
   if (process.env.ND_OW_PAUSE_CAUSE === '1' && result.dimension === 'overworld') result.retryContext = overworldPauseCause(observation)
   result.alive = result.health > 0 && raw.alive !== false
   result.resources = {
-    wood: count(/_(log|stem|planks)$/), stone_tool: count(/^(stone|iron|diamond|netherite)_pickaxe$/),
+    wood: count(WOOD_AND_PLANKS), stone_tool: count(/^(stone|iron|diamond|netherite)_pickaxe$/),
     iron: count(/^iron_ingot$/) + count(/^iron_block$/) * 9 + Math.floor(count(/^iron_nugget$/) / 9),
     raw_iron: count(/^raw_iron$/),
     iron_pick: count(/^(iron|diamond|netherite)_pickaxe$/), diamond_pick: count(/^(diamond|netherite)_pickaxe$/),

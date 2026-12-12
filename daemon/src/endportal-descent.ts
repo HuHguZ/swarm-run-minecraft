@@ -209,6 +209,15 @@ async function placeAt (bot, cell, ctl = null) {
   try { const r = await placeBlockAt(bot, cell, { timeoutMs: 2000, steady: true, honest: true, ctl }); return !!(r && r.ok) } catch { return false }
 }
 
+// На песке душ подошвы на Y+0.875. Клетка ног над опорой тогда Y+1, как в nether-cover.feetCell.
+function standingCell (bot) {
+  const p = bot.entity.position
+  const f = p.floored()
+  // В первый тик движения onGround может сброситься при неизменной высоте.
+  if (p.y > f.y + 1e-3 && (bot.entity.onGround || solid(bot.blockAt(f)))) f.y++
+  return f
+}
+
 // early — торможение тем же рулём, что у спуска блоками; шаг подтверждается опорой на своей ступени, не входом в колонну.
 async function walkInto (bot, ctl, goal, fall, early = false) {
   const cx = goal.x + 0.5; const cz = goal.z + 0.5
@@ -220,7 +229,7 @@ async function walkInto (bot, ctl, goal, fall, early = false) {
       const p = bot.entity.position
       const headOwn = typeof bot.blockAt === 'function' ? bot.blockAt(p.floored().offset(0, 1, 0)) : null
       if (solid(headOwn) || fallingBlockNear(bot, goal)) break
-      if (early && (p.y < goal.y - 0.1 || bot.entity.isInLava)) break
+      if (early && (bot.entity.isInLava || (p.y < goal.y - 0.1 && standingCell(bot).y < goal.y))) break
       if (Math.floor(p.x) === goal.x && Math.floor(p.z) === goal.z && (Math.floor(p.y) <= goal.y && (!early || bot.entity.onGround && Math.hypot(p.x - cx, p.z - cz) < 0.2 && Math.hypot(bot.entity.velocity.x, bot.entity.velocity.z) < 0.03))) break
       // Застрял на углу (тело не по центру своей клетки в проходе 1 бл.): сперва в центр своей клетки, потом снова к цели
       // (s5e-H-1 07.10: «не шагнул в …» ×4 в коридоре крепости у самой комнаты).
@@ -248,7 +257,7 @@ async function walkInto (bot, ctl, goal, fall, early = false) {
   } finally { try { bot.setControlState('forward', false) } catch {} }
   const t1 = gameClock.now()
   while (!ctl.aborted && gameClock.now() - t1 < 1000 + fall * 200 && !bot.entity.onGround) await sleep(50)
-  const f = bot.entity.position.floored()
+  const f = early ? standingCell(bot) : bot.entity.position.floored()
   return f.x === goal.x && f.z === goal.z && f.y <= goal.y && (!early || !ctl.aborted && bot.entity.onGround && f.y === goal.y)
 }
 
@@ -260,7 +269,7 @@ function lavaNearBelow (bot) {
 // Одна ступень вниз из клетки ног: сторона спирали k, при отказе — следующие три. { moved, k, found?, room?, why, dug, placed, fall }
 async function stairStep (session, ctl, k, o: any = {}) {
   const bot = session.bot
-  const F = bot.entity.position.floored()
+  const F = o.early ? standingCell(bot) : bot.entity.position.floored()
   let dug = 0; let placed = 0; let why = null; let wet = 0
   const wetOk = o.wetOk || new Set()
   for (let t = 0; t < 4; t++) {
@@ -335,7 +344,7 @@ async function stairStep (session, ctl, k, o: any = {}) {
       if (await move(stepGoal, j.fall, !!o.early)) return { moved: true, k: (k + t + (process.env.ND_STAIR_SPIRAL === '1' ? 1 : 2)) % 4, fall: j.fall, dug, placed }
       await clearOwnHeadIfSuffocating(bot, session.mcData)
       if(blocked)return{moved:false,k,dug,placed,...blocked}
-      if (!bot.entity.position.floored().equals(F)) return { moved: false, k, why: 'после шага клетка изменилась — нужен новый обзор', dug, placed }
+      if (!(o.early ? standingCell(bot) : bot.entity.position.floored()).equals(F)) return { moved: false, k, why: 'после шага клетка изменилась — нужен новый обзор', dug, placed }
       why = 'не шагнул на ступень'
     }
   }

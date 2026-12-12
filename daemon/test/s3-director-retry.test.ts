@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { emptyWorld, knows, amount } from '../src/core/world-state'
+import { emptyWorld, knows, amount, fact } from '../src/core/world-state'
+import { speedrunRegistry } from '../src/core/speedrun'
 import { StrategyRegistry, StrategicDirector, type Strategy, type DecisionRecord } from '../src/core/strategy'
 import type { Environment, ExecutionResult } from '../src/core/environment'
 
@@ -18,6 +19,37 @@ function env(action: (state: ReturnType<typeof emptyWorld>) => ExecutionResult) 
   }
   return { state, environment }
 }
+
+test('W131/s2: a timed out return made real headway, so one subsequent stall does not exclude it', () => {
+  const registry = speedrunRegistry({ eyes: 12 })
+  const home = registry.get('ReturnHomeForSupply')!
+  const director = new StrategicDirector(registry, env(() => ({ outcome: 'TIMEOUT', events: [] })).environment, { goal })
+  const at = (x: number, y: number, z: number) => ({
+    ...emptyWorld(), dimension: 'the_nether' as const, position: { x, y, z }, health: 1, hunger: 0,
+    facts: { nether_portal: fact(true, 'observed', 0), nether_portal_position: fact({ x: 10, y: 84, z: -2 }, 'observed', 0) }
+  })
+  const a = at(92, 65, 68), b = at(85, 44, -8)
+  const timedOut = (before: typeof a, after: typeof a) => director.verify(home, before, after, { outcome: 'TIMEOUT', events: [] }, true)
+  const c = at(55, 52, 34)
+  assert.equal(timedOut(at(71, 44, 1), at(60, 50, 14)), 'PARTIAL')
+  assert.equal(timedOut(at(60, 48, 14), c), 'TIMEOUT')
+  const tools = milestone('tools')
+  assert.equal(director.verify(tools, c, a, { outcome: 'FAILURE', events: [] }), 'FAILURE')
+  assert.equal(director.verify(home, a, b, { outcome: 'TIMEOUT', events: [] }), 'TIMEOUT', 'walking away is not a new return')
+  assert.equal(director.verify(tools, c, { ...a, resources: { wood: 1, blocks: 49 } }, { outcome: 'PARTIAL', events: [] }), 'PARTIAL')
+  assert.equal(timedOut(a, b), 'PARTIAL')
+  assert.equal(director.verify(home, at(75, 44, -18), at(75, 45, -17), { outcome: 'FAILURE', events: [] }), 'FAILURE')
+  assert.equal(director.canRun(home, b), true)
+  assert.equal(timedOut(a, b), 'TIMEOUT', 'no repeat credit for the same ground')
+  assert.equal(director.canRun(home, b), false)
+  assert.equal(timedOut(b, at(40, 60, -8)), 'PARTIAL')
+  assert.equal(timedOut(b, { ...at(12, 84, -2), alive: false }), 'FAILURE')
+  assert.equal(director.verify(home, b, emptyWorld(), { outcome: 'SUCCESS', events: [] }), 'SUCCESS')
+  assert.equal(timedOut(a, b), 'PARTIAL', 'a new trip has its own approach')
+  const other = milestone('other', { progressCondition: home.progressCondition })
+  assert.equal(director.verify(other, a, b, { outcome: 'TIMEOUT', events: [] }, true), 'TIMEOUT')
+  assert.deepEqual(registry.all().filter(s => s.timeoutApproachFact).map(s => s.id), ['ReturnHomeForSupply'])
+})
 
 test('an exhausted strategy without retryCondition returns after game-time backoff that doubles per round', async () => {
   const { state, environment } = env(() => ({ outcome: 'FAILURE', events: [] }))

@@ -164,6 +164,34 @@ test('W19-2a: stone stage drops Silk Touch golden_pickaxe when stone increases w
   assert.ok(mineCalls <= 2, `stone stage must not loop mining stone forever (mineCalls=${mineCalls})`)
 })
 
+test('W126/s20: once the eight-second shore request is spent, do not start a second swim or dig', async () => {
+  const src = read('src/survival/refuge-body.ts')
+  let now = 0, budget = 0, digs = 0
+  const ctx: any = makeCjs({
+    require: (id: string) => {
+      if (id.includes('hold-out')) return {
+        openSkyOver: () => true,
+        toShore: async (_s, _ctl, p) => { budget = p.timeoutMs; now += 8000; return { ok: false } }
+      }
+      if (id.includes('enter-shelter')) return {
+        inWater: () => true, findNearestLand: () => ({ x: 56, y: 65, z: -17 }),
+        gameClock: { now: () => now, setTimeout: () => 1, clearTimeout: () => {} }
+      }
+      if (id.includes('tactics/minecraft/system')) return { digAirPocket: async () => { digs++; return { ok: false } } }
+      return {}
+    },
+    console: { log() {} }, process: { env: {} }
+  })
+  vm.runInNewContext(transformSync(src + '\n;emergencySwimToLand = async () => { throw Error("second swim") }; module.exports = { refuge }',
+    { loader: 'ts', format: 'cjs' }).code, ctx)
+  const pos = { x: 54, y: 57, z: -16, floored: () => pos, offset: () => pos }
+  const bot = { health: 19, entity: { position: pos }, blockAt: () => ({ name: 'water', boundingBox: 'empty' }) }
+  const r = await ctx.module.exports.refuge({ bot }, { aborted: false, onAbort: [] }, { shore: true, maxSeconds: 8 })
+  assert.equal(budget, 8000)
+  assert.equal(digs, 0)
+  assert.equal(r.code, 'IN_WATER')
+})
+
 test('W19-2b: refuge({shore:true}) underground skips unreachable surface land above cave ceiling and calls digAirPocket (w18-l2-ow slot-1)', async () => {
   const src = read('src/survival/refuge-body.ts')
   let airPocketCalls = 0

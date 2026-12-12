@@ -53,6 +53,43 @@ function scene ({ floor = 'stone', at = null, dim = 'overworld', mobs = [], item
 }
 const look = s => survival.refugeLook(s)
 const choose = s => survival.chooseRefuge(look(s))
+
+test('W130/s7: после отказа стены в колодце выходим вверх от зомби снизу, а не бежим в тупик', async t => {
+  const { refugeBody } = require('../src/survival/refuge-body')
+  const session: any = scene({ feet: [75.5, -48, -273.52], hp: 20,
+    items: [['cobblestone', 138], ['stone_pickaxe', 1]],
+    mobs: [['zombie', 76.8, -271.5, -50], ['zombie', 77, -271, -51]],
+    at: (x, y, z) => {
+      if (x === 75 && z === -274) return y === -49 ? 'cobblestone' : 'air'
+      if (y <= -48 && z > -274 || y < -49) return 'air'
+      return 'deepslate'
+    } })
+  const { bot } = session
+  const a = hold.refugeLook(session, { stayIn: true })
+  assert.equal(hold.chooseRefuge(a).how, 'box')
+  assert.equal(a.cell.walls, 3)
+  assert.ok(a.pillar?.upShaft)
+  bot.entities[10].position.y = -48
+  assert.ok(!hold.refugeLook(session, { stayIn: true }).pillar?.upShaft, 'зомби уже поднялся к ногам')
+  bot.entities[10].position.y = -50
+  const box = t.mock.method(hold, 'takeBox', async () => null)
+  const flee = t.mock.method(require('../src/flee'), 'smartFlee', async () => ({ ran: 0, mode: 'бежал до конца срока' }))
+  t.mock.method(require('../src/build'), 'towerUp', async (_bot, _ctl, n) => {
+    bot.entity.position.y += n
+    return { placed: n }
+  })
+  t.mock.method(hold, 'holdOut', async () => ({ why: 'healed', safeTop: true, ate: [] }))
+  const now = require('../src/game-clock').now()
+  const out = await refugeBody(session, { aborted: false, onAbort: [] }, {
+    t0: now, minHp: 20, deadline: now + 60000, step: () => {}, hurts: [],
+    out: { how: 'none', code: 'OK', hp0: 20, steps: [], stayIn: true }
+  })
+  assert.equal(box.mock.callCount(), 1)
+  assert.equal(flee.mock.callCount(), 0)
+  assert.equal(out.how, 'pillar')
+  assert.equal(out.stayed, true)
+  assert.equal(bot.entity.position.y, -48 + a.pillar.height)
+})
 const ZOMBIES = [['zombie', 6.5, 0.5], ['zombie', -5.5, 0.5], ['zombie', 0.5, 6.5], ['zombie', 0.5, -5.5]]
 const KIT = [['stone_pickaxe', 1], ['cobblestone', 10], ['cooked_mutton', 4]]
 
@@ -289,6 +326,28 @@ test('напавший пиглин участвует в расчёте кор�
   assert.equal(a.nearest?.name, 'piglin')
   assert.equal(a.foeClose, true)
   assert.equal(survival.outrun(a, 'box'), true)
+})
+
+test('W123/s7, s8: без кирки можно закрыться от пиглина незераком даже после сигнала гаста', () => {
+  const now = (require('../src/game-clock') as typeof import('../src/game-clock')).now
+  for (const ranged of [true, false]) {
+    const items = [['diorite', ranged ? 7 : 11], ['netherrack', 64]]
+    const s: any = scene({ dim: 'the_nether', floor: 'netherrack', hp: ranged ? 3 : 4, food: ranged ? 20 : 8,
+      items, mobs: [['piglin', ranged ? 7 : 4.6, 0.5]] })
+    if (ranged) s.bot.entities[10].equipment = [{ name: 'crossbow' }]
+    s.lastAttacker = { id: 10, at: now(), how: 'damage_event' }
+    s.bot._ndGhastFiller = { v: true, at: now() }
+    const a = hold.refugeLook(s, { stayIn: !ranged })
+    assert.equal(a.nearest?.name, 'piglin')
+    assert.equal(a.filler, 'netherrack')
+    assert.equal(a.canBreakOut, true)
+    assert.equal(survival.chooseRefuge(a).how, 'box')
+    assert.equal(fortify.refugeFiller(s.bot, a.cell.blocks)?.name, a.filler)
+    items[1][1] = 1
+    assert.equal(hold.refugeLook(s).canBreakOut, false, 'одного мягкого блока не хватает на коробку')
+    items.push(['stone_pickaxe', 1])
+    assert.equal(hold.refugeLook(s).filler, 'diorite', 'с киркой доступно взрывостойкое укрытие')
+  }
 })
 
 test('спокойный пиглин без золота не становится преследователем в расчёте укрытия', async () => {

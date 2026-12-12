@@ -5,7 +5,7 @@ import { call, sleep } from './rpc'
 import { strategyInterrupted, state, sit, died, known, castSurfaceFailed, knownWater, stairEntrance } from './state'
 import { log } from './log'
 import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_IRON, planksFor, portalFar, fillersNow, nearBastion, woodNow,
-  portalBuckets, lighter, shieldOn } from './queries'
+  portalBuckets, lighter, shieldOn, hungerOnlyCook } from './queries'
 import { sense, refresh } from './observe'
 import { canWorkAtNight } from './stages/table'
 import { act } from './act'
@@ -22,7 +22,7 @@ async function eatTo (target = 18, interrupted = () => false) {
 }
 
 const TABLE_ITEMS = /_(pickaxe|sword|axe|shovel|hoe|chestplate|leggings|helmet|boots)$|^(shield|bucket|furnace|flint_and_steel|bow|chest|_bed)$|_bed$/
-async function ensureTable () {
+async function ensureTable ({ cooking = false } = {}) {
   if (have('crafting_table')) return true
   if (died || strategyInterrupted) return false
   if ((state.health ?? 20) >= 12) {
@@ -32,9 +32,16 @@ async function ensureTable () {
     if (have('crafting_table')) return true
   }
   if (have(/_planks$/) < 4) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }) }
+  // W128/s30: крафт в закрытом укрытии оценён на месте. Выход за деревом или далёким верстаком выбирает маршрут отдельно.
+  if (state.dimension === 'overworld' && sit.night && sit.work?.sealed && have(/_planks$/) < 4) return false
   // ND_OW_TABLE_WOOD=1 (включается в speedrun-defaults.ts): верстаку не хватает досок — одно бревно (lumber сам решает, можно ли рубить).
   if (typeof process !== 'undefined' && process.env.ND_OW_TABLE_WOOD === '1' && have(/_planks$/) < 4 && !have(LOGS) && dim() === 'overworld') {
-    await lumber(1)
+    // W135/s13: четыре доски уйдут на верстак. Если жарить нечем, при той же
+    // безопасной рубке просим ещё одно бревно, не начиная за ним отдельный поиск.
+    const fuel = cooking && sit.surface && !sit.night && !sit.dusk && !sit.foes && !sit.inWater &&
+      (state.tactics?.threatLevel ?? 0) < 1 && have(COBBLE) >= 8 && !have(/^(coal|charcoal|lava_bucket)$/) &&
+      !have(/^(?!crimson_|warped_).*_planks$/)
+    await lumber(1, fuel ? 1 : 0)
     if (died || strategyInterrupted) return false
     if (have(/_planks$/) < 4) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }) }
   }
@@ -94,7 +101,12 @@ async function craft (item, count = 1, { localOnly = false } = {}) {
     await refresh()
     const note = String(r.detail.note || '')
     const m = /crafting_table@(-?\d+),(-?\d+),(-?\d+)/.exec(note)
-    if (!have('crafting_table') && m) await act('goto', { x: +m[1], y: +m[2], z: +m[3], range: 0, timeoutSeconds: 20, surface: false })
+    if (!have('crafting_table') && m) {
+      // W126/s23: на клетке дропа уже стоим. Освобождаем слот, иначе goto мог надстроить 13 блоков под собой.
+      const p = state.pos
+      if (p && Math.floor(p.x) === +m[1] && Math.floor(p.y) === +m[2] && Math.floor(p.z) === +m[3]) await unclutter()
+      else await act('goto', { x: +m[1], y: +m[2], z: +m[3], range: 0, timeoutSeconds: 20, surface: false })
+    }
     await refresh()
     if (!have('crafting_table')) await act('mine', { block: 'crafting_table', count: 1, radius: 12, timeoutSeconds: 30 })
     await refresh()
@@ -354,7 +366,7 @@ async function netherFillers (min = 24, want = 48) {
   log(`запас блоков в Аду: ${before} → ${fillersNow()}${r.error ? ' — ' + String(r.error).slice(0, 80) : ''}`)
 }
 
-async function lumber (want = 10) {
+async function lumber (want = 10, extra = 0) {
   await refresh()
   if (want <= 0) return
   if (have(LOGS) + Math.floor(have(/_planks$/) / 4) >= want) return
@@ -363,7 +375,8 @@ async function lumber (want = 10) {
     // Под кроной небо закрыто листвой — «не на поверхности», а брёвна вот они (cl-h 14.10: спуск за железом с 2 брёвнами,
     // внизу «плавить нечем» и кирки кончились). Глубоко под землёй (y < 50) — не рубить.
     if ((!sit.surface && y() < 50) || (sit.night && !canWorkAtNight())) return
-    const m = await act('mine', { block: 'any_log', count: want - have(LOGS), radius: 40, timeoutSeconds: 180 })
+    const m = await act('mine', { block: 'any_log', count: want - have(LOGS) + extra, radius: 40, timeoutSeconds: 180 })
+    if (died || strategyInterrupted || m.status === 'interrupted' || have(LOGS) >= want) return
     if (!(m.detail && m.detail.dug)) {
       const e = await act('explore', { block: 'any_log', radius: 48, stepDistance: 60, timeoutSeconds: 90 })
       if (!(e.detail && e.detail.found)) return
@@ -386,7 +399,12 @@ async function unclutter () {
     const netherrack = dim() === 'the_nether' ? 128 : 64
     const extra = ['quartz:0', 'wildflowers:0', 'bone_meal:0']
     if (have(/^(iron|diamond|netherite)_sword$/) > 0) extra.push('stone_sword:0', 'wooden_sword:0', 'golden_sword:0')
-    if (have(/^stone_pickaxe$/) >= 2 || have(/^(diamond|netherite)_pickaxe$/) > 0) extra.push('wooden_pickaxe:0')
+    if (have(/^stone_pickaxe$/) >= 2 || have(/^(diamond|netherite)_pickaxe$/) > 0) {
+      // W130/s5: smeltAll вызывает уборку до выбора топлива. Не выбрасывать последнюю
+      // деревянную кирку, когда её можно сжечь для плавки металла.
+      const keepFuel = have(/^raw_(iron|gold)$/) > 0 && !have(/^(coal|charcoal|lava_bucket)$/)
+      extra.push(keepFuel ? 'wooden_pickaxe:1' : 'wooden_pickaxe:0')
+    }
     await act('pack', { mode: 'tidy', also: `cobblestone:128, cobbled_deepslate:128, netherrack:${netherrack}, raw_copper:0, copper_ingot:0, leaf_litter:0, magma_block:0, nether_brick_fence:0, nether_bricks:0, crafting_table:1, furnace:1, bowl:1, leather:0, lapis_lazuli:0, ${extra.join(', ')}` })
   }
 }
@@ -481,12 +499,13 @@ async function smeltAll (from, into, { fetchCoal = false, max = Infinity } = {})
     const sNow = typeof sit !== 'undefined' ? sit : null
     const dNow = typeof died !== 'undefined' && died
     const intr = typeof strategyInterrupted !== 'undefined' && strategyInterrupted
-    return !!(dNow || intr || sNow?.onFire || sNow?.inLava || (sNow?.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1 ||
+    return !!(dNow || intr || sNow?.onFire || sNow?.inLava || (sNow?.foes ?? 0) > 0 ||
+      ((state.tactics?.threatLevel ?? 0) >= 1 && (!RAW.test(from) || !hungerOnlyCook())) ||
       (typeof dim === 'function' && dim() === 'the_nether' && (state.health ?? 20) < 12))
   }
   if (smeltUnsafe()) return
   await unclutter()
-  if (!have('furnace')) await ensureTable()
+  if (!have('furnace')) await ensureTable({ cooking: RAW.test(from) })
   if (fetchCoal && have(/^(coal|charcoal)$/) * 8 < left()) {
     await mineSeenAll('coal_ore,deepslate_coal_ore', 24)
     if (have(/^(coal|charcoal)$/) * 8 < left()) await act('mine', { block: 'coal_ore,deepslate_coal_ore', count: 3, radius: 32, timeoutSeconds: 60 })
@@ -516,7 +535,7 @@ async function smeltAll (from, into, { fetchCoal = false, max = Infinity } = {})
     // четыре будущих бревна не должны запрещать готовку имеющегося мяса.
     // Бревно превращается в четыре доски: в печи это вчетверо больше топлива.
     if (cooking && !coal && !have('lava_bucket') && logK && (plankK ? have(plankK) : 0) * 1.5 < left()) {
-      await craft(logK.replace(/^stripped_/, '').replace(/_(log|stem)$/, '_planks'), 4)
+      await craft(planksFor(logK), 4)
       plankK = inv().find(k => /_planks$/.test(k) && !/^(crimson|warped)_/.test(k) && have(k) > 0)
     }
     // Сырое железо/золото — узкое место маршрута (ведро, огниво, кирка): запас дерева на будущее — одно бревно или две доски,
@@ -540,10 +559,12 @@ async function smeltAll (from, into, { fetchCoal = false, max = Infinity } = {})
       : metal && plankK && have(/_planks$/) > keepPlanks ? plankK
       : (logK && have(LOGS) > keepLogs) ? logK
         : (plankK && have(/_planks$/) > keepPlanks) ? plankK
-          : stickK || spareWoodenPick
+          : spareWoodenPick || stickK
     if (!coal && !wood) { log(`плавить ${from} нечем: угля нет, а дерево — запас на глубину`); break }
     if (smeltUnsafe()) break
-    const r = await act('smelt', { item: into, count: left(), fuel: coal ? undefined : wood, timeoutSeconds: 400 })
+    // Деревянная кирка плавит один предмет. Остаток партии можно доплавить палками, сохранив две на новую кирку.
+    const count = !coal && wood === 'wooden_pickaxe' ? 1 : left()
+    const r = await act('smelt', { item: into, count, fuel: coal ? undefined : wood, timeoutSeconds: 400 })
     await refresh()
     if ((typeof died !== 'undefined' && died) || (typeof strategyInterrupted !== 'undefined' && strategyInterrupted) || r.status === 'interrupted' || r.code === 'TACTICAL' || smeltUnsafe()) break
     if (metal && /печки нет/.test(String(r.error || '')) && process.env.ND_OW_IRON_FURNACE !== '0' && dim() === 'overworld') {
@@ -578,15 +599,15 @@ async function torches () {
   const materials = process.env.ND_OW_TORCH_MATERIALS === '1' && dim() === 'overworld'
   const fuel = have(/^(coal|charcoal)$/)
   if (have('torch') >= 16 || fuel < (materials ? 1 : 2)) return
-  // Не тратить последние палки на факелы, если в рюкзаке >= 3 железа на железную кирку и нет дерева.
+  // W120/s23: из трёх палок одну можно отдать на свет, две нужны для замены последней каменной кирки.
   const pickIronRe = typeof PICK_IRON !== 'undefined' ? PICK_IRON : /^(iron|diamond|netherite)_pickaxe$/
   const logsRe = typeof LOGS !== 'undefined' ? LOGS : /_log$|_stem$/
-  const saveForIronPick = !have(pickIronRe) && have('iron_ingot') + have('raw_iron') >= 3 &&
-    have(logsRe) === 0 && have(/_planks$/) < 2 && have('stick') <= 2
-  if (saveForIronPick) return
+  const needPick = have('iron_ingot') + have('raw_iron') >= 3 || (materials && have('stone_pickaxe') === 1)
+  const reserved = needPick && !have(pickIronRe) && !have(logsRe) && have(/_planks$/) < 2 ? 2 : 0
+  if (reserved && have('stick') <= reserved) return
   await sticks(materials ? Math.min(2, fuel) : 2)
-  const count = materials ? 4 * Math.min(2, have('stick'), have(/^(coal|charcoal)$/)) : 8
-  if (count) await craft('torch', count)
+  const count = materials ? 4 * Math.min(2, have('stick') - reserved, have(/^(coal|charcoal)$/)) : 8
+  if (count > 0) await craft('torch', count)
 }
 
 export { eatTo, ensureTable, craft, sticks, sticksReserve, spares, ensurePreNetherKit, netherFillers, lumber, unclutter, reserve,

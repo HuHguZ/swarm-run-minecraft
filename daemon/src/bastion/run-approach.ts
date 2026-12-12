@@ -11,6 +11,8 @@ import { approachGold } from './brute-risk'
 import { burrow } from './defense'
 import { type BastionRun, report } from './run'
 
+const BASTION_REACH = 48
+
 // Подход издалека: общие для его частей значения (прежние const блока подхода в bastion()).
 export interface Approach {
   KG0: any[]
@@ -79,11 +81,12 @@ async function approachFar (bx: BastionRun, KG0: any[], nearG0: any) {
   const a: Approach = { KG0, nearG0, nearG, goal, V, me0, far1, strict0, routed: false, NR, walkToward }
   const routedOut = await routeToGold(bx, a)
   if (routedOut) return routedOut
-  await tunnelToGold(bx, a)
+  const tunnelOut = await tunnelToGold(bx, a)
+  if (tunnelOut) { bot._ndLavaStrict = strict0; return tunnelOut }
   await walkToSite(bx, a)
   const leftNow = nearG0 ? Math.hypot(nearG0.x - bot.entity.position.x, nearG0.z - bot.entity.position.z) : bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z))
   // Известное золото: штрек довёл на ~50 блоков, а дальше закрытого пути нет (вокруг двор и лава) —
-  if (nearG0 ? leftNow > 72 : leftNow > 48) return report(bx, `до бастиона не дошёл: ${Math.round(leftNow)} блоков`)
+  if (nearG0 ? leftNow > 72 : leftNow > BASTION_REACH) return report(bx, `до бастиона не дошёл: ${Math.round(leftNow)} блоков`)
 }
 
 function isAggressivePiglin (bot, e): boolean {
@@ -199,18 +202,27 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
     // Вслепую — закрытым штреком по видимому (nether-cover.coveredTo): tunnelTo планирует по скрытому объёму (Codex q9).
     const NC: typeof import('.././nether-cover') = require('.././nether-cover')
     const tunnelTo = NC.blind() ? (s0, sub, g, o) => NC.coveredTo(s0, sub, g, { deadline: o.deadline, radius: o.radius }) : (require('.././tunnel') as typeof import('.././tunnel')).tunnelTo
+    // W132/s8: при исчерпанной кирке боковой сдвиг не откроет штрек. Вне радиуса
+    // подхода сразу вернём кампании пополнение на месте. Вблизи ещё можно дойти пешком.
+    const needsPick = tr => !tr.ok && !tr.danger && !ctl.aborted && !nearG && NC.blind() &&
+      /BASTION_SEARCH_SUPPLY/.test(tr.why || '') && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > BASTION_REACH
+    const requestPick = () => {
+      st.supplyNeeded = true
+      return report(bx, 'нужно пополнить каменные кирки для штрека к бастиону')
+    }
     // Вход штрека подхода — клетка, откуда он начат: без него exitTunnel отвечал «входа нет», и после бастиона тело
     // оставалось в своём штреке под лавовым морем (neF-mB26-1 02.10: y 21, все шаги к спавнеру и порталу — на месте).
     let tStart = bot.entity.position.floored()
     const tOpts = () => ({ band: p.band ?? 40, radius: nearG ? 10 : NC.blind() ? 20 : 5, noBreachNear: rec ? { x: rec.x, z: rec.z, r: 48 } : null, deadline: Math.min(deadline - 240000, gameClock.now() + 90000 + far1 * 3000), log: (w, d) => log(w, d) })
     let tr = await lavaWatched(bot, ctl, sub => tunnelTo(session, sub, goal, tOpts()))
     // Штрек не начался (тело на открытом или coveredTo вернул segs=1, moved=0 после пробы устьев): закопаться и снова.
-    if (!tr.ok && (!tr.segs || !(tr.moved > 0)) && (tr.dug || 0) <= 12 && !ctl.aborted && process.env.ND_BURROW !== '0') {
+    if (!tr.ok && !needsPick(tr) && (!tr.segs || !(tr.moved > 0)) && (tr.dug || 0) <= 12 && !ctl.aborted && process.env.ND_BURROW !== '0') {
       const bw = await burrow(session, ctl, st, 'штрек к бастиону не начался')
       if (bw.ok) { tStart = bot.entity.position.floored(); tr = await lavaWatched(bot, ctl, sub => tunnelTo(session, sub, goal, tOpts())) } else log('закопаться не вышло', { why: bw.why })
     }
     st.tunnel = { ok: tr.ok, why: tr.why, segs: tr.segs, breach: tr.breach, detours: tr.detours, dug: tr.dug, crafted: tr.crafted, at: tr.at }
     log('штрек к бастиону', st.tunnel)
+    if (needsPick(tr)) return requestPick()
     // Дальше — тем же закрытым штреком: его клетки — «свои» для sealedGold (без «ко входу» пешком).
     if (nearG && tr.own && tr.own.size) st.sealedState = { own: tr.own, exposed: !!tr.exposed, entry: { x: tStart.x, y: tStart.y, z: tStart.z }, dug: 0, moves: 0, fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0 }
     // Вслепую (RSG без карты золота): если coveredTo встал в тупике/кармане (stalled или > 44 бл. от видимого бастиона),
@@ -246,6 +258,7 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
         const tr2 = await lavaWatched(bot, ctl, sSub => tunnelTo(session, sSub, goal, tOpts()))
         st.tunnel = { ok: tr2.ok, why: tr2.why, segs: (tr.segs || 0) + (tr2.segs || 0), dug: (tr.dug || 0) + (tr2.dug || 0), at: tr2.at, shifted: k + 1 }
         log('штрек к бастиону (после сдвига)', st.tunnel)
+        if (needsPick(tr2)) return requestPick()
         tr = tr2
         if (tr2.ok || tr2.danger || (k >= 1 && d2 > d1 - 4)) break
       }

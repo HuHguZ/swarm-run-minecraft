@@ -1,7 +1,7 @@
 'use strict'
 // Шага нет: крепость новым обзором, смена причины, ожидание в толще, домой из Ада, ночь поверху, смена места, ожидание.
 import { only, NIGHT_DOWN2 } from '../flags'
-import { state, sit, died, known, setStage } from '../state'
+import { state, sit, died, known, setStage, setNetherSearchFailure } from '../state'
 import { log } from '../log'
 import { dim } from '../queries'
 import { refresh, sense, readMemory } from '../observe'
@@ -112,6 +112,15 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
       const zeroAdvance = advMoved < 1 && !(probe.detail?.frontierTried > 0)
       emptyProbe = state.pos && (zeroAdvance || (probe.status === 'done' && probe.detail?.frontierExhausted && !(probe.detail?.frontierTried > 0)))
         ? { x: state.pos.x, y: state.pos.y, z: state.pos.z, supply: supplyKey() } : null
+      // Ифриты или спавнер видны с места. Открываем ровно одну переоценку этапа:
+      // он заново проверит цели и боеготовность, а emptyProbe не даст повторить обзор.
+      const blazeHandover = process.env.ND_BLAZE_SEEN !== '0' && probe.detail?.blazes?.seen > 0 &&
+        probe.detail?.hops?.some(h => h?.handover)
+      if (zeroAdvance && probe.status === 'done' && !died && dim() === 'the_nether' && (blazeHandover || probe.detail?.spawners?.length)) {
+        fails.delete(failureKey('nether'))
+        setNetherSearchFailure(null)
+        return 'continue'
+      }
       if (!zeroAdvance && (!cooling({ name: 'nether' }) || (probe.status === 'done' && probe.detail?.frontierTried > 0))) return 'continue'
       blockedSearch.frontier = stoppedCause
       log(probe.detail?.frontierExhausted ? 'крепость: доступные видимые точки обзора исчерпаны; та же недоступная цель не повторяется'
@@ -229,7 +238,8 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
       let sidestepped = false
       for (const dir of ['north', 'east', 'south', 'west']) {
         if (died) break
-        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, timeoutSeconds: 20 })
+        // W128/s31: 2 шага × 2 блока камня по 7,5 с рукой, колотого глубинного сланца — по 17,5 с.
+        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, hand: true, timeoutSeconds: 80 })
         if (died) break
         if (t && t.detail && ((t.detail.walked ?? 0) >= 1 || (t.detail.dug ?? 0) >= 2)) { sidestepped = true; break }
       }
@@ -347,6 +357,27 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   }
   const causePaused = process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld'
     ? [...fails.entries()].filter(([name, f]) => f.owPause && cooling({ name })) : []
+  // W131/s2: после возврата за едой охота на паузе, а дневная смена обзора
+  // недоступна. Под крышей можно сменить выход, проверяя риск каждой клетки.
+  const hunt = causePaused.find(([name]) => /^(FindFood|Recovery_food|food)$/.test(name))?.[1]
+  if (hunt && !died && sit.night && !sit.surface && sit.work?.roof && sit.work.floor &&
+      !sit.foes && !sit.inWater && !sit.buried && (state.tactics?.threatLevel ?? 0) < 1 &&
+      known.foodReturnSeconds && known.portal && state.pos && !have(FOOD) && !have(RAW)) {
+    const length = 16 // смена обзора по overworldFailureState
+    const p = known.portal, dx = state.pos.x - p.x, dz = state.pos.z - p.z
+    const rise = Math.max(0, p.y - state.pos.y)
+    const dirs = ['north', 'east', 'south', 'west']
+    const tried = hunt.nightExits || 0
+    if (Math.hypot(dx, dz) < length && (sit.pickLeft || 0) >= 2 * length + rise + 2 && tried < dirs.length) {
+      const away = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 1 : 3) : (dz > 0 ? 2 : 0)
+      const direction = dirs[(away + tried) % dirs.length]
+      hunt.nightExits = tried + 1
+      log(`возврат за едой: смена выхода под крышей на ${length} бл. (${direction})`)
+      await act('tunnel', { direction, length, nightWork: true, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 60 })
+      if (!died) { await refresh(); await sense() }
+      return 'continue'
+    }
+  }
   if (causePaused.length && !died && !sit.night && !sit.dusk && (state.tactics?.threatLevel ?? 0) < 1) {
     // select already offered useful graph alternatives. Deferred food must not suppress this view change.
     const probe = causePaused[0][1]

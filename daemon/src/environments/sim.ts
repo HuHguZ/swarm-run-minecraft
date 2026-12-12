@@ -104,11 +104,17 @@ export class SimEnvironment implements Environment {
       AcquireWood: 'wood', AcquireStoneTools: 'stone', MineIron: 'iron', BastionBarter: 'bastion' }
     const legacy = this.models.get(strategy.id) ?? this.models.get(strategy.skill) ?? this.models.get(aliases[strategy.id] ?? '')
     const model = attemptModel(strategy, this.state, this.costs, legacy)
-    const effect = () => typeof strategy.expectedEffects === 'function' ? strategy.expectedEffects(this.state) : strategy.expectedEffects
+    const expected = typeof strategy.expectedEffects === 'function' ? strategy.expectedEffects(this.state) : strategy.expectedEffects
+    // Цена графа покрывает всю недостачу. Длинную охоту без замеров моделируем по одной добытой жемчужине.
+    const pearls = this.state.resources.pearls ?? 0
+    const missing = (expected.atLeast?.pearls ?? 0) - pearls
+    const single = strategy.id === 'HuntEndermen' && model.source === 'prior' && missing > 1 && model.seconds * 1000 >= strategy.timeoutMs
+    const effect = single ? { ...expected, atLeast: { ...expected.atLeast, pearls: pearls + 1 } } : expected
     let seconds = this.options.spread && !this.options.deterministic ? model.seconds * Math.exp(model.sigma * this.normal()) : model.seconds
+    if (single) seconds /= missing
     if (this.options.deterministic) {
       this.state.elapsedMs += seconds * 1000
-      this.state = applyEffect(this.state, effect(), 'simulated')
+      this.state = applyEffect(this.state, effect, 'simulated')
       return { outcome: 'SUCCESS', events: [] }
     }
     const roll = this.random()
@@ -129,7 +135,7 @@ export class SimEnvironment implements Environment {
     if (seconds >= strategy.timeoutMs / 1000) {
       // The director cancels at its deadline; half the work is done by then.
       this.state.elapsedMs += strategy.timeoutMs
-      this.state = applyEffect(this.state, partialEffect(this.state, effect()), 'simulated')
+      this.state = applyEffect(this.state, partialEffect(this.state, effect), 'simulated')
       this.incidents.push({ type: 'timeout', strategy: strategy.id, atMs: this.state.elapsedMs })
       return { outcome: 'TIMEOUT', reason: 'simulated strategy timeout', events: [] }
     }
@@ -141,11 +147,11 @@ export class SimEnvironment implements Environment {
       return { outcome: 'SUCCESS', events: [] }
     }
     if (u < model.success) {
-      this.state = applyEffect(this.state, effect(), 'simulated')
+      this.state = applyEffect(this.state, effect, 'simulated')
       return { outcome: 'SUCCESS', events: [] }
     }
     if (u < model.success + model.partial) {
-      const next = applyEffect(this.state, model.partialGain ? measuredPartial(effect(), model.partialGain, () => this.random()) : partialEffect(this.state, effect()), 'simulated')
+      const next = applyEffect(this.state, model.partialGain ? measuredPartial(effect, model.partialGain, () => this.random()) : partialEffect(this.state, effect), 'simulated')
       if (stateKey(next) !== stateKey(this.state)) {
         this.state = next
         return { outcome: 'PARTIAL', events: [] }

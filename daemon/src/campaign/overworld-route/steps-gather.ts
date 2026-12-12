@@ -86,7 +86,7 @@ async function stepBed (s) {
   if (ctx.have(/_bed$/)) return true
   if (s.how === 'village') {
     if (!(await ctx.routeGo(s.at, 24))) return false
-    await ctx.act('structure', { mode: 'explore', kind: 'village', x: s.at.x, z: s.at.z, fromMap: true, maxDistance: 120, beds: 1, food: false, timeoutSeconds: 100 })
+    if (!(await exploreVillage(s, { maxDistance: 120, beds: 1, food: false, timeoutSeconds: 100 }))) return false
     await ctx.refresh()
     return ctx.have(/_bed$/) > 0
   }
@@ -95,7 +95,9 @@ async function stepBed (s) {
     await ctx.act('goto', { x: s.at.x, y: s.at.y, z: s.at.z, range: 1, timeoutSeconds: 45 })
     await ctx.act('mine', { block: ctx.BED_BLOCKS, count: 1, radius: 6, timeoutSeconds: 30 })
     await ctx.refresh()
-    if (!ctx.have(/_bed$/) && /village/.test(s.in || '')) await ctx.act('structure', { mode: 'explore', kind: 'village', x: s.at.x, z: s.at.z, fromMap: true, maxDistance: 80, beds: 1, food: false, timeoutSeconds: 60 })
+    if (!ctx.have(/_bed$/) && /village/.test(s.in || '')) {
+      if (!(await exploreVillage(s, { maxDistance: 80, beds: 1, food: false, timeoutSeconds: 60 }))) return false
+    }
     await ctx.refresh()
     return ctx.have(/_bed$/) > 0
   }
@@ -133,30 +135,30 @@ async function stepRuin (s) {
 }
 
 // case 'village'
-async function stepVillage (s) {
-  const iron0 = ironNow()
-  if (!(await ctx.routeGo(s.at, 24))) return false
-  if (ctx.fillerCount() < 6) await ctx.routeBlocks(8)
-  let angry = false
-  for (let k = 0; k < (angry ? 5 : 3) && ironNow() - iron0 < 3 && !ctx.died; k++) {
-    await ctx.sense()
-    const g = await ctx.act('golem', { mode: 'kill', radius: 64, timeoutSeconds: 85, ...(angry ? { angry: true } : {}) })
-    const d = g.detail || {}
+async function fightVillageGolem (s, iron0, encounter = null) {
+  let angry = !!encounter
+  for (let k = 0; k < (angry ? 5 : 3) && (angry || ironNow() - iron0 < 3) && !ctx.died; k++) {
+    let d = k === 0 ? encounter : null
+    if (!d) {
+      await ctx.sense()
+      const g = await ctx.act('golem', { mode: 'kill', radius: 64, timeoutSeconds: 85, ...(angry ? { angry: true } : {}) })
+      d = g.detail || {}
+    }
     angry = angry || ((d.hits || 0) > 0 && !d.killed)
     if (d.killed) rs.golemEncounter = null
-    else if ((d.hits || 0) > 0 && ctx.state.pos && !rs.golemEncounter) {
+    else if (angry && ctx.state.pos && !rs.golemEncounter) {
       const me = ctx.state.pos, az = me.z - s.at.z, ax = me.x - s.at.x || (az ? 0 : 1), n = Math.hypot(ax, az)
       rs.golemEncounter = { to: { x: Math.round(me.x + ax / n * 40), z: Math.round(me.z + az / n * 40) } }
     }
     ctx.rlog(`голем: ${d.killed ? 'убит' : 'жив'}, ударов ${d.hits ?? 0}${d.blocked ? ` (мимо прицела ${d.blocked})` : ''}, железа +${d.iron ?? 0}${d.hpLost ? `, урон ${d.hpLost}` : ''}${d.stopped ? `; ${d.stopped}` : ''}${Array.isArray(d.steps) ? ` [${d.steps.slice(-5).join(' / ')}]` : ''}`)
-    if (d.killed || ctx.died) break
+    if (d.killed || ctx.died) return !ctx.died
     // The unchanged canopy/fence geometry cannot improve between identical calls.
     // Try the village's other resources; a later view may offer a new supported perch.
     if (d.noSpot && !angry) break
     // S8d (замечание «д»): голем злой и достаёт тело (урон за заход или хп < 16 — столб не держит: s8c-g-s1-1, s2-5, s2-8 — 3
     // смерти, у всех удары по голему с уроном 8–19 до гибели) — уход от деревни, а не следующий бой. Удар голема на normal 7.5–21.5:
     // ещё один заход с таким столбом — ставка жизнью (риск × 3600 с) против копки (~460 с). ND_ROUTE_GOLEM_FREE=1 — прежнее.
-    if ((d.hits || 0) > 0 && ((d.hpLost || 0) > 0 || (ctx.state.health ?? 20) < 16) && ctx.process.env.ND_ROUTE_GOLEM_FREE !== '1') {
+    if (angry && ((d.hpLost || 0) > 0 || (ctx.state.health ?? 20) < 16) && ctx.process.env.ND_ROUTE_GOLEM_FREE !== '1') {
       await ctx.refresh()
       const to = rs.golemEncounter?.to
       if (to) {
@@ -166,6 +168,7 @@ async function stepVillage (s) {
       return false
     }
     if (/не вижу/.test(String(d.stopped || ''))) {
+      if (angry) break
       const info = ctx.routeInfoGet()
       const gm = info && info.ores && (info.ores.golems || []).filter(q => Math.hypot(q.x - s.at.x, q.z - s.at.z) <= 96)[0]
       const to = gm || s.at
@@ -173,9 +176,27 @@ async function stepVillage (s) {
       await ctx.act('observe', { radius: 48 })
     }
   }
-  if (rs.golemEncounter && !(await retreatFromGolem())) return false
-  await ctx.act('structure', { mode: 'explore', kind: 'village', x: s.at.x, z: s.at.z, ...(Number.isFinite(s.at.y) ? { y: s.at.y } : {}), fromMap: true, maxDistance: 120, beds: ctx.process.env.ND_GRAPH2_BEDS === '1' ? 5 : 1, timeoutSeconds: 100 })
-  if (ctx.died) return false
+  if (rs.golemEncounter) await retreatFromGolem()
+  return !angry && !ctx.died
+}
+
+async function exploreVillage (s, options) {
+  const params = { mode: 'explore', kind: 'village', x: s.at.x, z: s.at.z, fromMap: true, ...options }
+  const r = await ctx.act('structure', params)
+  // W124/s3: после обхода домов голем впервые оказался виден. Сначала оборона с текущего столба.
+  if (r?.detail?.golemEncounter) {
+    if (!(await fightVillageGolem(s, ironNow(), r.detail.golemEncounter))) return false
+    await ctx.act('structure', { ...params, loot: false, golem: false })
+  }
+  return !ctx.died
+}
+
+async function stepVillage (s) {
+  const iron0 = ironNow()
+  if (!(await ctx.routeGo(s.at, 24))) return false
+  if (ctx.fillerCount() < 6) await ctx.routeBlocks(8)
+  if (!(await fightVillageGolem(s, iron0))) return false
+  if (!(await exploreVillage(s, { ...(Number.isFinite(s.at.y) ? { y: s.at.y } : {}), maxDistance: 120, beds: ctx.process.env.ND_GRAPH2_BEDS === '1' ? 5 : 1, timeoutSeconds: 100 }))) return false
   await ctx.sense()
   if (!ctx.sit.surface && !ctx.sit.night) await ctx.toSurface()
   await ctx.routeFood()

@@ -43,16 +43,24 @@ const RES = {
   gapple: /^(golden_apple|enchanted_golden_apple)$/,
   arrows: /^(arrow|spectral_arrow|tipped_arrow)$/,
   shield: /^shield$/,
-  fireRes: /^(potion|splash_potion)$/
+  potions: /^(potion|splash_potion)$/
 }
 const PICK = ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden']
 
-function resources (inv) {
+function resources (inv, potions: Record<string, number> = {}) {
   const out: any = {}
   for (const [k, re] of (Object.entries(RES) as [string, any][])) {
     let n = 0
     for (const [name, c] of (Object.entries(inv || {}) as [string, any][])) if (re.test(name)) n += Number(c) || 0
     if (n) out[k] = n
+  }
+  // W130/s5: из бартера приходит и простая вода. Без полного состава количество
+  // огнестойкости неизвестно. В старых снимках fireRes означало все бутылки.
+  if (out.potions) {
+    const known = Object.entries(potions || {}).filter(([name]) => !/unknown$/.test(name))
+    if (known.reduce((n, [, count]) => n + count, 0) === out.potions) {
+      out.fireRes = known.reduce((n, [name, count]) => n + (/fire_resistance$/.test(name) ? count : 0), 0)
+    }
   }
   const pick = PICK.find(t => (inv || {})[`${t}_pickaxe`] > 0)
   if (pick) out.pick = pick
@@ -64,6 +72,8 @@ function resources (inv) {
 // Признаки состояния (будущий WorldState): тело, ресурсы, сутки, угрозы. Без полного рюкзака — компактно.
 function snapshot (state: any = {}, sit: any = {}) {
   const p = state.pos
+  // Между двумя sense() кампания может закончить и штрек, и переход, и крафт.
+  const swings = Number.isFinite(state.pickLeft) ? state.pickLeft : sit.pickLeft
   const armor = state.armor ? (Object.values(state.armor) as any[]).filter(Boolean).length : undefined
   return {
     dim: state.dimension || null,
@@ -71,7 +81,7 @@ function snapshot (state: any = {}, sit: any = {}) {
     hp: state.health != null ? Math.round(state.health) : null,
     food: state.food ?? null,
     armor,
-    res: { ...resources(state.inventory), ...(Number.isFinite(sit.pickLeft) ? { swings: sit.pickLeft } : {}) },
+    res: { ...resources(state.inventory, state.potions), ...(Number.isFinite(swings) ? { swings } : {}) },
     tod: sit.tod ?? null,
     night: sit.night ?? null,
     surface: sit.surface ?? null,
@@ -88,6 +98,7 @@ function delta (a, b) {
   const ra = (a && a.res) || {}
   const rb = (b && b.res) || {}
   for (const k of new Set([...Object.keys(ra), ...Object.keys(rb)])) {
+    if (k === 'fireRes' && [ra, rb].some(r => !!r.potions !== (r.fireRes != null))) continue
     if (k === 'pick' || k === 'sword') { if (ra[k] !== rb[k]) out[k] = rb[k] || null; continue }
     const d = (rb[k] || 0) - (ra[k] || 0)
     if (d) out[k] = d

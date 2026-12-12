@@ -141,7 +141,10 @@ export function createCampaignIntelligence(port: CampaignPort) {
       let strategy = desired.steps[0]
       if (!strategy && activeRecovery && blockedNames.size) {
         const excluded = new Set(registry.all().filter(candidate => !allowed!.has(candidate.id) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
-        const alternative = plan(registry, before, state => netherStageProgress('nether', before, state) || netherStageProgress('bastion', before, state) ||
+        // W130/s5: у альтернативы всего один шаг. Выход за припасами уже
+        // меняет измерение, а еда появится только на следующем шаге.
+        const alternative = plan(registry, before, state => state.dimension === 'overworld' ||
+          netherStageProgress('nether', before, state) || netherStageProgress('bastion', before, state) ||
           netherSupplyProgress(before, state) || ['fortress', 'bastion'].some(name => state.facts[name]?.value === true && before.facts[name]?.value !== true),
           { excluded, maxDepth: 1 })
         strategy = alternative.steps[0]

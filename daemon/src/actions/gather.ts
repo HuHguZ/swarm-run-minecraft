@@ -233,6 +233,12 @@ async function mine (session, ctl, { block: name, count = 1, radius = 32, fair, 
       await equipBestTool(bot, target)
       if (ctl.aborted) break
       if (piglinRisk()) return report('виден взрослый пиглин в зоне злости — осторожную копку золота остановил')
+      // W138/s11: после подхода или смены инструмента сама цель может
+      // поддерживать край тела. Исключим её и проверим другие видимые блоки.
+      if (underFeet(bot).some(f => f.equals(target.position))) {
+        unreachable.add(posKey(target.position))
+        continue
+      }
       await bot.dig(target, true)
       dug++
       streak = 0
@@ -280,7 +286,7 @@ function firstVisible (bot, ids, radius, useFair, dry = false, skip = null) {
 // progress when it runs out of time instead of failing, so the brain can just
 // call it again — one call is one leg of a search, not an all-or-nothing trip.
 async function explore (session, ctl, {
-  block = 'any_log', radius = 48, stepDistance = 40, direction = null, timeoutSeconds = 45, fair, dry = false, surface = false, lavaSource = false, waterSource = false, unlootedContainers = false, newView = false
+  block = 'any_log', radius = 48, stepDistance = 40, direction = null, timeoutSeconds = 45, fair, dry = false, surface = false, lavaSource = false, waterSource = false, unlootedContainers = false, newView = false, openView = false
 }: any = {}) {
   const bot = session.bot
   const ids = resolveBlockIds(block, session.mcData)
@@ -388,7 +394,8 @@ async function explore (session, ctl, {
     // ND_GRAPH2_EXPLORE_NODIG=1 (поток graph2 sr27, выкл.): в Аду разведка (стебли, камень кирки, эндермены) — взгляд по открытому, а не
     // копка pathfinder'ом сквозь незерак к точке луча: AcquireNetherTools ел 16 % взмахов Ада (7.2 тыс. на 127 прогонов sr27), ища дерево
     // на кирки. Нет пути без копки — следующий луч.
-    const noDig = !walkTop && !!mv && process.env.ND_GRAPH2_EXPLORE_NODIG === '1' && (require('../worlds') as typeof import('../worlds')).worldOf(bot) === 'the_nether'
+    // У виденного ранее блока есть координата Y. Бережём кирку только на разведке в неизвестном направлении.
+    const noDig = isNether && !walkTop && !!mv && (process.env.ND_GRAPH2_EXPLORE_NODIG === '1' || (openView && options.y == null))
     if (noDig) mv.canDig = false
     try {
       const result = await travelXZ(bot, ctl, x, z, { ...options, retries: 1, deadline })

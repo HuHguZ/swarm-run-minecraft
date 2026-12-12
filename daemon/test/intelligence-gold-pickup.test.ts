@@ -134,6 +134,7 @@ test('full inventory and another collector never become a credited gold pickup',
     const f = goldAttempt(options); await f.run()
     assert.equal(f.gold(), 0)
     assert.ok(f.S.fails.some(reason => /подбор/.test(reason)))
+    assert.equal(f.events.includes('dig'), !options.fullBag, 'do not consume an uncollectable gold block or anger nearby piglins')
   }
 })
 

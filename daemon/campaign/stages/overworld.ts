@@ -23,12 +23,12 @@ import { foodRun, quickHunt, cook } from '../food'
 import { castForKit, kitWaterHere, nightWaterLeg, waterSearchDirection, ensureFlint, earlyFlint } from '../portal-kit'
 import { NATURAL, dayLavaStep, skyLavaLook, castSiteFails, castSiteFailAt, lavaAtSeenRuins, lootSeenStructures,
   surfaceLavaSurvey, naturalCast, lavaLookout, getEmptySurfaceLavaSurveys, recordEmptySurfaceLavaSurvey } from '../scout'
-import { deepBad, listenForLava, deepCast, surfaceShaftNear, waterViaShaft, deepWater, approachCastLava } from '../deep-cast'
+import { deepBad, listenForLava, deepCast, leaveWardenAtLava, surfaceShaftNear, waterViaShaft, deepWater, approachCastLava } from '../deep-cast'
 import { wearGold } from '../nether-trip'
 import * as gameClock from '../../src/game-clock'
 let ironRuns = 0
 let ironLeg = 0 // сквозной номер штрека этапа iron (змейка между заходами)
-const ironBlocked = new Set() // «x,z:сторона» — штрек отсюда туда не пошёл (глубокий путь)
+const ironBlocked = new Set() // «x,y,z:сторона» — штрек отсюда туда не пошёл (глубокий путь)
 
 let woodRoofed = 0
 // W2-3b (слот 2, безлесный береговой спавн): сквозной счётчик пустых поисков брёвен и систематический
@@ -232,7 +232,7 @@ defStage('wood', () => !have(/_pickaxe$/) ||
       let sidestepped = false
       for (const dir of ['north', 'east', 'south', 'west']) {
         if (died) break
-        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, timeoutSeconds: 20 })
+        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, hand: true, timeoutSeconds: 80 })
         if (died) break
         if (t && t.detail && ((t.detail.walked ?? 0) >= 1 || (t.detail.dug ?? 0) >= 2)) { sidestepped = true; break }
       }
@@ -351,6 +351,7 @@ defStage('stone', () => !have(PICK_STONE) || !have(/_sword$/), async () => {
   const safeStone = process.env.ND_ROUTE === '1'
   const pickFirst = safeStone && process.env.ND_ROUTE_PICK_FIRST !== '0'
   let hurt = false
+  let triedLocalWood = false
   for (let i = 0; i < 8 && have(COBBLE) < (want = wantNow()); i++) {
     await nightGuard()
     await recoverGuard()
@@ -438,9 +439,26 @@ defStage('stone', () => !have(PICK_STONE) || !have(/_sword$/), async () => {
     // же ответе), а не порода: ещё раз здесь же, а не разведка камня за 60 м (там — вода и ночь).
     if (/aborted/i.test(String((d.detail && d.detail.stopped) || '')) && i < 3) continue
     if (/У кирки осталось/.test(String((d.detail && d.detail.stopped) || ''))) {
-      if (have(/_planks$/) >= 3 || have(LOGS)) { await sticks(2); if (await craft('wooden_pickaxe')) continue }
-      const d2 = await act('dig_down', { mode: 'stairs', depth: 3, torchEvery: 0, timeoutSeconds: 90 })
-      if (d2.detail && d2.detail.steps) continue
+      // W122/s11: даже короткая лестница проверяет тот же резерв на каждой ступени.
+      // Сначала меняем кирку из рюкзака или видимых брёвен, пока не ушли от озера.
+      if (have(COBBLE) >= 3) {
+        await sticks(2)
+        if (have('stick') >= 2 && await craft('stone_pickaxe')) continue
+      } else {
+        const boards = have('stick') >= 2 ? 3 : 5
+        const logs = Math.ceil((boards - have(/_planks$/)) / 4) - have(LOGS)
+        if (!triedLocalWood && logs > 0 && !known.portal && dim() === 'overworld' &&
+            sit.surface && !sit.night && !sit.foes && !sit.inWater) {
+          triedLocalWood = true
+          const wood = await act('mine', { block: 'any_log', count: logs, radius: 32, dry: true, timeoutSeconds: 40 })
+          if (died || strategyInterrupted || wood.status === 'interrupted') return
+        }
+        if (have(/_planks$/) < boards && have(LOGS)) {
+          const plank = planksFor()
+          if (plank) await craft(plank, boards - have(/_planks$/))
+        }
+        if (have(/_planks$/) >= boards) { await sticks(2); if (await craft('wooden_pickaxe')) continue }
+      }
     }
     const e = await act('explore', { block: 'stone', radius: 48, stepDistance: 60, timeoutSeconds: 120 })
     if (!(e.detail && e.detail.found) || /уже видно/.test(String((e.detail && e.detail.note) || ''))) await walkAway(40, Math.PI / 2)
@@ -482,7 +500,10 @@ defStage('food', () => foodShort() > 0, async () => {
   const before = foodUnits()
   const origin = state.pos && { ...state.pos }
   const t0 = gameClock.now()
-  try { await foodRun() } finally { setHunting(false); if (OW_DEEP && !known.portal) setFoodSpentMs(foodSpentMs + (gameClock.now() - t0)) }
+  try {
+    // Из укрытия не выходили. Сохраняем цену повторного пути в Ад и не считаем охоту пустой.
+    if (await foodRun() === 'night-deferred' && foodUnits() <= before) return
+  } finally { setHunting(false); if (OW_DEEP && !known.portal) setFoodSpentMs(foodSpentMs + (gameClock.now() - t0)) }
   if (known.foodReturnSeconds && !died && dim() === 'overworld') {
     const moved = origin && state.pos && Math.hypot(origin.x - state.pos.x, origin.y - state.pos.y, origin.z - state.pos.z) >= 1
     // An inaccessible food step releases the remaining estimate; an actual ascent or search spends its game time.
@@ -616,18 +637,28 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     if (anchor === false || died || strategyInterrupted) return
   }
   if (ironNow() < want && y() > 24 && (await earlyFlint() === false || died || strategyInterrupted)) return
-  const visibleLegs = process.env.ND_IRON_VISIBLE_LEGS === '1' && !known.portal && dim() === 'overworld'
+  // W125/s17: руда у обхода пещеры на Y34 увела с Y16 обратно наверх. Добираем её ещё по пути вниз.
+  const bastionPick = portalOnly && !!known.portal && !have(PICK_IRON)
+  const visibleLegs = process.env.ND_IRON_VISIBLE_LEGS === '1' && (!known.portal || bastionPick) && dim() === 'overworld'
   const ironLook = process.env.ND_OW_IRON_LOOK === '1' && dim() === 'overworld' ? () => want - ironNow() : null
   const beforeDescendPos = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+  const wetColumn = () => dim() === 'overworld' && state.pos && y() >= 50
+    ? `water:${Math.floor(state.pos.x)},${Math.floor(state.pos.z)}` : null
+  const firstColumn = wetColumn()
+  const failedHere = firstColumn && ironBlocked.has(firstColumn)
+  let liftedColumn = failedHere ? firstColumn : null
   let descendErr = ''
-  if (ironNow() < coreWant && y() > 24) {
+  if (failedHere) descendErr = 'повтор над мокрым колодцем'
+  else if (ironNow() < coreWant && y() > 24) {
     try {
-      await descend(16, { wetCluster: dim() === 'overworld', ironLook,
+      const stop = await descend(16, { wetCluster: dim() === 'overworld', ironLook,
         ...(visibleLegs ? { oreRemaining: () => want - ironNow() } : {}) })
+      if (stop === 'needStonePick') return
     } catch (e) {
       const msg = String((e && e.message) || e)
       if ((e && e.stopCampaign) || !/не смог отойти от воды/.test(msg)) throw e
       descendErr = msg
+      if (wetColumn()) ironBlocked.add(wetColumn())
       log(`железо: спуск прервался (${descendErr.slice(0, 100)}) — пробую пробить выход штреком вбок`)
     }
   }
@@ -638,7 +669,10 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
   const stuckInPit = !!descendErr || (!!beforeDescendPos && !!state.pos && y() > 28 &&
     Math.hypot(state.pos.x - beforeDescendPos.x, state.pos.z - beforeDescendPos.z) < 3)
   for (let retry = 0; retry < 2 && dim() === 'overworld' && ironNow() < coreWant && y() > 28 && (!sit.surface || stuckInPit) && !died && !strategyInterrupted; retry++) {
-    const shiftDir = ['east', 'south', 'west', 'north'][(ironLeg + retry) % 4]
+    // Вверх по тому же колодцу не считается выходом. При повторном заходе
+    // меняем пару направлений, даже если четыре пробных штрека дали полный круг.
+    const shiftDir = ['east', 'south', 'west', 'north'][(ironLeg + retry + (failedHere ? 2 * (ironRuns - 1) : 0)) % 4]
+    const fromColumn = wetColumn()
     const shiftPos0 = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
     log(`железо: спуск встал высоко (y ${Math.round(y())}) — смещаюсь на 8 бл. (${shiftDir}) и до-спускаюсь к y 16`)
     await act('tunnel', { direction: shiftDir, length: 8, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 60 })
@@ -649,19 +683,39 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     const shiftMoved = shiftPos0 && state.pos ? Math.hypot(state.pos.x - shiftPos0.x, state.pos.z - shiftPos0.z) : 1
     if (shiftMoved < 1 && !died && !strategyInterrupted) {
       log(`железо: штрек (${shiftDir}) не сдвинул с места (${Math.round(state.pos?.x ?? 0)},${Math.round(state.pos?.y ?? 0)},${Math.round(state.pos?.z ?? 0)}) — пробую unstuck и подъём на 4 бл. из ямы`)
-      await act('unstuck', {})
+      // W137/s14: без цели unstuck пропускал прыжок, обход и расчистку.
+      const toward = {
+        x: Math.floor(shiftPos0.x) + (shiftDir === 'east' ? 8 : shiftDir === 'west' ? -8 : 0),
+        z: Math.floor(shiftPos0.z) + (shiftDir === 'south' ? 8 : shiftDir === 'north' ? -8 : 0)
+      }
+      await act('unstuck', toward)
       if (died || strategyInterrupted) return
       const afterUnstuck = shiftPos0 && state.pos ? Math.hypot(state.pos.x - shiftPos0.x, state.pos.y - shiftPos0.y, state.pos.z - shiftPos0.z) : 1
-      if (afterUnstuck < 1 && have(/_pickaxe$/) > 0) {
+      if (afterUnstuck < 1 && have(/_pickaxe$/) > 0 && (!fromColumn || liftedColumn !== fromColumn)) {
+        liftedColumn = fromColumn
         await act('tunnel', { direction: 'up', length: 4, timeoutSeconds: 30 })
         if (died || strategyInterrupted) return
       }
+      const sameColumn = () => state.pos && Math.floor(state.pos.x) === Math.floor(shiftPos0.x) &&
+        Math.floor(state.pos.z) === Math.floor(shiftPos0.z)
+      if (sameColumn()) {
+        await act('goto', { ...toward, range: 2, timeoutSeconds: 20, bridge: false, descent: false, pathWait: true, unstuck: true })
+        if (died || strategyInterrupted) return
+        if (sameColumn()) {
+          log('железо: после подъёма остался в той же колонне — меняю направление')
+          continue
+        }
+      }
     }
+    if (fromColumn && state.pos && (Math.floor(state.pos.x) !== Math.floor(shiftPos0.x) ||
+        Math.floor(state.pos.z) !== Math.floor(shiftPos0.z))) ironBlocked.delete(fromColumn)
     try {
-      await descend(16, { wetCluster: true, ironLook, ...(visibleLegs ? { oreRemaining: () => want - ironNow() } : {}) })
+      const stop = await descend(16, { wetCluster: true, ironLook, ...(visibleLegs ? { oreRemaining: () => want - ironNow() } : {}) })
+      if (stop === 'needStonePick') return
     } catch (e) {
       const msg = String((e && e.message) || e)
       if ((e && e.stopCampaign) || !/не смог отойти от воды/.test(msg)) throw e
+      if (wetColumn()) ironBlocked.add(wetColumn())
       log(`железо: повторный спуск встал (${msg.slice(0, 100)})`)
     }
   }
@@ -681,6 +735,8 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
   if (died) return
   await lightUp()
   const ironDir = n => ['north', 'east', 'south', 'west'][n % 4]
+  // После обхода обрыва на три блока выше доступны новые направления.
+  const ironCell = () => state.pos ? `${Math.floor(state.pos.x)},${Math.floor(state.pos.y)},${Math.floor(state.pos.z)}` : ''
   // Штрек 32 оставлял раннюю виденную руду за радиусом добора 24; между короткими частями — mineSeenAll.
   const ironLegLength = visibleLegs ? 16 : 32
   let boxedLegs = 0
@@ -761,7 +817,7 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
       legLength = Math.min(12, Math.max(3, snakeMaxX - Math.floor(state.pos.x) + 3))
     }
     if (state.pos) {
-      const here = `${Math.floor(state.pos.x)},${Math.floor(state.pos.z)}`
+      const here = ironCell()
       for (let k = 0; k < 4 && ironBlocked.has(`${here}:${tdir}`); k++) tdir = ['north', 'east', 'south', 'west'][(['north', 'east', 'south', 'west'].indexOf(tdir) + 1) % 4]
       // ND_OW_TUNNEL_BRIDGE=1: из этой клетки не пошёл ни один из четырёх штреков (D0-04: вода со всех сторон, 14 пустых колен
       // за минуту) — подняться на 3 и вести штреки оттуда; дважды не вышло — этап кончаю, а не кручу те же отказы.
@@ -773,12 +829,14 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
         continue
       }
     }
-    const tFrom = state.pos ? `${Math.floor(state.pos.x)},${Math.floor(state.pos.z)}` : ''
+    const tFrom = ironCell()
     const t = await act('tunnel', { direction: tdir, length: legLength, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
-    if (t.detail && t.detail.stopped && !(t.detail.walked > 0)) ironBlocked.add(`${tFrom}:${tdir}`)
+    // У обрыва закрыто продолжение от последнего шага, сам пройденный штрек доступен.
+    if (t.detail?.noFooting && state.pos) ironBlocked.add(`${ironCell()}:${tdir}`)
+    else if (t.detail && t.detail.stopped && !(t.detail.walked > 0)) ironBlocked.add(`${tFrom}:${tdir}`)
     if (snake && state.pos && Math.floor(state.pos.x) > snakeMaxX) snakeMaxX = Math.floor(state.pos.x)
     if (await mobInTheWay(t)) continue
-    const walkedEmptyOld = snake && t.detail && t.detail.dug === 0 && (t.detail.walked ?? 0) > 0
+    const walkedEmptyOld = snake && t.detail && !t.detail.noFooting && t.detail.dug === 0 && (t.detail.walked ?? 0) > 0
     if (walkedEmptyOld) {
       snakeZeroDigStreak++
       if (snakeZeroDigStreak >= 2) {
@@ -799,6 +857,7 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     else { await mineSeenAll('iron_ore'); await mineSeenAll('deepslate_iron_ore') }
     // Портальный набор — железо и кремень: гравий видимый в штреке — сейчас, а не поиском поверху на рассвете (g3-s2-1 14.10:
     // ночь в коробке с 4 железом без кремня, на рассвете гравий и деревня — смерть от зомби).
+    if (bastionPick && ironNow() >= want) break
     if (portalOnly && !have('flint') && !lighter()) await mineSeenAll('gravel', 16)
     if (portalOnly && ironNow() >= want && (have('flint') || lighter())) break
     if (OW_DEEP && !known.portal && !have('water_bucket')) await bucketOnTheWay(t)
@@ -807,7 +866,12 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     const skipRedundantMine = hasReportedOres && !sawIronInTunnel && ((snake && legLength <= 4) || walkedEmptyOld)
     if (ironNow() < want && !skipRedundantMine) await act('mine', { block: 'iron_ore,deepslate_iron_ore', count: Math.min(8, want - ironNow()), radius: OW_DEEP ? (process.env.ND_IRON_WIDE !== '0' ? 24 : 16) : 32, timeoutSeconds: 150 })
     if ((!known.lava || OW_DEEP) && !known.portal) await act('observe', { radius: 32 })
-    if (have(/^(coal|charcoal)$/) < 12) await mineSeenAll('coal_ore')
+    if (have(/^(coal|charcoal)$/) < 12) {
+      // W129/s2: за углём с Y16 ушли на Y31. Если света хватит на следующий штрек,
+      // берём только уголь рядом. Топливо для найденного железа отдельно доберёт smeltAll.
+      const litLeg = have('torch') * 8 >= ironLegLength
+      await mineSeenAll('coal_ore', bastionPick && litLeg ? 5 : 24)
+    }
     if (!have('flint') && !lighter() && !skipRedundantMine) await act('mine', { block: 'gravel', dry: true, count: 8, radius: 16, timeoutSeconds: 90 })
     await torches()
     if (t.detail && t.detail.need) {
@@ -928,6 +992,7 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
   castRuns++
   let surfaceLooks = 0
   await sense()
+  if (typeof leaveWardenAtLava === 'function' && !sit.surface && y() <= -40 && await leaveWardenAtLava()) return
   if (weakAndHungry()) { log(`хп ${Math.round(state.health ?? 0)} и еды нет — к лаве не иду, сначала охота`); return }
   if (OW_DEEP) {
     await readMemory()

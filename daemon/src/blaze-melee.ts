@@ -394,6 +394,26 @@ async function meleeCamp (session, ctl, { spawner, want, deadline, dead, allowRa
         break
       }
       if (now >= deadline) { out.stopped = 'время вышло'; break }
+      // W127/s24: огонь под ногами пережил 102 удара. Пока выходим из него,
+      // не даём тушению каждый тик перебивать поворот к соседней клетке.
+      if (!fr() && bot.entity.onGround && /^(soul_)?fire$/.test(bot.blockAt(bot.entity.position)?.name)) {
+        const feet = bot.entity.position.floored()
+        const to = (require('./blaze/hold/survive') as typeof import('./blaze/hold/survive')).fireExitCell(bot, feet)
+        if (to) {
+          phaseTo('из огня')
+          bot._ndSteppingOffFire = true
+          try {
+            await guard.raise(false)
+            if (ctl.aborted) break
+            steer(to.x, to.y, to.z, 0)
+            await sleep(400)
+          } finally {
+            delete bot._ndSteppingOffFire
+            stopWalk()
+          }
+          if (ctl.aborted || !feet.equals(bot.entity.position.floored())) continue
+        }
+      }
       const hp = bot.health ?? 0
       const blazes = B.liveBlazes(bot, dead, 24)
       const others = skeletons ? knownEntities(bot, { radius: 24 }).filter(e => e && e.position && e.isValid !== false &&

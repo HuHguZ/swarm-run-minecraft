@@ -293,7 +293,13 @@ export async function goldFirst (session, ctl, p: any = {}) {
     tried.add(`${ore.x},${ore.y},${ore.z}`)
     const before = nuggets()
     // ND_BAST2_OPEN_GOLD=1 или nearBoots (>=18 самородков): пиглинов, брутов и хоглинов не видно и не слышно — к руде ногами, как спидраннер.
-    const safe = openAllowed && openSafe(bot)
+    // W128/s28: даже выше лавового моря переход с Y65 к Y52 вывел под удар пиглина.
+    // Если после одного допустимого спуска даже верх руды ниже досягаемости
+    // reachBlock (4 от глаз), перепад проходим закрытым штреком.
+    const down = Math.floor(bot.entity.position.y) - ore.y
+    const drop = bot.pathfinder?.movements?.maxDropDown ?? 3
+    const deep = down - drop + (bot.entity.eyeHeight ?? 1.62) - 1 > 4
+    const safe = openAllowed && !deep && !(ore.y <= 40 && down > 1) && openSafe(bot)
     if (openAllowed && !safe) out.guarded = (out.guarded || 0) + 1
     if (safe) {
       const op = await openOre(session, ctl, bot, ore, deadline)

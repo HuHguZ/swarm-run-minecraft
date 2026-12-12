@@ -270,7 +270,7 @@ test('W11-2b: mouthThreat catches aggressive/angered Piglins even with golden_he
   }
 })
 
-test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golden_helmet, burrows after 8-dug dead-end, and stops at Bastion perimeter (range 24)', async () => {
+function approachFixture (supplyOnCall = 0) {
   const pos = new Vec3(2, 68, 50)
   const calls: Array<any> = []
   let coveredCalls = 0
@@ -291,7 +291,7 @@ test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golde
     './mining-cycle': { needsKnownGoldApproach: () => true },
     './brute-risk': { approachGold: (xs: any[]) => xs },
     './defense': { burrow: async () => { calls.push('burrow'); return { ok: false, why: 'mouth' } } },
-    './run': { report: (_bx: any, why: string) => ({ stopped: why }) },
+    './run': { report: (bx: any, why: string) => ({ stopped: why, supplyNeeded: bx.st.supplyNeeded }) },
     '.././nether': {
       walkToward: async (_s: any, _c: any, to: any, _dl: any, opts: any) => {
         calls.push({ walk: { x: to.x, z: to.z }, opts })
@@ -305,11 +305,39 @@ test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golde
       coveredTo: async () => {
         coveredCalls++
         calls.push(`coveredTo#${coveredCalls}`)
+        if (coveredCalls === supplyOnCall) return { ok: false, segs: 2, moved: 0, dug: supplyOnCall === 1 ? 26 : 0,
+          why: 'не сломал netherrack: BASTION_SEARCH_SUPPLY: preserve iron_pickaxe reserve for bastion gold (block=netherrack)' }
         return { ok: false, stalled: true, segs: 1, moved: 0, dug: 8, why: 'устье в пещеру (проёмов 2)' }
       }
     }
   })
 
+  return { mod, bot, calls }
+}
+
+test('W132/s8: a reserved pick ends a distant approach before repeating the tunnel or walking into the open', async () => {
+  for (const supplyOnCall of [1, 2]) {
+    const { mod, bot, calls } = approachFixture(supplyOnCall)
+    bot.entity.position = new Vec3(36, 66, 16)
+    const bx = { session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: false },
+      mode: 'auto', rec: { x: 99, y: 43, z: 48 }, memo: null, deadline: 1200000 }
+    const out = await mod.approachSite(bx)
+    assert.equal(calls.at(-1), `coveredTo#${supplyOnCall}`, JSON.stringify(calls))
+    assert.equal(out?.supplyNeeded, true)
+    assert.equal(bot._ndLavaStrict, undefined)
+  }
+})
+
+test('W132: a reserved pick still allows a walk to a nearby bastion perimeter', async () => {
+  const { mod, bot, calls } = approachFixture(1)
+  const bx = { session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: false },
+    mode: 'auto', rec: { x: 45, y: 68, z: 50 }, memo: null, deadline: 1200000 }
+  assert.equal(await mod.approachSite(bx), undefined)
+  assert.ok(calls.some(c => c.walk?.x === 45))
+})
+
+test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golden_helmet, burrows after 8-dug dead-end, and stops at Bastion perimeter (range 24)', async () => {
+  const { mod, bot, calls } = approachFixture()
   // 1) approachFoeNear catches Brute, Hoglin, and aggressive Piglin even when goldWorn=true
   bot.entities = { 1: { name: 'piglin', position: new Vec3(5, 68, 50), aggressive: false } }
   assert.equal(mod.approachFoeNear(bot, 14), null, 'calm piglin is safe when wearing golden_helmet')

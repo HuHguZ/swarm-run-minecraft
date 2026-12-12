@@ -103,11 +103,80 @@ test('a requested second bucket retains its three physical ingots', async () => 
 })
 
 test('ordinary iron search remembers a blocked leg from an earlier attempt at this pose', async () => {
-  const f = fixture(); f.context.ironBlocked.add('170,262:north')
+  const f = fixture(); f.context.ironBlocked.add('170,23,262:north')
   await f.context.runIron()
   assert.deepEqual(f.calls.filter(c => c.method === 'tunnel').map(c => c.params.direction), ['east', 'south'])
   assert.equal(f.inventory.bucket, 1)
 })
+
+test('W129/s4: a cliff five steps into a split iron leg reroutes the next leg from the new position', async () => {
+  const { context: c, inventory } = fixture({ cobblestone: 157 })
+  c.process.env.ND_IRON_VISIBLE_LEGS = '1'
+  const directions: string[] = []
+  c.act = async (method, params) => {
+    if (method === 'tunnel') {
+      directions.push(params.direction)
+      if (directions.length === 1) {
+        c.state.pos.z -= 5
+        return { status: 'done', detail: { walked: 5, dug: 10, noFooting: true, stopped: 'под шагом обрыв' } }
+      }
+      inventory.raw_iron = 1
+    }
+    return { status: 'done', detail: {} }
+  }
+  await c.runIron()
+  assert.deepEqual(directions, ['north', 'east'])
+  assert.equal(c.ironBlocked.has('170,23,257:north'), true)
+  assert.equal(c.ironBlocked.has('170,23,262:north'), false)
+  assert.equal(inventory.bucket, 1)
+})
+
+test('four cliffs at one level allow the shaft bypass to start a fresh leg three blocks higher', async () => {
+  const { context: c, inventory } = fixture({ cobblestone: 157 })
+  c.process.env.ND_OW_TUNNEL_BRIDGE = '1'
+  const directions: string[] = []
+  c.act = async (method, params) => {
+    if (method === 'tunnel') {
+      directions.push(params.direction)
+      if (params.direction === 'up') c.state.pos.y += 3
+      else if (c.state.pos.y === 23) return { status: 'done', detail: { walked: 0, noFooting: true, stopped: 'обрыв' } }
+      else inventory.raw_iron = 1
+    }
+    return { status: 'done', detail: {} }
+  }
+  await c.runIron()
+  assert.deepEqual(directions, ['north', 'east', 'south', 'west', 'up', 'east'])
+  assert.equal(inventory.bucket, 1)
+})
+
+for (const [torch, coalY, collect] of [[20, 32, false], [20, 19, true], [0, 32, true]] as const) {
+  test(`W129/s2: mining for a bastion pick on Y16 with ${torch} torches and coal at Y${coalY}`, async () => {
+    const { context: c, inventory } = fixture({ iron_ingot: 0, water_bucket: 1, flint_and_steel: 1, torch }, { portal: true })
+    c.state.pos.y = 16
+    c.sit.pickLeft = 200
+    c.process.env.ND_IRON_VISIBLE_LEGS = '1'
+    c.process.env.ND_OW_IRON_SNAKE = '1'
+    c.ironLeg = 1
+    const coal = { name: 'coal_ore', at: { ...c.state.pos, y: coalY }, fromMe: coalY - 16 }
+    c.call = async () => ({ detail: { spots: inventory.coal ? [] : [coal] } })
+    vm.runInContext(transformSync(declaration('mineSeenAll'), { loader: 'ts' }).code, c)
+    const levels: number[] = []
+    c.act = async (method, params) => {
+      if (method === 'mine_seen') {
+        inventory.coal = 8
+        c.state.pos.y = params.at.y
+      }
+      if (method === 'tunnel') {
+        levels.push(c.state.pos.y)
+        if (levels.length === 2) inventory.raw_iron = 3
+      }
+      return { status: 'done', detail: { walked: params?.length, dug: params?.length, ores: [] } }
+    }
+    await c.runIron(true)
+    assert.deepEqual(levels, [16, collect ? coalY : 16])
+    assert.equal(inventory.iron_pickaxe, 1)
+  })
+}
 
 for (const moved of [false, true]) test(`ordinary iron search tries the unvisited south leg after water; moved=${moved}`, async () => {
   const f = fixture({}, {}, moved); await f.context.runIron()

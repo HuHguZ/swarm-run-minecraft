@@ -115,6 +115,40 @@ test('breaking and refilling the same mouth without moving is not route progress
   await f.run();assert.equal(f.calls.length,1)
 })
 
+test('W121/s17: a one-block shift updates visible walls without counting as a second view or boring to an adjacent wall', async()=>{
+  const file=path.resolve(__dirname,'../src/bastion/entry-route.js'),native=createRequire(file),Vec3=native('vec3')
+  const name='polished_blackstone_bricks'
+  const column=(x,z,n)=>Array.from({length:n},(_,i)=>({name,position:new Vec3(x,80+i,z)}))
+  const near=column(5,105,8),far=column(10,104,2)
+  let visible=[...near,...far]
+  const bot:any={entity:{position:new Vec3(5.5,80,104.5)},health:20,game:{dimension:'the_nether'},
+    world:{getColumn(){},raycast(){}},entities:{},inventory:{items:()=>[]},registry:{blocksByName:{[name]:{id:1,name}}},
+    blockAt:p=>visible.find(b=>b.position.equals(p))}
+  const first={at:{x:4.5,y:80,z:104.5},blocks:[]}
+  const mem=bot._ndBastionEntry={world:bot.world,dimension:bot.game.dimension,frames:[first],visited:new Set()}
+  const targets:any[]=[]
+  const ctx:any={module:{exports:{}},console,setImmediate,process:{env:{ND_BASTION_LEVEL_PROBE:'1',ND_BASTION_SURFACE_ENTRY:'1'}},
+    require:id=>id==='../sight'?{visibleOf:(_bot,ids)=>ids.includes(1)?visible:[]}:
+      id==='../perception/eyes'?{seesNow:(_bot,p)=>!!bot.blockAt(p)}:
+      id==='../sealed'?{bodyCells:b=>[b.entity.position.floored()]}:
+      id==='../endportal-descent'?{seen:(_bot,p)=>bot.blockAt(p)}:
+      id==='./take-gold-block'?{goldWorn:()=>false}:
+      id==='../nether-cover'?{closedBore:async(_s,_ctl,target,opts)=>{
+        assert.equal(opts.adjacent,true)
+        targets.push(target)
+        return {ok:false,moved:0,why:'blocked'}
+      }}:native(id)}
+  vm.runInNewContext(fs.readFileSync(file,'utf8'),cjsContext(ctx))
+  const run=()=>ctx.module.exports.approach({bot},{aborted:false},{},Infinity)
+  await run()
+  assert.deepEqual(targets.map(p=>[p.x,p.y,p.z]),[[10,80,104]])
+  assert.deepEqual(mem.frames,[first],'retain the first viewpoint for the four-block separation test')
+  assert.equal(bot._ndBastionEntry.assessment.start,null)
+  visible=near
+  assert.equal((await run()).handled,false,'let sealed survey look for a new view')
+  assert.equal(targets.length,1,'an adjacent wall would make closedBore succeed without moving')
+})
+
 test('the second view is scanned at its observed destination, after intermediate movement passes four blocks', async()=>{
   const file=path.resolve(__dirname,'../src/bastion/entry-route.js'),native=createRequire(file),Vec3=native('vec3')
   const f=frames()[0],pos=new Vec3(0.5,60,.5),bot:any={entity:{position:pos},health:20,game:{dimension:'the_nether'},world:{getColumn(){},raycast(){}},entities:{},inventory:{items:()=>[]},blockAt:()=>({name:'netherrack'})}

@@ -1,6 +1,34 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { campaignVm } from './campaign-source'
+import * as gameClock from '../src/game-clock'
+
+test('a quick hunt respects the remaining minute and leaves furnace building to the wood stage', async () => {
+  const calls: (number | string)[] = []
+  const clock = { t: 0 }
+  const ctx = campaignVm(`
+    state = { health: 20, food: 20, inventory: { rabbit: 1 } };
+    sit = { surface: true };
+    died = false;
+    sense = refresh = async () => {};
+    cook = async () => calls.push('cook');
+    act = async (skill, p) => {
+      if (skill === 'observe') {
+        clock.t += 55000;
+        return { detail: { entities: [{ name: 'rabbit', dist: 8 }] } };
+      }
+      calls.push(p.timeoutSeconds);
+      clock.t += p.timeoutSeconds * 1000;
+      return { status: 'done' };
+    };
+    module.exports = { quickHunt, state };
+  `, { globals: { calls, clock }, require: id => id.endsWith('/game-clock') ? { ...gameClock, now: () => clock.t } : undefined })
+  await ctx.module.exports.quickHunt()
+  assert.deepEqual(calls, [5])
+  ctx.module.exports.state.inventory.furnace = 1
+  await ctx.module.exports.quickHunt()
+  assert.deepEqual(calls, [5, 5, 'cook'])
+})
 
 function fixture({ fast = true, portal = false, lava = true, hp = 20, hunger = 20, mode = 'speedrun' } = {}) {
   const calls: string[] = []

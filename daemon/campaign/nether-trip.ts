@@ -277,7 +277,10 @@ async function enterNether (foodAlreadyPriced = false) {
     if (!died && have(/_planks$/) >= 4) { await craft('crafting_table'); await refresh() }
     return have('crafting_table') >= 1
   }
-  if (hasEntryContext && !fastEntry && dim() === 'overworld' && !died && !highPicks &&
+  // Быстрый вход с почти сломанной киркой тоже окупает крафт из рюкзака. Палки на железную не тратим.
+  const ironTotalNow = () => have('iron_ingot') + have('raw_iron') + Math.floor(have('iron_nugget') / 9)
+  const wornWithoutIron = typeof sit !== 'undefined' && sit.pickLeft < 60 && !sit.foes && !sit.inWater && ironTotalNow() < 3
+  if (hasEntryContext && ((!fastEntry && !highPicks) || wornWithoutIron) && dim() === 'overworld' && !died &&
       have('stone_pickaxe') < 2 && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 && canCraftPickWood()) {
     if (await ensureTableForPick()) {
       for (let sp = 0; sp < 2 && !died && have('stone_pickaxe') < 2 && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 &&
@@ -291,7 +294,6 @@ async function enterNether (foodAlreadyPriced = false) {
     }
   }
   if (bastionNeedsIronPick && dim() === 'overworld' && !died) {
-    const ironTotalNow = () => have('iron_ingot') + have('raw_iron') + Math.floor(have('iron_nugget') / 9)
     // W77: do NOT snap a lone worn stone_pickaxe (<45 swings) mining wall iron_ore when we have no wood to craft a spare!
     const pickSafeForWallIron = have(/^(stone|iron|diamond|netherite)_pickaxe$/) >= 2 ||
       have(/^(iron|diamond|netherite)_pickaxe$/) >= 1 ||
@@ -566,9 +568,11 @@ async function goldFirstStep () {
   }
   if (have('gold_ingot') + 9 * have('gold_block') + Math.floor(have('gold_nugget') / 9) >= 4) { await wearGold(); await refresh(); if (goldOn()) return }
   const g = await act('ne_gold_first', { timeoutSeconds: 480 })
-  await refresh()
+  // После копки status не обновляет sit: в лаве нельзя начинать закапываться.
+  await sense()
   log(`прибытие: золото первым — ${(g.detail && g.detail.note) || g.error || g.status}`)
   if (!died && dim() === 'the_nether' && !goldOn() && (g.status === 'interrupted' || g.code === 'TACTICAL')) {
+    if (sit.inLava || sit.onFire) { await act('escape_fire'); await sense(); return }
     const cover = shouldBurrowInNether({ why: 'золото первым прервано тактикой', requireThreat: true })
     if (cover.allow) {
       await act('ne_burrow', { why: 'золото первым прервано тактикой', ...(cover.sealBlock ? { item: cover.sealBlock, preferSoft: true } : {}) })

@@ -41,3 +41,13 @@ test('an open space under a sand overhang tries a lateral exit instead of repeat
   assert.equal(f.calls[0].method, 'surface')
   assert.equal(f.calls[1].method, 'goto')
 })
+
+test('W128/s31: a gravel cap triggers a hand detour within the remaining ascent time', async () => {
+  const f = surfaceFixture(true, false)
+  await f.run(4, 660000)
+  const shift = f.calls.find(c => c.method === 'tunnel')?.params
+  assert.equal(shift?.hand, true)
+  assert.equal(shift.length, 2)
+  assert.equal(shift.timeoutSeconds, 60)
+  assert.ok(f.time() <= 660000)
+})

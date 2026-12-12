@@ -206,13 +206,13 @@ test('speedrun night threat reaches hand shelter without a pick or nightHold and
   const state: any = { playPolicy: { mode: 'speedrun' } }, sit: any = { night: true, surface: true, foes: 1, inWater: false }
   const defaults = new Proxy({}, { get: (_t, key) => key === '__esModule' ? false : () => {} })
   const mocks: any = {
-    '../state': { state, sit, died: false }, '../queries': { dim: () => 'overworld', have: () => 0 },
+    '../state': { state, sit, known: {}, died: false }, '../queries': { dim: () => 'overworld', have: () => 0 },
     '../act': { act: async (name: string, p: any) => { calls.push([name, p]); if (name === 'shelter') sit.surface = false; return { detail: { sealed: true, depth: 3 } } } },
     '../danger': { leaveWater: async () => { calls.push(['shore']); return true } },
     '../stages/table': { nightHold: () => false },
     '../../src/game-clock': { now: () => 0 }
   }
-  for (const name of ['../log', '../observe', '../underground', '../scout', '../nether-trip', '../night-work-step']) mocks[name] = defaults
+  for (const name of ['../log', '../observe', '../underground', '../scout', '../nether-trip', '../nether-plan', '../night-work-step']) mocks[name] = defaults
   const api = load('daemon/campaign/loop/night.ts', mocks, { ND_OW_DESERT_HAND_SHELTER: '1' })
   assert.equal(await api.loopNight({}), 'continue')
   assert.deepEqual(calls.map(x => x[0]), ['shelter', 'refuge'])

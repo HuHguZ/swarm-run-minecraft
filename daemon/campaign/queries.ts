@@ -1,6 +1,7 @@
 'use strict'
 // Чистые чтения состояния: рюкзак, высота, мир, время суток, запасы.
 import { state, sit, known } from './state'
+import { WOOD_FOR_PLANKS, plankItem } from '../src/campaign/wood'
 function bag () {
   const inv = state.inventory || {}
   return Object.entries(inv).map(([k, v]) => `${k}×${v}`).join(' ') || 'пусто'
@@ -14,10 +15,21 @@ const have = (re) => {
 const y = () => (state.pos ? state.pos.y : 64)
 const dim = () => state.dimension || 'overworld'
 
-const LOGS = /_(log|stem)$/
+const LOGS = WOOD_FOR_PLANKS
 const COBBLE = /^(cobblestone|cobbled_deepslate|blackstone)$/
 const RAW = /^(beef|porkchop|mutton|chicken|rabbit|cod|salmon|potato)$/
 const FOOD = /^(cooked_[a-z_]+|bread|baked_potato|golden_carrot|apple|carrot|sweet_berries|melon_slice|pumpkin_pie|golden_apple|mushroom_stew|beetroot_soup|rabbit_stew|dried_kelp|cookie)$/
+// W137/s15: tactics/state.threatLevel даёт 1 и при голоде, когда в рюкзаке
+// появилась еда. Если кроме голода угроз нет, готовим на месте без поиска дров и печи.
+function hungerOnlyCook () {
+  const t = state.tactics?.state
+  return state.tactics?.threatLevel === 1 && t?.hungry && t.edible && Array.isArray(t.enemies) &&
+    !t.enemies.some(e => e.threatening) && !t.contact && !t.incomingProjectiles &&
+    dim() === 'overworld' && state.playPolicy?.mode === 'speedrun' && sit.surface && !sit.night && !sit.dusk &&
+    !sit.foes && !sit.inWater && !sit.inLava && !sit.onFire && !sit.buried &&
+    (state.food ?? 0) > 0 && !have(FOOD) && have(RAW) && (have('furnace') || (have('crafting_table') && have(COBBLE) >= 8)) &&
+    have(/^(coal|charcoal|lava_bucket|(?!crimson_|warped_).+_planks)$/) > 0
+}
 import { foodUnits as unitsOfFood, foodPoints as pointsOfFood } from '../src/play-policy'
 const foodUnits = () => unitsOfFood(state.inventory)
 // Запас на Ад — по сытости, а не по числу штук: жареная свинина 8, а порция — 6 (kd2-7-102 16.10: портал горит на 3-й мин,
@@ -27,11 +39,11 @@ const PICK_STONE = /^(stone|iron|diamond|netherite)_pickaxe$/
 const PICK_IRON = /^(iron|diamond|netherite)_pickaxe$/
 const PICK_DIAMOND = /^(diamond|netherite)_pickaxe$/
 
-function planksFor () {
+function planksFor (preferred?: string) {
   const inv = state.inventory || {}
-  const log = Object.keys(inv).find(k => LOGS.test(k) && !/^stripped_/.test(k)) || Object.keys(inv).find(k => LOGS.test(k))
-  if (!log) return null
-  return log.replace(/^stripped_/, '').replace(/_(log|stem)$/, '_planks')
+  const logs = Object.keys(inv).filter(k => inv[k] > 0 && LOGS.test(k))
+  const log = logs.includes(preferred) ? preferred : logs.find(k => !/^stripped_/.test(k)) || logs[0]
+  return log ? plankItem(log) : null
 }
 const portalFar = () => (known.portal && state.pos && dim() === 'overworld') ? Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) : 0
 const fillersNow = () => have(/^(netherrack|dirt|basalt|blackstone|stone|andesite|diorite|granite|tuff|cobbled_deepslate|cobblestone|deepslate|polished_blackstone_bricks|cracked_polished_blackstone_bricks|polished_blackstone|end_stone|mossy_cobblestone|soul_soil|warped_wart_block|nether_wart_block|soul_sand)$/)
@@ -69,4 +81,4 @@ const arrowsNow = () => have('arrow') + have('spectral_arrow')
 export { bag, have, y, dim, LOGS, COBBLE, RAW, FOOD, foodUnits, netherFoodHave, PICK_STONE, PICK_IRON, PICK_DIAMOND,
   planksFor, portalFar, fillersNow, nearBastion, woodNow, portalBuckets, ARMOR_POINTS, armorPointsNow, fillerCount,
   todNow, nightNow, rodsNow, goldOn, shieldOn, shieldLow, spawnAtPortal, lighter, fireResNow, fireResReady, pearlsNow,
-  arrowsNow }
+  arrowsNow, hungerOnlyCook }

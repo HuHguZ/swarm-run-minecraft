@@ -24,6 +24,57 @@ function loadModuleWithMocks (relPath: string, overrides: Record<string, any>) {
 //    open Nether terrain even when pickBudget >= 260 (fixing Slot 1's 781
 //    netherrack blind-tunneling), falling back to closedBore on threats or walls
 // ---------------------------------------------------------------------------
+test('W129/s2: after barter a nearby piglin changes the detour before open digging, even in gold', async () => {
+  const calls = []
+  let nearby = true, walk = true, reveal = false, danger = false
+  const bot = {
+    entity: { position: new Vec3(137.5, 44, 8.5) }, inventory: { items: () => [{ name: 'ender_pearl', count: 14 }] },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' })
+  }
+  const session = { bot, journal: { state: { places: { 'бастион (ад)': { x: 99, y: 55, z: 32 } } } } }
+  const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
+    '../game-clock': { now: () => 0, setTimeout: fn => fn() },
+    '../movement': {},
+    '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
+    './look': { log () {}, bastionNear: () => true, openDirections: () => [] },
+    '../nether': {
+      guarded: async () => { calls.push('walk'); nearby = reveal; return { ok: walk } },
+      bore: async () => { calls.push('open bore'); return { ok: false, moved: 7, dug: 21, why: 'клетка после шага изменилась — нужен новый обзор' } }
+    },
+    '../nether-cover': {
+      piglinsNearHonest: () => nearby, mouthThreat: () => danger ? { name: 'piglin' } : null,
+      closedBore: async (_s, _c, target) => {
+        calls.push(target)
+        if (danger) bot.entity.position.set(128, 40, -3)
+        return { ok: !danger, moved: 11, dug: 21, danger: danger ? 'piglin' : null }
+      }
+    },
+    '../bastion/take-gold-block': { goldWorn: () => true },
+    '../perception/eyes': { entities: () => [] },
+    '../perception/senses': { heard: () => [] },
+    '../tunnel': { lowUses: () => 500, pickBudget: () => ({ total: 1415 }), restockPicks: async () => 0 }
+  })
+  const old = process.env.ND_BLZ_BASTION_DETOUR
+  process.env.ND_BLZ_BASTION_DETOUR = '1'
+  try {
+    const leg = () => mod.legTo(session, { aborted: false }, 121, 7, 60000)
+    await leg()
+    assert.deepEqual(calls, [{ x: 127, z: -4 }])
+    calls.length = 0; nearby = false
+    await leg()
+    assert.deepEqual(calls, ['walk'])
+    calls.length = 0; walk = false; reveal = true
+    await leg()
+    assert.deepEqual(calls, ['walk', { x: 127, z: -4 }])
+    calls.length = 0; danger = true
+    assert.equal((await leg()).ok, false, 'a new opening with a hostile mob needs reassessment even after 11 steps')
+    assert.equal(calls.length, 1)
+  } finally {
+    if (old === undefined) delete process.env.ND_BLZ_BASTION_DETOUR
+    else process.env.ND_BLZ_BASTION_DETOUR = old
+  }
+})
+
 test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260, and falls back to closedBore on threats/walls/opt-out', async () => {
   const calls: string[] = []
   let seen: any[] = []

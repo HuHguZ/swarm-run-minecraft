@@ -14,6 +14,31 @@ import { campaignVm } from './campaign-source'
 //       1c) Still respects W37-1 (refuses night entry with 0 food & low hunger).
 // ============================================================================
 
+test('W123/s8: a newly cast surface portal with no food returns to the planner, including on the next turn', async () => {
+  const calls: string[] = []
+  const ctx = campaignVm(`
+    state = { dimension: 'overworld', playPolicy: { mode: 'speedrun' }, health: 20, food: 13, armor: {},
+      pos: { x: 68, y: 71, z: -13 }, inventory: { water_bucket: 1, flint_and_steel: 1, iron_pickaxe: 1, cobblestone: 11 } };
+    sit = { surface: false, night: true, foes: 0 };
+    known.lava = { x: 66, y: 70, z: -13 };
+    died = false;
+    sense = async () => { sit.surface = !!known.portal };
+    refresh = async () => {};
+    log = () => {};
+    STAGES.find(s => s.name === 'cast').run = async () => { calls.push('cast'); known.portal = { ...state.pos } };
+    enterNether = async () => { calls.push('enter') };
+    nightWorkStep = async () => { calls.push('nightWork'); return { progress: false } };
+    module.exports = { loopNight, state };
+  `, { env: { ND_OW_NIGHT_KIT: '1', ND_OW_PREP_NEAR: '1', ND_OW_NIGHT_WORK: '1' }, globals: { calls } })
+  const api = ctx.module.exports
+  assert.equal(await api.loopNight({}), undefined)
+  assert.equal(await api.loopNight({}), undefined)
+  assert.deepEqual(calls, ['cast'])
+  api.state.inventory.bread = 4
+  assert.equal(await api.loopNight({}), 'continue')
+  assert.deepEqual(calls, ['cast', 'enter'])
+})
+
 test('W66-1a: loopNight enters nearby lit portal immediately at night BEFORE nightWorkStep', async () => {
   let entered = 0
   let nightWorkCalls = 0

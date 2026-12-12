@@ -15,6 +15,7 @@ function fixture(inventory: Record<string, number>, env = {}, fail = false) {
       if (fixture.fail) return false;
       if (item === 'shield') { if (inv.iron_ingot < 1 || inv.oak_planks < 6) return false; inv.iron_ingot--; inv.oak_planks -= 6; }
       if (item === 'bucket') { if (inv.iron_ingot < 3) return false; inv.iron_ingot -= 3; }
+      if (item === 'iron_pickaxe') { if (inv.iron_ingot < 3) return false; inv.iron_ingot -= 3; }
       if (item === 'flint_and_steel') { if (inv.iron_ingot < 1) return false; inv.iron_ingot--; }
       inv[item] = (inv[item] || 0) + count; return true;
     };
@@ -22,7 +23,7 @@ function fixture(inventory: Record<string, number>, env = {}, fail = false) {
       state.inventory.shield--; state.offHand = { item: 'shield' };
     } return { status: 'done', detail: {} }; };
     smeltAll = async () => { state.inventory.iron_ingot = (state.inventory.iron_ingot || 0) + (state.inventory.raw_iron || 0); state.inventory.raw_iron = 0; };
-    module.exports = { earlyShield, spendIron, routeStep, move: () => { state.pos.x++; },
+    module.exports = { known, earlyShield, spendIron, routeStep, move: () => { state.pos.x++; },
       change: values => { Object.assign(sit, values); } };
   `, { base: local, dirname: path.dirname(file), argv: ['node', file], env, globals: { clearTimeout, fixture: f } })
   return { ...context.module.exports, ...f }
@@ -58,6 +59,19 @@ test('route smelting prices the shield before bucket spending, including when in
   await f.routeStep({ kind: 'smelt' })
   assert.equal(f.calls[0], 'shield')
   assert.equal(f.calls[1], 'armor')
+})
+
+test('W123: three ingots mined below a lit portal pay for the missing pick before a shield or spare lighter', async () => {
+  for (const flint_and_steel of [0, 1]) {
+    const f = fixture({ iron_ingot: 3, flint_and_steel, flint: 1, water_bucket: 1, oak_planks: 6, stick: 2, crafting_table: 1 },
+      { ND_OW_KIT_PICK: '1', ND_OW_SHIELD_KIT: '1' })
+    f.known.portal = { x: 18, y: 65, z: 37 }
+    f.change({ surface: false })
+    await f.spendIron()
+    assert.equal(f.state.inventory.iron_pickaxe, 1)
+    assert.equal(f.state.inventory.iron_ingot, 0)
+    assert.equal(f.calls.includes('shield'), false)
+  }
 })
 
 test('spendIron admits the same first-ingot price instead of reserving it unconditionally for the kit', async () => {

@@ -17,10 +17,11 @@ const cave = routeCave(ctx, rs, seen)
 const travel = routeTravel(ctx)
 const camp = routeCamp(ctx)
 const supply = routeSupply(ctx)
-const { routeStep } = routeSteps(ctx, rs, { ...seen, ...cave, ...travel, ...camp, ...supply })
+const { routeStep, resumeGolemEncounter } = routeSteps(ctx, rs, { ...seen, ...cave, ...travel, ...camp, ...supply })
 const { routeSeenRefresh, routeInfoGet } = seen
 const { routeGo, routeShaftBackOn, routeRememberShaft, routeFurnaceSupply, routeReturnShaft, routeGoPush, routeBlockTarget, routeBlocks } = travel
 const { routeSleep, routeBedLate, routeLeaveOutpost, routeAroundOutpost, routeFlintFromBag, routeRecover, routeHealToEnter } = camp
 const { routeCookedHunger, routeCookHunger, routeFood, routeHunt, routeWater, castOneAt } = supply
-return { routeSeenRefresh, routeInfoGet, routeGo, routeShaftBackOn, routeRememberShaft, routeFurnaceSupply, routeReturnShaft, routeGoPush, routeBlockTarget, routeBlocks, routeCookedHunger, routeCookHunger, routeFood, routeHunt, routeWater, castOneAt, routeSleep, routeBedLate, routeLeaveOutpost, routeAroundOutpost, routeFlintFromBag, routeRecover, routeHealToEnter, routeStep }
+return { routeSeenRefresh, routeInfoGet, routeGo, routeShaftBackOn, routeRememberShaft, routeFurnaceSupply, routeReturnShaft, routeGoPush, routeBlockTarget, routeBlocks, routeCookedHunger, routeCookHunger, routeFood, routeHunt, routeWater, castOneAt, routeSleep, routeBedLate, routeLeaveOutpost, routeAroundOutpost, routeFlintFromBag, routeRecover, routeHealToEnter, routeStep,
+  hasGolemEncounter: () => !!rs.golemEncounter, resumeGolemEncounter }
 }

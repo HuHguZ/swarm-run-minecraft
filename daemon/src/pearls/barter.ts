@@ -70,7 +70,7 @@ async function barter (session, ctl, p: any = {}) {
 async function barterBody (session, ctl, p: any = {}) {
   const bot = session.bot
   const move = (target, range, ms) => p.move ? p.move(target, range, ms) : walkTo(bot, ctl, target, range, ms)
-  const collect = (radius, ms) => p.collect ? p.collect(radius, ms) : pickUp(bot, ctl, radius, ms)
+  const collect = (radius, ms) => p.collect ? p.collect(radius, ms) : pickUp(bot, ctl, radius, ms, 'barter')
   const t0 = gameClock.now()
   const deadline = t0 + clamp(p.timeoutSeconds ?? 180, 20, 600) * 1000 - 4000
   if (worlds.worldOf(bot) !== 'the_nether') {

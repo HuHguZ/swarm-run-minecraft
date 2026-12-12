@@ -8,8 +8,8 @@ import { createRequire } from 'node:module'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { bodySource } from './source-fixture'
 
-async function floorBore (name) {
-  const file = path.join(__dirname, '../src/nether.ts')
+async function floorBore (name, closedStep = false) {
+  const file = path.join(__dirname, closedStep ? '../src/endportal-descent.ts' : '../src/nether.ts')
   const realRequire = createRequire(file)
   const registry = realRequire('minecraft-data')('1.21.11')
   const Block = realRequire('prismarine-block')(registry)
@@ -59,6 +59,11 @@ async function floorBore (name) {
         : dependency === './build' ? { ...realRequire(dependency), placeBlockAt: async (_bot, p) => {
           placements.push(p.clone()); return { ok: false, reason: 'нет грани под тонким полом' }
         } } : realRequire(dependency) }
+  if (closedStep) {
+    vm.runInNewContext(bodySource(file), cjsContext(context))
+    const ok = await context.module.exports.walkInto(bot, { aborted: false }, new Vec3(1, 51, 0), 0, true)
+    return { result: { ok, moved: Number(ok), why: name }, dug, placements, bot, top, controls }
+  }
   // nether.ts — фасад; bore и clearCells живут в nether/dig.ts: bodySource склеивает фасад с частями в одну область.
   vm.runInNewContext(bodySource(file) + '\nclearCells = clearFixture', cjsContext(context))
   const result = await context.module.exports.bore({ bot, mcData: registry }, { aborted: false, onAbort: [] }, { x: 3, z: 0 }, { deadline: 5000, maxSteps: 4 })
@@ -66,6 +71,13 @@ async function floorBore (name) {
 }
 
 for (const name of ['soul_sand', 'mud', 'farmland', 'netherrack']) {
+  test(`точный шаг в закрытом штреке по поверхности ${name}`, async () => {
+    const f = await floorBore(name, true)
+    assert.equal(f.result.ok, true)
+    assert.ok(Math.abs(f.bot.entity.position.x - 1.5) < .2)
+    assert.equal(f.bot.entity.position.y, 50 + f.top)
+    assert.equal(f.controls.forward, false)
+  })
   test(`штрек идёт по физическому верху ${name}, сохраняя опору вместо копки собственного пола`, async () => {
     const f = await floorBore(name)
     assert.equal(f.result.ok, true, f.result.why)

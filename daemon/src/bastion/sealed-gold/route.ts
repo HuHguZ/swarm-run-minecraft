@@ -269,19 +269,23 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
   // W29 (w28-l25-ne-run s1: бот на Y=64..79 над бастионом с vdown:false и 71 блоком золота на Y=33..54 → 0 золота):
   // если план не нашёл путь вниз и мы сильно выше целей (me.y > minTargetY + 10), безопасно спуститься закрытым штреком
   // ближе к рабочему горизонту бастиона (digDownInPlace + descend с проверкой лавы и закладкой), не баня все 71 цель!
+  const distanceToGold = (p: { x: number, y: number, z: number }) => Math.min(...tk.tg.map(t => Math.hypot(t.pos.x - p.x, t.pos.y - p.y, t.pos.z - p.z)))
   const tryDescendToGold = async (whyLabel: string): Promise<boolean> => {
+    // После SL.execute начало плана уже позади. Измеряем спуск от текущего пола.
+    const me = feet()
     // W48 (w47-l2-bastion s2: на крыше y=79 над 57 блоками золота Treasure на y=35..54 — 3× drop=10 не дотянуло до горизонта золота!):
     // разрешаем до 5 спусков по до 16 блоков (с безопасным полом minY >= 38 над лавой Treasure).
     if (!S.honest || ctl.aborted || me.y <= minTargetY + 10 || (st.descendsSG || 0) >= 5 || gameClock.now() >= S.deadline - 20000) return false
     const nearestT = tk.tg.slice().sort((a, b) => Math.hypot(a.pos.x - me.x, a.pos.z - me.z) - Math.hypot(b.pos.x - me.x, b.pos.z - me.z))[0]
     if (!nearestT) return false
     st.descendsSG = (st.descendsSG || 0) + 1
-    const y0 = bot.entity.position.y
     const drop = Math.min(16, Math.max(6, Math.floor(me.y - Math.max(38, minTargetY))))
     const NC: typeof import('../../nether-cover') = require('../../nether-cover')
     const br: any = await NC.closedBore(session, ctl, { x: nearestT.pos.x, z: nearestT.pos.z }, {
       deadline: Math.min(S.deadline - 15000, gameClock.now() + 45000),
-      maxSteps: 18,
+      // W128/s29: после неудачного спуска боковой обход увёл на 19 шагов от цели.
+      // Если план есть, пробуем только спуск и закладку, затем штатный пробой проёма.
+      maxSteps: r.ok ? 0 : 18,
       descendFirst: drop,
       minY: Math.max(38, minTargetY - 2),
       own: S.own
@@ -289,9 +293,12 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     S.dug += br?.dug || 0; S.moves += (br?.moved || 0) + (br?.down || 0); S.fills += br?.placed || 0
     S.exposed = SL.exposure(bot, S.own).length > 0
     S.view?.forget?.()
-    const dropped = y0 - bot.entity.position.y
-    log('штрек: спуск к горизонту золота', { why: whyLabel, n: st.descendsSG, drop, dropped: Math.round(dropped * 10) / 10, down: br?.down || 0, moved: br?.moved || 0, at: xyz(bot.entity.position.floored()) })
-    return dropped >= 1.5 || (br?.down || 0) > 0 || (br?.moved || 0) > 0
+    const at = feet()
+    const dropped = me.y - at.y
+    const progress = !ctl.aborted && !br?.danger && at.y >= Math.max(38, minTargetY - 2) &&
+      (dropped > 0 || (!r.ok && distanceToGold(at) < distanceToGold(me)))
+    log('штрек: спуск к горизонту золота', { why: whyLabel, n: st.descendsSG, drop, dropped, down: br?.down || 0, moved: br?.moved || 0, downWhy: br?.downWhy, progress, at: xyz(at) })
+    return progress
   }
   if (!r.ok && await tryDescendToGold('план вниз не нашёлся')) return 'next'
   // W50 + W52 (w51-l2-bastion s1@6.3м: tryAscendToGold погнал hoglin_stable на y=73 прямо к Piglin Brute!):
@@ -446,7 +453,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     if (fresh) {
       S.stopCells.add(cell[2] || cell[3])
       S.infoStops = (S.infoStops || 0) + 1
-      const distNow = tk.tg.length ? Math.min(...tk.tg.map(t => Math.hypot(t.pos.x - atNow.x, t.pos.y - atNow.y, t.pos.z - atNow.z))) : Infinity
+      const distNow = distanceToGold(atNow)
       const b = S.infoBubble
       if (b && Math.hypot(atNow.x - b.x, atNow.y - b.y, atNow.z - b.z) <= 4 && b.bestDist - distNow < 4) {
         b.count++

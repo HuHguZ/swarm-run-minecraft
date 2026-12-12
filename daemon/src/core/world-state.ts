@@ -90,6 +90,11 @@ export function stateKey(state: WorldState): string {
 }
 export function usefulProgress(before: WorldState, after: WorldState): boolean {
   return stateKey(before) !== stateKey(after) && (Object.entries(after.resources).some(([key, value]) => value > amount(before, key)) ||
-    Object.entries(after.facts).some(([key, value]) => value.status === 'known' && !PASSIVE_FACTS.has(key) && JSON.stringify(value.value) !== JSON.stringify(before.facts[key]?.value)) ||
+    Object.entries(after.facts).some(([key, value]) => {
+      if (value.status !== 'known' || PASSIVE_FACTS.has(key)) return false
+      if (key === 'nether_pick_swings' || key === 'deep_lava_pick_swings') return Number(value.value) > Number(before.facts[key]?.value ?? 0)
+      if (key === 'nether_tools_ready' && !value.value) return false
+      return JSON.stringify(value.value) !== JSON.stringify(before.facts[key]?.value)
+    }) ||
     before.dimension !== after.dimension || after.health > before.health || after.hunger > before.hunger)
 }

@@ -109,6 +109,61 @@ test('W8-1b: bastion sealed-gold sgRoute bounds SL.plan (<=4000 nodes, <=250ms) 
   assert.ok(st.skip.has('31,52,35'), 'blocked target must be deferred in st.skip')
 })
 
+test('W128/s29: planned gold tunnel retries the opening on failed descent, unplanned detour requires actual progress', async () => {
+  for (const { planned, drop, dx, progress } of [
+    { planned: true, drop: 0, dx: 0, progress: false },
+    { planned: true, drop: 1, dx: 0, progress: true },
+    { planned: true, drop: 18, dx: 0, progress: false }, // Fell to Y31 below the bore floor.
+    { planned: false, drop: 0, dx: 2, progress: true },
+    { planned: false, drop: 0, dx: -2, progress: false }
+  ]) {
+    const pos = new Vec3(100, 50, 33)
+    const gold = new Vec3(134, 35, 43)
+    const S: any = {
+      own: new Set([SL.keyV(pos)]), honest: true, deadline: 100000, plans: 0, planMs: 0, moves: 0, fills: 0, dug: 0, fails: [],
+      infoStops: 15, infoBubble: { x: 100, y: 49, z: 33, bestDist: 38, count: 3 }
+    }
+    const st = { sealedState: S, breach: planned, pred: new Map(), skip: new Map() }
+    let bore: any
+    const route = loadModuleWithMocks('daemon/src/bastion/sealed-gold/route.ts', {
+      '../take-gold-block': { log() {}, xyz: (p: any) => p, mobs: () => [], gameClock: { now: () => 1000, wall: { now: () => 1000 } }, Vec3 },
+      '../booth-trade': {}, '../defense': {}, './state': { routeRetryAt: (ms: number) => ms },
+      '../../sealed': { worldView: () => ({ cls: () => SL.SOLID, dig: () => 0.15 }) },
+      '../../nether-cover': {
+        blind: () => false,
+        closedBore: async (_s, _c, _target, options) => {
+          bore = options
+          if (options.maxSteps) pos.x += dx
+          pos.y -= drop
+          return { moved: options.maxSteps ? 19 : 1, down: drop }
+        }
+      }
+    })
+    const sg = {
+      bot: { entity: { position: pos, onGround: true } }, ctl: {}, session: {}, st, S, noPlan: 0,
+      SL: {
+        ...SL, bodyCells: () => [pos.floored()], fillerCount: () => 64, exposure: () => [],
+        plan: async () => ({ ok: planned, start: pos.clone(), path: [{ to: gold.offset(-1, 0, 0), clear: [] }] }),
+        execute: async () => {
+          pos.y = 49
+          return { ok: false, done: 1, why: 'новый проём после вскрытия у 101,49,33; закладка да' }
+        }
+      }
+    }
+    assert.equal(await route.sgRoute(sg, { tg: [{ k: SL.keyV(gold), pos: gold }], minRank: 0 }), 'next')
+    if (planned) {
+      assert.equal(!!S.forceBreach, !progress)
+      assert.equal(bore.maxSteps, 0)
+      assert.equal(bore.descendFirst, 11, 'use height after tunnel execution')
+      assert.equal(S.infoStops, progress ? 12 : 16)
+      assert.equal(st.skip.size, 0)
+    } else {
+      assert.equal(bore.maxSteps, 18)
+      assert.equal(sg.noPlan, progress ? 0 : 1)
+    }
+  }
+})
+
 test('W8-1c: nether-cover.coveredTo detects 4-block bubble oscillation and returns { stalled: true }', async () => {
   const pos = new Vec3(13, 75, 53)
   let step = 0

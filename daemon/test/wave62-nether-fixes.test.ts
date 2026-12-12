@@ -10,7 +10,7 @@ describe('Wave 62 Nether: ceiling stair descent over bastion, <=12bl closeGoldIr
     const netherSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/nether.ts'), 'utf8')
     assert.match(netherSrc, /Math\.hypot\(b\.x - state\.pos\.x, b\.z - state\.pos\.z\) <= 28 &&/)
     assert.match(netherSrc, /state\.pos\.y - \(b\.y \?\? 64\) > 20 &&/)
-    assert.match(netherSrc, /await act\('dig_down', \{ mode: 'stairs', depth: stepDepth, direction: dir, maxFallHp: 0, timeoutSeconds: 120 \}\)/)
+    assert.match(netherSrc, /await descendBastionLedge\(stepDepth, 120, dir\)/)
   })
 
   it('W62-2: bastion/run.ts allows closeGoldIronOk within <=12 bl of pred gold in active sealedState with >60 swings, and caps HF.clusterLeft at spare<72', async () => {

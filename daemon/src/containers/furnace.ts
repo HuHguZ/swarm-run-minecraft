@@ -302,7 +302,26 @@ async function collectFurnace (sm: SmeltRun) {
 
   // out.name, not `into`: a foreign stack clearSlot could not lift out at the
   // start is still sitting there, and it is that stack we need room for.
-  const out = dead ? null : furnace.outputItem()
+  let out = dead ? null : furnace.outputItem()
+  if (out && sm.made > 0 && out.name === sm.into && !furnace.selectedItem &&
+      !canStow(furnace, out.name, stackOf(mcData, out.name), out.count)) {
+    // W130/s5: за время плавки успели поднять выброшенный камень. Освобождаем
+    // одну ячейку в открытом окне и сразу занимаем её результатом плавки.
+    const debris = /^(granite|diorite|andesite|tuff|leaf_litter|wildflowers|rotten_flesh|smooth_basalt|basalt)$/
+    let spare = -1
+    for (let i = furnace.inventoryStart; i < furnace.inventoryEnd; i++) {
+      const it = furnace.slots[i]
+      if (it && debris.test(it.name) && (spare < 0 || it.count < furnace.slots[spare].count)) spare = i
+    }
+    if (spare >= 0 && !ctl.aborted && live(bot, furnace)) {
+      try { await bot.clickWindow(spare, 1, 4) } catch {}
+      if (ctl.aborted || !live(bot, furnace)) {
+        sm.stopped ||= ctl.aborted ? 'прервано' : 'печка закрылась'
+        return
+      }
+      out = furnace.outputItem()
+    }
+  }
   if (out && canStow(furnace, out.name, stackOf(mcData, out.name), out.count)) {
     try { await furnace.takeOutput() } catch {}
     await sleep(200)

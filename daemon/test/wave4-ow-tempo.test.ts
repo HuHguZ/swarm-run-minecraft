@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import * as vm from 'node:vm'
 import { EventEmitter } from 'node:events'
 import { transformSync } from 'esbuild'
+import { conversionFuels, pickFuel } from '../src/containers/fuel'
 const { Vec3 } = require('vec3') as typeof import('vec3')
 const mcData = (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11')
 const Item = (require('prismarine-item') as typeof import('prismarine-item').default)(mcData)
@@ -285,6 +286,13 @@ test('W4-4b: craft-confirmed preserves recipe result item name in putCursorAway'
 })
 
 // ============================================================================
+test('a spare wooden pick smelts one item only when explicitly requested by smeltAll', () => {
+  const bot = { inventory: { items: () => [{ name: 'wooden_pickaxe', count: 1 }, { name: 'stone_pickaxe', count: 1 }] } }
+  assert.deepEqual(pickFuel(bot, 4, 'wooden_pickaxe'), { name: 'wooden_pickaxe', items: 1, spare: 1 })
+  assert.equal(pickFuel(bot, 4, undefined), null)
+  assert.deepEqual(conversionFuels(bot), [])
+})
+
 // W4-4c: kit.ts smeltAll coal radius 32 + obsolete wooden_pickaxe fuel & overworld.ts night coal tunnel
 // ============================================================================
 

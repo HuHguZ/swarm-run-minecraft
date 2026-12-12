@@ -18,7 +18,8 @@ function fixture(extra: Record<string, number> = {}, { food = 10, hp = 20 } = {}
   const inventory: Record<string, number> = { mutton: 8, oak_log: 1, oak_planks: 2, crafting_table: 1, furnace: 1, stone_pickaxe: 1, water_bucket: 1, flint_and_steel: 1, ...extra }
   const calls: Array<{ method: string, params?: any }> = []
   const count = re => Object.entries(inventory).reduce((n, [name, have]) => n + ((typeof re === 'string' ? name === re : re.test(name)) ? have : 0), 0)
-  const burn = (name: string) => name === 'coal' || name === 'charcoal' ? 8 : name === 'lava_bucket' ? 100 : /_planks$|_log$/.test(name) && !/^(crimson|warped)_/.test(name) ? 1.5 : 0
+  const burn = (name: string) => name === 'stick' ? 0.5 : name === 'wooden_pickaxe' ? 1
+    : name === 'coal' || name === 'charcoal' ? 8 : name === 'lava_bucket' ? 100 : /_planks$|_log$/.test(name) && !/^(crimson|warped)_/.test(name) ? 1.5 : 0
   const ctx: any = { state: { inventory, health: hp, food }, OW_DEEP: true, known: {}, LOGS: /_(log|stem)$/, RAW: /^(beef|porkchop|mutton|chicken|rabbit|cod|salmon)$/, COBBLE: /^(cobblestone|blackstone)$/, ROUTE_COOKED_HUNGER: { cooked_mutton: 6 },
     have: count, planksFor: () => 'oak_planks', routeCookedHunger: () => count('cooked_mutton') * 6,
     refresh: async () => {}, unclutter: async () => {}, mineSeenAll: async () => {}, furnaceBack: async () => {}, log() {},
@@ -74,6 +75,24 @@ test('W106: a safe Nether stop bakes the six carried potatoes with local furnace
   }
 })
 
+test('W127/s24: a safe stop before blazes tops up three loaves, without burning a whole stack', async () => {
+  for (const [bread, sealed, expected] of [[3, true, 5], [8, true, 0], [3, false, 0]] as const) {
+    const inventory = { potato: 16, baked_potato: 0, coal: 14, cobblestone: 79, bread: Number(bread), apple: 2,
+      stone_pickaxe: 2, oak_planks: 14, crafting_table: 1 }
+    const state = { inventory, dimension: 'the_nether', pos: { x: 35, y: 64, z: 71 }, health: 19, food: 20 }
+    const c = campaign(state, { foes: 0, free: 8, work: { sealed } }, (method, p) => {
+      if (method === 'smelt') {
+        assert.equal(p.item, 'baked_potato')
+        inventory.potato -= p.count
+        inventory.baked_potato += p.count
+      }
+      return {}
+    })
+    await c.chores()
+    assert.equal(inventory.baked_potato, expected)
+  }
+})
+
 test('Y22 cooking uses its one log and two planks instead of refusing future depth reserve', async () => {
   const f = fixture()
   await f.ctx.cook()
@@ -98,6 +117,14 @@ test('food can use a burning lava bucket and return the physical bucket through 
   await f.ctx.cook()
   assert.equal(f.inventory.cooked_mutton, 8)
   assert.equal(f.calls.find(c => c.method === 'smelt')?.params.fuel, 'lava_bucket')
+})
+
+test('W125/s16: use the obsolete pick to finish three ingots and keep handles for the new pick', async () => {
+  const f = fixture({ raw_iron: 3, oak_log: 0, oak_planks: 0, stick: 7, wooden_pickaxe: 1 })
+  await f.ctx.smeltAll('raw_iron', 'iron_ingot')
+  assert.equal(f.inventory.iron_ingot, 3)
+  assert.equal(f.inventory.stick, 3)
+  assert.equal(f.inventory.wooden_pickaxe, 0)
 })
 
 test('ordinary iron smelting keeps its existing tool wood policy', async () => {

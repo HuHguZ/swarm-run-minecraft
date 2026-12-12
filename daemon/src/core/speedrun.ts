@@ -1,8 +1,10 @@
 import { amount, knows, unknown, type Dimension, type Effect, type WorldState } from './world-state'
 import { StrategyRegistry, type Strategy } from './strategy'
 import { applyCosts, type CostModel } from './cost-model'
-import { barterPlan, chanceAll, DEFAULT_TIMING, expectedIngots, meanPerIngot, perIngot, type BarterDecision, type BarterState } from './barter-model'
+import { barterPlan, DEFAULT_TIMING, expectedIngots, meanPerIngot, perIngot, type BarterDecision, type BarterState } from './barter-model'
 import { carriedBread } from '../campaign/bread'
+import { WOOD_AND_PLANKS, WOOD_FOR_PLANKS } from '../campaign/wood'
+import { netherHomeProgress } from '../campaign/nether-progress'
 import { deepLavaPrice, lavaSearchSeconds } from '../campaign/deep-lava'
 import { endPrepOffers } from '../campaign/end-prep'
 import { foodMeal, foodUnits, foodPoints } from '../play-policy'
@@ -35,6 +37,10 @@ const TARGETS: Record<string, [string, Dimension]> = {
 }
 const SURFACE_EXPOSED = new Set(['AcquireWood', 'FindFood', 'ScoutStructures', 'VillageIron', 'ShipwreckIron', 'TreasureIron', 'ScoutLava', 'LavaPoolPortal', 'RuinedPortal', 'FindStronghold'])
 const HUNGER_SENSITIVE = new Set(['MineIron', 'LavaPoolPortal', 'BastionBarter', 'GetBlazeRods'])
+// W80–110 L3, живые попытки от 5 с: средняя потеря ударов и сытости с учётом съеденной еды.
+const NETHER_USE: Record<string, [swings: number, nutrition: number]> = {
+  FindBastions: [74, 1], BastionBarter: [84, 1], FindFortress: [36, 1], GetBlazeRods: [69, 3], HuntEndermen: [12, 1]
+}
 function stateTod(s: WorldState): number | null {
   if (typeof s.tod === 'number' && Number.isFinite(s.tod)) return s.tod
   const f = s.facts.tod
@@ -51,6 +57,10 @@ function duskExposureRisk(s: WorldState, id: string, stepTicks: number): number 
   if (s.dimension !== 'overworld' || !SURFACE_EXPOSED.has(id)) return 0
   const tod = stateTod(s)
   if (tod === null) return 0
+  // До похода в Ад час выхода к крепости неизвестен. Иначе граф тратит кирку ради «рассвета» через час.
+  if (id === 'FindStronghold' && s.facts.entered_nether?.source === 'inferred') {
+    return Math.min(0.15, (stepTicks / 1200) * 0.03) * (23460 - 11840) / 24000
+  }
   const endTod = (tod + Math.round(Math.max(0, stepTicks))) % 24000
   const inNight = (t: number) => t >= 11840 && t <= 23459
   if (!inNight(tod) && !inNight(endTod)) return 0
@@ -115,7 +125,7 @@ export function cachedBarterPlan(situation: BarterState): BarterDecision {
   return decision
 }
 const woodPlanks = (state: WorldState): number => Math.max(amount(state, 'wood'), Object.entries(state.inventory).reduce((total, [name, count]) =>
-  total + (/_planks$/.test(name) ? count : /_(?:log|wood|stem|hyphae)$/.test(name) ? count * 4 : 0), 0))
+  total + (/_planks$/.test(name) ? count : WOOD_FOR_PLANKS.test(name) ? count * 4 : 0), 0))
 function netherSupplyImproved(failed: WorldState, current: WorldState): boolean {
   const quantity = (state: WorldState, pattern: RegExp) => Object.entries(state.inventory)
     .reduce((total, [name, count]) => total + (pattern.test(name) ? count : 0), 0)
@@ -182,7 +192,8 @@ function speedrunContext(options: SpeedrunOptions) {
   // ND_BLZ_RISK_NOFR=<доля> (blz 21.10, координатор): без FR — по замеру потока blz: 0 доставленных стержней из ~33 сцен у спавнера без FR,
   // ~30 смертей (s21/blz NOTES 01:38–02:07) — 0.9 и выше; тогда граф сам ставит бастион (бартер даёт FR) раньше ифритов. Без переменной — 0.7.
   const riskNoFr = Number(process.env.ND_BLZ_RISK_NOFR) > 0 ? Math.min(1, Number(process.env.ND_BLZ_RISK_NOFR)) : 0.7
-  const blazeRisk = (s: WorldState) => Math.min(1, ((fireResHeld(s) ? 0.35 : riskNoFr) + (amount(s, 'shield') >= 1 ? 0 : 0.04)) * healthExposure(s))
+  const blazeRisk = (s: WorldState, exposure = healthExposure(s)) =>
+    Math.min(1, ((fireResHeld(s) ? 0.35 : riskNoFr) + (amount(s, 'shield') >= 1 ? 0 : 0.04)) * exposure)
   const barsNeeded = (s: WorldState) => ow(s) && !knows(s, 'portal') && amount(s, 'iron') < ironTarget(s) &&
     (amount(s, 'bucket') < buckets || amount(s, 'lighter') < 1) && amount(s, 'stone_tool') >= 1
   const structureAvailable = (s: WorldState, name: string) => knows(s, name) && !knows(s, `${name}_exhausted`) && s.structureSearchMs < structureBudgetMs
@@ -190,18 +201,29 @@ function speedrunContext(options: SpeedrunOptions) {
     successCondition: Strategy['successCondition'], risk = 0.01, extra: Partial<Strategy> = {}) => {
     const baseCost = (s: WorldState) => seconds * 20 + travelTicks(s, id) + doubtTicks(s, id)
     const stateExtraRisk = (s: WorldState) => duskExposureRisk(s, id, (extra.estimateCost ?? baseCost)(s)) + hungerExposureRisk(s, id)
-    const wrappedEffects: Strategy['expectedEffects'] = TARGETS[id]
-      ? (s: WorldState) => {
-          const e = typeof expectedEffects === 'function' ? expectedEffects(s) : expectedEffects
-          const pos = e.position === undefined ? targetPos(s, id) : e.position
-          return pos ? { ...e, position: pos } : e
-        }
+    const use = NETHER_USE[id]
+    const travelEffect = (s: WorldState, e: Effect): Effect => {
+      const pos = e.position === undefined ? targetPos(s, id) : e.position
+      const next = pos ? { ...e, position: pos } : e
+      if (!use || s.facts.nether_pick_swings?.status !== 'known') return next
+      const left = Math.max(0, swings(s) - use[0])
+      const hunger = Math.max(0, s.hunger - use[1])
+      const facts = { ...next.facts, nether_pick_swings: left, ...(left < 100 ? { nether_tools_ready: false } : {}) }
+      if (hunger >= 18 || !amount(s, 'food_points')) return { ...next, hunger, facts }
+      const eaten = meal({ ...s, hunger })
+      return { ...next, facts, hunger: eaten.hunger, inventory: { ...next.inventory, ...eaten.inventory },
+        resources: { ...next.resources, food: -eaten.units, food_points: -eaten.points } }
+    }
+    const wrappedEffects: Strategy['expectedEffects'] = TARGETS[id] || use
+      ? s => travelEffect(s, typeof expectedEffects === 'function' ? expectedEffects(s) : expectedEffects)
       : expectedEffects
+    const sample = extra.sampleEffects
     const baseExtraRisk = extra.extraRisk
     const baseEstimateRisk = extra.estimateRisk ?? ((s: WorldState) => Math.min(1, risk * healthExposure(s)))
     return registry.register({ id, skill, version: 1, preconditions,
       expectedEffects: wrappedEffects, estimateCost: baseCost, travelTicks: s => travelTicks(s, id),
       timeoutMs: Math.max(120000, seconds * 4000), successCondition, ...extra,
+      sampleEffects: sample ? (s, random) => travelEffect(s, sample(s, random)) : undefined,
       extraRisk: s => (baseExtraRisk?.(s) ?? 0) + stateExtraRisk(s),
       estimateRisk: s => Math.min(1, baseEstimateRisk(s) + stateExtraRisk(s)) })
   }
@@ -229,7 +251,8 @@ type SpeedrunContext = ReturnType<typeof speedrunContext>
 /** Overworld basics: wood, stone tools, bread, food, eating and healing. */
 function addOverworldBasics(ctx: SpeedrunContext): void {
   const { options, ow, pearlsNeeded, rodsNeeded, toolsUnavailable, add, has, meal } = ctx
-  add('AcquireWood', 'wood', s => ow(s) && !amount(s, 'stone_tool') && !amount(s, 'wood'), { atLeast: { wood: 5 } }, 90, has('wood', 5))
+  add('AcquireWood', 'wood', s => ow(s) && !amount(s, 'stone_tool') && !amount(s, 'wood'), { atLeast: { wood: 5 } }, 90,
+    (before, after) => amount(after, 'wood') >= 5 || (after.inventory.wooden_pickaxe ?? 0) > (before.inventory.wooden_pickaxe ?? 0))
   add('RecoverNetherWood', 'wood', s => ow(s) && knows(s, 'portal') && toolsUnavailable(s) && woodPlanks(s) < 8 &&
     (s.inventory.crafting_table ?? 0) >= 1 && s.facts.nether_pick_swings?.status === 'known' &&
     (pearlsNeeded(s) || rodsNeeded(s)), s => ({ atLeast: { wood: 8 },
@@ -242,7 +265,7 @@ function addOverworldBasics(ctx: SpeedrunContext): void {
       estimateCost: s => 90 * 20 + travelTicks(s, 'RecoverNetherWood') + 2 * deepSurfaceAscentTicks(s),
       extraRisk: s => deepSurfaceAscentRisk(s),
       estimateRisk: s => Math.min(1, 0.01 * ctx.healthExposure(s) + deepSurfaceAscentRisk(s)) })
-  add('AcquireStoneTools', 'stone', s => ow(s) && amount(s, 'wood') >= 1 && !amount(s, 'stone_tool'),
+  add('AcquireStoneTools', 'stone', s => ow(s) && (amount(s, 'wood') >= 1 || s.inventory.wooden_pickaxe > 0) && !amount(s, 'stone_tool'),
     s => ({ atLeast: { stone_tool: 1, blocks: 24 },
       ...(knows(s, 'portal') && toolsUnavailable(s) ? { facts: { nether_tools_ready: true, nether_pick_swings: 260 } } : {}) }),
     90, has('stone_tool'))
@@ -251,7 +274,7 @@ function addOverworldBasics(ctx: SpeedrunContext): void {
     const count = (items: Record<string, number>, pattern: RegExp) => Object.entries(items).reduce((n, [name, quantity]) => n + (pattern.test(name) ? quantity : 0), 0)
     return { inventory: Object.fromEntries(Object.entries(inventory).map(([name, quantity]) => [name, quantity - (s.inventory[name] ?? 0)])),
       resources: { food: foodUnits(inventory) - foodUnits(s.inventory), food_points: foodPoints(inventory) - foodPoints(s.inventory),
-        wood: count(inventory, /_(log|stem|planks)$/) - count(s.inventory, /_(log|stem|planks)$/),
+        wood: count(inventory, WOOD_AND_PLANKS) - count(s.inventory, WOOD_AND_PLANKS),
         blocks: count(inventory, /_planks$/) - count(s.inventory, /_planks$/) } }
   }, 20, (before, after) => (after.inventory.bread ?? 0) > (before.inventory.bread ?? 0), 0,
   // shortcut: use the existing local-craft prior until bread receipts supply a measured duration.
@@ -264,7 +287,9 @@ function addOverworldBasics(ctx: SpeedrunContext): void {
       extraRisk: s => deepSurfaceAscentRisk(s),
       estimateRisk: s => Math.min(1, 0.025 * ctx.healthExposure(s) + deepSurfaceAscentRisk(s)),
       progressCondition: (before, after) => amount(after, 'food') > amount(before, 'food') || amount(after, 'food_points') > amount(before, 'food_points') || amount(after, 'beds') > amount(before, 'beds') })
-  add('EatFood', 'eatFood', s => s.hunger < 20 && amount(s, 'food_points') > 0,
+  // В прогнозе поездки перекус уже включён в шаги Ада. На реальном наблюдении можно поесть и при сытости 19.
+  add('EatFood', 'eatFood', s => s.hunger < 20 && amount(s, 'food_points') > 0 &&
+    (s.hunger < 18 || s.facts.entered_nether?.source !== 'inferred'),
     s => { const eaten = meal(s); return { hunger: eaten.hunger, inventory: eaten.inventory,
       resources: { food: -eaten.units, food_points: -eaten.points } } }, 1.6,
     (before, after) => after.hunger > before.hunger, 0,
@@ -374,15 +399,22 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
     const p = portalPos(s)
     return (!!s.position && s.position.y < 10) || (p !== null && p.y < 10)
   }
-  const directPortalEntry = (s: WorldState): boolean => {
-    if (!ow(s) || !knows(s, 'portal') || amount(s, 'stone_tool') < 1 || s.health < 14) return false
+  const directPortalAccess = (s: WorldState): boolean => {
+    if (!ow(s) || !knows(s, 'portal') || amount(s, 'stone_tool') < 1) return false
     if (isDeepPortal(s)) return true
     if (process.env.ND_GRAPH_ENTER_HUNGRY === '0') return false
     const p = portalPos(s)
     return !!s.position && !!p && Math.hypot(p.x - s.position.x, p.z - s.position.z) <= 24 && amount(s, 'blocks') >= 16
   }
+  const directPortalEntry = (s: WorldState) => s.health >= 14 && directPortalAccess(s)
   const enterHungry = process.env.ND_GRAPH_ENTER_HUNGRY === '1'
-  const hungerRisk = (s: WorldState) => knows(s, 'nether_ready') ? 0 : 0.03 * Math.max(0, 4 - amount(s, 'food')) + (s.hunger < 10 ? 0.03 : 0)
+  // READY.nether разрешает вход даже при хп < 14. Потеря быстрого входа не отменяет цену голода (W129/s3).
+  const hungerRisk = (s: WorldState) => {
+    if (!enterHungry && !directPortalAccess(s)) return 0
+    const food = amount(s, 'food')
+    if (knows(s, 'nether_ready') && !foodReturnNeeded(food, s.health, s.hunger)) return 0
+    return 0.03 * Math.max(0, 4 - food) + (s.hunger < 10 ? 0.03 : 0)
+  }
   add('PrepareNether', 'prep', s => ow(s) && knows(s, 'portal') && !knows(s, 'nether_ready'), { facts: { nether_ready: true }, atLeast: { food: 6, food_points: 12 } },
     90, achieved('nether_ready'), 0.01,
     { estimateCost: s => 90 * 20 + (amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateCost(s) : 0), modelCost: true,
@@ -391,8 +423,8 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
   add('EnterNether', 'enterNether', s => ow(s) && knows(s, 'portal') && (knows(s, 'nether_ready') || (enterHungry && amount(s, 'stone_tool') >= 1) || directPortalEntry(s)) &&
     (pearlsNeeded(s) || amount(s, 'rods') * 2 + amount(s, 'powder') + amount(s, 'eyes') < eyes),
     { dimension: 'the_nether', facts: { entered_nether: true, food_return_seconds: 0 } }, 30, (_b, a) => a.dimension === 'the_nether', 0.01,
-    { extraRisk: (s: WorldState) => (enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0,
-      estimateRisk: (s: WorldState) => Math.min(1, 0.01 * ctx.healthExposure(s) + ((enterHungry || directPortalEntry(s)) ? hungerRisk(s) : 0)) })
+    { extraRisk: hungerRisk,
+      estimateRisk: (s: WorldState) => Math.min(1, 0.01 * ctx.healthExposure(s) + hungerRisk(s)) })
   const missing = (s: WorldState) => numberFact(s, 'food_return_seconds', 0) > 0 ? foodReturnMissing(amount(s, 'food')) : 0
   // An empty repeat trip also postpones the same exposed climb to the subsequent supply visit.
   surcharge(registry, 'EnterNether', s => numberFact(s, 'food_return_seconds', 0) * missing(s) * 20,
@@ -417,29 +449,41 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
     return Math.min(amount(s, 'gold'), tradeIngots.get(key)!)
   }
   const pearlsDone = (_b: WorldState, a: WorldState) => pearlsHeld(a) >= eyes
-  const chances = new Map<string, number>()
-  /** P(the pearls still missing come from these ingots), 1.21.11 table and the delivery fact. */
-  const barterChance = (s: WorldState, ingots: number) => {
-    const deficit = Math.max(0, Math.ceil(eyes - pearlsHeld(s))), delivery = barterSituation(s, eyes).delivery
-    const key = [ingots, deficit, delivery].join('/')
-    if (!chances.has(key)) chances.set(key, chanceAll(ingots, { ender_pearl: deficit }, delivery))
-    return chances.get(key)!
+  // В прогнозе учитываем только имеющееся золото и остаток текущего бастиона. Дробные жемчужины — матожидание.
+  const projectTrade = (s: WorldState, mine: boolean): Effect => {
+    const { delivery, gold, here } = barterSituation(s, eyes)
+    const deficit = Math.max(0, eyes - pearlsHeld(s))
+    const rate = meanPerIngot('ender_pearl', delivery)
+    const budget = gold + (mine ? here?.gold ?? 0 : 0)
+    const used = Math.min(budget, rate ? deficit / rate : Infinity)
+    const fr = process.env.ND_GRAPH_BARTER_FR === '1' && !fireResHeld(s) &&
+      1 - (1 - meanPerIngot('fire_resistance', delivery)) ** used >= 0.5
+    return { resources: { gold: -Math.min(gold, used), pearls: Math.min(deficit, budget * rate) },
+      facts: { ...(mine ? { bastions_exhausted: true } : {}), blaze_allowed: true, ...(fr ? { fire_resistance_count: 1 } : {}) } }
+  }
+  // В симуляторе разыгрываем целые стопки за каждый слиток. Проверка шанса всей партии до этого броска удвоила бы риск.
+  const sampleTrade = (s: WorldState, random: () => number, mine = false): Effect => {
+    const { delivery, gold, here } = barterSituation(s, eyes)
+    const chances = perIngot('ender_pearl', delivery)
+    const potion = meanPerIngot('fire_resistance', delivery)
+    const budget = gold + (mine ? here?.gold ?? 0 : 0)
+    let spent = 0, pearls = 0, fr = false
+    while (spent < budget && pearlsHeld(s) + pearls < eyes) {
+      spent++
+      let r = random()
+      for (let c = 1; c < chances.length; c++) { r -= chances[c]!; if (r < 0) { pearls += c; break } }
+      if (r >= 0 && r < potion) fr = true
+    }
+    return { resources: { gold: -Math.min(gold, spent), pearls },
+      facts: { ...(mine ? { bastions_exhausted: true } : {}), blaze_allowed: true, ...(fr && !fireResHeld(s) ? { fire_resistance_count: 1 } : {}) } }
   }
   add('FindBastions', 'findBastions', s => nether(s) && pearlsNeeded(s) && unknown(s, 'bastion'), { facts: { bastion: true } }, 90, (_b, a) => !unknown(a, 'bastion'), 0.035)
   // Economy decomposes the monolithic bastion skill into AcquireGold + PiglinBarter (+ MoveToNextBastion/SearchNextBastion).
   if (!economy) add('BastionBarter', 'bastion', s => nether(s) && pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
     // Золотой блок ломается только железной киркой — это физика; запас взмахов — цена (как этап при ND_BASTION_TOOLS_PRICE: ≥ 40).
     (amount(s, 'gold') >= 8 || !toolsUnavailable(s) || knows(s, 'bastion_chest_tools_ready') || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
-    // ND_GRAPH_BARTER_FR: жемчуг недостачи берётся ~недостача / 0.054 слитков, FR выпадает 16/469 за слиток (таблица 1.21.11, barter-model):
-    // при P(хоть одно зелье) ≥ 0.5 бартер в плане приносит FR — граф видит, что бастион до ифритов снижает их риск, как у спидраннеров.
-    process.env.ND_GRAPH_BARTER_FR === '1' ? (s: WorldState) => {
-      const delivery = barterSituation(s, eyes).delivery
-      const ingots = Math.max(0, eyes - pearlsHeld(s)) / Math.max(1e-6, meanPerIngot('ender_pearl', delivery))
-      const fr = !fireResHeld(s) && 1 - (1 - meanPerIngot('fire_resistance', delivery)) ** ingots >= 0.5
-      return { atLeast: { pearls: eyes }, facts: { bastions_exhausted: true, blaze_allowed: true, ...(fr ? { fire_resistance_count: 1 } : {}) } }
-    } : { atLeast: { pearls: eyes }, facts: { bastions_exhausted: true, blaze_allowed: true } }, 180, pearlsDone, 0.08,
-    // Simulator prior: one bastion's walls plus the carried gold reach the pearls only with the 1.21.11 table's chance.
-    { retryCondition: bastionSiteChanged, successChance: s => barterChance(s, amount(s, 'gold') + goldLeft(s)) })
+    s => projectTrade(s, amount(s, 'gold') < 8), 180, pearlsDone, 0.08,
+    { retryCondition: bastionSiteChanged, sampleEffects: (s, random) => sampleTrade(s, random, amount(s, 'gold') < 8) })
   add('PiglinBarter', 'piglinBarter', s => nether(s) && pearlsNeeded(s) && amount(s, 'gold') >= 8 && (knows(s, 'bastion') || knows(s, 'bastions_exhausted')),
     economy ? (s: WorldState) => {
       const used = tradeUse(s)
@@ -447,23 +491,12 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       const reached = used < amount(s, 'gold') || pearlsHeld(s) + used * meanPerIngot('ender_pearl', barterSituation(s, eyes).delivery) >= eyes
       return { resources: { gold: -used, pearls: used * meanPerIngot('ender_pearl', barterSituation(s, eyes).delivery) },
         ...(reached ? { atLeast: { pearls: eyes - amount(s, 'eyes') } } : {}), facts: { blaze_allowed: true } }
-    } : { resources: { gold: -8 }, atLeast: { pearls: eyes }, facts: { blaze_allowed: true } }, 150, pearlsDone, 0.025,
+    } : s => projectTrade(s, false), 150, pearlsDone, 0.025,
     { retryCondition: (failed, current) => ['gold', 'pearls', 'eyes'].some(key => amount(failed, key) !== amount(current, key)) || bastionSiteChanged(failed, current),
-      ...(economy ? {} : { successChance: (s: WorldState) => barterChance(s, amount(s, 'gold')) }),
-      ...(economy ? { estimateCost: (s: WorldState) => tradeUse(s) * barterSituation(s, eyes).timing.tradeSecondsPerIngot * 20, modelCost: true, timeRetry: true,
-        sampleEffects: (s: WorldState, random: () => number) => {
-          // Ingot by ingot with the 1.21.11 table until the pearls are held or the gold is gone (the skill's own stop).
-          const chances = perIngot('ender_pearl', barterSituation(s, eyes).delivery)
-          let gold = amount(s, 'gold'), pearls = 0
-          while (gold > 0 && pearlsHeld(s) + pearls < eyes) {
-            gold--
-            let r = random()
-            for (let c = 1; c < chances.length; c++) { r -= chances[c]!; if (r < 0) { pearls += c; break } }
-          }
-          return { resources: { gold: gold - amount(s, 'gold'), pearls }, facts: { blaze_allowed: true } }
-        } } : {}) })
+      sampleEffects: sampleTrade,
+      ...(economy ? { estimateCost: (s: WorldState) => tradeUse(s) * barterSituation(s, eyes).timing.tradeSecondsPerIngot * 20, modelCost: true, timeRetry: true } : {}) })
   add('HuntEndermen', 'pearls', s => nether(s) && pearlsNeeded(s),
-    { atLeast: { pearls: eyes } }, 600, pearlsDone, 0.07,
+    s => ({ atLeast: { pearls: eyes - amount(s, 'eyes') } }), 600, pearlsDone, 0.07,
     // S1f: цена охоты — и в графе по умолчанию — недостача × факт кампании endermen_seconds_per_pearl (лес увиден 240 с, не видел 900,
     // два пустых захода 3600, дальше — по своим заходам), а не постоянные 600 с. ND_EM_PRICE=0 — прежние 600 с вне экономики.
     economy || process.env.ND_EM_PRICE !== '0' ? { estimateCost: s => Math.max(0, eyes - pearlsHeld(s)) * endermenPrice(s) * 20, modelCost: true } : {})
@@ -487,6 +520,24 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       s => ({ facts: { bastion: true, bastions_exhausted: false, bastion_gold_left: BASTION_GOLD, bastion_searches: searches(s) + 1, bastion_site: site(s) } }),
       300, (b, a) => bastionSiteChanged(b, a) || goldLeft(a) > goldLeft(b), 0.05)
   }
+  if (process.env.ND_OW_KIT_PICK === '1') {
+    // W80–110: без железной кирки 19 из 38 походов тратили на BastionBarter медиану 888 с, золотых блоков 0.
+    const ingotsMissing = (s: WorldState) => 3 - amount(s, 'iron') - amount(s, 'raw_iron')
+    const needsPick = (s: WorldState) => s.resources.iron_pick === 0 && pearlsNeeded(s) && amount(s, 'gold') < 8 &&
+      !knows(s, 'bastions_exhausted') && ingotsMissing(s) > 0
+    // shortcut: считаем долю от комплекта (ведро, огниво, кирка), пока нет отдельной статистики добора.
+    const share = (s: WorldState) => ingotsMissing(s) / (3 * ctx.buckets + 1 + 3)
+    surcharge(ctx.registry, economy ? 'AcquireGold' : 'BastionBarter', s => needsPick(s) ? 888 * 20 : 0)
+    add('MineBastionIron', 'iron', s => ctx.ow(s) && knows(s, 'portal') && needsPick(s) && s.inventory.stone_pickaxe > 0 &&
+      woodPlanks(s) >= (s.inventory.crafting_table ? 0 : 4) + (s.inventory.stick >= 2 ? 0 : 2),
+      s => ({ resources: { iron: -amount(s, 'iron'), raw_iron: -amount(s, 'raw_iron') }, atLeast: { iron_pick: 1 } }),
+      180, (_b, s) => amount(s, 'iron_pick') > 0 || ingotsMissing(s) <= 0, 0.04, {
+        estimateCost: s => ctx.registry.get('MineIron')!.estimateCost(s) * share(s) + travelTicks(s, 'EnterNether'),
+        estimateRisk: s => Math.min(1, ctx.registry.get('MineIron')!.estimateRisk(s) * share(s) +
+          deepSurfaceAscentRisk(s) * foodReturnMissing(amount(s, 'food'))), modelCost: true,
+        progressCondition: (a, b) => ingotsMissing(b) < ingotsMissing(a)
+      })
+  }
 }
 /** Blaze rods and eyes: Nether tools, fire resistance, the fortress, crafting the eyes and leaving. */
 function addBlazeStrategies(ctx: SpeedrunContext): void {
@@ -509,7 +560,7 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
     { facts: { fortress: true } }, 90, (_b, a) => !unknown(a, 'fortress'), 0.04)
   add('GetBlazeRods', 'nether', s => nether(s) && blazeAllowed(s) && knows(s, 'fortress') && rodsNeeded(s),
     { atLeast: { rods: Math.ceil(eyes / 2) } }, 240, (_b, a) => amount(a, 'rods') * 2 + amount(a, 'powder') + amount(a, 'eyes') >= eyes, 0.06,
-    { estimateRisk: blazeRisk })
+    { estimateRisk: blazeRisk, extraRisk: s => blazeRisk(s) - blazeRisk(s, 1) })
   add('CraftEyes', 'eyes', s => amount(s, 'eyes') < eyes && amount(s, 'pearls') >= eyes - amount(s, 'eyes') && amount(s, 'rods') * 2 + amount(s, 'powder') >= eyes - amount(s, 'eyes'),
     s => ({ resources: { pearls: -(eyes - amount(s, 'eyes')), rods: -Math.ceil(Math.max(0, eyes - amount(s, 'eyes') - amount(s, 'powder')) / 2) }, atLeast: { eyes } }), 10, has('eyes', eyes), 0)
   add('LeaveNether', 'leaveNether', s => nether(s) && amount(s, 'eyes') >= eyes, { dimension: 'overworld' }, 60, (_b, a) => a.dimension === 'overworld', 0.015)
@@ -528,7 +579,8 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
         facts: { portal: true, food_return_seconds: foodReturnNeeded(amount(s, 'food'), s.health, s.hunger)
           ? 2 * (90 + travelTicks(s, 'ReturnHomeForSupply') / 20) : 0 } }
     }, 90, (_b, a) => a.dimension === 'overworld', 0.03,
-    { estimateCost: s => (90 + (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 180 : 0)) * 20 + travelTicks(s, 'ReturnHomeForSupply') + doubtTicks(s, 'ReturnHomeForSupply'),
+    { progressCondition: netherHomeProgress, timeoutApproachFact: 'nether_portal_position',
+      estimateCost: s => (90 + (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 180 : 0)) * 20 + travelTicks(s, 'ReturnHomeForSupply') + doubtTicks(s, 'ReturnHomeForSupply'),
       extraRisk: s => (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 0.04 : 0) })
 }
 /** The End: preparation, the stronghold, entry and the dragon. */
@@ -616,8 +668,10 @@ function addGraphPrices(ctx: SpeedrunContext): void {
       tools.modelCost = true
       tools.estimateCost = s => {
         const ns = { dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: swings(s) }
-        return 20 * (pickCraftable(ns) ? 15
-          : hasWoodForNetherPick(ns) ? 45
+        // RecoverNetherWood predicts planks without inventing a tree species in the observed inventory.
+        const planks = woodPlanks(s)
+        return 20 * (pickCraftable(ns, planks) ? 15
+          : hasWoodForNetherPick(ns, planks) ? 45
             : knows(s, 'nether_wood_seen') ? 120 : 600)
       }
     }

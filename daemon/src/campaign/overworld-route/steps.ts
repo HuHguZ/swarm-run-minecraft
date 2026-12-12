@@ -40,14 +40,19 @@ const { stepOre, stepMine, stepSmelt, stepFood, stepWater } = routeStepsOre(ctx,
 const { stepFlint } = routeStepsFlint(ctx, rs, h)
 const { stepCastSky, stepCastCave, stepScoutIron, stepLookout, stepScoutLava, stepCave, stepLight, stepIronStage, stepEnter } = routeStepsCast(ctx, rs, h)
 
+async function resumeGolemEncounter () {
+  if (!rs.golemEncounter) return true
+  if (!ctx.state.pos || ctx.died) return false
+  const g = await ctx.act('golem', { mode: 'kill', radius: 64, timeoutSeconds: 30, angry: true })
+  if (g.detail?.killed) { rs.golemEncounter = null; return true }
+  if (ctx.died || g.status === 'interrupted') return false
+  return retreatFromGolem()
+}
+
 async function routeStep (s) {
   await ctx.refresh()
+  if (!(await resumeGolemEncounter())) return false
   await ctx.earlyShield?.()
-  if (rs.golemEncounter && ctx.state.pos) {
-    const g = await ctx.act('golem', { mode: 'kill', radius: 64, timeoutSeconds: 30, angry: true })
-    if (g.detail?.killed) rs.golemEncounter = null
-    else if (!(await retreatFromGolem())) return false
-  }
   // S8d: гравий в рюкзаке (колодец, штрек, пещера) — кремень сразу, ~15 с, а не на шаге flint через 5–8 мин (s8d-a-v1-3: гравий ×5
   // с 3-й мин, кремень искали с 11-й — ночью). ND_ROUTE_EARLYFLINT=0 — выкл.
   // S8d: ранен и есть нечего — перед спуском (пещера, этап железа) охота поверху: под землёй без еды хп не растёт (s8d-c-v1-1: хп 8
@@ -86,5 +91,5 @@ async function routeStep (s) {
   }
   return false
 }
-return { routeStep }
+return { routeStep, resumeGolemEncounter }
 }

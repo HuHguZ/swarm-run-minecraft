@@ -162,6 +162,8 @@ test('W15-3b: tunnel() stops on unbridgeable 27-block cliff and collapsing grave
   const a = makeTunnelBot(worldA, { cobble: 0, start: new Vec3(134.5, 29, 22.5) })
   const resA: any = await tunnel(a.session, a.ctl, { direction: 'east', length: 4, torchEvery: 0 })
   assert.match(String(resA.stopped), /под шагом обрыв/)
+  assert.deepEqual(resA.need, { what: 'любые блоки на засыпку пола', count: 4, have: 0 })
+  assert.equal(resA.noFooting, undefined)
   assert.equal(resA.walked, 0)
   assert.equal(Math.floor(a.bot.entity.position.x), 134)
 
@@ -188,6 +190,22 @@ test('W15-3b: tunnel() stops on unbridgeable 27-block cliff and collapsing grave
   assert.equal(resC.walked, 1)
   assert.ok(c.placed.includes('135,28,22'), 'must honestly bridge floor at 135,28,22')
   assert.ok(c.controls.some(x => x.name === 'sneak' && x.on), 'must sneak while bridging / stepping onto cliff ledge')
+})
+
+test('W129/s4: a cliff without a visible supporting face blocks the direction even with 157 blocks', async () => {
+  const world = new Map<string, string>()
+  world.set('134,29,22', 'air')
+  world.set('134,30,22', 'air')
+  for (let x = 135; x <= 136; x++) for (let z = 21; z <= 23; z++) {
+    for (let y = 22; y <= 30; y++) world.set(`${x},${y},${z}`, 'air')
+  }
+  const f = makeTunnelBot(world, { cobble: 157, start: new Vec3(134.5, 29, 22.5) })
+  const r: any = await tunnel(f.session, f.ctl, { direction: 'east', length: 11, torchEvery: 0 })
+  assert.equal(r.noFooting, true)
+  assert.equal(r.need, undefined)
+  assert.equal(r.walked, 0)
+  assert.equal(f.placed.length, 0)
+  assert.equal(Math.floor(f.bot.entity.position.x), 134)
 })
 
 // ============================================================================

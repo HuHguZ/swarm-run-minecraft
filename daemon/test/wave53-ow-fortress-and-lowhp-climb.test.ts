@@ -173,6 +173,28 @@ test('W53-2: narrowCliffRidge detects >=14-bl. drops on >=2 sides and makes walk
 //        health drop or hostile in reach.
 // ============================================================================
 
+test('W127/s25: an emergency shaft leaves a narrow pit at daylight without building a tower', async t => {
+  const { shaftUp } = require('../src/mining/shaft')
+  const bot = {
+    health: 1, entities: {}, game: { dimension: 'overworld' },
+    entity: { position: new Vec3(182.5, 71, -1.5) },
+    blockAt(p: Vec3) {
+      // The sky is visible from the bottom. Only at Y74 can the bot walk out.
+      return p.y >= 75 || (p.x === 182 && p.z === -2 && p.y >= 71)
+        ? { name: 'air', boundingBox: 'empty' }
+        : { name: 'stone', boundingBox: 'block' }
+    }
+  }
+  t.mock.method(require('../src/build'), 'digUp', async () => {
+    bot.entity.position = bot.entity.position.offset(0, 1, 0)
+    return { dug: 1 }
+  })
+  const climb = (toY: number | null) => shaftUp({ bot, mcData: {} }, { aborted: false }, { length: 24, allowLowHp: true, toY })
+  assert.equal((await climb(null)).to.y, 74)
+  assert.equal((await climb(null)).climbed, 0)
+  assert.equal((await climb(77)).to.y, 77)
+})
+
 test('W53-3: shaftUp blocks at hp=1 by default, climbs when allowLowHp:true, and stops immediately on damage', async () => {
   const { shaftUp } = require('../src/mining/shaft')
   const buildMod = require('../src/build')

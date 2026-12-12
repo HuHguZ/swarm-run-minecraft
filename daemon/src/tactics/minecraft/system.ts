@@ -90,9 +90,31 @@ export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promi
       bot.setControlState('jump', false)
     }
   }
-  const feet = bot.entity.position.floored()
+  let feet = bot.entity.position.floored()
   bot.pathfinder?.setGoal?.(null)
   bot.clearControlStates?.()
+  // W132/s9: на плаву даже земля над головой требует 375 тиков. Сначала сравнить
+  // видимый путь ко вдоху с копкой. В закрытой шахте можно опереться на блок под ногами.
+  if (bot.ndPlayPolicy?.mode === 'speedrun' && !bot.entity.onGround && movement.owDeathWaterOn(bot) &&
+      bot.health > 0 && movement.inWater(bot) && !breathingNow()) {
+    const roof = bot.blockAt(feet.offset(0, 2, 0))
+    if (roof?.boundingBox === 'block' && pick.blockSeen(bot, roof.position)) {
+      const { braceRoofDig, swimPathTicks } = require('../../movement/escape-water') as typeof import('../../movement/escape-water')
+      const lifeMs = () => 50 * (movement.airTicks(bot) + Math.ceil(bot.health / 2) * 20)
+      const digMs = tools.bestFor(bot, roof).ms
+      const route = movement.findSwimRoute(bot, { visibleOnly: true, breathOnly: true })
+      if (route && route.kind !== 'water' && 50 * swimPathTicks(bot, route.path.length) < Math.min(lifeMs(), digMs)) {
+        await movement.escapeWater(bot, ctl, { timeoutMs: Math.min(4000, lifeMs()), visibleOnly: true, breathOnly: true })
+        if (ctl.aborted || breathingNow()) return { ok: !ctl.aborted, how: 'visible_air', dug }
+      }
+      if (digMs >= lifeMs() && Number.isFinite(digMs) && !bot.entity.onGround && feet.equals(bot.entity.position.floored()) && pick.blockSeen(bot, roof.position)) {
+        try { await braceRoofDig(bot, ctl, roof, lifeMs()) } finally { bot.setControlState('jump', false) }
+        // Угол тела на кромке 1×1 цепляется за соседний блок и после вскрытия.
+        if (bot.entity.onGround && !ctl.aborted) await movement.centerOnFloor(bot, ctl, Math.min(500, lifeMs()), { water: true })
+      }
+      feet = bot.entity.position.floored()
+    }
+  }
   // 1) Dig straight into solid ceiling overhead (y+2, or y+3 if y+2 is water, or adjacent ceiling) so trapped bubbles rise into a dry pocket (W16-3a).
   if (await digCell(feet.offset(0, 2, 0))) {
     if (await riseAndBreathe(null, 800)) return { ok: true, how: 'ceiling_pocket', dug }

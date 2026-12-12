@@ -24,10 +24,47 @@ test('a blind survey returns for supplies as soon as its last digging pick runs 
     return { moved: 5, dug: 10, down: 0, why: 'BASTION_SEARCH_SUPPLY: preserve iron_pickaxe reserve' }
   } }
   const ctx = cjsContext({ bx, gameClock: { now: () => 1000 }, goldWorn: () => false, bruteDefense: async () => false,
-    survey() {}, log() {}, probeTarget: () => ({ x: 8, z: 8 }), require: (p: string) => p.endsWith('nether-cover') ? cover : { lowPicks: () => 1 } })
+    survey() {}, log() {}, probeTarget: () => ({ x: 8, z: 8 }), require: (p: string) => p.endsWith('nether-cover') ? cover : { lowPicks: () => 1, lowUses: () => 131 } })
   const turn = await runInNewContext(src + '\nsealedSurvey(bx)', ctx)
   assert.equal(bores, 1)
   assert.equal(turn, 'stop')
+})
+
+test('W130/s5: supply a worn pick before the next blind bore seals the workbench space', async t => {
+  const src = declSource(require.resolve('../src/bastion/run-loop'), 'sealedSurvey')
+  const tunnel = require('../src/tunnel') as typeof import('../src/tunnel')
+  const craft = require('../src/actions/craft') as typeof import('../src/actions/craft')
+  const bag = { oak_planks: 12, stick: 2, raw_iron: 2, crafting_table: 2, cobbled_deepslate: 65 }
+  const picks = [{ name: 'stone_pickaxe', count: 1, maxDurability: 131, durabilityUsed: 108 }]
+  const bot = { entity: { position: { x: 99, y: 45, z: 39 } },
+    inventory: { items: () => [...Object.entries(bag).map(([name, count]) => ({ name, count })), ...picks] } }
+  const st = { supplyNeeded: false, bricks: new Map(), pred: new Map(), gold: new Map(), chestSeen: new Map(), looted: new Set() }
+  const bx = { st, bot, center: { x: 99, y: 43, z: 48 }, ctl: { aborted: false }, session: { bot }, deadline: 150_000 }
+  const calls = []
+  t.mock.method(craft, 'craft', async (_session, _ctl, p) => {
+    calls.push(p.item)
+    if (p.item === 'stick') { bag.oak_planks -= 2; bag.stick += 4 }
+    if (p.item === 'stone_pickaxe') {
+      bag.stick -= 2 * p.count
+      bag.cobbled_deepslate -= 3 * p.count
+      for (let i = 0; i < p.count; i++) picks.push({ ...picks[0], durabilityUsed: 0 })
+    }
+  })
+  const cover = { blind: () => true, closedBore: async () => {
+    calls.push('bore')
+    st.supplyNeeded = true
+    return { moved: 1, dug: 6, down: 0 }
+  } }
+  const ctx = cjsContext({ bx, gameClock: { now: () => 1000 }, goldWorn: () => false, bruteDefense: async () => false,
+    survey() {}, log() {}, bastionChestPieAim: () => null, probeTarget: () => ({ x: 92, z: 62 }), require: (p: string) => p.endsWith('nether-cover') ? cover : tunnel })
+  await runInNewContext(src + '\nsealedSurvey(bx)', ctx)
+  assert.deepEqual(calls, ['stick', 'stone_pickaxe', 'bore'])
+  assert.ok(tunnel.lowUses(bot) >= 131)
+  assert.ok(bag.stick >= 2, 'two sticks remain for the iron pick')
+  st.supplyNeeded = false
+  calls.length = 0
+  await runInNewContext(src + '\nsealedSurvey(bx)', ctx)
+  assert.deepEqual(calls, ['bore'], 'no extra crafting when there is enough durability')
 })
 
 async function runMiningLoop(firstProgress: boolean, mode = 'auto') {

@@ -145,7 +145,8 @@ test('W31-1b: wood stage sidesteps 2 blocks sideways when shelter exit fails on 
   await stageFn()
 
   assert.ok(
-    calls.some(c => c.method === 'tunnel' && c.params.direction === 'east' && c.params.length === 2),
+    calls.some(c => c.method === 'tunnel' && c.params.direction === 'east' && c.params.length === 2 &&
+      c.params.hand === true && c.params.timeoutSeconds > 70),
     'must dig 2 blocks sideways through the soft wall to escape under the cobbled_deepslate cap'
   )
   assert.equal(
@@ -206,7 +207,7 @@ test('W31-1c: loopIdle trySurfaceOrWalk breaks out sideways when enclosed underg
     walkAway: async (d: number) => { calls.push({ method: 'walkAway', params: { d } }) },
     act: async (method: string, params: any = {}) => {
       calls.push({ method, params })
-      if (method === 'tunnel' && params.direction === 'north' && params.length === 2) {
+      if (method === 'tunnel' && params.direction === 'north' && params.length === 2 && params.hand === true && params.timeoutSeconds > 30) {
         underCap = false
         ctx.state.pos = { x: 27, y: 61, z: -83 }
         return { status: 'done', detail: { walked: 1, dug: 2 } }

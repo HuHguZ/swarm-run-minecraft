@@ -65,6 +65,8 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
   const isTriedLava = (pt: Point) => tried.has(JSON.stringify(pt)) ||
     triedZones.some(z => Math.hypot(z.x - pt.x, z.z - pt.z) <= 12 && Math.abs(z.y - pt.y) <= 6)
   const steppedUpAt = new Set<string>()
+  let drift: { from: Point; start: number } | null = null
+  const checkedViews = new Set<string>()
   const active = () => !p.stopped() && !p.portal() && p.now() < deadline
   const step = async (method: string, params: Record<string, unknown> = {}) => {
     if (!active()) return null
@@ -90,6 +92,28 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       ['x', 'y', 'z'].every(k => Number.isFinite(b.nearest[k])))?.nearest as Point | undefined
     const lava = (Array.isArray(o.detail?.blocks) ? o.detail.blocks : []).find((b: any) => b?.name === 'lava' && !b.remembered && b.nearest &&
       ['x', 'y', 'z'].every(k => Number.isFinite(b.nearest[k])) && !isTriedLava(b.nearest))?.nearest as Point | undefined
+    // W130/s5: прошли мимо бокового окна к лаве и потеряли её из виду. Возвращаемся только по
+    // пройденному штреку. Для литья всё равно нужно увидеть лаву заново на следующем observe.
+    const legStart = drift
+    drift = null
+    if (!lava && legStart && p.water()) {
+      const { from, start } = legStart
+      const end = p.position()
+      const spot = (Array.isArray(o.detail?.blocks) ? o.detail.blocks : []).find((b: any) => b?.name === 'lava' && b.remembered &&
+        Number.isFinite(b.ago) && b.ago >= 0 && b.ago * 1000 <= p.now() - start && b.nearest &&
+        ['x', 'y', 'z'].every(k => Number.isFinite(b.nearest[k])) && !isTriedLava(b.nearest))?.nearest as Point | undefined
+      if (spot && end && from.y === end.y && (from.x === end.x || from.z === end.z)) {
+        const axis = from.x === end.x ? 'z' : 'x'
+        const view = { ...from, [axis]: spot[axis] }
+        const side = Math.hypot(view.x - spot.x, view.y - spot.y, view.z - spot.z)
+        const key = JSON.stringify(view)
+        if ((view[axis] - from[axis]) * (view[axis] - end[axis]) < 0 && side > 0 && side <= 8 && !checkedViews.has(key)) {
+          checkedViews.add(key)
+          if (!await step('goto', { ...view, range: 1, walkOnly: true, descent: false, maxFallHp: 0, timeoutSeconds: 30 })) break
+          continue
+        }
+      }
+    }
     if (lava && p.water()) {
       const key = JSON.stringify(lava), at = p.position()
       if (!at) return 'нет положения'
@@ -185,6 +209,8 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
     const shaftLeg = shaftOn && down && !shaftStuck && p.water()
     // W5-3a: at y=-54 (!down), dig long straight 24-block drifts (not 8-block squares!) to hit aquifer lava fast.
     const driftLen = heard ? (!p.water() ? 6 : 8) : 24
+    const mouth = !down && p.position()
+    if (mouth) drift = { from: { ...mouth }, start: p.now() }
     const r = shaftLeg ? await step('tunnel', { direction: 'down', length: Math.min(64, Math.ceil(before.y - DEEP_LAVA_Y)), nightWork: true, timeoutSeconds: 240 })
       : await step(down ? 'dig_down' : 'tunnel', down
       ? { mode: 'stairs', depth: Math.min(8, Math.ceil(before.y - DEEP_LAVA_Y)), direction, maxFallHp: 0, nightWork: true, torchEvery: 8, timeoutSeconds: 90 }
@@ -195,6 +221,7 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
     const movedDist = after ? Math.hypot(after.x - before.x, after.y - before.y, after.z - before.z) : 0
     const moved = movedDist >= 1
     const why = String(r.detail?.stopped || r.error || '')
+    if (why || !(r.detail?.walked > 0)) drift = null
     // W20 (w19-l2-ow s2/s3/s4): при остановке колодца на пещере/воде/застое («колодец не идёт»)/NIGHT_RISK
     // не повторять колодец в той же клетке и не сдавать DeepLavaPortal — сдвинуться на 6 бл. вбок и продолжить спуск!
     if (shaftLeg) {

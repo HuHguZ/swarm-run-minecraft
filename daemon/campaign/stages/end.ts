@@ -653,4 +653,4 @@ defStage('dragon', () => !known.dragonWon && (dim() === 'the_end' || !!known.end
   }
 })
 
-export { resetEndStageState }
+export { resetEndStageState, ensureEndPickaxe }

@@ -65,6 +65,15 @@ test('ND_OW_KIT_PICK + 8 ingots (ND_OW_KIT_SHIELD target): bucket, ignition, iro
   for (const item of ['bucket', 'flint_and_steel', 'iron_pickaxe', 'shield']) assert.equal(f.inventory[item], 1, item)
   assert.equal(f.inventory.iron_ingot, 0)
 })
+test('W125/s16: a failed pick recipe before casting does not turn its ingots into optional gear', async () => {
+  const f = fixture({ stick: 1, oak_planks: 0 }, { ND_OW_KIT_PICK: '1' })
+  const craft = f.context.craft
+  f.context.craft = async item => item === 'iron_pickaxe' || item === 'shield' ? false : craft(item)
+  await f.context.spend()
+  assert.equal(f.inventory.bucket, 1)
+  assert.equal(f.inventory.flint_and_steel, 1)
+  assert.equal(f.inventory.iron_ingot, 3)
+})
 test('smelting prices the selected missing buckets, lighter and shield', () => {
   const f = fixture({ iron_ingot: 0, water_bucket: 1, fire_charge: 1, shield: 1 })
   assert.equal(f.context.smelt(), 0)

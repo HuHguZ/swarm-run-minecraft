@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import { transformSync } from 'esbuild'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { REPO_ROOT } from '../src/paths'
+import { fireToPunch } from '../src/fire-punch'
 
 function loadModuleWithMocks (relPath: string, overrides: Record<string, any> = {}) {
   const full = path.join(REPO_ROOT, relPath)
@@ -62,6 +63,7 @@ function makeHarness (opts: {
     },
     './items': { countOf: () => 0, bestWeapon: () => ({ name: 'iron_sword' }) },
     './blaze/targets': { OTHER_FOES: new Set() },
+    './blaze/hold/survive': require('../src/blaze/hold/survive'),
     './perception/eyes': { knownEntities: () => [] },
     './perception/senses': { heard: () => [], hearPoint: () => null },
     './pvp': { cooldownMs: () => 625 },
@@ -132,10 +134,35 @@ function makeHarness (opts: {
   }
 
   return {
+    bot,
     run: () => mod.meleeCamp({ bot }, ctl, { spawner, want: 7, deadline: 900_000, dead: new Set() }),
     stats: () => ({ pitCalls, eatCalls, collectCalls, jumps, backsteps })
   }
 }
+
+test('W127/s24: leave persistent fire before trying to rest or leaving the fight at low HP', async () => {
+  const { bot, run } = makeHarness({ hp: 8, food: 17, maxTicks: 3 })
+  bot.registry.blocksByName.lava = { id: 27 }
+  const feet = bot.entity.position.floored()
+  const blockAt = bot.blockAt
+  bot.blockAt = p => {
+    const q = p.floored()
+    if (q.equals(feet)) return { ...blockAt(q), name: 'fire' }
+    if (q.equals(feet.offset(1, -1, 0))) return { name: 'air', boundingBox: 'empty' }
+    return blockAt(q)
+  }
+  assert.ok(fireToPunch(bot))
+  const moves = []
+  bot.pathfinder.setGoal = goal => {
+    if (!goal) return
+    moves.push([goal.x, goal.y, goal.z, fireToPunch(bot)])
+    bot.entity.position = new Vec3(goal.x + .5, goal.y, goal.z + .5)
+  }
+  const result = await run()
+  assert.deepEqual(moves, [[feet.x - 1, feet.y, feet.z, null]])
+  assert.ok(fireToPunch(bot), 'resume extinguishing once off the fire')
+  assert.equal(result.bail, true)
+})
 
 // ---------------------------------------------------------------------------
 // 1. W17C-1: Zero-food pit & eat anti-loop (fixes slot-4 40+ pits / 275s eat loop)

@@ -56,6 +56,30 @@ function makeGoTowardCtx (opts: {
   return { c, state }
 }
 
+test('W125/s17: finishing both lateral detours in basalt releases the cursor for the next home approach', async () => {
+  const home = { x: 7, y: 87, z: 12 }
+  const pos = { x: -7, y: 73, z: 84 }
+  const legs: number[] = []
+  let backout = false
+  const { c } = makeGoTowardCtx({ pos, hasPick: false, onAct: (method, params, state) => {
+    assert.equal(method, 'goto')
+    if (params.walkOnly) backout = true
+    else {
+      legs.push(params.z)
+      if (params.z < 60) {
+        state.pos = { ...home }
+        return { status: 'done' }
+      }
+    }
+    return { status: 'failed', error: 'из ямы вылез на 0 — basalt голыми руками не ломается, а кирки в рюкзаке нет вовсе' }
+  } })
+  c.netherDetourState = { ...pos, tx: home.x, tz: home.z, offset: 5 }
+  assert.equal(await c.goToward(home, 4), false)
+  assert.equal(await c.goToward(home, 4), true)
+  assert.equal(legs.length, 3)
+  assert.ok(backout, 'a visible basalt wall blocks a pickless exit just like netherrack')
+})
+
 // ============================================================================
 // W42-1a (P0 — w41-l25-ne-run slot-1@24..60m):
 //         0-pickaxe dead-end tunnel oscillation (x=-23 <-> x=-15 at z=31):

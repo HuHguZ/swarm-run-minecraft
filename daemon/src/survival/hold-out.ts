@@ -485,6 +485,10 @@ function refugeLook (session, { radius = 16, stayIn = false }: any = {}) {
     const away = me.minus(near.e.position)
     a.ledgeRetreat = LEDGE_SIDES.some(d => d.dot(away) > 0 &&
       ledgePathClear(bot, stand, stand.plus(d.scaled(3))))
+    // W130/s7: в открытом снизу колодце путь от зомби — вверх по своему стволу.
+    // pillarPlan уже проверил высоту, блоки, стрелков, пауков и криперов.
+    if (stayIn && dim.replace(/^minecraft:/, '') === 'overworld' && a.pillar && !a.water && !a.lava &&
+        !a.ledgeRetreat && cell.walls >= 3 && walkers.every(h => h.e.position.y < stand.y)) a.pillar.upShaft = true
   }
   const pocket = pocketOf(bot, foes)
   a.pocket = pocket ? pocket.size : 0

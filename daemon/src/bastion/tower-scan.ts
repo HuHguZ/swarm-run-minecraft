@@ -505,11 +505,13 @@ function pocketOpen (bot, k, skip, limit = 300) {
 }
 
 function mergeTrades (a, b) {
+  // W132/s8: при отказе от ямы первый результат приходит прямо из seek.
+  if (a == null) return { ...b }
   const sum = (x, y) => (x || 0) + (y || 0)
   const addMap = (x, y) => { const o = { ...(x || {}) }; for (const [k, v] of (Object.entries(y || {}) as [string, any][])) o[k] = (o[k] || 0) + v; return o }
   const out = { ...b }
   for (const k of ['handed', 'tossed', 'hits', 'tossHeld', 'unseen', 'wontLand', 'seconds', 'pearls', 'spent', 'throwsN', 'barterReceipts', 'barterDelivered', 'lureBad', 'unheld']) out[k] = sum(a[k], b[k])
-  for (const k of ['thrown', 'got', 'junked', 'dumped', 'lyingOutside']) out[k] = addMap(a[k], b[k])
+  for (const k of ['thrown', 'got', 'gained', 'junked', 'dumped', 'lyingOutside']) out[k] = addMap(a[k], b[k])
   out.ingots0 = a.ingots0
   out.lyingWhere = [...(a.lyingWhere || []), ...(b.lyingWhere || [])]
   const th: any = (Object.values(out.thrown || {}) as any[]).reduce((m: any, v) => m + v, 0)

@@ -84,8 +84,17 @@ async function executeStrategy (command, signal) {
   setStrategyInterrupted(false)
   const onAbort = () => { setStrategyInterrupted(true) }
   signal.addEventListener('abort', onAbort, { once: true })
+  let previousDeadline = null
   try {
     const skill = command.skill
+    // У бастиона 60% времени уходит на золото. Если не передать срок графа, он отменит навык ещё до бартера.
+    if (command.strategy && /^(findBastions|bastion|bastionGold|bastionMove|piglinBarter|findFortress|nether)$/.test(skill)) {
+      const budget = intelligence.registry.get(command.strategy)?.timeoutMs
+      if (budget) {
+        previousDeadline = routeDeadline
+        setRouteDeadline(gameClock.now() + budget - 5000)
+      }
+    }
     if (skill === 'structureIron') {
       const place = String(command.params.kind)
       const mapKey = { village: 'village', shipwreck: 'ship', treasure: 'treasure' }[place]
@@ -119,6 +128,7 @@ async function executeStrategy (command, signal) {
       // на 11528 (40 с, «не дотянуться»), сумерки в воде — утопленники.
       let dusk = false
       const lateBy = (seconds, wet = false) => Math.max(0, seconds - dayLeft()) * structureValue.NIGHT_SECONDS * (wet ? 2 : 1)
+      const scoutStart = gameClock.now()
       const search = await require('../src/campaign/structure-search').scoutStructures({
         now: () => gameClock.now(), position: () => state.pos,
         scan: async () => { await act('structure', { mode: 'scan', radius: 96 }) },
@@ -143,7 +153,11 @@ async function executeStrategy (command, signal) {
         },
         move: async (at, timeoutSeconds) => { await act('goto', { ...at, range: 6, surface: 'strict', timeoutSeconds }) },
         interrupted: () => signal.aborted || strategyInterrupted || died || dusk, fact: graphFact, log
-      }, routeStructureSeconds * 1000, process.env.ND_OW_SCOUT_MS ? Number(process.env.ND_OW_SCOUT_MS) : 180000)
+      }, routeStructureSeconds * 1000, process.env.ND_OW_SCOUT_MS ? Number(process.env.ND_OW_SCOUT_MS) : 180000).catch(error => {
+        // W129/s1: прерывание от урона выбросило 43,6 с поиска из бюджета перед MineIron.
+        setRouteStructureSeconds(routeStructureSeconds + Math.max(0, gameClock.now() - scoutStart) / 1000)
+        throw error
+      })
       setRouteStructureSeconds(search.spentMs / 1000)
       if (search.blocked) return { outcome: 'FAILURE', reason: 'путь поиска построек заблокирован до исчерпания бюджета', events: [] }
     } else if (skill === 'netherTools') {
@@ -222,7 +236,10 @@ async function executeStrategy (command, signal) {
       await refresh()
       log(`кровати по пути: шерсти ${w0} → ${have(/_wool$/)}; овец на виду ${r.detail?.seen ?? 0}, убито ${r.detail?.killed ?? 0}, острижено ${r.detail?.sheared ?? 0}`)
       if (have(/_wool$/) <= w0 && !strategyInterrupted) return { outcome: 'FAILURE', reason: 'шерсти не прибавилось', events: [] }
-    } else if (skill === 'enterNether') await enterNether(true)
+    } else if (skill === 'enterNether') {
+      delete known.foodReturnLegMs
+      await enterNether(true)
+    }
     // LeaveNether к точке выхода у крепости Края, а не домой (COORD 00:55 S5c: s5c-f3-1 — граф уводил к порталу дома, 12 мин
     // впустую, дальше пешком): при ND_SH_NETHER и известной крепости выход ведёт этап stronghold (viaNetherTo; не вышло — он сам домой).
     else if (skill === 'leaveNether') {
@@ -233,15 +250,22 @@ async function executeStrategy (command, signal) {
         if (SH_NETHER && known.stronghold && !known.endPortal && canLink() && !obsShort()) { await stageRun('stronghold')(); await refresh() }
         if (dim() === 'the_nether' && !died && !pendingExitFrame()) await returnFromNether()
       } finally {
-        // The arrival packet can precede a tactical interruption in the blocked portal mouth.
-        if (foodTrip && !died && state.health > 0 && dim() === 'overworld') {
-          known.foodReturnSeconds = 2 * Math.max(0, gameClock.now() - left) / 1000
-          log(`возврат за едой: ${foodUnits()} порц., ещё один путь туда и обратно ≈ ${Math.round(known.foodReturnSeconds)} с`)
-        }
+        // W130/s5, W132/s8: после прерываний последний участок занимает меньше минуты.
+        // Суммируем сами попытки, без пауз между ними. Переход мог успеть до отмены действия.
+        if (foodTrip && !died && state.health > 0) {
+          known.foodReturnLegMs = (known.foodReturnLegMs || 0) + Math.max(0, gameClock.now() - left)
+          if (dim() === 'overworld') {
+            known.foodReturnSeconds = 2 * known.foodReturnLegMs / 1000
+            delete known.foodReturnLegMs
+            log(`возврат за едой: ${foodUnits()} порц., ещё один путь туда и обратно ≈ ${Math.round(known.foodReturnSeconds)} с`)
+          }
+        } else delete known.foodReturnLegMs
       }
     }
     else if (skill === 'enterEnd') {
       if (!ENDKIT_OFF) await act('kit', { for: 'end' })
+      // Загружаем после регистрации этапов, чтобы не менять их порядок при старте кампании.
+      await require('./stages/end').ensureEndPickaxe(100)
       await checkEndEntry()
       if (!died && dim() === 'overworld') {
         notePortalEyes(await act('stronghold', { mode: 'fill', enter: true, timeoutSeconds: 120 }))
@@ -287,19 +311,24 @@ async function executeStrategy (command, signal) {
       await stageRun('bastion')(true)
       await readMemory()
       if (!nextBastion() && !bastionSearchWanted()) graphFact('bastion', false)
-    } else if (skill === 'findFortress') await stageRun('nether')()
+    } else if (skill === 'findFortress') await stageRun('nether')(true)
     else if (skill === 'bastionGold') await stageRun('bastion')()
     else if (skill === 'bastionMove') await stageRun('bastion')(true)
     else {
       const executor = STAGES.find(entry => entry.name === skill)
       if (!executor) return { outcome: 'FAILURE', reason: `нет навыка ${skill}`, events: [] }
-      await executor.run(command.strategy === 'AcquireWood' ? 5 : command.strategy === 'MineIron' ? true : undefined)
+      await executor.run(command.strategy === 'AcquireWood' ? 5 : command.strategy === 'MineIron' || command.strategy === 'MineBastionIron' ? true : undefined)
     }
     return { outcome: strategyInterrupted ? 'INTERRUPTED' : 'SUCCESS', events: strategyInterrupted ? [{ type: 'tactical_released' }] : [] }
   } catch (error) {
     if (error.stopCampaign) throw error
     return { outcome: error.strategyInterrupted || strategyInterrupted ? 'INTERRUPTED' : 'FAILURE', reason: error.message, events: [] }
-  } finally { signal.removeEventListener('abort', onAbort); setStrategyExecuting(false); setStrategyInterrupted(false) }
+  } finally {
+    if (previousDeadline !== null) setRouteDeadline(previousDeadline)
+    signal.removeEventListener('abort', onAbort)
+    setStrategyExecuting(false)
+    setStrategyInterrupted(false)
+  }
 }
 const intelligence = createCampaignIntelligence({
   observe: intelligenceObservation, call, now: () => gameClock.now(), sleep,

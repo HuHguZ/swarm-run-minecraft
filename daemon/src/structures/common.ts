@@ -34,6 +34,12 @@ function count (bot, re) {
   return n
 }
 
+function villageFoodNeeded (bot) {
+  const portions = count(bot, /^(bread|cooked_[a-z_]+|baked_potato|golden_carrot|apple|carrot)$/) +
+    count(bot, 'hay_block') * 3 + Math.floor(count(bot, 'wheat') / 3)
+  return Math.max(0, 16 - portions)
+}
+
 const WET = /^(water|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/
 
 // Довести клетку шаблона до вида: подойти (по воде — вплавь) и копать то, что прицел видит на луче к ней, пока сама
@@ -41,4 +47,4 @@ const WET = /^(water|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/
 // первый блок на луче (виден), ловушки (TNT, нажимная плита, растяжка), лава и спавнер — не копаются.
 const NO_DIG = /^(tnt|stone_pressure_plate|tripwire|tripwire_hook|lava|bedrock|spawner|trial_spawner|chest|trapped_chest|barrel)$/
 
-export { sleep, dimOf, flat, v3, keyOf, groupNames, groupMin, withTimeout, count, WET, NO_DIG }
+export { sleep, dimOf, flat, v3, keyOf, groupNames, groupMin, withTimeout, count, villageFoodNeeded, WET, NO_DIG }

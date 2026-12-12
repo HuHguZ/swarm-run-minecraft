@@ -55,7 +55,28 @@ async function walkTo (bot, ctl, target, range, ms, stopIf = null, xz = false) {
   }
 }
 
-async function pickUp (bot, ctl, radius, ms) {
+async function pickUp (bot, ctl, radius, ms, mode?: 'barter') {
+  if (mode === 'barter') {
+    // W129/s2: прямой бартер ходил за только что выброшенными стопками.
+    // Запасы пересчитываем после каждого подбора, как при очистке сумки.
+    const drops: typeof import('../drops') = require('../drops')
+    const pack: typeof import('../pack') = require('../pack')
+    const match = (entity, stack) => {
+      if (pack.ignoreDrop(bot, entity)) return false
+      const name = stack?.name
+      if (!name) return true
+      const bag = bot.inventory.items()
+      if (BARTER_FILLER_RE.test(name)) return bag.reduce((n, it) => n + (BARTER_FILLER_RE.test(it.name) ? it.count : 0), 0) < 64
+      if (name === 'spectral_arrow') return countOf(bot, name) < 32
+      return !isBarterJunkItem(name, bag.some(it => /^(flint_and_steel|fire_charge|flint)$/.test(it.name)), bot)
+    }
+    const onStack = async ({ stack, e }) => {
+      if (!stack || pack.fits(bot, stack.name)) return 'go'
+      const room = await pack.makeRoom(bot, { slots: 1, forItem: stack.name, away: e.position, ctl })
+      return room.freed ? 'go' : 'skip'
+    }
+    return drops.collect(bot, ctl, { radius, timeoutMs: ms, match, onStack })
+  }
   const { collectNearbyDrops }: typeof import('../actions') = require('../actions')
   return collectNearbyDrops(bot, ctl, { radius, timeoutMs: ms })
 }

@@ -162,6 +162,10 @@ test('ND_GRAPH_TOOLS_PRICE: arriving with 250 of 260 swings does not start a ste
   const state = nether({ facts: { nether_pick_swings: 250, nether_tools_ready: false } })
   const steps = () => plan(speedrunRegistry({ eyes: 12 }), state, dragonGoal).steps.map(s => s.id)
   assert.ok(withEnv({ ND_GRAPH_TOOLS_PRICE: '0' }, steps).includes('AcquireNetherTools'), 'old gate: a resupply before rods or the bastion')
+  const priced = withEnv({ ND_GRAPH_TOOLS_PRICE: '1' }, steps)
+  assert.ok(['FindBastions', 'FindFortress', 'HuntEndermen'].includes(priced[0]), priced.join(' → '))
+  assert.ok(priced.indexOf('AcquireNetherTools') > 0, '250 swings cover the first search but not the complete trip')
+  state.facts.nether_pick_swings = fact(500, 'observed', 0)
   assert.ok(!withEnv({ ND_GRAPH_TOOLS_PRICE: '1' }, steps).includes('AcquireNetherTools'))
 })
 
@@ -196,6 +200,14 @@ test('ND_GRAPH_RISK_PER_DONE: telemetry mortality is per attempt; a strategy tha
   const risk = (env: string) => withEnv({ ND_GRAPH_RISK_PER_DONE: env }, () => { const r = speedrunRegistry({ eyes: 12 }); applyCosts(r, [model]); return r.get('GetBlazeRods')!.estimateRisk(state) })
   assert.ok(risk('0') < 0.3, 'old: one death in 14 attempts dilutes the 0.74 prior')
   assert.ok(risk('1') > 0.6, 'per completion: 1 − (1 − 1/14)^(1/success) with success (0+1)/16')
+})
+
+test('healthy blaze samples cannot dilute the risk from lost HP', () => {
+  const s = nether({ facts: { fire_resistance_active: true } })
+  const registry = speedrunRegistry()
+  applyCosts(registry, [{ key: 'GetBlazeRods', samples: 500, successes: 500, deaths: 0, deathSamples: 500, medianTicks: 4000, p90Ticks: 8000 }])
+  const risk = registry.get('GetBlazeRods')!.estimateRisk
+  assert.ok(risk({ ...s, health: 10 }) - risk(s) >= 0.34)
 })
 
 test('graph surcharges stay outside the telemetry blend (many survived samples do not dilute a state-specific risk)', () => {

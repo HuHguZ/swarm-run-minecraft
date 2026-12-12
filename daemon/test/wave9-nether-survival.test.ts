@@ -213,6 +213,7 @@ test('W9-1a: ne-gold-first enables safe open ore mining when holding >=18 nugget
       },
       './actions': {
         reachBlock: async () => ({ ok: true }),
+        explore: async () => ({ found: false }),
         mine: async (_s: any, _c: any, opts: any) => {
           openMineCalled = true
           assert.equal(opts.avoidPiglinAggro, true)
@@ -225,6 +226,26 @@ test('W9-1a: ne-gold-first enables safe open ore mining when holding >=18 nugget
     assert.equal(openMineCalled, true, 'must mine visible ore via safe openOre at 35/36 nuggets')
     assert.equal(tunnelCalled, false, 'should not fall back to blocked tunnel when open ore succeeds')
     assert.equal(res.worn, true, `must equip golden_boots after reaching >=36 nuggets: ${JSON.stringify(res)}`)
+    worn = openMineCalled = false
+    nuggets = 21
+    delete bot._ndGoldFirst
+    bot.entity.position = new Vec3(6, 41, -38)
+    orePos.set(6, 35, -52)
+    await mod.goldFirst({ bot }, { aborted: false }, { timeoutSeconds: 60 })
+    assert.equal(openMineCalled, false, 'W120: avoid running down the open ledge over the lava sea')
+    assert.equal(tunnelCalled, true)
+    // W128/s28: the next vein was high above the sea, but 13 blocks below the first.
+    bot.pathfinder.movements = { maxDropDown: 3 }
+    for (const [y, covered] of [[52, true], [63, false]] as const) {
+      worn = openMineCalled = tunnelCalled = false
+      nuggets = 32
+      delete bot._ndGoldFirst
+      bot.entity.position = new Vec3(-20, 65, 8)
+      orePos.set(-9, y, 28)
+      await mod.goldFirst({ bot }, { aborted: false }, { timeoutSeconds: 60 })
+      assert.equal(tunnelCalled, covered, 'route to ore at y=' + y)
+      assert.equal(openMineCalled, !covered)
+    }
   } finally {
     if (savedFlag === undefined) delete process.env.ND_BAST2_OPEN_GOLD
     else process.env.ND_BAST2_OPEN_GOLD = savedFlag

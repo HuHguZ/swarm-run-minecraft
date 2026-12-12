@@ -80,6 +80,34 @@ test('a scouting step that would end in the dusk stops the search (night on the 
   assert.ok(f.context.routeStructureSeconds < 180, 'the budget is kept for the morning')
 })
 
+test('W129/s1: interrupted scouting keeps the actual time spent before mining iron', async () => {
+  const f = fixture()
+  f.context.process = { env: { ND_OW_SCOUT_MS: '60000' } }
+  f.context.routeStructureSeconds = 0
+  let now = 0
+  const legs: number[] = []
+  f.context.gameClock.now = () => now
+  f.context.act = async (method, params) => {
+    if (method === 'explore') {
+      legs.push(params.timeoutSeconds)
+      f.context.state.pos.x++
+      if (legs.length === 2) {
+        now += 13600
+        throw Object.assign(new Error('damage'), { strategyInterrupted: true })
+      }
+      now += params.timeoutSeconds * 1000
+    }
+    return { detail: {} }
+  }
+  assert.equal((await f.run('scoutStructures')).outcome, 'INTERRUPTED')
+  assert.equal(f.context.routeStructureSeconds, 43.6)
+  now += 600000 // recovery outside the scout does not consume its budget
+  await f.run('scoutStructures')
+  assert.deepEqual(legs, [30, 30, 16.4])
+  assert.equal(f.context.routeStructureSeconds, 60)
+  assert.equal(f.facts.structure_search_blocked, undefined)
+})
+
 test('scouting on the surface without food hunts the animals in sight first, once per 90 s', async () => {
   const f = fixture('village')
   f.facts.village_exhausted = fact(true, 'observed', 0)

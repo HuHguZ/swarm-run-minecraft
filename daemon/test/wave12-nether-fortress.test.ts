@@ -78,6 +78,7 @@ test('W12-1a: legTo inside a sealed box with heard Ghast uses closedBore(descend
 // ---------------------------------------------------------------------------
 test('W12-1a: closedBore with descendFirst=3 descends inside sealed box before horizontal tunneling', async () => {
   const pos = new Vec3(43.5, 65, 16.5)
+  let blindFloor = false
   const dugY: number[] = []
   const opened = new Set<string>()
   const NC = loadModuleWithMocks('daemon/src/nether-cover.ts', {
@@ -95,6 +96,7 @@ test('W12-1a: closedBore with descendFirst=3 descends inside sealed box before h
       SPIRAL: [[1, 0], [0, 1], [-1, 0], [0, -1]],
       seen: (_b: any, p: any) => {
         const k = `${p.x},${p.y},${p.z}`
+        if (blindFloor && p.y < 65 && (p.y < 64 || p.x !== 43 || p.z !== 16)) return null
         if (opened.has(k)) return { name: 'air', boundingBox: 'empty', position: p }
         if (p.x === 43 && p.z === 16 && (p.y === 65 || p.y === 66)) return { name: 'air', boundingBox: 'empty', position: p }
         return { name: 'netherrack', boundingBox: 'block', position: p }
@@ -120,6 +122,16 @@ test('W12-1a: closedBore with descendFirst=3 descends inside sealed box before h
   assert.equal(res.down, 3, `must descend 3 blocks before horizontal bore; got down=${res.down}, dugY=${JSON.stringify(dugY)}`)
   assert.equal(Math.floor(pos.y), 62, `bot must drop from y=65 to y=62 under Ghast LOS; got y=${pos.y}`)
   assert.equal(res.ok, true, `must reach horizontal target at lower Y cleanly`)
+  // W128/s29: the floor we stand on can be the last block above a lava sea.
+  pos.set(43.5, 65, 16.5)
+  opened.clear()
+  dugY.length = 0
+  blindFloor = true
+  const ledge = await NC.closedBore({ bot, mcData: {} }, { aborted: false }, { x: 46, z: 16 },
+    { deadline: 600000, maxSteps: 1, descendFirst: 3 })
+  assert.ok(!dugY.includes(64), 'do not dig the only support above an unobserved landing')
+  assert.equal(ledge.moved, 0, 'a blind floor cannot be counted as a level step')
+  assert.deepEqual(pos, new Vec3(43.5, 65, 16.5))
 })
 
 // ---------------------------------------------------------------------------

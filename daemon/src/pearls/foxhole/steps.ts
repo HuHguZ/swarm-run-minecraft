@@ -20,6 +20,23 @@ export interface FoxTick {
 // Раз в 30 с — почему некого звать (прежнее huntFoxhole._why).
 const pokeWhy: { at?: number } = {}
 
+// W131/s2: над ямой GoalNearXZ уже достигнута, хотя жемчуг на крыше вне рамки игрока.
+// Штатный подбор учитывает высоту пола, движение предмета и ответ сервера.
+async function collectFoxPearls (fh: FoxHunt, lying: any[], timeoutMs: number) {
+  const { bot, ctl } = fh
+  const drops: typeof import('../../drops') = require('../../drops')
+  const canContinue = () => !fh.endermen().some(e => fh.angry(e) && e.position.distanceTo(bot.entity.position) < 6)
+  for (const e of lying) {
+    if (ctl.aborted || !canContinue()) break
+    if (!bot.entities[e.id] || lavaAround(bot, e.position)) continue
+    const outcome = await drops.pickOne(bot, ctl, { id: e.id, e }, { timeoutMs, canContinue })
+    if (outcome !== 'picked' && outcome !== 'gone' && !ctl.aborted && canContinue()) {
+      fh.skip.set(e.id, gameClock.now() + 15000)
+      log('окоп: жемчуг остался лежать', { id: e.id, why: outcome })
+    }
+  }
+}
+
 export function stepLimits (fh: FoxHunt): Turn {
   const { bot } = fh
   if (countOf(bot, 'ender_pearl') >= fh.want) return 'stop'
@@ -117,19 +134,12 @@ export async function stepStrike (fh: FoxHunt, tick: FoxTick): Promise<Turn> {
       const at = near.position.clone()
       await sleep(1500)
       const had = countOf(bot, 'ender_pearl')
-      const lying = (Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'item' && e.position && fh.isPearl(e) && e.position.distanceTo(at) < 8 && !lavaAround(bot, e.position))
+      const lying = ents(bot).filter(e => e && e.name === 'item' && e.position && fh.isPearl(e) && e.position.distanceTo(at) < 8 && !lavaAround(bot, e.position))
       r.drop = lying.length
       // Не подобралось из ямы само, злых рядом нет — выйти и подобрать.
       if (lying.length && !fh.endermen().some((e : any) => fh.angry(e) && !fh.ignored(e) && e.position.distanceTo(bot.entity.position) < 12)) {
         if (await foxExit(bot, ctl, mcData, fh.fox)) {
-          for (const it of (lying as any)) {
-            if (!bot.entities[it.id] || ctl.aborted) continue
-            // S1e: до 1 бл. по горизонтали, а не «в клетку предмета» (лаборатория s1e-L3: 18 убийств → подобрано 2, «собрал лежащий
-            // жемчуг got 0» ×122 — жемчуг на крыше окопа и на наростах, клетка недостижима); коробка подбора (+1 вширь, +0.5 вверх)
-            // достаёт его с соседней клетки.
-            await walkTo(bot, ctl, it.position, 1, 5000, () => fh.endermen().some((e : any) => fh.angry(e) && e.position.distanceTo(bot.entity.position) < 6), true)
-            await sleep(300)
-          }
+          await collectFoxPearls(fh, lying, 5000)
           await foxEnter(bot, ctl, fh.fox)
         }
       }
@@ -277,16 +287,12 @@ export async function stepLying (fh: FoxHunt): Promise<Turn> {
   // 5б. Жемчуг лежит рядом (выпал, а подобрать не дали злые, или с прошлого
   // вызова) — злых поблизости нет: выйти и собрать (основной бот 29.09 18:09:
   // «drop 1, got 0» — единственный за 400 с жемчуг остался лежать).
-  const lying = (Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'item' && e.position && fh.isPearl(e) &&
+  const lying = ents(bot).filter(e => e && e.name === 'item' && e.position && fh.isPearl(e) && !fh.skipped(e) &&
     e.position.distanceTo(bot.entity.position) < 16 && !lavaAround(bot, e.position))
   if (lying.length && !fh.endermen().some((e : any) => fh.hot(e) && e.position.distanceTo(bot.entity.position) < 10)) {
     const had = countOf(bot, 'ender_pearl')
     if (await foxExit(bot, ctl, mcData, fh.fox)) {
-      for (const it of (lying as any)) {
-        if (!bot.entities[it.id] || ctl.aborted) continue
-        await walkTo(bot, ctl, it.position, 1, 6000, () => fh.endermen().some((e : any) => fh.angry(e) && e.position.distanceTo(bot.entity.position) < 6), true)
-        await sleep(300)
-      }
+      await collectFoxPearls(fh, lying, 6000)
     }
     log('окоп: собрал лежащий жемчуг', { lying: lying.length, got: countOf(bot, 'ender_pearl') - had })
     return 'next'

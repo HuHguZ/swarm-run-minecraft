@@ -41,6 +41,75 @@ test('W103: walking the last visible stretch to the bastion retains the tunnel p
   assert.equal(legs[0].ironOk, false)
 })
 
+test('W131/s2: a remembered bastion does not reserve the only pick on the way home', async () => {
+  for (const [home, spare] of [[true, false], [true, true], [false, false]]) {
+    const state = { health: 20, food: 11, dimension: 'the_nether', pos: { x: 93, y: 58, z: 67 },
+      inventory: { iron_pickaxe: 1, stone_pickaxe: spare ? 1 : 0, ender_pearl: 2, netherrack: 896 } }
+    const portal = { x: 10, y: 84, z: -2 }
+    const args = []
+    const c = campaign(state, { pickLeft: 23 }, (method, p) => {
+      if (method === 'nether_tunnel') { args.push(p.ironOk); state.pos = { ...portal } }
+      return {}
+    })
+    c.known.bastions = [{ key: 'бастион (ад)', x: 116, y: 55, z: 60 }]
+    assert.equal(await c.goToward(portal, 4, 1, null, { home }), true)
+    assert.deepEqual(args, [home && !spare])
+  }
+})
+
+test('W129/s3: arriving home hungry with no food cannot regenerate by waiting, and a deferred hunt keeps the trip cost', async () => {
+  const { NETHER } = require('../src/speedrun-defaults')
+  assert.equal(NETHER.ND_HEAL_WORLD_STATE, '1')
+  const state = { health: 9, food: 13, dimension: 'the_nether', pos: { x: 10, y: 84, z: 0 },
+    playPolicy: { mode: 'speedrun' }, inventory: { stone_pickaxe: 1, netherrack: 64 } }
+  const calls = []
+  const c = campaign(state, { night: true, surface: true, foes: 0, free: 20 }, method => {
+    calls.push(method)
+    if (method === 'portal') {
+      state.dimension = 'overworld'
+      state.pos = { x: 65, y: 71, z: -5 }
+    }
+    return {}
+  }, { env: { ND_HEAL_WORLD_STATE: NETHER.ND_HEAL_WORLD_STATE } })
+  c.known.netherPortal = { ...state.pos }
+  c.known.portal = { x: 65, y: 71, z: -5 }
+  await c.rest()
+  assert.equal(state.dimension, 'overworld')
+  assert.equal(calls.filter(s => s === 'wait').length, 0)
+  c.known.foodReturnSeconds = 355
+  await c.runStage('food')
+  assert.equal(c.known.foodReturnSeconds, 355)
+  assert.equal(calls.filter(s => s === 'portal').length, 1)
+})
+
+test('W128/s29: in scan range, hand a stalled return leg to the portal approach before detouring away', async () => {
+  for (const code of ['TIMEOUT', 'ROUTE_BLOCKED', 'BRUTE_MEMORY_REPLAN', 'DAMAGE', 'TACTICAL']) {
+    const state = { health: 4, food: 0, dimension: 'the_nether', pos: { x: 13, y: 68, z: 3 },
+      inventory: { stone_pickaxe: 1, cobblestone: 5 }, tactics: { threatLevel: 1 } }
+    const calls: string[] = []
+    const budgets: number[] = []
+    const c = campaign(state, { free: 20 }, (method, params) => {
+      if (method === 'goto') {
+        calls.push(method)
+        budgets.push(params.timeoutSeconds)
+        const status = code === 'TIMEOUT' ? 'timeout' : code === 'ROUTE_BLOCKED' ? 'done' : code === 'BRUTE_MEMORY_REPLAN' ? 'failed' : 'interrupted'
+        return { rpcResult: { status, code, state, events: [] } }
+      }
+      if (method === 'portal') {
+        calls.push(params.mode)
+        state.dimension = 'overworld'
+      }
+      return {}
+    }, { env: { ND_BASTION_WALK_RECEIPT: '1' } })
+    c.known.netherPortal = { x: 1, y: 74, z: 7 }
+    c.stage('ReturnHomeForSupply')
+    const terrain = code === 'TIMEOUT' || code === 'ROUTE_BLOCKED'
+    assert.equal(await c.returnFromNether(), terrain, code)
+    assert.deepEqual(calls, terrain ? ['goto', 'enter'] : ['goto'], code)
+    assert.ok(budgets[0] <= 20, '14 blocks to the frame should not start a two-minute goto')
+  }
+})
+
 test('W106: a nearby return portal may retry a terrain stall, but a brute holding the same pocket needs a new route', async () => {
   for (const code of ['BRUTE_MEMORY_REPLAN', 'NO_PATH']) {
     const state = { health: 20, food: 6, dimension: 'the_nether', pos: { x: 3, y: 46, z: 27 },
@@ -286,10 +355,15 @@ test('подъём без блоков: порода вокруг киркой, 
 
 test('руда над головой не по кирке: шаг вбок штреком и снова наверх (cl-f 14.10: медь над деревянной киркой)', async () => {
   const state: Record<string, any> = { health: 20, food: 20, dimension: 'overworld', pos: { x: -31, y: 25, z: -70 }, inventory: { wooden_pickaxe: 1, cobblestone: 40 } }
-  const situation: Record<string, any> = { surface: false, pickLeft: 98 }
+  const situation: Record<string, any> = { surface: false, pickLeft: 36 }
   const tunnels = []
   const c = campaign(state, situation, (method, params) => {
-    if (method === 'tunnel') { tunnels.push(params.direction); state.pos = { ...state.pos, x: state.pos.x + 4 }; return {} }
+    if (method === 'tunnel') {
+      assert.equal(params.hand, true, 'обход на выходе разрешён даже при остатке меньше резерва на возврат')
+      tunnels.push(params.direction)
+      state.pos = { ...state.pos, x: state.pos.x + 4 }
+      return {}
+    }
     if (method === 'surface') {
       if (tunnels.length) { situation.surface = true; return { out: true } }
       return { out: false, stopped: 'для copper_ore нужна кирка получше (copper_pickaxe / stone_pickaxe / iron_pickaxe / diamond_pickaxe)' }

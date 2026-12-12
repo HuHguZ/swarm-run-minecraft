@@ -1,4 +1,5 @@
-import { campaignTs, withSetters } from './campaign-source'
+import { campaignSocket, campaignTs, campaignVm, daemonReply, withSetters } from './campaign-source'
+import { withClockFixture } from './clock-fixture'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
@@ -10,11 +11,12 @@ const Vec3: typeof import('vec3').Vec3 = require('vec3')
 // refuge-body — ES-модуль: bodySource превращает импорты в require (заглушки ниже — по spec).
 const source = bodySource(path.join(__dirname, '../src/survival/refuge-body.ts'))
 
-function fixture({ kind = 'box', mode = 'speedrun', held = 'no_food', sealed = true, pocket = 2, untilDawn = false } = {}) {
+function fixture({ kind = 'box', mode = 'speedrun', held = 'no_food', sealed = true, pocket = 2, untilDawn = false,
+  dimension = 'overworld', hp = 12 } = {}) {
   let now = 1000
   const calls: string[] = []
   const cell = new Vec3(8, 53, 8)
-  const bot = { health: 12, food: 10, entity: { position: cell.offset(.5, 0, .5) } }
+  const bot = { health: hp, food: 10, game: { dimension }, entity: { position: cell.offset(.5, 0, .5) } }
   const session = { bot, playPolicy: { mode }, journal: { append() {} } }
   const look = () => ({ blocks: 64, cell: { cell, blocks: 2 }, canBreakOut: true, pocket, foes: 1 })
   const hold = { ate: [], why: held }
@@ -34,8 +36,21 @@ function fixture({ kind = 'box', mode = 'speedrun', held = 'no_food', sealed = t
   } }
   vm.runInNewContext(source, cjsContext(context))
   return { calls, run: () => exported.exports.refugeBody(session, { aborted: false }, { t0: 1000, minHp: 16, deadline: 121000,
-    out: { how: 'none', code: 'OK', hp0: 12, steps: [], untilDawn }, step: () => {}, hurts: [] }) }
+    out: { how: 'none', code: 'OK', hp0: hp, steps: [], untilDawn }, step: () => {}, hurts: [] }) }
 }
+
+test('W130/s5: при 17 HP в закрытом кармане Ада можно продолжать штрек без 180 с ожидания', async () => {
+  const cfg = { kind: 'pocket', hp: 17, held: 'healed', dimension: 'the_nether' }
+  const f = fixture(cfg)
+  const result = await f.run()
+  assert.equal(result.stayed, true)
+  assert.equal(result.seconds, 0)
+  assert.deepEqual(f.calls, [])
+  for (const other of [{ pocket: 0 }, { held: 'breached' }, { mode: 'casual' }, { dimension: 'overworld' }]) {
+    const r = await fixture({ ...cfg, ...other }).run()
+    assert.notEqual(r.stayed, true)
+  }
+})
 
 for (const kind of ['box', 'pocket']) test(`speedrun ${kind} returns its actual no-food receipt while preserving cover`, async () => {
   const f = fixture({ kind })
@@ -104,6 +119,37 @@ test('the actual refuge caller hands a no-food underground receipt to the existi
   assert.equal(r.detail, f.detail)
   assert.deepEqual(f.calls, ['refuge', 'tunnel'])
 })
+
+for (const blocked of ['rock', 'attack', 'open']) {
+  test(`W133/s11: an underground retreat only retries directions from the same safe cell (${blocked})`, async () => {
+    const state = { health: 12, food: 13, dimension: 'overworld', pos: { x: 5, y: -27, z: -130 },
+      inventory: { iron_pickaxe: 1, cobblestone: 71 }, playPolicy: { mode: 'speedrun' } }
+    const sit = { surface: false, foes: 1, work: { sealed: blocked !== 'open', roof: true, walls: blocked === 'open' ? 2 : 4 } }
+    const directions: string[] = []
+    let responses = 0
+    const socket = campaignSocket(daemonReply(state, sit, (method, p) => {
+      if (method !== 'tunnel') return {}
+      directions.push(p.direction)
+      if (p.direction !== 'north') return { walked: 10 }
+      return { stopped: 'zombie в 4.5 блоках впереди на 6,-27,-134', walked: 0,
+        threat: { rockBetween: blocked !== 'attack', inPath: true } }
+    }))
+    const c = campaignVm(`
+      state = testState; sit = testSit
+      answerThreat = async () => { relocate(); await sense() }
+      module.exports = { tunnelAway }
+    `, { socket, wrap: withClockFixture, globals: { testState: state, testSit: sit, relocate: () => {
+      responses++
+      state.pos = { x: 33, y: -17, z: -178 }
+      state.health = 9
+      sit.foes = 0
+      sit.work.sealed = true
+    } } }).module.exports
+    assert.equal(await c.tunnelAway('NO_FOOD', { how: 'box', hp: 12, stayed: true }), true)
+    assert.equal(responses, blocked === 'rock' ? 0 : 1)
+    assert.deepEqual(directions, blocked === 'rock' ? ['north', 'east'] : ['north'])
+  })
+}
 
 for (const options of [{ surface: true }, { inWater: true }, { foes: 0 }, { code: 'OK' }]) {
   test(`the refuge caller preserves its other response for ${JSON.stringify(options)}`, async () => {

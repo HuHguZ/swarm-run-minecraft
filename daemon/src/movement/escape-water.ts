@@ -4,15 +4,40 @@ import * as gameClock from '../game-clock'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import * as geometry from '../navigation/geometry'
 import { sleep, xyz } from './basics'
-import { inWater, findSwimRoute, headWet, dryFooting, airTicks, idleBreath, airAbove, swimUpTicks, waterCell, breathCell } from './water'
+import { inWater, findSwimRoute, headWet, dryFooting, airTicks, idleBreath, airAbove, swimUpTicks, waterCell, breathCell, owAirEmergency } from './water'
 import { lazyBuild, lazyItems, lazyPick } from './lazy'
 import { recoveryTarget } from '../session/surface-walk'
+
+export function swimPathTicks (bot, steps: number) {
+  return Math.ceil(steps * ((1 - ((bot.food ?? 20) > 6 ? .9 : .8)) / (.02 * .98)))
+}
+
+// W124 s6: на плаву копка ещё в пять раз медленнее, а без гребка тело уходит от потолка.
+// Оставляем две клетки под потолком. Бонус к копке даёт только реальная посадка на опору.
+export async function braceRoofDig (bot, ctl, roof, remainingMs) {
+  const floor = roof.position.offset(0, -3, 0)
+  bot.setControlState('jump', true)
+  if (bot.entity.position.y < floor.y + 1) return
+  const tools: typeof import('../tools') = require('../tools')
+  const floatingMs = tools.bestFor(bot, roof).ms
+  const timeoutMs = Math.min(1500, remainingMs, floatingMs * (1 - 1 / 5))
+  const until = gameClock.now() + timeoutMs
+  if (bot.blockAt(floor)?.name === 'water' && timeoutMs > 0) {
+    await lazyBuild().placeBlockAt(bot, floor, {
+      timeoutMs, honest: true, exactAim: true, steady: true, visibleOccupantsOnly: true, ctl
+    }).catch(() => {})
+  }
+  if (ctl.aborted || bot.blockAt(floor)?.boundingBox !== 'block') return
+  bot.setControlState('jump', false)
+  while (!ctl.aborted && !bot.entity.onGround && gameClock.now() < until) await sleep(50)
+  if (!ctl.aborted && !bot.entity.onGround) bot.setControlState('jump', true)
+}
 
 // Follow the connected swim route with manual controls: the old direct line to
 // the bank could point through a wall while jump stayed stuck under a roof.
 // Итог escapeWater: был ли в воде, вышел ли, куда плыл (target) и разбор выхода (exit, kind, eye, feet…).
 interface WaterEscape { ok: boolean; wasInWater: boolean; error?: string; target?: { x: number; y: number; z: number } | null; [key: string]: any }
-export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = false, radius = 8 }: any = {}): Promise<WaterEscape> {
+export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = false, radius = 8, breathOnly = false }: any = {}): Promise<WaterEscape> {
   if (!inWater(bot)) return { ok: true, wasInWater: false, error: undefined }
 
   try { bot.pathfinder.setGoal(null) } catch {}
@@ -41,6 +66,7 @@ export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = 
     let opened = false
     let wide = null, wideAt = 0, diveTo = null
     while (gameClock.now() < deadline && !ctl.aborted && !dryFooting(bot)) {
+      if (breathOnly && !headWet(bot)) { exit = 'breathing'; break }
       // Вернуть управление разведке: продолжать грести в водопад не выход на берег.
       if (!bot._ndOwSurfaceRecovering && process.env.ND_OW_SURFACE_RECOVER === '1' && recoveryTarget(bot)) { exit = 'surface-drop'; break }
       if (waterToward && Math.hypot(waterToward.x + .5 - bot.entity.position.x, waterToward.z + .5 - bot.entity.position.z) <= .35 && bot.entity.position.y >= waterToward.y) waterToward = null
@@ -66,18 +92,18 @@ export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = 
       }
       // Воздух кончается, а в 8 бл. его нет (затопленный штрек, cl-ac/cl-ai 14.10: утонул в 1–2 бл. от своего хода) — шире:
       // поиск при нехватке воздуха кончается на первом воздухе, так что широкий круг дёшев.
-      let route = plan({ visibleOnly: budget || visibleOnly, radius }) ||
-        (radius < 16 && (budget || (bot.oxygenLevel ?? 20) <= 8) && headWet(bot) ? plan({ visibleOnly: budget || visibleOnly, radius: 16, rise: 16 }) : null)
+      let route = plan({ visibleOnly: budget || visibleOnly, radius, breathOnly }) ||
+        (radius < 16 && (budget || (bot.oxygenLevel ?? 20) <= 8) && headWet(bot) ? plan({ visibleOnly: budget || visibleOnly, radius: 16, rise: 16, breathOnly }) : null)
+      if (breathOnly && (!route || route.kind === 'water')) { exit = 'no-route'; break }
       // A previously observed opening stays the goal until reached or invalidated by blocks.
       if (budget) waterToward = route?.kind === 'water' ? route.target : null
       if (budget && headWet(bot)) {
         breathBudget = Math.max(0, airTicks(bot) + 20)
         // ETA uses the reviewed water acceleration/drag; the air deadline determines whether shore needs a breath stop.
-        const stepTicks = (1 - ((bot.food ?? 20) > 6 ? .9 : .8)) / (.02 * .98)
-        etaTicks = route ? Math.ceil(route.path.length * stepTicks) : Infinity
+        etaTicks = route ? swimPathTicks(bot, route.path.length) : Infinity
         if (route?.kind === 'land' && etaTicks > breathBudget) {
           route = plan({ visibleOnly: true, radius: 16, rise: 16, breathOnly: true }) || route
-          etaTicks = Math.ceil(route.path.length * stepTicks)
+          etaTicks = swimPathTicks(bot, route.path.length)
         }
       }
       target = route?.target || null
@@ -97,6 +123,11 @@ export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = 
           opened = true
           try {
             if (budget) bot.clearControlStates()
+            if (budget && bot.ndPlayPolicy?.mode === 'speedrun' && !bot.entity.onGround && owAirEmergency(bot)) {
+              await braceRoofDig(bot, ctl, roof, Math.min(lifeTicks() * 50, deadline - gameClock.now()))
+              if (ctl.aborted || gameClock.now() >= deadline) break
+              if (!headWet(bot) || !lazyPick().blockSeen(bot, roof.position)) continue
+            }
             await lazyItems().equipBestTool(bot, roof)
             if (ctl.aborted) break
             // The watchdog is the body's remaining air/HP, not another arbitrary dig timeout.

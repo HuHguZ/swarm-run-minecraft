@@ -178,6 +178,7 @@ function stateSummary (bot, extra: any = {}) {
     defense: defenseOf(wornNow),
     offHand: readOffHand(bot),
     inventory: items,
+    pickLeft: (require('./items') as typeof import('./items')).toolBudget(bot, 'pickaxe'),
     antidote: require('./pvp/antidotes').antidoteReport(bot),
     attackArrows: ranged.arrowCount(bot),
     loadedCrossbow: ranged.crossbows(bot).some(({ item, info }) => info.loaded && ranged.offensiveLoaded(bot, item) && (info.ammo !== 'firework' || info.stars > 0)),

@@ -57,6 +57,27 @@ test('у известного спавнера кампания начинает
   assert.equal(returns, 0, 'открытый бой не требует отдельного этапа стрел')
   assert.equal(state.inventory.blaze_rod, 7)
 })
+test('W125/s17: после короткой второй разведки не тратим последние секунды FindFortress на сборы к третьей', async () => {
+  for (const found of [false, true]) {
+    const clock = { t: 100000 }
+    const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: -13, y: 90, z: 89 },
+      inventory: { stone_pickaxe: 2, netherrack: 80, cooked_beef: 8, ender_pearl: 12 }, armor: { head: 'golden_helmet' } }
+    const scout: number[] = [], preparations: number[] = []
+    const c = campaign(state, { pickLeft: 260, foes: 0 }, (method, params) => {
+      if (method !== 'fortress') return {}
+      scout.push(params.timeoutSeconds)
+      const seconds = scout.length === 1 ? 296.4 : 54.2
+      clock.t += seconds * 1000
+      return { found: found && scout.length === 2, seconds, walked: 10 }
+    }, { clock })
+    c.hooks({ recoverGuard: async () => {}, spares: async () => { preparations.push(clock.t) } })
+    const result = await c.executeStrategy({ skill: 'findFortress', strategy: 'FindFortress' }, new AbortController().signal)
+    assert.deepEqual(scout, [300, 58])
+    assert.deepEqual(preparations, [100000, 396400])
+    assert.equal(result.outcome, 'SUCCESS', result.reason)
+    assert.equal(!!c.known.fortress, found)
+  }
+})
 test('new observed fortress stops continue the search before rods instead of triggering a five-minute home trip', async () => {
   const state: any = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 162, y: 75, z: -49 },
     inventory: { iron_pickaxe: 1, stone_pickaxe: 2, iron_sword: 1, cooked_beef: 12 } }
@@ -349,13 +370,14 @@ test('failed Nether search retries on changed evidence or eight-block displaceme
   state.tactics = { threatLevel: 2 }
   assert.equal(context.isBlocked(), false, 'the physical threat changed')
 })
-for (const change of ['position', 'geometry']) test(`a blocked fortress search creates its own new ${change} before another search`, async () => {
+for (const change of ['position', 'geometry', 'blaze sighting']) test(`a blocked fortress search creates its own new ${change} before another search`, async () => {
   const state: any = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 0, y: 64, z: 0 },
     inventory: { iron_pickaxe: 1, iron_sword: 1, cooked_beef: 12, cobblestone: 64 } }
   let attempts = 0, advances = 0, waits = 0
   const c = campaign(state, { foes: 0, pickLeft: 400 }, (method, params) => {
     if (method === 'fortress' && params.mode === 'advance') {
       advances++
+      if (change === 'blaze sighting') return { hops: [{ handover: true }], blazes: { seen: 2, nearest: 10 }, frontierTried: 0 }
       if (change === 'position') state.pos.x += 8
       return { advanced: true, frontierTried: 1, frontierRevision: change === 'geometry' ? 2 : 1 }
     }
@@ -415,6 +437,35 @@ test('the shared Nether stage advances a failed view before repeating spawner se
   await c.runStage('nether')
   await c.runStage('nether')
   assert.deepEqual(modes, ['spawner', 'advance', 'spawner'])
+})
+test('fortress advance hands visible blazes straight to combat even when the last food was eaten en route', async () => {
+  const state: any = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 0, y: 64, z: 0 },
+    inventory: { iron_pickaxe: 1, iron_sword: 1, cooked_beef: 4, cobblestone: 64 } }
+  const calls: string[] = []
+  let fight
+  const c = campaign(state, { foes: 0, pickLeft: 400 }, (method, params) => {
+    if (method === 'fortress') {
+      calls.push(params.mode)
+      if (params.mode === 'advance') {
+        state.inventory.cooked_beef = 0
+        return { hops: [{ handover: true }], blazes: { seen: 2, nearest: 10 } }
+      }
+      return { found: false, explored: 1, frontierRevision: 1, stopped: 'not visible' }
+    }
+    if (method === 'blaze') {
+      calls.push(method)
+      fight = params
+      state.inventory.blaze_rod = 7
+    }
+    return {}
+  })
+  c.known.fortress = { x: 32, y: 64, z: 0 }
+  c.hooks({ recoverGuard: async () => {}, spares: async () => {} })
+  await c.runStage('nether')
+  await c.runStage('nether')
+  assert.deepEqual(calls, ['spawner', 'advance', 'blaze'])
+  assert.equal(fight.rods, 2, 'only plan for the visible group until a spawner is found')
+  assert.ok(fight.homeRods > fight.rods, 'the campaign retains the full rod target')
 })
 test('a calm failed Nether search takes its own new exploration action, never idle wait; unchanged failed actions are finite', async()=>{
   const state:any={health:20,food:20,dimension:'the_nether',pos:{x:-8,y:64,z:69},inventory:{iron_pickaxe:1,stone_pickaxe:1,iron_sword:1,cooked_mutton:8,cobblestone:64,crafting_table:1}}

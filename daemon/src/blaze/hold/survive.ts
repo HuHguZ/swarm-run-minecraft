@@ -232,15 +232,18 @@ export async function stepSafety (hs: HoldState, t: Tick): Promise<Turn> {
 // удара (SmallFireball.onHitBlock), и тело в ней горит 8 с (FireBlock.
 // entityInside). Замер 8: 7 хп огня без единого попадания шара. Шаг на
 // соседнюю клетку без огня — раньше щита.
+export function fireExitCell (bot, feet) {
+  const { standable }: typeof import('../../walkable') = require('../../walkable')
+  return DOOR_SIDES.map(d => feet.plus(d)).find(q => standable(bot, q) && !lavaNear(bot, q, 1))
+}
+
 export async function stepOutOfFire (hs: HoldState, t: Tick): Promise<Turn> {
   const { bot, out, setPhase } = hs
   {
     const feet = bot.entity.position.floored()
     const inFire = [feet, feet.offset(0, 1, 0)].some(q => { const b = bot.blockAt(q); return b && /fire/.test(b.name) })
     if (inFire) {
-      const { standable }: typeof import('../../walkable') = require('../../walkable')
-      const to = DOOR_SIDES.map(d => feet.plus(d)).find(q => standable(bot, q) && !lavaNear(bot, q, 1) &&
-        ![q, q.offset(0, 1, 0)].some(c => { const b = bot.blockAt(c); return b && /fire/.test(b.name) }))
+      const to = fireExitCell(bot, feet)
       if (to) {
         await setShield(hs, false)
         setPhase('из огня')

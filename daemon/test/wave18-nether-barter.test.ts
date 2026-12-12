@@ -87,6 +87,189 @@ test('W18-1: recentMemoryFoes expires after 45s and filters out other bastion fl
   assert.equal(pickTrader([{ id: 9, name: 'piglin', baby: false, angry: false, dist: 5, pos: { x: -95, y: 41, z: 20 } }], [], new Set())?.id, 9)
 })
 
+test('W125: после проверки окна seek осматривает сторону звука до возврата в штрек, исключая опасные зоны', async () => {
+  const env = process.env.ND_BARTER_TRADER_MEMORY
+  process.env.ND_BARTER_TRADER_MEMORY = '1'
+  const world = {}
+  const exit = new Vec3(36, 60, 14), sound = new Vec3(59, 63, 30)
+  const bot = { world, health: 20, game: { dimension: 'the_nether' }, entity: { position: new Vec3(47, 63, 30) },
+    _ndBastionExit: { world, at: exit }, entities: {}, blockAt: () => ({ boundingBox: 'block' }),
+    inventory: { items: () => [{ name: 'gold_ingot', count: 32 }] } }
+  const destinations = []
+  const restore = [
+    stubModule('../src/bastion/take-gold-block', { goldWorn: () => true, inLava: () => false }),
+    stubModule('../src/perception/eyes', { entities: () => [] }),
+    stubModule('../src/brute-memory', { observe() {}, spots: () => [], riskNear: () => ({ cost: 0 }) }),
+    stubModule('../src/bastion/trader-memory', { hints: () => [{ source: 'sound', origin: bot.entity.position, position: sound, dir: 'east', band: 'средне' }] }),
+    stubModule('../src/tunnel', { lowUses: () => 494, highPickUses: () => 0, ownSet: () => new Set(),
+      tunnelTo: async (_s, ctl, target) => { destinations.push(target); ctl.aborted = true; return { ok: true } } }),
+    stubModule('../src/pearls/common', { walkTo: async (_bot, ctl, to) => {
+      destinations.push(new Vec3(to.x, to.y, to.z)); ctl.aborted = true; return { ok: false }
+    } })
+  ]
+  const fresh = reloadFresh('../src/pearls/seek')
+  try {
+    for (const strictAvoid of [false, true]) {
+      const result = await fresh.mod.seek({ bot }, { aborted: false }, {
+        fromBarterCover: true, timeoutSeconds: 240, strictAvoid, avoid: { x: 59, z: 30, r: 8 }
+      })
+      assert.equal(result.spent, 0)
+      assert.equal(result.rounds, 0)
+    }
+    assert.deepEqual(destinations, [sound, exit])
+  } finally {
+    fresh.restore()
+    for (const fn of restore) fn()
+    if (env === undefined) delete process.env.ND_BARTER_TRADER_MEMORY
+    else process.env.ND_BARTER_TRADER_MEMORY = env
+  }
+})
+
+test('W130/s5: without a pick, approach to lure range and switch to a nearer visible trader on the way', async () => {
+  const old = process.env.ND_SEEK_LURE
+  process.env.ND_SEEK_LURE = '1'
+  const ctl = { aborted: false }
+  const ingots = { name: 'gold_ingot', count: 36 }
+  const bot = { health: 20, game: { dimension: 'the_nether' }, entity: { position: new Vec3(105, 50, 34) }, entities: {},
+    inventory: { items: () => [ingots] }, pathfinder: { movements: { canDig: true } } }
+  const far = { name: 'piglin', id: 4831, seen: true, pos: new Vec3(142, 50, 34), dist: 37 }
+  const close = { name: 'piglin', id: 4818, seen: false, pos: new Vec3(105, 50, 42), dist: 8 }
+  const restore = [
+    stubModule('../src/bastion/take-gold-block', { goldWorn: () => true, inLava: () => false }),
+    stubModule('../src/perception/eyes', { entities: () => [far, close] }),
+    stubModule('../src/brute-memory', { observe() {}, spots: () => [] }),
+    stubModule('../src/tunnel', { lowUses: () => 0, highPickUses: () => 0 }),
+    stubModule('../src/sealed', { bodyCells: () => [bot.entity.position] }),
+    stubModule('../src/pearls/common', { walkTo: async (_bot, _ctl, to, range, _ms, stop) => {
+      assert.equal(to.x, far.pos.x)
+      assert.equal(range, 9)
+      assert.equal(bot.pathfinder.movements.canDig, false)
+      assert.equal(stop(), false, 'hidden piglin must not divert the path')
+      close.seen = true
+      assert.equal(stop(), true)
+      return { ok: false, error: 'опасность рядом' }
+    } }),
+    stubModule('../src/pearls/lure', { lureTrade: async (_session, _ctl, _bot, drop) => {
+      assert.ok(drop.z > bot.entity.position.z && drop.x === bot.entity.position.x)
+      ingots.count--
+      ctl.aborted = true
+      return { tossed: 1, taken: 1 }
+    } })
+  ]
+  const fresh = reloadFresh('../src/pearls/seek')
+  try {
+    const result = await fresh.mod.seek({ bot }, ctl, { timeoutSeconds: 60 })
+    assert.equal(result.spent, 1)
+    assert.equal(bot.pathfinder.movements.canDig, true)
+  } finally {
+    fresh.restore()
+    for (const reset of restore.reverse()) reset()
+    if (old === undefined) delete process.env.ND_SEEK_LURE
+    else process.env.ND_SEEK_LURE = old
+  }
+})
+
+test('W132/s8: after a dry search, revisit another proven trading floor once, without assuming the trader is still there', async () => {
+  const env = process.env.ND_BARTER_TRADER_MEMORY
+  process.env.ND_BARTER_TRADER_MEMORY = '1'
+  const world = {}, above = new Vec3(125, 51, 35), pocket = new Vec3(137, 37, 46)
+  const gold = { name: 'gold_ingot', count: 8 }
+  const bot: any = { world, health: 20, game: { dimension: 'the_nether' }, entity: { position: above }, entities: {},
+    inventory: { items: () => [gold] }, blockAt: () => ({ name: 'blackstone', boundingBox: 'block' }) }
+  const walks = []
+  let visible = true, attempts = 0, swings = 0
+  const bores = []
+  const restore = [
+    stubModule('../src/bastion/take-gold-block', { goldWorn: () => true, inLava: () => false }),
+    stubModule('../src/perception/eyes', { entities: () => visible
+      ? [{ id: 17072, name: 'piglin', seen: true, pos: bot.entity.position.offset(6, 0, 0), dist: 6 }] : [] }),
+    stubModule('../src/brute-memory', { observe() {}, spots: () => [], riskNear: () => ({ cost: 0 }) }),
+    stubModule('../src/bastion/trader-memory', { traders: () => [] }),
+    stubModule('../src/tunnel', { lowUses: () => swings, highPickUses: () => 0, ownSet: () => new Set() }),
+    stubModule('../src/nether-cover', { closedBore: async (_s, _c, target, opts) => {
+      bores.push({ target, radius: opts.arrivalRadius })
+      swings = 0
+      return { ok: false }
+    } }),
+    stubModule('../src/sealed', { bodyCells: () => [bot.entity.position] }),
+    stubModule('../src/pearls/common', { barterFreeSlots: () => 10, walkTo: async (_bot, _ctl, to, _range, _ms, _stop, xz) => {
+      walks.push({ to, xz })
+      return { ok: false, error: 'no path' }
+    } }),
+    stubModule('../src/pearls/lure', { lureTrade: async () => {
+      attempts++
+      const taken = gold.count
+      gold.count = 0
+      return { tossed: taken, taken }
+    } })
+  ]
+  const fresh = reloadFresh('../src/pearls/seek')
+  const run = () => fresh.mod.seek({ bot }, { aborted: false }, { timeoutSeconds: 100 })
+  try {
+    assert.equal((await run()).spent, 8)
+    bot.entity.position = new Vec3(137, 41, 45)
+    gold.count = 5
+    assert.equal((await run()).spent, 5)
+    visible = false
+    bot.entity.position = pocket
+    bot._ndBastionExit = { world, at: new Vec3(135, 35, 47) }
+    gold.count = 76
+    assert.equal((await run()).spent, 0)
+    walks.length = 0
+    await fresh.mod.seek({ bot }, { aborted: false }, { timeoutSeconds: 100, strictAvoid: true, avoid: { x: 125, z: 35, r: 8 } })
+    assert.ok(!walks.some(w => w.to.y === 51), 'the earlier site must respect the avoidance zone')
+    walks.length = 0
+    swings = 132
+    assert.equal((await run()).spent, 0)
+    assert.deepEqual(walks[0], { to: { x: 125, y: 51, z: 35 }, xz: false })
+    assert.deepEqual(bores, [{ target: above, radius: 3 }])
+    walks.length = 0
+    assert.equal((await run()).spent, 0)
+    assert.ok(!walks.some(w => w.to.y === 51))
+    assert.equal(attempts, 2)
+    assert.equal(gold.count, 76)
+  } finally {
+    fresh.restore()
+    for (const reset of restore.reverse()) reset()
+    if (env === undefined) delete process.env.ND_BARTER_TRADER_MEMORY
+    else process.env.ND_BARTER_TRADER_MEMORY = env
+  }
+})
+
+test('W124: seek checks a remembered trader floor once without spending the last pick or trading through a wall', async () => {
+  const env = process.env.ND_BARTER_TRADER_MEMORY
+  process.env.ND_BARTER_TRADER_MEMORY = '1'
+  const ctl = { aborted: false }
+  const movements = { canDig: true }
+  const bot = { health: 20, game: { dimension: 'the_nether' }, entity: { position: new Vec3(24, 63, 19) }, entities: {},
+    inventory: { items: () => [{ name: 'gold_ingot', count: 37 }] }, pathfinder: { movements } }
+  const walks = []
+  const restore = [
+    stubModule('../src/bastion/take-gold-block', { goldWorn: () => true, inLava: () => false }),
+    stubModule('../src/perception/eyes', { entities: () => [] }),
+    stubModule('../src/brute-memory', { observe() {}, spots: () => [], riskNear: () => ({ cost: 0 }) }),
+    stubModule('../src/bastion/trader-memory', { traders: () => [{ id: 8, position: new Vec3(32, 65, 24) }] }),
+    stubModule('../src/tunnel', { lowUses: () => 15, highPickUses: () => 0 }),
+    stubModule('../src/pearls/common', { walkTo: async (_bot, _ctl, to, _range, _ms, _stop, xz) => {
+      walks.push({ to, canDig: movements.canDig, xz })
+      ctl.aborted = true
+      return { ok: false }
+    } })
+  ]
+  const fresh = reloadFresh('../src/pearls/seek')
+  try {
+    const result = await fresh.mod.seek({ bot }, ctl, { timeoutSeconds: 60 })
+    assert.deepEqual(walks, [{ to: { x: 32, y: 65, z: 24 }, canDig: false, xz: false }])
+    assert.equal(result.spent, 0)
+    assert.equal(movements.canDig, true)
+  } finally {
+    fresh.restore()
+    for (const fn of restore) fn()
+    if (env === undefined) delete process.env.ND_BARTER_TRADER_MEMORY
+    else process.env.ND_BARTER_TRADER_MEMORY = env
+  }
+})
+
 test('W18-1: seek unpacks gold_block upfront, uses lureTrade fallback on 0-spent close piglin, and never hangs in 60s tunnelTo', async () => {
   let ingots = 0
   let blocks = 4

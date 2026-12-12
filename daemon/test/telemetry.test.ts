@@ -7,6 +7,14 @@ import * as os from 'os'
 import path = require('path')
 import T = require('../src/telemetry')
 
+test('W130/s5: ресурс после действия берётся из ответа, даже если последний sense видел четыре кирки', () => {
+  const old = { pickLeft: 389 }
+  const after = T.snapshot({ inventory: {}, pickLeft: 0 }, old)
+  assert.equal(after.res.swings, 0)
+  assert.equal(T.snapshot({ inventory: { stone_pickaxe: 1 }, pickLeft: 131 }, old).res.swings, 131)
+  assert.equal(T.snapshot({ inventory: { stone_pickaxe: 4 } }, old).res.swings, 389)
+})
+
 test('resources: counters and best tools from inventory', () => {
   const r = T.resources({ raw_iron: 3, iron_ingot: 2, oak_log: 4, white_bed: 1, ender_pearl: 6, stone_pickaxe: 1, iron_pickaxe: 1, cobblestone: 20 })
   assert.equal(r.iron, 5)
@@ -15,6 +23,23 @@ test('resources: counters and best tools from inventory', () => {
   assert.equal(r.pearls, 6)
   assert.equal(r.pick, 'iron')
   assert.equal(r.cobble, 20)
+})
+
+test('W130/s5: a barter bottle alone is not evidence of fire resistance', () => {
+  const inventory = { potion: 1 }
+  const unknown = T.snapshot({ inventory })
+  const water = T.snapshot({ inventory, potions: { water: 1 } })
+  const fire = T.snapshot({ inventory, potions: { fire_resistance: 1 } })
+  const mixed = T.snapshot({ inventory: { potion: 2, splash_potion: 1 },
+    potions: { water: 1, long_fire_resistance: 1, splash_fire_resistance: 1 } })
+  assert.equal(unknown.res.fireRes, undefined)
+  assert.equal(T.snapshot({ inventory, potions: { unknown: 1 } }).res.fireRes, undefined)
+  assert.equal(water.res.fireRes, 0)
+  assert.equal(fire.res.fireRes, 1)
+  assert.equal(mixed.res.fireRes, 2)
+  assert.equal(T.delta(water, fire)['fireRes'], 1)
+  assert.equal(T.delta(unknown, fire)['fireRes'], undefined)
+  assert.equal(T.delta({ res: { fireRes: 1 } }, water)['fireRes'], undefined)
 })
 
 test('delta: only changed counters, tool upgrades by name', () => {

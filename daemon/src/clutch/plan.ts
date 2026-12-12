@@ -59,6 +59,14 @@ function create ({ Vec3, faceAim, simulate, makeBlock }: any) {
         const contact = [...inserted.values()].some(b => Math.abs(st.pos.y - b.position.y - 1) < 1e-6 &&
           st.pos.x + 0.3 > b.position.x && st.pos.x - 0.3 < b.position.x + 1 && st.pos.z + 0.3 > b.position.z && st.pos.z - 0.3 < b.position.z + 1)
         if (!contact) return null
+        // W130/s5: simulatePlayer проверяет лаву до движения. На первом тике
+        // onGround её ещё можно не заметить, а инерция несёт тело за край блока.
+        const brake = copyState(st, IDLE)
+        for (let i = 0; i < (options.maxTicks ?? 24); i++) {
+          simulate(brake, virtual)
+          if (brake.isInLava) return null
+          if (!brake.onGround || (!brake.vel.x && !brake.vel.z)) break
+        }
         return { ...first, landingY: st.pos.y, fall: peak - st.pos.y, landTick: t, chain, control: { ...control } }
       }
       if (!options.cobweb && chain.length < options.maxBlocks) {

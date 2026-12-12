@@ -27,13 +27,15 @@ test('barter resumes after tactical refuge by physically closing the current roo
   const ctl = { aborted: false }
   const fill = SL.fillCell
   const prepared = (require('../src/bastion/bastion') as typeof import('../src/bastion/bastion')).prepareBarterCover
-  const st: Record<string, any> = { towered: 0 }
+  const entry = { x: 2, y: 100, z: 0 }
+  const st: Record<string, any> = { towered: 0, sealedState: { entry } }
   const placed: string[] = []
   SL.fillCell = async (_bot, at) => { const key = SL.keyV(at); placed.push(key); nativeAir.delete(key); return true }
   try {
     const result = await prepared(session, ctl, st, (require('../src/game-clock') as typeof import('../src/game-clock')).now() + 60000)
     assert.equal(result.ok, true)
     assert.equal(st.sealedDone, true)
+    assert.deepEqual(st.sealedState.entry, entry, 'W125: замурованный карман не заменяет известный вход штрека')
     assert.equal(st.sealedState.exposed, false)
     assert.deepEqual(placed.sort(), ['0,102,0', '1,100,0', '1,101,0'])
     assert.equal(SL.exposure(bot, st.sealedState.own).length, 0, 'native walls, rather than a saved exposed flag, authorize barter')

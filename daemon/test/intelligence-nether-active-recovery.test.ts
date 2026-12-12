@@ -34,6 +34,30 @@ test('Nether refusal cannot be bypassed by the special graph dispatch; another p
   }finally{if(old===undefined)delete process.env.ND_NE_RECOVER;else process.env.ND_NE_RECOVER=old}
 })
 
+test('W130/s5: при отказе от бастиона и голоде 3 возвращение конкурирует с охотой по цене', async () => {
+  const old = process.env.ND_NE_RECOVER
+  process.env.ND_NE_RECOVER = '1'
+  try {
+    for (const [hunt, home, want] of [[864000, 2764, 'ReturnHomeForSupply'], [1250, 2764, 'HuntEndermen']] as const) {
+      const f = fixture('bastion')
+      f.observation.state.food = 3
+      f.observation.state.health = 17
+      f.observation.state.inventory = { iron_sword: 1, netherrack: 122, crafting_table: 1, raw_iron: 0 }
+      f.observation.facts.nether_portal = fact(true, 'observed', 0)
+      f.observation.facts.nether_tools_ready = fact(false, 'observed', 0)
+      f.intelligence.director.options.goal = () => false
+      for (const s of f.intelligence.registry.all()) {
+        if (s.id === 'HuntEndermen') s.estimateCost = () => hunt
+        else if (s.id === 'ReturnHomeForSupply') s.estimateCost = () => home
+        else s.preconditions = () => false
+      }
+      const selected = await f.select()
+      assert.equal(selected?.strategy?.id, want)
+      assert.ok(f.records.some(r => r.reason === 'Nether alternative after refusal'))
+    }
+  } finally { if (old === undefined) delete process.env.ND_NE_RECOVER; else process.env.ND_NE_RECOVER = old }
+})
+
 test('a blocked bastion allows rods or Endermen to compete without marking its remaining gold exhausted',async()=>{
   const old=process.env.ND_NE_RECOVER;process.env.ND_NE_RECOVER='1'
   try{

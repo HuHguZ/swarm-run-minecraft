@@ -75,9 +75,13 @@ function isNonPickaxeBlock (block: any, mcData?: any): boolean {
 }
 
 // Каменные кирки на запас: верстак из рюкзака ставит actions.craft. Итог — сколько сделано.
-async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: number } = {}) {
+async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: number, onCraftError?: (item: string, why: string) => void } = {}) {
   const bot = session.bot
   const actions: typeof import('./actions') = require('./actions')
+  const craft = async (item: string, count: number) => {
+    try { await actions.craft(session, ctl, { item, count }) }
+    catch (err) { options.onCraftError?.(item, String(err?.message || err)) }
+  }
   const { hasTableHandy, spendablePlanks }: typeof import('./items') = require('./items')
   let made = 0
   const reservePlanks = Math.max(0, options.reservePlanks ?? 0)
@@ -91,7 +95,7 @@ async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: 
       if (!wood) break
       const before = countOf(bot, /_planks$/)
       const planks = wood.name.replace(/^stripped_/, '').replace(WOOD_MAT, '_planks')
-      try { await actions.craft(session, ctl, { item: planks, count: 4 }) } catch {}
+      await craft(planks, 4)
       if (countOf(bot, /_planks$/) <= before) break
     }
   }
@@ -101,7 +105,7 @@ async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: 
     if (pickBudget(bot, session.mcData, options).craftable === 0) return 0
     await unpackWood(4 + reservePlanks)
     if (countOf(bot, /_planks$/) < 4 + reservePlanks || ctl.aborted) return 0
-    try { await actions.craft(session, ctl, { item: 'crafting_table', count: 1 }) } catch {}
+    await craft('crafting_table', 1)
     if (!hasTableHandy(bot, session.mcData)) return 0
   }
   while (made < want && !ctl.aborted) {
@@ -114,13 +118,13 @@ async function restockPicks (session, ctl, want = 3, options: { reservePlanks?: 
     if (sticksFree() < 2) break
     if (countOf(bot, /^stick$/) - reserve() < 2) {
       if (countOf(bot, /_planks$/) < 2 + reservePlanks) break
-      try { await actions.craft(session, ctl, { item: 'stick', count: 4 }) } catch {}
+      await craft('stick', 4)
       if (countOf(bot, /^stick$/) - reserve() < 2) break
     }
     const n = lowPicks(bot)
     const count = Math.min(want - made, Math.floor((countOf(bot, /^stick$/) - reserve()) / 2),
       Math.floor(countOf(bot, STONE_MAT) / 3))
-    try { await actions.craft(session, ctl, { item: 'stone_pickaxe', count }) } catch {}
+    await craft('stone_pickaxe', count)
     const added = lowPicks(bot) - n
     if (added <= 0) break
     made += added

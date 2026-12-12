@@ -2,7 +2,7 @@
 // Литьё в глубине: лава по слуху, у штрека, вода через шахту, подход к лаве для литья.
 import { OW_HEAR, DEEP_Y } from './flags'
 import { strategyInterrupted, state, sit, died, known, descendLava, deepLava, heardLava, surfaceShaft, shaftWaterSeen,
-  knownWater, setDeepLava, setHeardLava, setKnownWater, setSurfaceShaft, setWaterDeepFailAt } from './state'
+  knownWater, setDeepLava, setHeardLava, setKnownWater, setLavaSourceKnown, setSurfaceShaft, setWaterDeepFailAt } from './state'
 import { log } from './log'
 import { have, y, dim, LOGS, COBBLE, lighter } from './queries'
 import { refresh, readMemory, stopLava, lavaBad } from './observe'
@@ -55,6 +55,45 @@ async function toHeardLava () {
   if (sv && !cavesFoes(o)) return sv.nearest
   return null
 }
+// W123/s10: отказ штрека сам по себе не даёт знания о мобе за стеной.
+// Нужны видимый Warden или свежий субтитр. Радиус опасности тот же, что в flee.
+async function leaveWardenAtLava (back?: { x: number; y: number; z: number }) {
+  if (died || strategyInterrupted) return true
+  if (!state.pos || dim() !== 'overworld') return false
+  const view = await act('perceive', { mode: 'entities', radius: 32, rememberMs: 0 })
+  if (died || strategyInterrupted || view.status === 'interrupted') return true
+  const wardens = (view.detail?.entities || []).filter(e => e?.name === 'warden')
+  const seen = wardens.find(e => e.seen && e.pos && e.dist <= 20)
+  const nearby = s => s?.who === 'warden' && s.ago <= 4 && ['рядом', 'близко', 'средне'].includes(s.band)
+  let heard = wardens.find(e => nearby(e.heard))?.heard
+  // Звук с позицией может не иметь привязки к id сущности.
+  if (!seen && !heard) {
+    const sounds = await act('perceive', { mode: 'heard', sinceSeconds: 4 })
+    if (died || strategyInterrupted || sounds.status === 'interrupted') return true
+    heard = (sounds.detail?.heard || []).find(nearby)
+  }
+  if (!seen && !heard) return false
+  const me = { ...state.pos }
+  const vectors = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }
+  const [dx, dz] = seen ? [seen.pos.x - me.x, seen.pos.z - me.z] : vectors[heard.dir4] || [0, 0]
+  const dist = Math.hypot(dx, dz)
+  // В уже пройденный штрек можно отойти без новой копки, если он ведёт от угрозы.
+  const reverse = back && Math.hypot(back.x - me.x, back.z - me.z) >= 16 &&
+    (back.x - me.x) * dx + (back.z - me.z) * dz <= 0
+  log(`литьё глубоко: ${seen ? 'вижу' : 'слышу'} Warden — отхожу ${reverse ? 'по своему штреку' : 'от угрозы'}`)
+  // Уходим от этого подхода. Лава остаётся доступной после смены обстановки.
+  if (known.lava && near3(known.lava, 24)) { known.lava = null; setLavaSourceKnown(false) }
+  setDeepLava(null)
+  setHeardLava(null)
+  if (reverse || dist > 0) {
+    const goal = reverse ? back : { x: Math.round(me.x - 20 * dx / dist), z: Math.round(me.z - 20 * dz / dist) }
+    const move = await act('goto', { ...goal, range: 2, walkOnly: true, descent: false, pearl: false, timeoutSeconds: 12 })
+    if (died || strategyInterrupted || move.status === 'interrupted' || !near3(me, 4)) return true
+  }
+  if (seen) await act('flee', { safeDist: 20, timeoutSeconds: 12 })
+  return true
+}
+
 async function deepCast () {
   // W23: unified blacklist check (deepBad + lavaBadSites) + tactical-interrupt helper so deepCast neither
   // resurrects dried ruin puddles (w22-l2-ow slot-4) nor spins 6 min ignoring TACTICAL at y=-54 (slot-1).
@@ -364,8 +403,10 @@ async function deepCast () {
         }
       }
     }
+    const tunnelStart = state.pos && { ...state.pos }
     const t = await act('tunnel', { direction: dirs[dir], length: len, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
     if (died || strategyInterrupted || tacticalStop(t)) return
+    if (t.detail?.stopped && typeof leaveWardenAtLava === 'function' && await leaveWardenAtLava(tunnelStart)) return
     if (await mobInTheWay(t)) {
       // W33 (w32-l3-fullrun slot-1@49.1m): if tunnel stopped immediately (walked=0) on a close zombie/spider
       // and mobInTheWay did not clear it (e.g. corner occlusion -> wait(3)), fight or rotate direction instead of looping!
@@ -381,6 +422,7 @@ async function deepCast () {
     const why = String((t.detail && t.detail.stopped) || t.error || '')
     if (t.status === 'failed' && !((t.detail && t.detail.walked) > 0)) { log(`литьё глубоко: штрек на ${dirs[dir]} не идёт (${why.slice(0, 80)}) — поворачиваю`); dir = nextDir(dir); hearOff = Math.max(hearOff, 1); lastHeard = null; continue }
     const p = /лава на (-?\d+),(-?\d+),(-?\d+)/.test(why) ? await stopLava(t) : null
+    let probeOpened = false
     if (p) {
       if (!isBadDeepLava(p)) { setDeepLava(p); log(`литьё глубоко: штрек встал у лавы ${p.x},${p.y},${p.z}`); continue }
     } else if (/лава (?:у|на) .*снизу/.test(why) && y() <= DEEP_Y + 0.5 && state.pos) {
@@ -389,10 +431,14 @@ async function deepCast () {
       const stepKey = `${Math.floor(state.pos.x)},${Math.floor(state.pos.z)}:${dirs[dir]}`
       if (!steppedUpAt.has(stepKey)) {
         steppedUpAt.add(stepKey)
-        await act('tunnel', { direction: 'up', length: 1, timeoutSeconds: 20 })
-        if (died) return
-        await act('tunnel', { direction: dirs[dir], length: 4, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 45 })
-        if (died) return
+        const up = await act('tunnel', { direction: 'up', length: 1, timeoutSeconds: 20 })
+        if (died || strategyInterrupted || tacticalStop(up)) return
+        const peek = await act('tunnel', { direction: dirs[dir], length: 4, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 45 })
+        if (died || strategyInterrupted || tacticalStop(peek)) return
+        if (typeof leaveWardenAtLava === 'function' && await leaveWardenAtLava(tunnelStart)) return
+        // W130/s6: первый штрек встал, но верхний открыл обзор. Проверяем его до поворота на 24 блока.
+        probeOpened = peek.detail?.walked > 0 || peek.detail?.dug > 0
+        if (probeOpened && lastHeard?.dir === dirs[dir] && near3(lastHeard.at, 16)) lastDeepListen = null
       }
     }
     const wetHere = /вода на (-?\d+),(-?\d+),(-?\d+)/.exec(why)
@@ -400,7 +446,7 @@ async function deepCast () {
       await act('portal', { mode: 'cast', waterHint: { x: +wetHere[1], y: +wetHere[2], z: +wetHere[3] }, timeoutSeconds: 120 })
       if (have('water_bucket')) log(`литьё глубоко: вода у штрека ${wetHere[1]},${wetHere[2]},${wetHere[3]} — ведро полное`)
     }
-    if (t.detail && t.detail.stopped && !(t.detail.walked > 0) && !(t.detail.dug > 0)) { dir = nextDir(dir); hearOff = Math.max(hearOff, 2); lastHeard = null; continue }
+    if (!probeOpened && t.detail && t.detail.stopped && !(t.detail.walked > 0) && !(t.detail.dug > 0)) { dir = nextDir(dir); hearOff = Math.max(hearOff, 2); lastHeard = null; continue }
     if (!lighter() && !have('flint')) await act('mine', { block: 'gravel', dry: true, count: 6, radius: 16, timeoutSeconds: 45 })
     if (!lighter() && have('flint') && have('iron_ingot')) await craft('flint_and_steel')
     const o = await act('observe', { radius: 48 })
@@ -587,4 +633,4 @@ async function approachCastLava () {
   return !died && !strategyInterrupted && distance() <= 4
 }
 
-export { deepBad, listenForLava, deepCast, surfaceShaftNear, waterViaShaft, deepWater, approachCastLava }
+export { deepBad, listenForLava, deepCast, leaveWardenAtLava, surfaceShaftNear, waterViaShaft, deepWater, approachCastLava }

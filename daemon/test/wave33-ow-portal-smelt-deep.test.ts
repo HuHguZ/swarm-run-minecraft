@@ -144,6 +144,35 @@ test('W33-1b: enterNether stages approach to far/deep portal and resets stale po
 //        bag is full and reports accurate error if meat was eaten in transit.
 // ============================================================================
 
+test('W130/s5: забираем оба слитка сразу, если при плавке рюкзак забило камнем', async () => {
+  const src = read('src/containers/furnace.ts')
+  const body = src.slice(src.indexOf('async function collectFurnace ('), src.indexOf('// The finally of a smelt'))
+  const ctx: any = {
+    sleep: async () => {}, live: (bot, win) => bot.currentWindow === win,
+    stackOf: () => 64, canStow: win => win.slots.slice(3).some(it => !it)
+  }
+  vm.runInNewContext(transformSync(body, { loader: 'ts' }).code + '\nthis.collect = collectFurnace', ctx)
+  const run = async (tail, close = false, foreign = false) => {
+    const calls: any[] = []
+    const slots = [{ name: 'raw_iron' }, null, { name: foreign ? 'glass' : 'iron_ingot', count: 2 },
+      { name: 'ender_pearl', count: 14 }, { name: 'iron_pickaxe', count: 1 }, tail]
+    const furnace = { slots, inventoryStart: 3, inventoryEnd: 6, inputItem: () => null, fuelItem: () => null,
+      outputItem: () => slots[2], takeOutput: async () => { calls.push('take') } }
+    const bot: any = { currentWindow: furnace, clickWindow: async (slot, button, mode) => {
+      calls.push([slot, button, mode]); slots[slot] = null
+      if (close) bot.currentWindow = null
+    } }
+    await ctx.collect({ ctl: {}, bot, mcData: {}, furnace, into: 'iron_ingot', made: 2 })
+    return calls
+  }
+  const rubble = { name: 'granite', count: 2 }
+  assert.deepEqual(await run(rubble), [[5, 1, 4], 'take'])
+  assert.deepEqual(await run(null), ['take'])
+  assert.deepEqual(await run(rubble, true), [[5, 1, 4]])
+  assert.deepEqual(await run({ name: 'gold_ingot', count: 9 }), [])
+  assert.deepEqual(await run(rubble, false, true), [])
+})
+
 test('W33-2: loadFurnace tosses stuck foreign input item when clearSlot cannot stow and reports missing bag input cleanly', async () => {
   const src = read('src/containers/furnace.ts')
   const start = src.indexOf('async function loadFurnace (')

@@ -36,11 +36,12 @@ async function placeTorch (bot, pos) {
 // хода и помощники (holdAxis, watch, answerAlarm — те же замыкания, привязанные к ctx). startDrift ставит ctx,
 // driftStep — один блок штрека (ответ 'stop' — прежний break), driftReport — итог.
 interface DriftCtx {
+  escapeHp?: number;
   session: any; ctl: any; bot: any; mcData: any; dir: any; len: any; tall: any; every: any; deadline: any;
   useFair: any; nightWork: any; hand: boolean; from: any; mouth: any; onLine: any; before: any; oreIds: any; oreSet: any;
   seen: any; groups: any; why: any; abandoned: any; scenery: any;
   cursor: any; dug: any; walked: any; torches: any; offAxis: any; lastTorch: any; stopped: any; need: any;
-  threat: any; note: any; nightRefusal?: any; plugs: ReturnType<typeof plugBudget>;
+  threat: any; note: any; nightRefusal?: any; noFooting?: boolean; plugs: ReturnType<typeof plugBudget>;
   holdAxis: () => Promise<boolean>; watch: () => any; answerAlarm: (alarm: any) => Promise<string>
 }
 
@@ -59,6 +60,7 @@ async function tunnel (session, ctl, {
   if (direction === 'down' || direction === 'вниз') return shaftDown(session, ctl, { length, timeoutSeconds, nightWork })
   if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork, allowLowHp })
   const ctx = startDrift(session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork, hand })
+  if (allowLowHp) ctx.escapeHp = session.bot.health ?? 20
   for (let step = 1; step <= ctx.len; step++) {
     if (await driftStep(ctx, step) === 'stop') break
   }
@@ -193,7 +195,7 @@ function watchDrift (ctx: DriftCtx) {
     scenery.delete(mob.id)
     return { kind: 'mob', mob, health, why, reach: r }
   }
-  if (hurt) return { kind: 'health', health }
+  if (ctx.escapeHp == null ? hurt : rawHealth <= 0 || rawHealth < ctx.escapeHp) return { kind: 'health', health }
   return null
 }
 
@@ -334,6 +336,22 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
   if (cut.alarm) { ctx.stopped = await answerAlarm(cut.alarm); return 'stop' }
   if (cut.stopped) { ctx.stopped = cut.stopped; ctx.need = cut.need || null; return 'stop' }
 
+  // W127/s26: обход затопленного колодца при голоде. После вскрытия породы
+  // проверяем видимые грани прохода до шага, не выходим из укрытия в пещеру.
+  if (ctx.escapeHp != null) {
+    const dangerNow = watch()
+    if (dangerNow) { ctx.stopped = await answerAlarm(dangerNow); return 'stop' }
+    const walls = [cell.offset(0, -1, 0), cell.offset(0, tall, 0)]
+    for (let h = 0; h < tall; h++) {
+      walls.push(cell.offset(dir.dz, h, -dir.dx), cell.offset(-dir.dz, h, dir.dx), cell.offset(dir.dx, h, dir.dz))
+    }
+    if (walls.some(p => bot.blockAt(p)?.boundingBox !== 'block')) {
+      const cover = await (require('../night-work') as typeof import('../night-work')).closeBehind(bot, ctl, cell)
+      ctx.stopped = cover || 'обход под водой вышел в открытый проход — закрыл проём'
+      return 'stop'
+    }
+  }
+
   // A cave under the next step is a fall we would then have to climb out of,
   // so the floor gets laid before the foot goes down.
   const floorPos = cell.offset(0, -1, 0)
@@ -348,6 +366,12 @@ async function driftStep (ctx: DriftCtx, step: number): Promise<'stop' | undefin
       try { bot.setControlState('sneak', false) } catch {}
     }
     if (!bridge.ok) {
+      // W129/s4: блок в руке, но из этой точки не видно опорной грани. Нужен другой ход.
+      if (bridge.noFooting && !ctl.aborted) {
+        ctx.noFooting = true
+        ctx.stopped = `${dropInfo.unsafe ? 'под шагом обрыв' : 'под ногами дыра'} на ${at(floorPos)}: нет видимой опоры`
+        return 'stop'
+      }
       // "нечем строить" told the brain nothing it could act on: dug 0 walked 4
       // and no idea what to pack. An estimate of the whole rest of the drift
       // is the honest upper bound — a cave under one step is usually a cave
@@ -521,6 +545,7 @@ async function driftReport (ctx: DriftCtx) {
     oreMemory: (() => { try { return ledgerOf(session).length } catch { return undefined } })(),
     threat: threat || undefined,
     behindRock: nearestScenery(bot, scenery),
+    ...(ctx.noFooting ? { noFooting: true } : {}),
     need: need || undefined,
     nightRefusal: ctx.nightRefusal,
     stopped: stopped || undefined,

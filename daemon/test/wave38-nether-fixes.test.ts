@@ -22,9 +22,8 @@ test('W38-1: sealed-gold/route.ts marks foreign-air cells ("вскрою чуж�
 test('W38-2: stages/nether.ts defers bastion mining on missing iron_pickaxe when fortress is already known so GetBlazeRods runs', () => {
   const src = fs.readFileSync(path.join(REPO_ROOT, 'daemon', 'campaign', 'stages', 'nether.ts'), 'utf8')
   assert.match(src, /if \(d\.need && d\.need\.what === 'iron_pickaxe'\) \{[\s\S]*?if \(known\.fortress && rodsWanted\(\)\) \{\s*deferBastionMining\(b\)/)
-  // Preserve W19-1c and W24-1b literals
+  // W24 tunnel progress is exercised in intelligence-bastion-state.test.ts.
   assert.match(src, /const tacShort = \(f\.status === 'interrupted' \|\| f\.code === 'TACTICAL'\) && \(Number\(fd\.seconds\) \|\| 0\) < 25/)
-  assert.match(src, /const tunnelProgress = got \|\| \(hasPredGold && \(approached \|\| dugInTunnel >= 6 \|\| movedInBastion >= 3\)\)/)
 })
 
 test('W38-3: bastion seals/pillars against magma_cube and fortress/legs treats heard piglin_brute & close magma_cube as covered-leg threats', () => {

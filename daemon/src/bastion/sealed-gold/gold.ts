@@ -4,7 +4,7 @@
 import { foesNear } from '../tower-scan'
 import * as goldEvidence from '../gold-evidence'
 import * as HF from '../hyp-focus'
-import { log, sleep, mobs, seesMob, gameClock, angerSet, countOf, fullCover, isBaby, raySees, pickUp } from '../take-gold-block'
+import { log, sleep, mobs, seesMob, gameClock, angerSet, countOf, fullCover, isBaby, raySees, pickUp, centerIn } from '../take-gold-block'
 import * as miningCycle from '../mining-cycle'
 import { goldWindowOk } from '../brute-risk'
 import { goldExposes, hunker, sealBody } from '../defense'
@@ -85,6 +85,26 @@ export async function sgWindow (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, st, S, SL } = sg
   // Ломка золота на глазах у пиглина злит всех в 16 бл. (PiglinAi.angerNearbyPiglins с проверкой луча) — штрек открыт
   tk.opens = goldExposes(bot, S, tk.t.pos)
+  // W120/s24 и W106/s25: дроп за окном остался в 1.5 и 1.9 блока, вне рамки
+  // подбора. Если стоим у дальнего края своей клетки, выравниваемся до
+  // вскрытия, пока золото ещё служит стеной. Риск проверяем ниже заново.
+  if (st.fastSafe && tk.opens && !S.exposed && bot.entity.onGround) {
+    const body = SL.bodyCells(bot)
+    const f = body[0], p = bot.entity.position, t = tk.t.pos
+    const dx = t.x - f.x, dz = t.z - f.z
+    if (Math.abs(dx) + Math.abs(dz) === 1 && (t.y === f.y || t.y === f.y + 1) &&
+        dx * (p.x - f.x - 0.5) + dz * (p.z - f.z - 0.5) < -0.15 &&
+        body.every(c => S.own.has(SL.keyV(c)) && SL.classOf(bot.blockAt(c)) === SL.AIR) &&
+        fullCover(bot.blockAt(f.offset(0, -1, 0))) && !SL.exposure(bot, S.own).length && !foesNear(bot, 6).some(e => seesMob(bot, e))) {
+      const gap = () => Math.round(Math.hypot(t.x + 0.5 - bot.entity.position.x, t.z + 0.5 - bot.entity.position.z) * 100) / 100
+      const before = gap()
+      const stayed = await centerIn(bot, f, 500)
+      if (sg.ctl.aborted || sg.session.reflex || sg.session.bot !== bot || !bot.entity || (bot.health ?? 0) <= 0 ||
+          bot.game?.dimension !== sg.dimension || bot._ndGuard?.ended) return 'stop'
+      log('штрек: позиция перед вскрытием золота', { at: tk.t.k, before, after: gap(), stayed })
+      if (!stayed || !bot.entity.onGround || bot.blockAt(t)?.name !== 'gold_block') return 'next'
+    }
+  }
   // Ломка gold_block: requireLineOfSight=false. До изоляции мобов не вскрываем двор,
   const upC = tk.t.pos.offset(0, 1, 0); const dnC = tk.t.pos.offset(0, -1, 0)
   const win1 = fullCover(bot.blockAt(upC)) && !S.own.has(SL.keyV(upC)) && fullCover(bot.blockAt(dnC)) && !S.own.has(SL.keyV(dnC))
@@ -187,7 +207,16 @@ export async function sgWindow (sg: SealedRun, tk: SealTick): Promise<Turn> {
 
 export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, session, ctl, st, S, SL, dimension } = sg
+  const Pack: typeof import('../../pack') = require('../../pack')
   if (typeof freeBastionBag === 'function') await freeBastionBag(bot, 3).catch(() => 0)
+  if (ctl.aborted || session.bot !== bot || session.reflex || !bot.entity || (bot.health ?? 0) <= 0 || bot.game?.dimension !== dimension) return 'stop'
+  // W129/s2: восемь добытых блоков остались на земле. Нужна свободная ячейка
+  // или место в начатой стопке, иначе оставляем золото в стене до разгрузки.
+  if (!Pack.fits(bot, 'gold_block', 1)) {
+    S.fails.push('подбор золота: рюкзак полон')
+    log('штрек: некуда взять золото', { at: tk.t.k })
+    return 'stop'
+  }
   const had = countOf(bot, 'gold_block')
   const observed = goldEvidence.on() && bot.blockAt(tk.t.pos)?.name === 'gold_block' &&
     (require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)
@@ -214,7 +243,6 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
   // Тот же сторож — и для повторного подбора после заплатки (угроза, тело не в воздухе или без опоры — не подбирать).
   let pickupSafe = () => false
   if (st.fastSafe) {
-    const Pack: typeof import('../../pack') = require('../../pack')
     const safePickup = () => {
       if (ctl.aborted || session.bot !== bot || !bot.entity || (bot.health ?? 0) <= 0 ||
         bot.game?.dimension !== dimension || bot._ndGuard?.ended || session.reflex) return false
@@ -230,6 +258,10 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
         !foesNear(bot, 6).some((e: any) => e.name !== 'piglin' || e.position.distanceTo(me) <= 2.5)
     }
     pickupSafe = safePickup
+    // Автоподбор может занять последнее место, пока ломаем. У проёма сначала закрываем окно.
+    if (!tk.opens && safePickup() && !Pack.fits(bot, 'gold_block', 1) && typeof freeBastionBag === 'function') {
+      await freeBastionBag(bot, 1).catch(() => 0)
+    }
     const match = (_entity, stack) => stack?.name === 'gold_block'
     const candidates = Drops.lying(bot, { from: tk.t.pos, radius: 3, match })
     const me0 = bot.entity.position
@@ -275,6 +307,8 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
     // в наш штрек: подобрать ещё раз (c92-int10-s21: 15 блоков сломано, 12 «подбор не подтверждён», в рюкзаке 0).
     const goldMatch = (_e, stack) => stack?.name === 'gold_block'
     if (countOf(bot, 'gold_block') <= had && !ctl.aborted && pickupSafe() && Drops.lying(bot, { from: tk.t.pos, radius: 3, match: goldMatch }).length) {
+      if (!Pack.fits(bot, 'gold_block', 1) && typeof freeBastionBag === 'function') await freeBastionBag(bot, 1).catch(() => 0)
+      if (!pickupSafe()) return 'stop'
       const again = await Drops.collect(bot, ctl, { from: tk.t.pos, radius: 3, match: goldMatch, appearMs: 0, timeoutMs: 1500, allowMovement: false, canContinue: pickupSafe }).catch(() => 0)
       log('штрек: подбор после заплатки', { at: tk.t.k, picked: again, gained: Math.max(0, countOf(bot, 'gold_block') - had) })
     }

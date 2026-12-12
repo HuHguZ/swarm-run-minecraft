@@ -28,7 +28,7 @@ test('emergency drift can pay the native hand-dig time for granite under water w
 
 test('W69-1: toSurface shifts 8 bl. horizontally (allowLowHp) when starving hp=1 tunnel up hits overhead water', async () => {
   const calls: Array<{ m: string; p: any }> = []
-  let shifted = false
+  let shifted = 0
   const ctx = campaignVm(`
     state = {
       dimension: 'overworld', health: 1, food: 13,
@@ -62,19 +62,21 @@ test('W69-1: toSurface shifts 8 bl. horizontally (allowLowHp) when starving hp=1
   `, {
     globals: {
       testCall: (m: string, p: any) => calls.push({ m, p }),
-      isShifted: () => shifted,
-      markShifted: () => { shifted = true }
+      isShifted: () => shifted >= 2,
+      markShifted: () => { shifted++ }
     }
   })
 
-  const ok = await ctx.module.exports.toSurface(3)
+  const ok = await ctx.module.exports.toSurface(4)
   assert.equal(ok, true, 'must shift out from under overhead water and climb to surface')
   const horiz = calls.find(c => c.m === 'tunnel' && c.p?.direction !== 'up')
   assert.ok(horiz, 'must run horizontal sealed tunnel shift')
   assert.equal(horiz.p.allowLowHp, true, 'horizontal shift must pass allowLowHp:true')
   assert.equal(horiz.p.length, 8)
   const ups = calls.filter(c => c.m === 'tunnel' && c.p?.direction === 'up')
-  assert.equal(ups.length, 2, 'must retry tunnel up after horizontal shift')
+  assert.equal(ups.length, 3, 'must retry tunnel up after each horizontal shift')
+  assert.deepEqual(calls.filter(c => c.m === 'tunnel' && c.p?.direction !== 'up').map(c => c.p.direction),
+    [horiz.p.direction, horiz.p.direction], 'W127/s26: two clear legs continue out from under the same lake')
 })
 
 // ============================================================================

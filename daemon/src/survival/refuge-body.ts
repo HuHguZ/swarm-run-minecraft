@@ -6,7 +6,7 @@ async function refuge (session, ctl, p: any = {}) {
   const t0 = gameClock.now()
   const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && v !== null && v !== '' ? Math.max(lo, Math.min(hi, n)) : d }
   const minHp = num(p.minHp, 16, 6, 20)
-  const maxMs = num(p.maxSeconds, 120, 10, 300) * 1000
+  const maxMs = num(p.maxSeconds, 120, p.shore ? 1 : 10, 300) * 1000
   const deadline = t0 + maxMs
   const hp0Val = typeof aliveHp === 'function' ? aliveHp(bot.health) : (Number(bot.health ?? 0) > 0 ? Math.max(1, Math.round(Number(bot.health ?? 0))) : 0)
   const out: any = { how: 'none', code: 'OK', hp0: hp0Val, why: p.why || undefined, steps: [] }
@@ -64,9 +64,11 @@ async function refuge (session, ctl, p: any = {}) {
               }
             }
           }
-          const shoreCapMs = Math.min(underground ? 6000 : 20000, maxMs)
-          if (!r.ok && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
-            if (underground) {
+          // W126/s20: все попытки выйти на берег делят время одного запроса.
+          const canRetry = () => !r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && gameClock.now() < deadline && inWater(bot)
+          const shoreCapMs = Math.min(underground ? 6000 : 20000, deadline - gameClock.now())
+          if (canRetry()) {
+            if (underground || shoreCapMs < 20000) {
               const subCtl: any = { aborted: false, onAbort: [] as Array<() => void>, abort () { if (this.aborted) return; this.aborted = true; for (const fn of [...this.onAbort]) { try { fn() } catch {} } } }
               const forwardAbort = () => subCtl.abort()
               ctl.onAbort.push(forwardAbort)
@@ -81,17 +83,17 @@ async function refuge (session, ctl, p: any = {}) {
               r = await toShore(session, ctl, { step, timeoutMs: shoreCapMs })
             }
           }
-          if (!r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
+          if (canRetry()) {
             const land = typeof findNearestLand === 'function' ? findNearestLand(bot, 24) : null
             // W19 (w18-l2-ow slot-1): под потолком затопленной пещеры "ближайшая суша" часто на поверхности выше на 8+ бл.
             // Плыть горизонтально в стену к недостижимой суше над сводом бессмысленно — сразу копаем воздушный карман.
             const landReachable = !!land && (!underground || !feet || (land.y <= feet.y + 3 && land.y >= feet.y - 3))
             if (landReachable || !underground) {
-              r = await emergencySwimToLand(bot, ctl, Math.min(underground ? 4000 : 8000, Math.max(2000, deadline - gameClock.now())), step)
+              r = await emergencySwimToLand(bot, ctl, Math.min(underground ? 4000 : 8000, deadline - gameClock.now()), step)
             }
           }
           // Затопленная пещера/водоносный слой без сухого берега рядом: копаем воздушный карман 1×2 в стену/потолок (W5-1b).
-          if (!r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && inWater(bot)) {
+          if (canRetry()) {
             const sysMod = require('../tactics/minecraft/system') as Partial<typeof import('../tactics/minecraft/system')>
             if (typeof sysMod?.digAirPocket === 'function') {
               const pocket = await sysMod.digAirPocket(bot, ctl)
@@ -505,6 +507,10 @@ async function tryRefuge (rf: RefugeRun, how): Promise<RefugeTurn> {
       step('столб отменён: горю или стою на магме')
       return 'next'
     }
+    if (how === 'pillar' && rf.a.pillar?.upShaft) {
+      step('прохода в сторону нет, враги ниже — поднимаюсь по колодцу')
+      return pillarRefuge(rf)
+    }
     if (rf.a.nearest && rf.a.nearest.d <= 8) { step(`${how}: ${rf.a.nearest.name} в ${rf.a.nearest.d} бл. — не успеть, бегство`); return 'next' }
     if (!(how === 'hole' && rf.a.nether && rf.a.ghastThreat) && outrun(rf.a, how)) {
       const near = rf.a.nearest
@@ -663,7 +669,11 @@ async function pocketRefuge (rf: RefugeRun): Promise<RefugeTurn> {
   out.how = 'pocket'
   step(`сижу в замкнутом кармане (${rf.a.pocket} кл.)`)
   rf.hold = await holdOut(session, ctl, { kind: 'pocket', minHp, deadline, note: step })
-  if (process.env.ND_NIGHT_WORK !== '0' && out.stayIn && !out.untilDawn &&
+  // W130/s5: у спавнера толпа снаружи сохранялась несколько минут. Когда цель
+  // лечения достигнута, передаём следующий ход в укрытии, не вскрывая стену.
+  const readyInNether = session.playPolicy?.mode === 'speedrun' && bot.game?.dimension === 'the_nether' &&
+    rf.hold.why === 'healed' && bot.health >= minHp
+  if ((readyInNether || (process.env.ND_NIGHT_WORK !== '0' && out.stayIn)) && !out.untilDawn &&
       !/^(breached|died)$/.test(rf.hold.why) && !ctl.aborted && (bot.health ?? 0) > 0 && refugeLook(session).pocket) {
     step('остаюсь в кармане — дальше работа')
     out.stayed = true

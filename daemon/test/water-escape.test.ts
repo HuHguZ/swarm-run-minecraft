@@ -173,6 +173,81 @@ for (const [oxygen, timeoutMs, maxMs] of [[8, 2000, 2200], [3, 8000, 8200]]) tes
   } finally { s.close() }
 }))
 
+for (const side of [true, false]) test(`W132/s9: прижат к потолку в воде, видимый соседний выход ${side}`, async t => {
+  const flag = process.env.ND_OW_DEATH_WATER
+  process.env.ND_OW_DEATH_WATER = '1'
+  t.after(() => { if (flag == null) delete process.env.ND_OW_DEATH_WATER; else process.env.ND_OW_DEATH_WATER = flag })
+  const s = scene({ oxygen: 7, placement: true, change: q => {
+    if (q.x !== -48 || q.z !== -261) return side ? (q.y < 63 ? 'water' : 'air') : 'stone'
+    return q.y < 63 ? 'water' : 'dirt'
+  } })
+  const { bot } = s
+  bot.ndPlayPolicy = { mode: 'speedrun' }
+  bot.health = 11
+  bot.entity.position = new Vec3(-47.3, 61.2, -260.7)
+  bot.entity.velocity.y = -.005
+  bot.entity.onGround = false
+  bot._placeBlockWithOptions = bot._genericPlace
+  let firstBreath = Infinity
+  const dug: boolean[] = []
+  bot.dig = async block => {
+    dug.push(bot.entity.onGround)
+    await clockMod.sleep(block.digTime(bot.heldItem.type, false, true, !bot.entity.onGround, [], {}))
+    const air = Block.fromStateId(registry.blocksByName.air.defaultState)
+    air.position = block.position
+    s.cells.set(block.position.toString(), air)
+    bot.emit('blockUpdate', block, air)
+  }
+  try {
+    const { digAirPocket } = require('../src/tactics/minecraft/system') as typeof import('../src/tactics/minecraft/system')
+    const life = movement.airTicks(bot) + Math.ceil(bot.health / 2) * 20
+    const r = await s.run(() => digAirPocket(bot, s.ctl), tick => {
+      if (bot.blockAt(pick.eyeOf(bot)).name === 'air') firstBreath = Math.min(firstBreath, tick)
+    })
+    assert.ok(r.ok)
+    assert.ok(firstBreath < life, `вдох на тике ${firstBreath}, последний удар на ${life}`)
+    assert.deepEqual(dug, side ? [] : [true])
+    assert.deepEqual(s.controls(), IDLE)
+  } finally { s.close() }
+})
+
+test('W124 s6: при нуле воздуха опора под ногами даёт вскрыть потолок до последнего удара', async t => {
+  const flag = process.env.ND_OW_DEATH_WATER
+  process.env.ND_OW_DEATH_WATER = '1'
+  t.after(() => { if (flag == null) delete process.env.ND_OW_DEATH_WATER; else process.env.ND_OW_DEATH_WATER = flag })
+  const s = scene({ oxygen: 0, placement: true, change: q => q.x || q.z || q.y >= 50 ? 'stone' : 'water' })
+  const { bot } = s
+  bot.ndPlayPolicy = { mode: 'speedrun' }
+  bot.health = 11
+  bot.entity.position = new Vec3(.5, 48.18, .5)
+  bot.entity.onGround = false
+  bot.entity.velocity.y = .14
+  const tool = new Item(registry.itemsByName.stone_pickaxe.id, 1)
+  tool.slot = 37
+  bot.inventory.slots[37] = tool
+  bot.inventory.items = () => [s.stack, tool]
+  bot._placeBlockWithOptions = bot._genericPlace
+  let grounded = false, firstBreath = Infinity
+  bot.dig = async block => {
+    grounded = bot.entity.onGround
+    assert.ok(pick.blockAim(bot, block.position, { range: 4.5 }))
+    await clockMod.sleep(block.digTime(bot.heldItem.type, false, true, !grounded, [], {}))
+    const air = Block.fromStateId(registry.blocksByName.air.defaultState)
+    air.position = block.position
+    s.cells.set(block.position.toString(), air)
+    bot.emit('blockUpdate', block, air)
+  }
+  try {
+    await s.run(() => movement.escapeWater(bot, s.ctl, { timeoutMs: 6000, visibleOnly: true }), tick => {
+      if (bot.oxygenLevel > 0) firstBreath = Math.min(firstBreath, tick)
+    })
+    assert.deepEqual(s.placements.map(String), ['(0, 47, 0)'])
+    assert.ok(grounded)
+    assert.ok(firstBreath < 120, 'при 11 HP шестой удар от утопления смертелен')
+    assert.deepEqual(s.controls(), IDLE)
+  } finally { s.close() }
+})
+
 test('only a flowing shaft is plugged overhead; client water updates must prove that air appeared', () => rescueEnabled(async () => {
   const s = scene({ oxygen: 8, change: q => q.x !== 0 || q.z !== 0 || q.y <= 0 ? 'stone' : 'water' })
   for (const y of [1, 2]) {

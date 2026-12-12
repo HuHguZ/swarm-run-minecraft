@@ -2,8 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import vm from 'node:vm'
-import { bodySource } from './source-fixture'
+import { bodySource, declSource } from './source-fixture'
 import { cjsContext } from './cjs-context'
+import { frameAt } from '../src/nether/plan'
+import { FILLER } from '../src/cast1/geometry'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
 // cast1 — фасад + части (src/cast1/**) одной областью видимости (подмены по spec доходят до частей).
@@ -33,6 +35,68 @@ function fixture(carried = 0) {
   const session = { bot, castPlan1: plan, journal: { state: {}, patch() {} } }
   return { cast, g, plan, bot, session, read, reads, blocks, key }
 }
+
+test('a hidden rear dam face is retried from the adjacent bank before abandoning the pool', async () => {
+  const barriers = declSource(path.join(__dirname, '../src/cast1.js'), 'oneBarriers')
+  const { g, bot, key } = fixture()
+  for (const i of [0, 1]) {
+    const moves: number[] = []
+    const ctx = cjsContext({
+      ox: { bot, g, report: {} }, keyOf: key, hazard: () => null, late: () => false,
+      C: () => ({ centreOn: async () => true }),
+      goG: async (_, side) => { moves.push(side); return true },
+      placeOne: async (_, q) => !q.equals(g.B(i, -1)) || moves.at(-1) === (i ? 1 : -1),
+      dropPlan: (_, report) => report
+    })
+    assert.equal(await vm.runInNewContext(`${barriers}\noneBarriers(ox)`, ctx), undefined)
+    assert.deepEqual(moves, [i ? 1 : -1, 0])
+  }
+})
+
+test('W124: finish from 6/10 when the remaining sources can only be reached one block lower', async () => {
+  const { cast, g, bot, blocks, key } = fixture()
+  const cells = cast.cells(g)
+  for (const t of cells.slice(0, 6)) blocks.set(key(t.c), 'obsidian')
+  const ox = { bot, g, pc: g.G(0, 0), h: 2, highDigs: [], shifted: new Set() }
+  const ctx = cjsContext({
+    ox, cells: () => cells, hazard: () => null, late: () => false, tr() {}, strayWater: () => [],
+    topLeft: () => cells.filter(t => blocks.get(key(t.c)) !== 'obsidian').length,
+    placeOne: async (_, p) => { blocks.set(key(p), 'stone'); return true },
+    shiftPillar: async () => false, climb: async (_, h) => { ox.h = h }, syncH() {},
+    C: () => ({ descend: async (_b, _c, y) => { ox.h = y - ox.pc.y } }),
+    castCell: async (_, t) => {
+      if (ox.h === 2) return { ok: false, fatal: true, why: 'лавы со столба не достать' }
+      assert.equal(ox.h, 1)
+      assert.ok(t.lava.some(([p, face]) => blocks.has(key(p)) && p.plus(face).equals(t.c) &&
+        (!face.y || p.y + 1 < ox.pc.y + ox.h + 1.62)))
+      blocks.set(key(t.c), 'obsidian')
+      return { ok: true }
+    }
+  })
+  const run = declSource(path.join(__dirname, '../src/cast1.js'), 'oneCells')
+  assert.equal(await vm.runInNewContext(`${run}\noneCells(ox)`, ctx), null)
+  assert.ok(cells.every(t => blocks.get(key(t.c)) === 'obsidian'))
+})
+
+test('W125/s18: a leftover middle support must be cleared before the frame can be recognised', async () => {
+  const { cast, bot, blocks, key, read } = fixture()
+  const origin = new Vec3(408, 31, -33)
+  const g = cast.geom1(origin, 'z', -1)
+  bot.entity.position = g.G(0, 0).offset(0.5, 0, 0.5)
+  for (const t of cast.cells(g)) blocks.set(key(t.c), 'obsidian')
+  const support = g.at(0, 1)
+  blocks.set(key(support), 'cobblestone')
+  assert.equal(frameAt(read, origin, 'z'), null)
+  const ctx = cjsContext({
+    ox: { bot, g, h: 0, t0: 0, report: {}, ctl: {} }, gameClock: { now: () => 0 }, FILLER,
+    isAirB: b => b.name === 'air', fluid: () => false, late: () => false,
+    digOne: async (_, p) => { assert.ok(p.equals(support)); blocks.delete(key(p)) }
+  })
+  const finish = declSource(path.join(__dirname, '../src/cast1.js'), 'oneFinish')
+  const result = await vm.runInNewContext(`${finish}\noneFinish(ox, null)`, ctx)
+  assert.equal(result.built, true)
+  assert.ok(frameAt(read, origin, 'z'))
+})
 
 test('a bare casting site asks once for its actual channel, upper supports and pillar', async () => {
   const f = fixture()

@@ -163,7 +163,10 @@ function * observeSteps (bot) {
   if(distance>=4) m.frames.push(frame)
   else if(distance<.1) m.frames[m.frames.length-1]=frame
   m.frames=m.frames.slice(-12)
-  m.assessment=yield * assessSteps(m.frames)
+  // Между опорными точками тоже видны новые блоки. Учитываем свежий обзор,
+  // сохраняя исходную точку для проверки разнесения двух видов в assessSteps.
+  m.current=frame
+  m.assessment=yield * assessSteps(m.frames[m.frames.length-1]===frame ? m.frames : [...m.frames,frame])
   if(m.assessment.start) m.confirmed=m.assessment.start
   return m.assessment
 }
@@ -236,9 +239,10 @@ async function approach (session,ctl,st,deadline) {
   // A confirmed non-housing template goes to sealedGold's real route planner; no invented housing entrance.
   if(process.env.ND_BASTION_ENTRY_TYPES==='1' && start && start.type!=='units')
     return{handled:true,ok:false,recognized:start,why:'two observed contours; mining route pending'}
-  const visible=m.frames[m.frames.length-1]?.blocks.filter(b=>/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/.test(b.name))||[]
+  const viewFrame=m.current || last
+  const visible=viewFrame?.blocks.filter(b=>/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/.test(b.name))||[]
   if(process.env.ND_BASTION_ENTRY_TRACE==='1') {
-    const trace={phase:'observed-fit',at:m.frames[m.frames.length-1]?.at,frames:m.frames.length,visibleBricks:visible.length,
+    const trace={phase:'observed-fit',at:viewFrame?.at,frames:m.frames.length,visibleBricks:visible.length,
       type:res?.type||null,hypotheses:units.length,best:units[0]||null,start:start||null}
     const signature=JSON.stringify(trace)
     if(signature!==m.trace){m.trace=signature;console.log('[bastion-entry]',signature)}
@@ -251,7 +255,11 @@ async function approach (session,ctl,st,deadline) {
     const D: typeof import('../endportal-descent')=require('../endportal-descent')
     const walls=visible.map(b=>new Vec3(b.position.x,F.y,b.position.z)).filter(w=>
       [w,w.offset(0,1,0)].every(q=>/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/.test(D.seen(bot,q)?.name||'')))
-    target=walls.sort((a,b)=>Math.abs(a.x-F.x)+Math.abs(a.z-F.z)-Math.abs(b.x-F.x)-Math.abs(b.z-F.z))[0]
+    // W121/s17: у (5,80,104) повторно выбирали (5,80,105). closedBore
+    // останавливается за клетку до стены; для второго вида нужны 4 блока
+    // сдвига, поэтому предпочитаем наблюдаемую стену в 4+1 блоках.
+    const distance=w=>Math.hypot(w.x-F.x,w.z-F.z)
+    target=walls.filter(w=>distance(w)>1).sort((a,b)=>Math.abs(distance(a)-5)-Math.abs(distance(b)-5))[0] || walls[0]
     // Other mining steps can use observed gold or rank predicted gold by route cost; do not certify a root here.
     if(!target)return{handled:false,ok:false,why:'no observed level wall for an unconfirmed pose probe'}
   }
@@ -268,7 +276,7 @@ async function approach (session,ctl,st,deadline) {
       return surface && b?.boundingBox==='block' && !b.shapes?.some(s=>s[0]===0&&s[1]===0&&s[2]===0&&s[3]===1&&s[4]===1&&s[5]===1)?null:b
     }}
     const nodes=(require('../walkable') as typeof import('../walkable')).walkable(view,F,{radius:surface?16:8,maxNodes:surface?1200:240})
-    const seen=m.frames[m.frames.length-1]?.blocks.filter(b=>/blackstone|basalt|chest/.test(b.name))||[]
+    const seen=viewFrame?.blocks.filter(b=>/blackstone|basalt|chest/.test(b.name))||[]
     const pivot=seen.length?{x:seen.reduce((s,b)=>s+b.position.x,0)/seen.length,z:seen.reduce((s,b)=>s+b.position.z,0)/seen.length}:target
     let next=m.aim&&nodes.find(n=>key(n.pos)===key(m.aim))
     if(!next || next.d===0){if(m.aim)m.visited.add(key(m.aim));next=chooseView(nodes,F,pivot,m.visited);m.aim=next?.pos}
@@ -293,6 +301,8 @@ async function approach (session,ctl,st,deadline) {
     }
   }
   // A probe follows a hypothesis through verified rock; it does not certify that hypothesis or mine hidden gold.
+  if(levelProbe && Math.abs(F.x-target.x)+Math.abs(F.z-target.z)<=1)
+    return{handled:false,ok:false,why:'already beside the only observed level wall'}
   const S=st.sealedState||(st.sealedState={own:new Set(),exposed:true,dug:0,moves:0,fills:0,ores:0,bonusBlocks:0,goldPassed:0,plans:0,fails:[],planMs:0,walks:0,honest:true})
   const before=bot.entity.position.clone()
   const boreDeadline=start?deadline:Math.min(deadline,(require('../game-clock') as typeof import('../game-clock')).now()+45000)

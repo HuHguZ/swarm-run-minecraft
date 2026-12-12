@@ -1,5 +1,5 @@
 import type { Environment, ExecutionResult, SkillCommand, SkillOutcome } from './environment'
-import { applyEffect, cloneWorld, stateKey, usefulProgress, type Effect, type WorldState } from './world-state'
+import { applyEffect, cloneWorld, stateKey, usefulProgress, type Effect, type Position, type WorldState } from './world-state'
 
 export interface Strategy {
   id: string
@@ -26,6 +26,8 @@ export interface Strategy {
   execute?(environment: Environment, state: WorldState, signal: AbortSignal): Promise<ExecutionResult>
   successCondition(before: WorldState, after: WorldState): boolean
   progressCondition?(before: WorldState, after: WorldState): boolean
+  /** A timed-out approach may earn PARTIAL only past the closest observed position for this target. */
+  timeoutApproachFact?: string
   retryCondition?(failed: WorldState, current: WorldState): boolean
   /** With a retryCondition: the generic game-time backoff re-admits it too (piglins wander back; a site stays stalled). */
   timeRetry?: boolean
@@ -114,6 +116,7 @@ export class StrategicDirector {
   /** Exhaustion bookkeeping for re-admission: game time, progress counter and how many times it was exhausted. */
   private readonly exhaustedAt = new Map<string, { at: number; progress: number; rounds: number }>()
   private readonly interrupts = new Map<string, number>()
+  private readonly approaches = new Map<string, { target: Position; closest: Position }>()
   private progressCount = 0
   private lastReason = ''
   private lastProgressAt: number
@@ -131,6 +134,7 @@ export class StrategicDirector {
       this.failedAt.clear()
       this.exhaustedAt.clear()
       this.interrupts.clear()
+      this.approaches.clear()
       return
     }
     for (const id of scope.ids) {
@@ -139,6 +143,7 @@ export class StrategicDirector {
       this.failedAt.delete(id)
       this.exhaustedAt.delete(id)
       this.interrupts.delete(id)
+      this.approaches.delete(id)
     }
   }
   private exhausted(id: string): boolean { return (this.failures.get(id) ?? 0) >= (this.options.maxFailures ?? 2) }
@@ -239,15 +244,34 @@ export class StrategicDirector {
       after, outcome, seconds: (this.environment.now() - start) / 1000, death: !after.alive })
     return { after, result, outcome }
   }
+  private trackApproach(strategy: Strategy, before: WorldState, after: WorldState): boolean {
+    const name = strategy.timeoutApproachFact
+    if (!name || !before.alive || !after.alive || before.dimension !== after.dimension || !before.position || !after.position) return false
+    const target = before.facts[name]?.value
+    if (!target || typeof target !== 'object' || before.facts[name].status !== 'known' || after.facts[name]?.status !== 'known') return false
+    const distance = (p: Position) => Math.hypot(target.x - p.x, target.y - p.y, target.z - p.z)
+    const end = after.facts[name].value
+    if (!end || typeof end !== 'object' || distance(end) !== 0) return false
+    const prev = this.approaches.get(strategy.id)
+    const closest = prev && distance(prev.target) === 0 && distance(prev.closest) < distance(before.position) ? prev.closest : before.position
+    const nearer = distance(after.position) < distance(closest)
+    this.approaches.set(strategy.id, { target: { ...target }, closest: { ...(nearer ? after.position : closest) } })
+    return nearer && !!strategy.progressCondition?.({ ...before, position: closest }, after)
+  }
   verify(strategy: Strategy, before: WorldState, after: WorldState, result: ExecutionResult, timeout = false): SkillOutcome {
     const changedByTactics = after.revision !== before.revision || result.events.some(e => /tactical|emergency|death/.test(e.type))
     const succeeded = strategy.successCondition(before, after)
     const progressed = succeeded || (strategy.progressCondition ?? usefulProgress)(before, after)
-    let outcome: SkillOutcome = !after.alive ? 'FAILURE' : timeout ? 'TIMEOUT' : changedByTactics || result.outcome === 'INTERRUPTED' ? 'INTERRUPTED' :
+    if (!after.alive || before.dimension !== after.dimension) this.approaches.clear()
+    const approach = strategy.timeoutApproachFact && this.trackApproach(strategy, before, after)
+    const timedOut = timeout || (strategy.timeoutApproachFact && !succeeded && result.outcome === 'TIMEOUT')
+    let outcome: SkillOutcome = !after.alive ? 'FAILURE' : timedOut ? (approach && !succeeded ? 'PARTIAL' : 'TIMEOUT') : changedByTactics || result.outcome === 'INTERRUPTED' ? 'INTERRUPTED' :
       succeeded ? 'SUCCESS' : progressed ? 'PARTIAL' : result.outcome === 'TIMEOUT' ? 'TIMEOUT' : 'FAILURE'
     this.lastReason = ''
     const key = stateKey(after)
     if (outcome === 'SUCCESS' || outcome === 'PARTIAL') {
+      // Another productive task (e.g. gathering a pick) starts a new return leg. A detour alone does not.
+      if (this.approaches.size && !strategy.timeoutApproachFact && usefulProgress(before, after)) this.approaches.clear()
       this.failures.delete(strategy.id)
       this.penalties.delete(strategy.id)
       this.failedAt.delete(strategy.id)

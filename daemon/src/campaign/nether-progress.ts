@@ -88,6 +88,12 @@ function approachProgress(before: Position, after: Position, target: Position): 
   return distance(before) - distance(after) >= 8
 }
 
+export function netherHomeProgress(before: WorldState, after: WorldState): boolean {
+  const portal = targetPosition(before, 'nether_portal_position')
+  return !!(after.alive && before.dimension === 'the_nether' && after.dimension === 'the_nether' &&
+    portal && before.position && after.position && approachProgress(before.position, after.position, portal))
+}
+
 export function bastionApproachProgress(before: Position | null, after: Position | null,
   site: { x: number; y?: number; z: number; gold?: readonly unknown[]; chests?: readonly unknown[] }): boolean {
   if (!before || !after) return false

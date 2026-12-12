@@ -106,6 +106,11 @@ async function freeIfBuried (this: any, bot, { ctl = null, force = false }: any 
       this.freed(bot, null)
       return
     }
+    // Сохраняем только место реального завала. Следующий подъём к еде может
+    // перенести колодец вбок, даже когда гравий у головы уже разобран.
+    if (bot.game?.dimension === 'overworld' && head.block?.position && FALLS.has(head.name)) {
+      bot._ndBuriedColumn = head.block.position
+    }
     const cur0 = this.session.current
     if (!force && cur0 && cur0.name === 'dragon' && gameClock.now() - (this.inWallAt || 0) > 2000) return
     this.stuck = true

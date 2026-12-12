@@ -66,8 +66,7 @@ test('W24-1a (w23-l3-fullrun s1@87.9m lava cliff drop): lavaCliffEdge detects y=
 
 test('W24-1b (w23-l2-bastion s1 tunnel progress & supplyNeeded guard): nether.ts preserves active sealed tunnel progress and avoids supplyBlocked loop without wood', () => {
   const netherSrc = fs.readFileSync(path.resolve(__dirname, '../campaign/stages/nether.ts'), 'utf8')
-  assert.match(netherSrc, /const tunnelProgress = got \|\| \(hasPredGold && \(approached \|\| dugInTunnel >= 6 \|\| movedInBastion >= 3\)\)/)
-  assert.match(netherSrc, /bs\.noGain = tunnelProgress \? 0 : \(bs\.noGain \|\| 0\) \+ 1/)
+  // W24 tunnel progress is exercised in intelligence-bastion-state.test.ts.
   assert.match(netherSrc, /if \(ns\.pickSwings < 260 && \(canCraftNetherPick \|\| !hasGoldPickNow\)\)/)
 })
 

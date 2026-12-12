@@ -1,4 +1,5 @@
 import { campaignSocket, campaignVm, rpcDone } from './campaign-source'
+import { campaign } from './campaign-fixture'
 import test = require('node:test')
 import assert = require('node:assert/strict')
 import { withClockFixture } from './clock-fixture'
@@ -30,6 +31,77 @@ test('leaving the Nether without a recorded arrival portal routes to the overwor
   assert.equal(route!.params.z, 21)
   const portal = requests.findIndex(r => r.method === 'portal')
   assert.ok(portal === -1 || requests.findIndex(r => r.method === 'ne_route') < portal, 'portal enter only after the route')
+})
+
+test('W122/s12: try another safe staircase at a ledge 42 blocks above home before a shaft or surface detour', async () => {
+  const state = { health: 20, food: 8, dimension: 'the_nether', pos: { x: 47, y: 96, z: 1 },
+    inventory: { stone_pickaxe: 1, netherrack: 64 } }
+  const stairs = [], moves = [], logs = []
+  const c = campaign(state, { free: 24 }, (method, p) => {
+    if (method === 'dig_down') {
+      stairs.push(p)
+      if (state.pos.y === 96 && p.direction !== 'east') {
+        return { steps: 0, ledge: { direction: p.direction || 'south' }, stopped: 'под ступенькой пусто' }
+      }
+      const { x, y, z } = state.pos
+      const dx = p.direction === 'west' ? -1 : p.direction === 'east' ? 1 : 0
+      const dz = p.direction === 'north' ? -1 : p.direction === 'south' ? 1 : 0
+      state.pos = { x: x + dx * p.depth, y: y - p.depth, z: z + dz * p.depth }
+      return { steps: p.depth }
+    }
+    if (method === 'tunnel' || method === 'goto') {
+      moves.push({ method, y: state.pos.y })
+      if (method === 'goto') state.pos = { x: 39, y: 54, z: 6 }
+    }
+    if (method === 'portal') state.dimension = 'overworld'
+    return {}
+  }, { logs })
+  c.known.netherPortal = { x: 39, y: 54, z: 6 }
+  assert.equal(await c.returnFromNether(), true)
+  assert.ok(logs.some(line => line.includes('домой 43 бл.')), 'include the known height in the quoted distance')
+  assert.ok(stairs.some(s => s.direction === 'east'), 'try the supported side of the ledge')
+  assert.ok(stairs.every(s => s.mode === 'stairs' && s.maxFallHp === 0))
+  assert.ok(moves.every(m => m.method !== 'tunnel' && m.y <= 66), JSON.stringify(moves))
+})
+
+test('a tactical interruption above home yields before any second descent or portal attempt', async () => {
+  const state = { health: 20, food: 8, dimension: 'the_nether', pos: { x: 47, y: 96, z: 1 },
+    inventory: { stone_pickaxe: 1, netherrack: 64 } }
+  const moves = []
+  const c = campaign(state, { free: 24 }, method => {
+    if (['dig_down', 'tunnel', 'portal', 'goto'].includes(method)) {
+      moves.push(method)
+      return { rpcResult: { status: 'interrupted', code: 'TACTICAL', state, events: [], detail: { ledge: {} } } }
+    }
+    return {}
+  })
+  c.known.netherPortal = { x: 39, y: 54, z: 6 }
+  assert.equal(await c.returnFromNether(), false)
+  assert.deepEqual(moves, ['dig_down'])
+})
+
+test('W125/s17: with no pick or drops the bot can still retrace its own route for supplies', async () => {
+  const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: -7, y: 73, z: 84 },
+    inventory: { stick: 1, oak_planks: 1, basalt: 175, cobblestone: 64, bread: 16 } }
+  const home = { x: 7, y: 87, z: 12 }
+  const moves: string[] = []
+  const c = campaign(state, { free: 16 }, (method, params) => {
+    if (method === 'fortress') {
+      moves.push(params.mode)
+      state.pos = { ...home }
+      return { ok: true, far: 0 }
+    }
+    if (method === 'goto' || method === 'nether_tunnel') moves.push(method)
+    if (method === 'portal') {
+      moves.push(params.mode)
+      state.dimension = 'overworld'
+    }
+    return {}
+  }, { env: { ND_BLZ_RETRACE: '1' } })
+  c.hooks({ ensurePick: async () => false })
+  c.known.netherPortal = home
+  assert.equal(await c.returnFromNether(), true)
+  assert.deepEqual(moves, ['retrace', 'enter'])
 })
 
 test('a later campaign turn retraces the recorded portal route with eyes after an interrupted blaze fight', async () => {

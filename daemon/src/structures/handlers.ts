@@ -1,6 +1,6 @@
 'use strict'
 import { goals } from 'mineflayer-pathfinder'
-import { sleep, flat, v3, keyOf, count } from './common'
+import { sleep, flat, v3, keyOf, count, villageFoodNeeded } from './common'
 import { BEDS, CONTAINER_NAMES, DOOR_NAMES, KINDS } from './kinds'
 import { lootedSet } from './memory'
 import { walk, canReach, digAt, pickUp, clearMobs, piglinsNear, seenNear, containersNear } from './site'
@@ -242,9 +242,10 @@ async function extras (session, ctl, rec, out, p) {
         flat(e.position, rec) <= Math.max(48, KINDS.village.lootR) &&
         e.position.distanceTo(bot.entity.position) <= 48 && visible(bot, e))
       if (seenGolem) {
+        let gk
         try {
           const { golemKill }: typeof import('../fauna/golem') = require('../fauna/golem')
-          const gk = await golemKill(session, ctl, { radius: 48, timeoutSeconds: 75 })
+          gk = await golemKill(session, ctl, { radius: 48, timeoutSeconds: 75 })
           if (gk.killed) {
             out.fought.push('iron_golem')
             if (gk.iron > 0) out.took.iron_ingot = (out.took.iron_ingot || 0) + gk.iron
@@ -254,6 +255,13 @@ async function extras (session, ctl, rec, out, p) {
           }
         } catch (e) {
           out.lines.push(`⚠ голем: ${e.message}`)
+        }
+        // W124/s3: golemKill оставил нас на столбе. Путь за кроватью или сеном сбросит прямо к голему.
+        if (!gk?.killed && (gk?.hits > 0 || session._golemAngry?.has(seenGolem))) {
+          out.abort = true
+          out.golemEncounter = gk || { killed: false, hits: 0 }
+          out.stopped = 'бой с големом не окончен'
+          return
         }
       }
     }
@@ -278,18 +286,21 @@ async function extras (session, ctl, rec, out, p) {
       }
       if (got) out.disarmed.push(`кроватей из домов: ${got} (стало ${count(bot, /_bed$/)}) — ночь и взрывы у дракона`)
     }
-    const portions = () => count(bot, /^(bread|cooked_[a-z_]+|baked_potato|golden_carrot|apple|carrot)$/) +
-      count(bot, 'hay_block') * 3 + Math.floor(count(bot, 'wheat') / 3)
-    if (portions() < 16 && p.food !== false) {
-      const want = Math.ceil((16 - portions()) / 3)
+    if (villageFoodNeeded(bot) && p.food !== false) {
+      const want = Math.ceil(villageFoodNeeded(bot) / 3)
+      const hints = (rec.tf?.extra?.hayAt || []).map(v3)
+      const pick: typeof import('../pick') = require('../pick')
       const tried = new Set<string>()
       const hayBefore = count(bot, 'hay_block')
-      while (tried.size < want && !ctl.aborted && portions() < 16) {
-        const h = seenNear(bot, ['hay_block'], rec, KINDS.village.lootR, want)
+      while (tried.size < want && !ctl.aborted && villageFoodNeeded(bot)) {
+        // Шаблон подсказывает, куда посмотреть. После каждого тюка луч может открыть следующий.
+        const hinted = hints.filter(q => !tried.has(keyOf(q)) &&
+          pick.blockSeen(bot, q, { range: KINDS.village.lootR }) && bot.blockAt(q)?.name === 'hay_block')
+        const h = [...hinted, ...seenNear(bot, ['hay_block'], rec, KINDS.village.lootR, want)]
           .filter(q => !tried.has(keyOf(q))).sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))[0]
         if (!h) break
         const walk = Math.max(0, h.distanceTo(bot.entity.position) - 4) / 2.5
-        const worth = Math.min(3, 16 - portions()) * SECONDS.food
+        const worth = Math.min(3, villageFoodNeeded(bot)) * SECONDS.food
         if (walk + 3 >= worth) break
         tried.add(keyOf(h))
         const r = await digAt(session, ctl, h, { maxMs: 3000, walkMs: Math.min(25000, (worth - 3) * 500) })
@@ -298,7 +309,7 @@ async function extras (session, ctl, rec, out, p) {
       const n = Math.max(0, count(bot, 'hay_block') - hayBefore)
       const crops = []
       for (const [name, ripe] of [['wheat', 7], ['carrots', 7], ['potatoes', 7], ['beetroots', 3]]) {
-        if (ctl.aborted || portions() >= 16) break
+        if (ctl.aborted || !villageFoodNeeded(bot)) break
         if (!R[name]) continue
         for (const q of seenNear(bot, [name], rec, 48, 24)) {
           const b = bot.blockAt(q)

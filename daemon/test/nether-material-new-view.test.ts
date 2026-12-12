@@ -6,6 +6,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { transformSync } from 'esbuild'
 import { cjsContext } from './cjs-context'
+import * as wood from '../src/campaign/wood'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 
 // Complete production modules, with visibility, native movement/digging and
@@ -38,12 +39,13 @@ function fixture(options: any = {}) {
     .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
     .slice(0, opts.max ?? 12)
   const imports: Record<string, any> = {
-    './game-clock': { now: () => now }, 'vec3': Vec3,
+    './game-clock': { now: () => now }, 'vec3': Vec3, './wood': wood,
     'mineflayer-pathfinder': { goals: { GoalLookAtBlock: class {}, GoalNear: class {} } },
     './movement': { xyz: p => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }),
       sleep: async ms => { now += ms },
       travelXZ: async (_bot, _ctl, x, z) => {
         walks++; now += 1000
+        options.walkDig?.push(bot.pathfinder.movements.canDig)
         if (options.cancel) { ctl.aborted = interrupted = true; return { ok: false, error: 'TACTICAL' } }
         if (options.noMove) return { ok: false, error: 'No path' }
         bot.entity.position = options.oldReachable ? new Vec3(8.5, 56, .5) : new Vec3(x, 56, z)
@@ -103,6 +105,22 @@ test('ordinary exploration still returns an already visible remote material with
   assert.equal(result.at.x, 9)
   assert.equal(result.walked, 0)
   assert.equal(f.walks(), 0)
+})
+
+test('W126/s23: a blind search for blackstone keeps the last wooden pick for mining', async () => {
+  for (const swings of [59, 150]) {
+    const walkDig: boolean[] = []
+    const f = fixture({ walkDig })
+    if (swings === 59) {
+      f.state.inventory.stone_pickaxe = 0
+      f.state.inventory.wooden_pickaxe = 1
+      f.state.pickSwings = swings
+    }
+    await f.supply()
+    assert.deepEqual(walkDig, [swings === 150])
+    assert.equal(f.bot.pathfinder.movements.canDig, true)
+    assert.ok(f.state.inventory.stone_pickaxe > 0)
+  }
 })
 
 test('a remembered initially visible inaccessible material does not repeat the same failed goal', async () => {

@@ -10,10 +10,17 @@ function campaignFixture(interrupted = false, conversion = true, goldLeft = 17, 
     armor: { feet: 'golden_boots' }, potions: {} as Record<string, number>, inventory: { stone_pickaxe: 2, iron_pickaxe: 1, cooked_beef: 12,
       crafting_table: 1, oak_planks: 16, stick: 8, cobblestone: 64 } as Record<string, number> }
   const calls: string[] = []
+  const trade = { interrupted: null as number | null }
   const requests: Array<{ method: string; params: Record<string, unknown> }> = []
   const socket = campaignSocket((method, params) => {
     calls.push(method)
     requests.push({ method, params })
+    if (method === 'pearls' && params.mode === 'seek' && trade.interrupted !== null) {
+      state.inventory.gold_ingot = 7
+      state.inventory.ender_pearl = 2
+      return { status: 'interrupted', code: 'TACTICAL', by: { type: 'tactical' },
+        detail: { spent: trade.interrupted, unconfirmedGold: 29 - trade.interrupted }, state, events: [] }
+    }
     if (method === 'craft' && params.item === 'gold_ingot' && conversion) {
       state.inventory.gold_ingot = state.inventory.gold_block * 9
       delete state.inventory.gold_block
@@ -45,7 +52,7 @@ function campaignFixture(interrupted = false, conversion = true, goldLeft = 17, 
     module.exports.active = () => activeBastion();
   `, { socket, wrap: withClockFixture, globals: { AbortController, fixtureState: state },
     env: { ND_BASTION_HYP_FOCUS: '0', ND_NE_RECOVER: '0', ND_NE_ROUTE: '1', ND_NE_STAY: '1', ND_GOLD_FAST_SAFE: '1', ND_GOLD_ROUTE: '1', ND_ENDERMEN: endermen } }) // прежний путь (J2 сам включает ND_NE_RECOVER)
-  return { context, state, calls, requests }
+  return { context, state, calls, requests, trade }
 }
 
 test('two dry approaches preserve mapped gold while hunting remains available by price', async () => {
@@ -118,6 +125,26 @@ test('two completed dry mining attempts defer mapped B1 for another known Bastio
   assert.equal(context.module.exports.next().key, 'бастион (ад)', 'actual carried gold retains the nearby protected trader priority')
 })
 
+test('W130/s5: a tactical interruption returns control after recording confirmed handoffs exactly once', async () => {
+  for (const spent of [29, 0]) {
+    const { context, state, trade } = campaignFixture()
+    trade.interrupted = spent
+    state.inventory.gold_ingot = 36
+    vm.runInContext(`
+      process.env.ND_BARTER_SEEK = '1';
+      process.env.ND_EM_PRICE_RECEIPTS = '1';
+      barterZero = 1;
+      module.exports.receipts = () => ({ traded: bastionIngotsTraded, empty: barterZero, hunted: pearlTrips.pearls });
+    `, context)
+    const result = await context.module.exports.execute('piglinBarter')
+    assert.equal(result.outcome, 'INTERRUPTED')
+    const receipts = context.module.exports.receipts()
+    assert.equal(receipts.traded, spent)
+    assert.equal(receipts.empty, spent ? 0 : 1)
+    assert.equal(receipts.hunted, 0, 'bartered pearls must not change the estimate for hunting')
+  }
+})
+
 test('a trade interrupted by a brute retains receipts and returns control before another seek', async () => {
   const { context, state } = campaignFixture()
   state.inventory.gold_ingot = 72
@@ -180,6 +207,48 @@ test('a nearby hoglin sends the trader away from its observed position before th
   `, context)
   await context.module.exports.run()
   assert.ok(context.module.exports.escape?.x > state.pos.x)
+})
+
+test('W24: only a moving or digging tunnel toward predicted gold resets the failure count', async () => {
+  for (const [predLeft, dug, moved, failures] of [[8, 6, 0, 0], [8, 0, 3, 0], [8, 5, 2, 2], [0, 6, 3, 2]]) {
+    const { context } = campaignFixture()
+    vm.runInContext(`
+      const b = known.bastions[0];
+      bState(b).noGain = 1;
+      const realAct = act;
+      act = async (method, params) => {
+        if (method !== 'bastion') return realAct(method, params);
+        state.pos.x += ${moved};
+        return { status: 'done', detail: { goldBlocksDug: 0, ingotsTraded: 0, predLeft: ${predLeft}, sealed: { dug: ${dug} } } };
+      };
+      module.exports.failures = () => bState(b).noGain;
+    `, context)
+    await context.module.exports.run()
+    assert.equal(context.module.exports.failures(), failures, JSON.stringify({ predLeft, dug, moved }))
+  }
+})
+
+test('W129/s2: breaking eight gold blocks without collecting them does not renew bastion progress', async () => {
+  for (const [blocks, spent, retained] of [[0, 0, 0], [3, 0, 3], [0, 72, 8]]) {
+    const { context, state } = campaignFixture()
+    Object.assign(state.inventory, { gold_ingot: 4, ender_pearl: 6, obsidian: 11 })
+    vm.runInContext(`
+      const b = known.bastions[0];
+      Object.assign(bState(b), { noGain: 1, totalNoGain: 1 });
+      bastionGoldDug = 9;
+      const realAct = act;
+      act = async (method, params) => method === 'bastion' ? { status: 'done', detail: {
+        stopped: 'бартер встал: брут рядом', goldBlocksDug: 8, ingotsTraded: ${spent},
+        bag: { gold_ingot: 4, gold_block: ${blocks} }, chests: [{ took: { magma_cream: 3 } }],
+        sealed: { dug: 30 }, predLeft: 8
+      } } : realAct(method, params);
+      module.exports.progress = () => ({ blocks: bastionGoldDug, failures: bState(b).noGain });
+    `, context)
+    await context.module.exports.run()
+    const result = context.module.exports.progress()
+    assert.equal(result.blocks, 9 + retained)
+    assert.equal(result.failures, retained ? 0 : 2)
+  }
 })
 
 test('a blind chest with a smithing template does not exhaust every gold deposit in the bastion', async () => {
@@ -245,6 +314,28 @@ test('a goldless approach at an open cave actually descends before its flanking 
   `, context)
   await assert.rejects(context.module.exports.run(), /STRATEGY_INTERRUPTED/)
   assert.deepEqual(Array.from(context.module.exports.legs).slice(0, 4), ['nether_tunnel', 'dig_down', 'west', 'nether_tunnel'])
+})
+
+test('a descent above the bastion follows visible footing for the remaining steps only', async () => {
+  const { context, state } = campaignFixture()
+  state.pos = { x: 26, y: 111, z: 85 }
+  state.armor.feet = ''
+  vm.runInContext(`
+    Object.assign(known.bastions[0], { x: 9, y: 79, z: 91, gold: [] });
+    module.exports.legs = [];
+    const realAct = act;
+    act = async (method, p) => {
+      if (method === 'dig_down') {
+        module.exports.legs.push([p.direction, p.depth, p.maxFallHp].join('/'));
+        if (p.direction === 'north') return { status: 'done', detail: { steps: 3, ledge: { other: 'west' } } };
+        return { status: 'done', detail: {} };
+      }
+      if (method === 'bastion') return { status: 'interrupted', code: 'TACTICAL', detail: {} };
+      return realAct(method, p);
+    };
+  `, context)
+  await assert.rejects(context.module.exports.run(), /STRATEGY_INTERRUPTED/)
+  assert.deepEqual(Array.from(context.module.exports.legs), ['north/22/0', 'west/19/0'])
 })
 
 test('one to three remaining mapped gold blocks cannot be reported exhausted', async () => {
@@ -315,6 +406,23 @@ test('Nether spares use a carried wooden pick and one visible blackstone before 
     assert.equal(context.module.exports.mines[0].count, 1)
     assert.equal(state.inventory.oak_planks, 6)
   }
+})
+
+test('W126/s23: a dropped table at our feet does not trigger a zero-range pillar climb', async () => {
+  const { context } = campaignFixture()
+  vm.runInContext(`
+    module.exports.methods = [];
+    refresh = async () => {};
+    unclutter = async () => { if (module.exports.methods.length) state.inventory.crafting_table = 1 };
+    act = async (method, p) => {
+      module.exports.methods.push(method);
+      state.inventory.crafting_table = 0;
+      return { status: 'done', detail: { tableBack: false, note: 'crafting_table@87,35,139' } };
+    };
+    module.exports.make = () => craft('wooden_pickaxe');
+  `, context)
+  assert.equal(await context.module.exports.make(), true)
+  assert.deepEqual(Array.from(context.module.exports.methods), ['craft'])
 })
 
 test('an interrupted pick craft with the item already in inventory leaves the next supply decision to the observer', async () => {

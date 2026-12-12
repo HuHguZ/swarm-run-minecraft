@@ -269,6 +269,27 @@ test('W29-2a: toSurface persists preferPillar:true across interrupted calls and 
   surfaceCalls.length = 0
   await c.toSurface(1, now + 600000)
   assert.equal(surfaceCalls[0].preferPillar, false, 'reaching surface must reset handPillarCarry back to false')
+
+  // W129/s4: стратегия RecoverNetherWood завершается раньше surface и act бросает исключение.
+  c.resetSurfaceStallState()
+  c.handPillarCarry = false
+  c.stairEntrance = null
+  ctx.state.pos.y = -54
+  c.act = async (method, params) => {
+    if (method === 'surface') {
+      assert.equal(params.preferPillar, false)
+      ctx.state.pos.y += 7
+      throw Object.assign(new Error('STRATEGY_INTERRUPTED'), { strategyInterrupted: true })
+    }
+    return { status: 'done' }
+  }
+  await assert.rejects(c.toSurface(1, now + 600000), /STRATEGY_INTERRUPTED/)
+  c.act = async (_method, params) => {
+    assert.equal(params.preferPillar, true, 'the second hand ascent should retain the pillar option after cancellation')
+    return { status: 'done', detail: { out: true } }
+  }
+  await c.toSurface(1, now + 600000)
+  assert.equal(c.handPillarCarry, false)
 })
 
 test('W29-2b: loopIdle and loopStage refresh watchdog lastProgressAt on major ascent (>=12 bl.) or surfacing', async () => {

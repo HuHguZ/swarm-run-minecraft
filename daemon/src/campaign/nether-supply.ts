@@ -1,3 +1,5 @@
+import { WOOD_FOR_PLANKS, plankItem } from './wood'
+
 /** Repeating an observed trip without its provisions risks paying both legs again.
  * FindFood succeeds at three travel rations; a partial refill buys a share of the trip. */
 export function foodReturnMissing(food: number): number {
@@ -51,7 +53,7 @@ export function resetFailedWoodTargets(): void {
 const quantity = (state: NetherSupplyState, pattern: RegExp): number => Object.entries(state.inventory)
   .reduce((total, [item, count]) => total + (pattern.test(item) ? count : 0), 0)
 const planks = (state: NetherSupplyState): number => quantity(state, /_planks$/)
-const wood = (state: NetherSupplyState): number => planks(state) + quantity(state, /_(log|stem)$/) * 4
+const wood = (state: NetherSupplyState): number => planks(state) + quantity(state, WOOD_FOR_PLANKS) * 4
 const pick = (state: NetherSupplyState): boolean => quantity(state, /^(stone|iron|diamond|netherite)_pickaxe$/) > 0
 const diamond = (state: NetherSupplyState): number => quantity(state, /^diamond$/)
 const stone = (state: NetherSupplyState): number => quantity(state, /^(cobblestone|cobbled_deepslate|blackstone)$/)
@@ -89,16 +91,16 @@ export function bastionChestToolsReady(state: NetherSupplyState, distance: numbe
     netherToolsReady(state, { taskDistance: Math.max(0, distance - 40) })
 }
 // Кирка крафтится из принесённого сейчас, без похода за деревом: палки (или дерево на палки), алмаз/железо/камень, верстак (или 4 доски).
-export function pickCraftable(state: NetherSupplyState): boolean {
-  const sticks = quantity(state, /^stick$/) >= 2 || wood(state) >= 2
+export function pickCraftable(state: NetherSupplyState, planksAvailable = wood(state)): boolean {
+  const sticks = quantity(state, /^stick$/) >= 2 || planksAvailable >= 2
   const head = diamond(state) >= 3 || quantity(state, /^iron_ingot$/) >= 3 || stone(state) >= 3
-  const table = quantity(state, /^crafting_table$/) > 0 || wood(state) >= 4 + (quantity(state, /^stick$/) >= 2 ? 0 : 2)
+  const table = quantity(state, /^crafting_table$/) > 0 || planksAvailable >= 4 + (quantity(state, /^stick$/) >= 2 ? 0 : 2)
   return sticks && head && table
 }
 // W28 (w27-l3-fullrun slot-1@16m): в Аду уже есть верстак и палки/доски на кирку — осталось только скопать 3 блэкстоуна
 // на месте (≈45 с), без слепого поиска стеблей (600 с) и без преждевременного ReturnHomeForSupply в OW!
-export function hasWoodForNetherPick(state: NetherSupplyState): boolean {
-  return quantity(state, /^crafting_table$/) > 0 && (quantity(state, /^stick$/) >= 2 || wood(state) >= 2)
+export function hasWoodForNetherPick(state: NetherSupplyState, planksAvailable = wood(state)): boolean {
+  return quantity(state, /^crafting_table$/) > 0 && (quantity(state, /^stick$/) >= 2 || planksAvailable >= 2)
 }
 
 export async function replenishNetherTools(port: NetherSupplyPort): Promise<NetherSupplyResult> {
@@ -171,7 +173,7 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
       }
     }
     for (const [item, count] of Object.entries(state.inventory)) {
-      if (/_(log|stem)$/.test(item) && count > 0 && !(await craft(item.replace(/^stripped_/, '').replace(/_(log|stem)$/, '_planks'), count * 4))) break
+      if (WOOD_FOR_PLANKS.test(item) && count > 0 && !(await craft(plankItem(item), count * 4))) break
     }
     return safe() && planks(state) >= required
   }
@@ -235,7 +237,10 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
       }
       if (stone(state) <= previous && safe()) {
         port.log('материал кирки не виден или недоступен отсюда — поиск новым взглядом, до 45 с внутри бюджета 240 с')
-        await act('explore', { block: material, radius: 24, stepDistance: 40, fair: true, dry: true, newView: true, timeoutSeconds: 45 })
+        // W126/s23: глухой штрек стоит два взмаха на метр, ещё три нужны на сам чернит.
+        const stepDistance = 40
+        await act('explore', { block: material, radius: 24, stepDistance, fair: true, dry: true, newView: true,
+          openView: state.pickSwings < 2 * stepDistance + 3, timeoutSeconds: 45 })
         if (safe() && !quantity(state, /_pickaxe$/)) await ensureMiningPick()
         await act('mine', { block: material, count: 6, radius: 24, fair: true, dry: true, timeoutSeconds: 35 })
       }

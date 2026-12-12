@@ -95,9 +95,13 @@ function canBreakOut (bot, filler) {
 // Оценка и стройка используют один материал: булыжник без кирки не отменяет землю в рюкзаке.
 function refugeFiller (bot, needed = 10) {
   const filler = pickFiller(bot, { steady: true })
-  if ((require('./worlds') as typeof import('./worlds')).worldOf(bot) !== 'overworld' || !filler || canBreakOut(bot, filler)) return filler
+  const dim = (require('./worlds') as typeof import('./worlds')).worldOf(bot)
+  if ((dim !== 'overworld' && dim !== 'the_nether') || !filler || canBreakOut(bot, filler)) return filler
+  // W123/s7, s8: после сигнала гаста pickFiller предпочёл диорит. Без
+  // кирки из него не выйти, хотя незерака для стен и крыши хватало.
   return bot.inventory.items().find(i => i.count >= needed &&
-    /^(dirt|coarse_dirt|grass_block|clay|snow_block)$|_planks$/.test(i.name) && canBreakOut(bot, i)) || filler
+    (dim === 'the_nether' && i.name === 'netherrack' ||
+      /^(dirt|coarse_dirt|grass_block|clay|snow_block)$|_planks$/.test(i.name)) && canBreakOut(bot, i)) || filler
 }
 
 // A box is closed where collision rectangles cover the entire face touching its interior.

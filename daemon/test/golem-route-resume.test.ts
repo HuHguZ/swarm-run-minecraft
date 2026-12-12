@@ -1,5 +1,6 @@
 'use strict'
 import { cjsContext } from './cjs-context'
+import { campaignVm } from './campaign-source'
 import { bodySource } from './source-fixture'
 import test = require('node:test')
 import assert = require('node:assert/strict')
@@ -41,9 +42,48 @@ function fixture () {
   }
   const route = box.module.exports.createOverworldRoute(ctx)
   const village = { kind: 'village', at: { x: 100, z: 60 } }
-  return { ctx, calls, interrupted, run: () => route.routeStep(village), next: value => { calls.length = 0; fill = 1; mode = value },
+  return { ctx, route, calls, interrupted, run: () => route.routeStep(village), next: value => { calls.length = 0; fill = 1; mode = value },
     escape: (follow = false, moved = true) => { escape = true; pursuing = follow; arrived = moved } }
 }
+
+test('W131/s1: a village budget timeout leaves the golem defense ahead of opportunistic shipwreck loot', async () => {
+  const f = fixture()
+  f.next('noSpot')
+  f.ctx.fillerCount = () => 8
+  const act = f.ctx.act
+  const events: string[] = []
+  let attacks = 0
+  f.ctx.act = async (name, p) => {
+    if (name === 'structure') return { detail: { golemEncounter: { hits: 8, killed: false } } }
+    if (name === 'golem' && p.angry) {
+      if (++attacks === 1) return { detail: { hits: 16, killed: false } }
+      if (attacks === 2) throw Object.assign(new Error('ROUTE_BUDGET'), { routeBudget: true })
+      if (attacks === 3) { events.push('interrupted'); return { status: 'interrupted', detail: { hits: 0 } } }
+      events.push('defense')
+      return { status: 'done', detail: { killed: true } }
+    }
+    return act(name, p)
+  }
+  await assert.rejects(f.run(), /ROUTE_BUDGET/)
+  const ctx = campaignVm(`
+    detached = true
+    ws.close = () => {}
+    state = { dimension: 'overworld', inventory: {}, health: 20, playPolicy: { mode: 'speedrun' } }
+    sit = { surface: true, night: false, foes: 0 }
+    act = refresh = readMemory = sense = async () => {}
+    seamSnapshot = log = () => {}
+    loopChores = async () => { events.push('loot') }
+    loopNight = async () => {}
+    loopSelect = async () => 'break'
+    module.exports = { runCampaign }
+  `, {
+    globals: { events },
+    require: name => name.endsWith('/campaign/overworld-route') ? { createOverworldRoute: () => f.route } : undefined
+  })
+  await ctx.module.exports.runCampaign()
+  assert.deepEqual(events, ['interrupted', 'defense', 'loot'])
+  assert.equal(f.calls.includes('goto'), false, 'an interruption alone does not justify leaving the perch')
+})
 
 test('a retreat interrupted after an actual golem hit resumes defense before walking or mining the perch', async () => {
   const f = fixture()
@@ -108,4 +148,55 @@ test('a blocked perch receipt after an actual hit retains defense and physical r
   assert.equal(f.calls.filter(x => x === 'golem').length, 5)
   assert.ok(f.calls.indexOf('goto') > f.calls.indexOf('golem'))
   assert.ok(f.calls.indexOf('observe') > f.calls.indexOf('goto'))
+})
+
+test('W124/s3: a golem first struck during village exploration resumes defense before looting', async () => {
+  const f = fixture(); f.next('missing'); f.ctx.fillerCount = () => 8
+  const act = f.ctx.act
+  f.ctx.act = async (name, p) => {
+    if (name === 'structure' && p.golem !== false) {
+      f.calls.push('structure')
+      return { detail: { golemEncounter: { hits: 1, killed: false, hpLost: 0 } } }
+    }
+    if (name === 'golem' && p.angry) {
+      f.calls.push('defend')
+      return { detail: { killed: true, hits: 8, iron: 4 } }
+    }
+    if (name === 'structure') {
+      assert.equal(p.loot, false)
+      f.calls.push('finish loot')
+      return { detail: {} }
+    }
+    return act(name, p)
+  }
+  f.ctx.routeFood = async () => { f.calls.push('food') }
+  await f.run()
+  assert.equal(f.calls.filter(x => x === 'golem').length, 3)
+  assert.deepEqual(f.calls.slice(f.calls.indexOf('structure')), ['structure', 'defend', 'finish loot', 'food'])
+})
+
+test('an injury inside village exploration persists across an interrupted retreat', async () => {
+  const f = fixture(); f.next('noSpot'); f.ctx.fillerCount = () => 8
+  const act = f.ctx.act
+  f.ctx.act = async (name, p) => {
+    if (name === 'structure') return { detail: { golemEncounter: { hits: 1, killed: false, hpLost: 7 } } }
+    return act(name, p)
+  }
+  await assert.rejects(f.run(), e => e === f.interrupted)
+  f.next('live')
+  await assert.rejects(f.run(), e => e === f.interrupted)
+  assert.deepEqual(f.calls, ['golem', 'goto'])
+})
+
+test('losing sight after a village hit only allows retreat, never a blind walk back to its center', async () => {
+  const f = fixture(); f.next('noSpot'); f.ctx.fillerCount = () => 8; f.escape()
+  const act = f.ctx.act
+  f.ctx.act = async (name, p) => {
+    if (name === 'structure') return { detail: { golemEncounter: { hits: 1, killed: false } } }
+    if (name === 'golem' && p.angry) return { detail: { hits: 0, stopped: 'голема не вижу' } }
+    if (name === 'goto') assert.equal(p.retreat, true)
+    return act(name, p)
+  }
+  assert.equal(await f.run(), false)
+  assert.deepEqual(f.calls.slice(-2), ['goto', 'observe'])
 })
