@@ -119,11 +119,12 @@ test('W61-3: replenishNetherSupply enforces safeForStemMine before open crimson_
     sense = async () => {};
     log = () => {};
     act = async (m, p) => { testMined.push(m + ':' + (p?.block || '')); return { status: 'done', detail: {} }; };
-    module.exports = {
-      replenishNetherSupply,
-      wearBoots: () => { state.armor = { feet: 'golden_boots' }; },
-      setFoes: (n) => { sit.foes = n; }
-    };
+      module.exports = {
+        replenishNetherSupply,
+        wearBoots: () => { state.armor = { feet: 'golden_boots' }; },
+        setFoes: (n) => { sit.foes = n; },
+        setHealth: (hp) => { state.health = hp; }
+      };
   `, {
     globals: { testMined: mined },
     require: (name: string) => /nether-supply/.test(name) ? {
@@ -134,13 +135,20 @@ test('W61-3: replenishNetherSupply enforces safeForStemMine before open crimson_
     } : undefined
   })
 
-  // Unarmored in crimson_forest -> MUST block stem mining (no Piglin spear death!)
+  // W161: unarmored in crimson_forest with hp=20 and foes=0 -> ALLOWED (1.21.11 Piglins don't aggro on chopping stems!)
   const r0 = await ctx.module.exports.replenishNetherSupply()
-  assert.equal(r0.ready, false)
-  assert.equal(r0.code, 'UNSAFE')
-  assert.equal(mined.length, 0, 'must NOT mine crimson_stem unarmored in crimson_forest')
+  assert.equal(r0.ready, true)
+  assert.equal(mined.length, 1, 'calm hp=20 foes=0 stem chop is allowed even without gold armor')
 
-  // Wearing golden_boots, calm & hp=20 -> ALLOWED!
+  // Unarmored at low hp (<14) -> MUST block!
+  mined.length = 0
+  ctx.module.exports.setHealth(12)
+  const rLow = await ctx.module.exports.replenishNetherSupply()
+  assert.equal(rLow.ready, false)
+  assert.equal(rLow.code, 'UNSAFE')
+  assert.equal(mined.length, 0, 'must NOT mine stems unarmored below hp 14')
+
+  // Wearing golden_boots, calm & hp=12 -> ALLOWED!
   ctx.module.exports.wearBoots()
   const r1 = await ctx.module.exports.replenishNetherSupply()
   assert.equal(r1.ready, true)

@@ -226,7 +226,8 @@ test('W15-1b: boxAndDown in the_nether stays in sealed box without calling shelt
 
   const okOw = await ctxOw.module.exports.boxAndDown('толпа под землёй')
   assert.equal(okOw, false)
-  assert.deepEqual(owCalls, ['refuge', 'shelter'])
+  // W154 (#7): перед копкой норы вниз boxAndDown проверяет видимую воду (observe) — затопленная нора = утопление.
+  assert.deepEqual(owCalls, ['refuge', 'observe', 'shelter'])
   assert.ok(senseCalls >= 1, 'must refresh sense() after failed shelter so callers see actual HP')
   assert.equal(ctxOw.module.exports.getHp(), 12)
 })

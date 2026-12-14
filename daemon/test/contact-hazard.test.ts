@@ -59,3 +59,39 @@ test('pathfinding prices berry contact at feet and head without forbidding the r
   hazardY = 100
   assert.equal(cost(), 0)
 })
+
+// W127/24: огня нет где ступить безопасным шагом (клетка под ногами горит, безопасной клетки в ±3 нет) —
+// отход туда, где огня меньше, а не тупик «failed некуда» без плана.
+test('fire all around without a safe cell retreats instead of a planless "некуда"', async () => {
+  const timer = clock.activate(new clock.GameClock({ manual: true, epoch: 0 }))
+  const bot: any = new EventEmitter()
+  bot.entity = { id: 1, position: new Vec3(.5, 64, .5), yaw: 0, pitch: 0, onGround: true }
+  bot.game = { dimension: 'the_nether' }
+  bot.inventory = { items: () => [] }
+  // Своя клетка — огонь; corridor по +x (клетки 1..4 воздух, пол на 3 ниже); всё остальное в радиусе — огонь.
+  bot.blockAt = (p: any) => {
+    const q = p.floored()
+    if (q.x >= 1 && q.x <= 4 && q.z === 0 && q.y >= 61 && q.y <= 66) {
+      if (q.y === 61) return { name: 'stone', boundingBox: 'block', position: q }
+      return { name: 'air', boundingBox: 'empty', position: q }
+    }
+    return { name: 'fire', boundingBox: 'empty', position: q }
+  }
+  bot.lookAt = async (p: any) => { bot.entity.yaw = Math.atan2(-(p.x - bot.entity.position.x), -(p.z - bot.entity.position.z)) }
+  let moved = false
+  bot.setControlState = (key: string, on: boolean) => {
+    if (key === 'forward' && on) { moved = true; bot.entity.position = bot.entity.position.offset(-Math.sin(bot.entity.yaw), 0, -Math.cos(bot.entity.yaw)) }
+  }
+  bot.clearControlStates = () => {}
+  const done = escapeFire({ bot }, { aborted: false, onAbort: [] })
+  try {
+    for (let n = 0; n < 60; n++) { timer.advanceTicks(1); await new Promise(resolve => setImmediate(resolve)) }
+    const result = await done
+    assert.equal(moved, true, 'the retreat must actually walk out of the fire')
+    assert.equal(result.status, 'done')
+    assert.equal(result.detail.escaped, true)
+    assert.equal(result.detail.how, 'вышел из огня')
+    assert.equal(result.detail.plan, 'retreat', 'the fallback must name its plan instead of a planless dead end')
+    assert.equal(result.detail.nether, true)
+  } finally { timer.dispose(); clock.activate(null) }
+})

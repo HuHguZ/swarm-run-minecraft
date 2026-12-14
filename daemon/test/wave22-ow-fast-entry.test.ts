@@ -373,6 +373,7 @@ test('W22-5: nightWorkStep stops gravel<->water ping-pong (s3) and cover cobble-
     leaveWater: async () => {},
     awayFromWater: async () => {},
     waitDugOut: async () => {},
+    waterNear: async () => false, // W154 (#7): водный гейт копки норы — в этом сценарии воды нет
     spares: async () => {},
     smeltAll: async () => {},
     torches: async () => {},

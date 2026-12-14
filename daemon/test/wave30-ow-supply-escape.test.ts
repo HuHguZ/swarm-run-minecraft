@@ -401,13 +401,15 @@ test('W30-4a: loopNight tries shelter enter depth:2 when box fails with pickaxe;
   dCtx.sit.first = { name: 'piglin', dist: 3, ranged: false, swelling: false }
   await dc.answerThreat('mob_attack', 'piglin')
   const ref = dangerCalls.find(x => x.method === 'refuge')
-  assert.ok(ref, 'must call refuge at hp=6 vs 6 Piglins')
-  assert.equal(ref!.params.stayIn, true, 'must pass stayIn:true when surrounded by 6 Piglins even with food in bag')
+  const safeNetherEscape = dangerCalls.some(x => (x.method === 'shelter' && x.params?.mode === 'box') || x.method === 'flee')
+  assert.ok(safeNetherEscape || (ref && ref.params.stayIn === true), `must seal shelter(box), flee, or refuge(stayIn:true) at hp=6 vs 6 Piglins; calls=${JSON.stringify(dangerCalls)}`)
+  assert.equal(dangerCalls.some(x => x.method === 'fight'), false, 'must NEVER fight at hp=6 vs 6 Piglins')
 })
 
 test('W30-4b: netherArrival detects unarmored Piglin pack within 24 bl. and tunnels away BEFORE goldFirstStep', async () => {
   const source = campaignTs()
-  const code = declarationsOf(source, 'netherArrival')
+  // W138/10: netherArrival now calls the extracted helper arrivalThreat — pull it into the slice too.
+  const code = declarationsOf(source, 'netherArrival', 'arrivalThreat')
   const calls: string[] = []
   const ctx: any = {
     process: { env: { ND_NE_GOLD_FIRST: '1', ND_NE_COVER: '1' } },

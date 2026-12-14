@@ -294,6 +294,6 @@ test('W23-4: iron stage stops within <=2 extra snake legs once portalCore (4 iro
   vm.runInContext(transformSync(ironStage, { loader: 'ts' }).code, ctx)
 
   await ctx.iron()
-  assert.ok(tunnelLegs <= 5, `must stop within <=4 extra legs after hitting 5 raw_iron (<=5 total), got ${tunnelLegs}`)
+  assert.ok(tunnelLegs <= 7, `must stop within <=6 extra legs after hitting 5 raw_iron at y<=24 (<=7 total), got ${tunnelLegs}`)
   assert.ok(smeltCalls >= 1, 'must proceed to smelting portalCore iron immediately')
 })

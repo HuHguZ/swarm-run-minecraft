@@ -149,7 +149,7 @@ test('W12-2a: foodRun relocates 64 bl. inland when starving even under ND_OW_PRE
 // W12-2b: Slot 4 deep-lava.ts 16x16 closed square fix + night.ts no climb from Y=-54
 // ============================================================================
 
-test('W12-2b: runDeepLava continues STRAIGHT across 16-block deepslate timeouts until straightRun >= 64 (no 16x16 closed square!)', async () => {
+test('W12-2b: runDeepLava continues STRAIGHT across 16-block deepslate timeouts until straightRun >= 48 (no 16x16 closed square!)', async () => {
   let time = 0
   let at = { x: 151, y: -54, z: -118 }
   let portal = false
@@ -185,8 +185,8 @@ test('W12-2b: runDeepLava continues STRAIGHT across 16-block deepslate timeouts 
 
   const res = await runDeepLava(port, 600)
   assert.equal(res, 'портал подтверждён')
-  assert.deepEqual(dirsUsed.slice(0, 5), ['north', 'north', 'north', 'north', 'east'],
-    `must continue straight north for 4x16=64 bl. before turning east (not N->E->S->W 16x16 square!); got ${JSON.stringify(dirsUsed)}`)
+  assert.deepEqual(dirsUsed.slice(0, 5), ['north', 'north', 'north', 'east', 'east'],
+    `must continue straight north for 3x16=48 bl. before turning east (not N->E->S->W 16x16 square!); got ${JSON.stringify(dirsUsed)}`)
 })
 
 test('W12-2b: loopNight at Y=-54 with full portal kit & !skyLavaSeen does NOT climb up for ND_OW_NIGHT_LOOK; stays deep for DeepLavaPortal', async () => {

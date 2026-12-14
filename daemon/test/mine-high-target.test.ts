@@ -78,3 +78,35 @@ for (const options of [{ wall: true }, { height: 72 }]) test('mine does not fini
   assert.equal(f.dug.length, 0)
   assert.ok(f.paths.every(p => p.status === 'noPath'))
 })
+
+// W138/s11: путь к гравию у края завёл тело в воздух — падение y 12.7 → −39 (52 блока), клатч молчал
+// (no_blocks + пустое ведро). Гравий над глубокой пустотой не копают (блок потерялся), подход через
+// пустоту не заводится, копка сыпучего у края с телом в воздухе над бездной отменяется.
+const voidColumn = (x: number, z: number, topY: number, name: string) => (p: any) => {
+  const v = p.floored()
+  if (v.x === x && v.z === z && v.y === topY) return { name, position: v, boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] }
+  if (v.x === x && v.z === z && v.y < topY && v.y >= 40) return { name: 'air', position: v, boundingBox: 'empty', shapes: [] }
+  return { name: 'stone', position: v, boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] }
+}
+
+test('W138/s11: gravel over a deep void is not mined — the falling block would drop into the abyss', async () => {
+  const f = fixture()
+  f.target.name = 'gravel'
+  f.target.position = new Vec3(100, 63, 2)
+  f.bot.entity.position = new Vec3(101.5, 64, 2.5)
+  f.bot.blockAt = voidColumn(100, 2, 63, 'gravel')
+  await assert.rejects(f.mine('gravel'), /не вижу|не могу подойти|подход через пустоту/)
+  assert.equal(f.dug.length, 0)
+})
+
+test('W138/s11: an approach that leaves the body in air over a deep void is refused before digging', async () => {
+  const f = fixture()
+  f.target.name = 'stone'
+  f.target.position = new Vec3(100, 63, 2)
+  f.bot.entity.position = new Vec3(101.5, 64, 2.5)
+  f.bot.canDigBlock = () => false
+  f.bot.blockAt = voidColumn(100, 2, 63, 'stone')
+  f.bot.pathfinder.goto = async () => { f.bot.entity.position = new Vec3(100.5, 63, 2.5); f.bot.entity.onGround = false }
+  await assert.rejects(f.mine('stone'), /не вижу|не могу подойти|подход через пустоту/)
+  assert.equal(f.dug.length, 0)
+})

@@ -73,3 +73,20 @@ test('campaign adapter: bastion numbers in, a batch to mine, a stop and a log li
   assert.equal(BF.plan({ pearls: 12, required: 12, gold: 30, siteIngots: 100, fireRes: { have: 0, want: 1, valueSeconds: 600 } }).action, 'trade')
   assert.equal(BF.plan({ pearls: 4, required: 12, gold: 0, siteIngots: 0, next: [{ ingots: 153, blocks: 300 }] }).action, 'move')
 })
+test('W147/2: a found-but-unsurveyed bastion is priced as workable, not the absurd enderman fallback', () => {
+  // r1/s4: 11 жемчуг, надо 22, несут 1 слиток, бастион найден но золото не разведано. Без фикса модель видит лишь
+  // эндермен-фолбэк (E ≈ 9900 с) и бартер проигрывает отступлению домой; с фиксом копка золотой руды Ада у
+  // бастиона + бартер.tarифицированы и выигрывают по ожидаемому убытку.
+  const s: BarterState = { pearls: 11, required: 22, gold: 1, here: null, delivery: 0.9, timing: DEFAULT_TIMING, endermenSecondsPerPearl: 900 }
+  const absurd = barterPlan(s)
+  assert.ok(absurd.eSeconds > 5000, `без бастиона enderman-фолбэк доминирует: ${Math.round(absurd.eSeconds)} с`)
+  const worked = barterPlan({ ...s, unsurveyed: { travelSeconds: 40, surveySeconds: 45 } })
+  assert.equal(worked.action, 'mine', 'найденный бастион предложен как копка/бартер')
+  // W149/3: всеобщая руда тарифицируется с плавкой (~10 с/слиток), но всё ещё выигрывает у эндермен-фолбэка.
+  assert.ok(worked.eSeconds < absurd.eSeconds, `работа бастиона ${Math.round(worked.eSeconds)} с < эндермены ${Math.round(absurd.eSeconds)} с`)
+  // Бартер-адаптер: бастион известен, золото не разведано → известный сайт (KNOWN_SITE_GOLD=153, блоки без
+  // плавки) тарифицируется, а не null/here=null и не «руда всеобщу».
+  const viaFlow = BF.plan({ pearls: 11, required: 22, gold: 1, siteIngots: null, bastionKnown: true, siteTravelSeconds: 40, endermenSecondsPerPearl: 900 })
+  assert.equal(viaFlow.action, 'mine')
+  assert.ok(viaFlow.eSeconds < absurd.eSeconds / 2, `адаптер тарифицирует известный сайт: ${Math.round(viaFlow.eSeconds)} с`)
+})

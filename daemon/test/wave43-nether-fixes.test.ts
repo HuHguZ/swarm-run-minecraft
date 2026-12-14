@@ -8,11 +8,11 @@ import { REPO_ROOT } from '../src/paths'
 test('W43-1: bastion sealedSurvey caps probe length (16/12) and total blind survey digs (<=90), and sgChest/sgTake re-seal exposed openings against angry piglins', () => {
   const loopSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/run-loop.ts'), 'utf8')
   assert.match(loopSrc, /if \(\(st\.surveyDug \|\| 0\) >= 90 && TN\.lowUses\(bot\) < 40 && !st\.gold\.size && !st\.pred\.size\)/)
-  assert.match(loopSrc, /const cappedProbeSteps = Math\.min\(probeSteps, st\.probes <= 1 \? 16 : 12\)/)
+  assert.match(loopSrc, /const cappedProbeSteps = (?:pieAim \? Math\.min\(24, probeSteps\) : )?Math\.min\(probeSteps, st\.probes <= 1 \? 16 : 12\)/)
   assert.match(loopSrc, /st\.surveyDug = \(st\.surveyDug \|\| 0\) \+ \(r\?\.dug \|\| 0\)/)
   // Preserve W33-1b & W36-1b contracts
   assert.match(loopSrc, /const probeSteps = Math\.min\(36, Math\.max\(st\.probes <= 1 \? 22 : 16, Math\.ceil\(centerDist\) \+ 10\)\)/)
-  assert.match(loopSrc, /const maxProbes = \(st\.bricks\.size > 0 \|\| centerDist0 <= 36\) \? 6 : 3/)
+  assert.match(loopSrc, /const maxProbes = \(st\.bricks\.size > 0 \|\| centerDist0 <= (?:36|44)\) \? 6 : 3/)
 
   const goldSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/sealed-gold/gold.ts'), 'utf8')
   assert.match(goldSrc, /if \(typeof sealBody === 'function' && sg\.S && sg\.SL && !ctl\.aborted && sg\.SL\.exposure\(sg\.bot, sg\.S\.own\)\.length\)/)

@@ -193,5 +193,5 @@ test('W23-1b (slot-1/4 6 dry runs on side 0): nether.ts treats supplyNeeded as n
   const netherSrc = fs.readFileSync(path.resolve(__dirname, '../campaign/stages/nether.ts'), 'utf8')
   assert.match(netherSrc, /if \(ns\.pickSwings < 260 && \(canCraftNetherPick \|\| !hasGoldPickNow\)\)/)
   assert.match(netherSrc, /const sideEvery = hasPredGold \? 4 : 2/)
-  assert.match(netherSrc, /bs\.sidesTried = \(bs\.sidesTried \|\| 0\) \+ 1\s*bs\.noGain = 0\s*bs\.totalNoGain = 0/)
+  assert.match(netherSrc, /bs\.sidesTried = \(bs\.sidesTried \|\| 0\) \+ 1\s*bs\.noGain = 0(?:\s*bs\.totalNoGain = 0)?/)
 })

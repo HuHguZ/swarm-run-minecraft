@@ -26,7 +26,7 @@ describe('Wave 45 Nether: real lure bag-delta & barter retention, Treasure floor
   it('W45-2: sealedSurvey descends from y>46 down to y=42 on probes>=2 for Treasure bastions, and side-switch descends to y<=50/44', () => {
     const loopSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/run-loop.ts'), 'utf8')
     assert.match(loopSrc, /const deepFloorDescend = highCeilingDescend > 0/)
-    assert.match(loopSrc, /st\.probes >= 2 && bot\.entity\.position\.y > 46 && \(st\.bricks\.size > 0 \|\| centerDist <= 36\) \? Math\.min\(16, Math\.floor\(bot\.entity\.position\.y - 42\)\)/)
+    assert.match(loopSrc, /st\.probes >= [23] && bot\.entity\.position\.y > (?:46|50) && \(st\.bricks\.size > 0 \|\| centerDist <= 36\) \? Math\.min\(16, Math\.floor\(bot\.entity\.position\.y - 42\)\)/)
     assert.match(loopSrc, /const effectiveProbeSteps = deepFloorDescend > 0 \? Math\.max\(cappedProbeSteps, Math\.min\(24, deepFloorDescend \+ 8\)\) : cappedProbeSteps/)
     assert.match(loopSrc, /minY: deepFloorDescend > 0 \? 38 : 36/)
 

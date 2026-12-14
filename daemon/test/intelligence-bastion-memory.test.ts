@@ -97,7 +97,10 @@ test('the existing unsealed chest path also leaves failed or partial reads retry
   for (const receipt of [confirmed, { ...confirmed, stopped: 'время вышло' },
     { ...confirmed, notTaken: { iron_ingot: 'инвентарь полон' } }]) {
     const st = { looted: new Set<string>(), skip: new Map<string, number>(), chests: [] }
+    // W149-P1: lootChest теперь после лута надевает зол.броню (goldWorn/wearGold/countOf/GOLD_ARMOR/log) —
+    // мок даёт их пустыми, блок брони пропускается, тест остаётся о retryability сундука.
     const context = { canReach: () => true, keyOf: () => chestKey, gameClock: { now: () => 1000 },
+      goldWorn: () => false, countOf: () => 0, GOLD_ARMOR: [] as string[], wearGold: async () => false, log() {},
       require: name => name.endsWith('/structures')
         ? { takeWorth: async () => receipt, piglinsWatching: () => [] }
         : (require('../src/bastion/mining-cycle') as typeof import('../src/bastion/mining-cycle')) }

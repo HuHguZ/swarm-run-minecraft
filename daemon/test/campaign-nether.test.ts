@@ -72,7 +72,9 @@ test('W125/s17: после короткой второй разведки не �
     }, { clock })
     c.hooks({ recoverGuard: async () => {}, spares: async () => { preparations.push(clock.t) } })
     const result = await c.executeStrategy({ skill: 'findFortress', strategy: 'FindFortress' }, new AbortController().signal)
-    assert.deepEqual(scout, [300, 58])
+    // W140: raised fortress search request (480 s) is clamped by the route budget (FindFortress timeoutMs 360 s →
+    // routeDeadline = now + 355 s), so the first pass asks 355 s, not the old 300 s; the short second recon stays 58 s.
+    assert.deepEqual(scout, [355, 58])
     assert.deepEqual(preparations, [100000, 396400])
     assert.equal(result.outcome, 'SUCCESS', result.reason)
     assert.equal(!!c.known.fortress, found)

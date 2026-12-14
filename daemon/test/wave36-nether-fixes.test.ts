@@ -30,8 +30,9 @@ test('W36-1b: bastion run-loop expands sealedSurvey to 6 probes with F3-pie ches
   assert.match(src, /const probeDescend = bot\.entity\.position\.y > 58 \? Math\.min\(10, Math\.floor\(bot\.entity\.position\.y - 52\)\) : 0/)
   assert.match(src, /const effectiveDescend = centerDist <= 18 \? probeDescend : 0/)
   assert.match(src, /const roofDescend = bot\.entity\.position\.y >= 70 && centerDist <= 24 \? Math\.min\(20, Math\.floor\(bot\.entity\.position\.y - 50\)\) : effectiveDescend/)
-  assert.match(src, /const maxProbes = \(st\.bricks\.size > 0 \|\| centerDist0 <= 36\) \? 6 : 3/)
-  assert.match(src, /const pieAim = st\.probes >= 2 \? bastionChestPieAim\(bot, bot\.entity\.position, st\.pieYaws \|\| \[\], 28\) : null/)
+  assert.match(src, /const maxProbes = \(st\.bricks\.size > 0 \|\| centerDist0 <= (?:36|44)\) \? 6 : 3/)
+  // W149-P1 + W196: pie-детект сундуков с probes>=1 (gate центр<=44 + кирка), а не только после исчерпания зондов.
+  assert.match(src, /const pieAim = \(st\.probes >= 1 && pieCenterDist <= (?:36|44) && hasPick\) \? bastionChestPieAim\(bot, bot\.entity\.position, st\.pieYaws \|\| \[\], 28\) : null/)
   assert.match(src, /const floorDescend = roofDescend > 0 \? roofDescend : \(st\.probes >= 3 && bot\.entity\.position\.y > 54/)
 })
 

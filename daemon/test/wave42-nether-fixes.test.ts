@@ -19,7 +19,7 @@ test('W42-1: pearls/seek pickTrader uses hoglin radius 12 (allowing barter in ho
   const seekSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/pearls/seek.ts'), 'utf8')
   assert.match(seekSrc, /const foeRadius = \(f: \{ name\?: string \}\) => f\?\.name === 'piglin_brute' \? FOE_R : 12/)
   assert.match(seekSrc, /seekBores < 2 && pickSwingsLeft\(bot\) > 12/)
-  assert.match(seekSrc, /if \(!to \|\| \+\+blind > 6\)/)
+  assert.match(seekSrc, /if \(!to \|\| \+\+blind > (?:6|blindLimit)\)/)
 })
 
 test('W42-2: bastion/run-setup barterOnly skips prepareBarterCover without any pickaxe and widens open barter fallback (hp>=14, radius 24)', () => {

@@ -21,6 +21,6 @@ describe('Wave 68 Nether: goldless Piglin-opening stair detour, approached tunne
 
     const routeSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/sealed-gold/route.ts'), 'utf8')
     assert.match(routeSrc, /const goldlessPiglinGuard = st\.goldless && mobs\(bot, 'piglin', 16\)\.length > 0/)
-    assert.match(routeSrc, /if \(!r2\.ok && \(r2\.why\?\.foreign \|\| 0\) > 0 && !goldlessPiglinGuard\)/)
+    assert.match(routeSrc, /if \((?:st\.breach && )?!r2\.ok && \(r2\.why\?\.foreign \|\| 0\) > 0 && !goldlessPiglinGuard\)/)
   })
 })

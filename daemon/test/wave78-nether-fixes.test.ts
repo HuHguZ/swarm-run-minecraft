@@ -31,6 +31,12 @@ describe('Wave 78 Nether fixes: dead <=4-swing iron_pickaxe reserve bypass & Fin
   it('W78-2: stages/nether.ts crafts expendable stone pickaxe before FindFortress and retries on BASTION_SEARCH_SUPPLY', () => {
     const src = read('daemon/campaign/stages/nether.ts')
     assert.match(src, /if \(!have\(\/\^\(stone\|wooden\)_pickaxe\$\/\) \|\| \(sit\.pickLeft \?\? 0\) < 45\) \{\s*await craftNetherStonePick\(\)\s*\}/)
-    assert.match(src, /if \(f\.code === 'BASTION_SEARCH_SUPPLY' \|\| \/BASTION_SEARCH_SUPPLY\/\.test\(String\(f\.error \|\| ''\)\)\) \{\s*if \(await craftNetherStonePick\(\)\) continue\s*break\s*\}/)
+    // W78-2 retry contract kept; W132/8 removes the dead end (no blind `break`): recovery, then plan B (rods),
+    // then hand off only after repeated supply failures.
+    assert.match(src, /if \(f\.code === 'BASTION_SEARCH_SUPPLY' \|\| \/BASTION_SEARCH_SUPPLY\/\.test\(String\(f\.error \|\| ''\)\)\) \{\s*if \(await craftNetherStonePick\(\)\) continue/,
+      'W78-2: crafts expendable stone pick and retries on BASTION_SEARCH_SUPPLY')
+    assert.match(src, /const rec = await tryNetherPickRecovery\(\)/, 'W132/8: pick recovery before plan B')
+    assert.match(src, /крепость известна — стержни вместо поиска крепости/, 'W132/8 plan B: blaze rods instead of a stalled fortress search')
+    assert.match(src, /if \(supplySupplyFails >= 2\)/, 'W132/8: hand off to the graph after repeated supply failures')
   })
 })

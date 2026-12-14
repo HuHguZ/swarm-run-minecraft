@@ -12,7 +12,7 @@ describe('Wave 52 Nether: rollback iron_pickaxe burn, treasure-only tryAscendToG
     assert.match(runSrc, /if \(!nonPick && hasHigh && !needsHigh\) \{\s*bot\._ndBastionSearchReserve = true\s*\} else \{\s*bot\._ndBastionSearchReserve = false\s*\}/)
 
     const loopSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/run-loop.ts'), 'utf8')
-    assert.match(loopSrc, /if \(\(st\.surveyDug \|\| 0\) >= 90 && TN\.lowUses\(bot\) < 40 && !st\.gold\.size && !st\.pred\.size\) \{\s*log\(/)
+    assert.match(loopSrc, /if \(\(st\.surveyDug \|\| 0\) >= 90 && TN\.lowUses\(bot\) < 40 && !st\.gold\.size && !st\.pred\.size\) \{[\s\S]{0,260}log\(/)
   })
 
   it('W52-2: sealed-gold/route.ts restricts tryAscendToGold to dry treasure ramparts/entrances (preventing s1 hoglin_stable y=73 brute climb) and skips only nearest 4 targets on !r.ok', () => {

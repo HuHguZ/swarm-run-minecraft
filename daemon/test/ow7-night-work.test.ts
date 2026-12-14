@@ -36,6 +36,7 @@ function fixture(env = {}) {
     approachCastLava: async () => {}, castForKit: async () => { calls.push({ method: 'castForKit' }); return { detail: { stopped: 'места на берегу нет' } } },
     enterNether: async () => { calls.push({ method: 'enterNether' }); ctx.state.dimension = 'the_nether' },
     leaveWater: async () => { calls.push({ method: 'leaveWater' }); ctx.sit.inWater = false },
+    waterNear: async () => false, // W154 (#7): водный гейт копки норы — в этих сценариях воды нет
     intelligence: { environment: { observe: async () => ({ health: ctx.state.health }) }, registry: { get: id => ({ estimateRisk: s => (id === 'GetWater' ? .015 : id === 'ScoutLava' ? .02 : .04) * 20 / s.health }) } },
     structureValue: { SECONDS: { iron: 152 } },
     call: async () => ({ detail: { spots: [] } }),
@@ -249,7 +250,9 @@ test('W121/s17: after a refused night entry, descend under cover towards the dee
   const path = f.calls.find(c => c.method === 'dig_down')
   assert.equal(path?.params.direction, 'south')
   assert.equal(path?.params.depth, 8)
-  assert.equal(path?.params.maxFallHp, 0)
+  // W153 P2: реальный maxFallHp (hp-reserve 20−9=11) вместо жёсткого 0 — спуск к порталу не
+  // стопорится на «прыжок стоит N хп из 0»; unsafe-посадку отсекает judgeDrop.
+  assert.equal(path?.params.maxFallHp, 11)
 })
 
 test('a portal is not a night job once the Nether owes nothing (end: enter/LeaveNether ping-pong at night)', async () => {
@@ -323,7 +326,8 @@ test('C8: a distant remembered water source uses a guarded excavation, never a l
   f.ctx.knownWater = { x: 25, y: 4, z: 0 }
   await f.ctx.work()
   assert.ok(f.calls.some(c => c.method === 'bucket' && c.params.walk === false && c.params.radius === 4))
-  assert.ok(f.calls.some(c => c.method === 'dig_down' && c.params.maxFallHp === 0))
+  // W153 P2: спуск к воде идёт с реальным maxFallHp (hp-reserve 20−9=11), не с жёсткого 0.
+  assert.ok(f.calls.some(c => c.method === 'dig_down' && c.params.maxFallHp === 11))
   assert.equal(f.calls.some(c => /goto|kitWaterHere/.test(c.method)), false)
 })
 test('C8: exposed dark casting first closes in place; a lit open cast remains possible by price', async () => {

@@ -147,3 +147,59 @@ test('short rescue confirms the native self-teleport packet, while walking and n
     } finally { f.bot.emit('end') }
   }
 })
+
+// W132/8: бросок жемчуга во время explore не логировался — инициатор не восстанавливался.
+test('pearl throw telemetry is logged before activateItem with initiator, eyes reserve and landing', async () => {
+  const f = fixture(7)
+  const logs: string[] = []
+  const origLog = console.log
+  console.log = (line: string) => { logs.push(String(line)) }
+  try {
+    const work = projectiles.throwAt(f.bot, null, { item: f.item, pick: f.pick, who: 'explore/test', skill: 'campaign-loop' })
+    await f.aim(); f.release()
+    assert.equal((await work).thrown, true)
+    const line = logs.find(l => l.startsWith('[throw] '))
+    assert.ok(line, 'a [throw] telemetry line must be logged before activateItem')
+    const t = JSON.parse(line.slice('[throw] '.length))
+    assert.equal(t.who, 'explore/test')
+    assert.equal(t.skill, 'campaign-loop')
+    assert.equal(t.item, 'ender_pearl')
+    assert.equal(t.pearls, 1)
+    assert.equal(t.eyes, 0)
+    assert.equal(t.eyesNeed, 12)
+    assert.equal(t.reserve, 12)
+    assert.equal(t.reserveBreak, true, 'one pearl below the 12-eye reserve is a flagged draw')
+    assert.equal(t.hp, 7)
+    assert.equal(t.pearlDamage, 5)
+    assert.ok(t.aim && typeof t.aim.yawDeg === 'number' && typeof t.aim.pitchDeg === 'number')
+    assert.ok(t.land && typeof t.land.ticks === 'number')
+    assert.ok('mobAtLand' in t, 'enemy-at-landing must be part of the telemetry')
+  } finally { console.log = origLog }
+})
+
+test('non-pearl throws do not emit pearl telemetry', async () => {
+  const f = fixture(7, 'snowball')
+  const logs: string[] = []
+  const origLog = console.log
+  console.log = (line: string) => { logs.push(String(line)) }
+  try {
+    const work = f.throw()
+    await f.aim(); f.release()
+    assert.equal((await work).thrown, true)
+    assert.equal(logs.filter(l => l.startsWith('[throw]')).length, 0)
+  } finally { console.log = origLog }
+})
+
+test('escapePick refuses a landing cell with a visible enemy and picks another direction (W132/8)', () => {
+  const bot: any = {
+    entity: { position: new Vec3(0, 10, 0) }, health: 20,
+    blockAt: (p: any) => p.y < 10 ? { name: 'stone', boundingBox: 'block', position: p } : { name: 'air', boundingBox: 'empty', position: p },
+    entities: { 7: { id: 7, name: 'piglin_brute', position: new Vec3(12.5, 10.5, 0.5) } }
+  }
+  const chosen = projectiles.escapePick(bot, () => 0)({ from: bot.entity.position,
+    landing: yaw => ({ tp: new Vec3(yaw === 0 ? 12.5 : 20.5, 10, .5), ticks: 5 }) })
+  assert.equal(chosen?.at.x, 20.5, 'the cell with the enemy must be refused, another direction taken')
+  const allEnemy = projectiles.escapePick(bot, () => 0)({ from: bot.entity.position,
+    landing: () => ({ tp: new Vec3(12.5, 10, .5), ticks: 5 }) })
+  assert.equal(allEnemy, null, 'no direction without an enemy — no throw')
+})

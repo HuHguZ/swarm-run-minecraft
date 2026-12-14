@@ -154,3 +154,27 @@ test('far lava: with fire resistance and no near exit the climb stays available 
     assert.deepEqual(lavaCapabilities({ bot }), { potion: false, climb: true, exit: 'far' })
   } finally { unstuck.fluidRoute = previous; if (flag === undefined) delete process.env.ND_BLZ_LAVA_FAR; else process.env.ND_BLZ_LAVA_FAR = flag }
 })
+
+// W137/s15: вход в Ад на hp12, боковой разлив лавы на сухой ячейке галереи, «lava climb budget
+// exceeded» — смерть. При низком хп climb в лаве медленный (отброс от урона) и смерть приходит
+// быстрее: окно простоя шире (16 s вместо 12 s) и partial подъём (>0.15 без onGround) — прогресс.
+test('low HP lava climb counts partial rise as progress and keeps a wider window past 12s (W137/s15)', async () => {
+  const c = clock.activate(new clock.GameClock({ manual: true, epoch: 0 }))
+  const build: typeof import('../src/build') = require('../src/build'); const previous = build.towerUp
+  const goal = { at: new Vec3(.5, 105, .5), deadline: c.now() + 16000, startY: 101, placed: 0 }
+  const bot: any = { health: 10, entity: { position: new Vec3(.5, 101, .5), onGround: true, isInLava: false, effects: { 12: {} } },
+    registry: { effectsByName: { fire_resistance: { id: 12 } } }, inventory: { items: () => [{ name: 'cobblestone', count: 20 }] },
+    blockAt: (p: any) => ({ name: p.y < bot.entity.position.y ? 'stone' : 'air', boundingBox: p.y < bot.entity.position.y ? 'block' : 'empty', position: p.floored() }),
+    setControlState: () => {}, clearControlStates: () => {}, lookAt: async () => {} }
+  const session: any = { bot, _tacticalLavaClimbGoal: goal, bus: { emit: () => {} } }
+  // медленный подъём по 0.2 (меньше порога 0.3) — при низком хп это partial прогресс, продлевает окно
+  build.towerUp = async () => { c.advanceTicks(60); bot.entity.position.y += 0.2; return { ok: true, placed: 1 } }
+  try {
+    const work = climbFromLava(session, { aborted: false })
+    for (let i = 0; i < 80; i++) { await new Promise<void>(resolve => setImmediate(resolve)); c.advanceTicks(2) }
+    const result = await work
+    assert.equal(result.ok, true, 'slow partial-rise climb at low HP must not be declared budget exceeded')
+    assert.ok(c.now() > 12000, 'low-HP climb keeps going past the normal 12s budget (wider window)')
+    assert.equal(session._tacticalLavaClimbGoal, undefined)
+  } finally { build.towerUp = previous; c.dispose() }
+})

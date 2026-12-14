@@ -23,12 +23,15 @@ describe('Wave 59 Nether: Treasure top_wall direct focus & rampart breach, plus 
     assert.match(seekSrc, /const walledSides = \[\[1, 0\], \[-1, 0\], \[0, 1\], \[0, -1\]\]\.filter/)
     assert.match(seekSrc, /\(\(!near \|\| p\.strictAvoid\) && p\.avoid && Number\.isFinite\(p\.avoid\.x\)/)
     assert.match(seekSrc, /BM\.spots\(bot\)\.filter\(s => gameClock\.now\(\) - s\.seenAt < 900000\)\.map\(s => \(\{ x: s\.assumedPatrolAnchor\.x, y: s\.assumedPatrolAnchor\.y, z: s\.assumedPatrolAnchor\.z, r: 16 \}\)\)/)
-    assert.match(seekSrc, /const wanderDist = blind >= 4 \? 32 : stepLen/)
+    assert.match(seekSrc, /const wanderDist = (?:nonPiglinBiome \? 32 : \()?blind >= 4 \? 32 : stepLen\)?/)
     assert.match(seekSrc, /const bagSpent = \(bot\.health \?\? 0\) > 0 \? Math\.max\(0, gold0 - gold\(bot\)\) : 0/)
 
     const setupSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/bastion/run-setup.ts'), 'utf8')
     assert.match(setupSrc, /const memBruteOpen = \(\(\) => \{/)
-    assert.match(setupSrc, /!seenBruteOpen && !memBruteOpen/)
+    // W141 fix 3 contract change: brute рядом больше не отказ — при огнестойкости отойти на дистанцию и торговать.
+    assert.match(setupSrc, /bruteOpen = seenBruteOpen \|\| memBruteOpen/)
+    assert.match(setupSrc, /retreatFromBrute\(session, ctl, bot\)/)
+    assert.match(setupSrc, /!bruteOpen/)
     assert.match(setupSrc, /strictAvoid: !!avoidSite/)
 
     const netherSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/campaign/stages/nether.ts'), 'utf8')

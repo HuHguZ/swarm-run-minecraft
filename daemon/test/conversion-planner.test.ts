@@ -162,3 +162,44 @@ test('smelting plan includes fuel and furnace resource requirements', () => {
   assert.equal(plan.inventory.coal, 0)
   assert.equal(plan.inventory.iron_ingot, 3)
 })
+
+// W152-P2 (W151 diag: 111 зол.эквивалентов → 0 жемчуга, брони нет): зол.броня крафтится только по jar-набору
+// рецептов сервера 1.21.11 — minecraft-data 3.112 её не знает (bot.recipesFor даёт []). craft.ts исполняет
+// conversion-шаг по jar-рецепту: сетка по реальному паттерну, верстак по ширине, ингредиенты из плана.
+test('W152-P2 golden armor crafts from the server jar recipe set, not minecraft-data', () => {
+  const { jarCraftShapes } = require('../src/conversions/registry') as typeof import('../src/conversions/registry')
+  const { jarCraftRecipe } = require('../src/actions/craft') as typeof import('../src/actions/craft')
+  const mc = (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11')
+  // jar-набор: golden_boots — crafting_shaped, паттерн 3-широкий («X X»/«X X») → нужен верстак
+  const boots = jarCraftShapes('golden_boots')
+  assert.ok(boots.length >= 1, 'jar recipe for golden_boots exists')
+  const b = boots[0]
+  assert.equal(b.mechanism, 'crafting_shaped')
+  assert.equal(b.table, true)
+  assert.equal(b.result.item, 'golden_boots')
+  for (const piece of ['golden_helmet', 'golden_chestplate', 'golden_leggings']) {
+    assert.ok(jarCraftShapes(piece).some(s => s.mechanism === 'crafting_shaped' && s.table), `${piece} jar recipe needs a table`)
+  }
+  // план с верстаком в рюкзаке — один крафт-шаг на 4 слитка; без верстака не складывается
+  const plan = planConversion({ gold_ingot: 4, crafting_table: 1 }, 'golden_boots', 1)
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  assert.deepEqual(plan.steps.map(s => [s.mechanism, s.output.item, s.output.count, s.inputs]),
+    [['craft', 'golden_boots', 1, { gold_ingot: 4 }]])
+  assert.equal(planConversion({ gold_ingot: 4 }, 'golden_boots', 1).ok, false)
+  // исполнимый рецепт из jar-набора: сетка по паттерну, верстак по ширине, delta по ингредиентам плана
+  const bot: any = { inventory: { items: () => [{ name: 'gold_ingot', count: 4 }] } }
+  const j = jarCraftRecipe(bot, mc, 'golden_boots', { gold_ingot: 4 }, 1)
+  assert.ok(j, 'jar recipe built for golden_boots')
+  assert.equal(j.table, true)
+  const r: any = j.recipe
+  assert.equal(r.requiresTable, true)
+  assert.equal(r.result.count, 1)
+  const neg = r.delta.filter((d: any) => d.count < 0)
+  assert.equal(neg.length, 1)
+  assert.equal(mc.items[neg[0].id].name, 'gold_ingot')
+  assert.equal(neg[0].count, -4)
+  assert.equal(r.inShape.length, 2)
+  assert.equal(r.inShape[0].length, 3)
+  // рецепт, не совпадающий с планом, не предлагается (другие входы — отбой)
+  assert.equal(jarCraftRecipe(bot, mc, 'golden_boots', { iron_ingot: 4 }, 1), null)
+})

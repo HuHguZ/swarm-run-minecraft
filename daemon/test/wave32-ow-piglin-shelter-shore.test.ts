@@ -121,6 +121,7 @@ test('W32-1b: netherArrival rotates escape tunnel 90 deg and skips exposed ne_go
     'PICK_SEAL_BLOCKS',
     'HARD_SEAL_BLOCKS_RE',
     'hasActiveNetherThreat',
+    'arrivalThreat',
     'chooseBurrowSealBlock',
     'shouldBurrowInNether',
     'netherArrival',

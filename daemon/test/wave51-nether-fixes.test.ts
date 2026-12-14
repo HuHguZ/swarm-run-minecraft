@@ -63,6 +63,6 @@ describe('Wave 51 Nether: free 72-ingot s1 trap, allow iron_pickaxe spare on Tre
     const iReflex = blazeSrc.indexOf('if (reflex?.active() && (flyingNow ?')
     assert.ok(iEarly > 0 && iReflex > iEarly, 'earlyFireCover must execute BEFORE reflex.active()')
     assert.match(blazeSrc, /earlyFireBox: true/)
-    assert.match(blazeSrc, /B\.boxRest\(session, ctl, \{ toward: spawner, until: 16, maxMs: 30000 \}\)/)
+    assert.match(blazeSrc, /B\.boxRest\(session, ctl, \{\s*toward: spawner,\s*until: 16,\s*maxMs:/)
   })
 })

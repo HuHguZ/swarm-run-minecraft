@@ -8,7 +8,7 @@ import { REPO_ROOT } from '../src/paths'
 describe('Wave 63 Nether: fortress ceiling descent & 28 hops, bastion blindApproach tactical refund & plank preserve, Ghast walkLava guard', () => {
   it('W63-1: fortress/tour.ts descends from y>76 before giving up with 0 hops, and spawner.ts expands tour hops to 28', () => {
     const tourSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/fortress/tour.ts'), 'utf8')
-    assert.match(tourSrc, /if \(!advance && me\.y > 76 && verticals < 2 && !ctl\.aborted && gameClock\.now\(\) < deadline - 20000\)/)
+    assert.match(tourSrc, /if \(!advance && \(me\.y > 76 \|\| aboveLowerFort\) && verticals < 2 && !ctl\.aborted && gameClock\.now\(\) < deadline - 20000\)/)
     assert.match(tourSrc, /обход: высоко над крепостью — спускаюсь к палубе/)
 
     const spawnerSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/fortress/spawner.ts'), 'utf8')

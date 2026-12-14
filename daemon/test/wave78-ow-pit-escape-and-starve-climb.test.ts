@@ -237,3 +237,49 @@ test('W78-3: toSurface chains starving tunnel up legs when each leg climbs dy=1 
   assert.equal(upCalls, 3, 'must chain tunnel up legs continuously while dy>=1')
   assert.equal(ctx.module.exports.state.pos.y, 9)
 })
+
+// ============================================================================
+// W137/s14 (w137-l3-fullrun slot-1: fully flooded pocket/well at (14,59,-1),
+//        surface names the dry high ledge 14,67,-2; a 15s goto covered only 6 of
+//        8 blocks ("до цели ещё 2 блоков"), tunnel-up never stood ("столб не
+//        встал"), all 4 lateral tunnels were water → 46 min oscillation →
+//        WATCHDOG:food). leaveWater swims to the high dry ledge with a 30s goto
+//        budget and ONE progress-based retry when the first goto fell short —
+//        exit without any lateral wet-drift oscillation (the same well is not
+//        re-dug: ironBlocked stays untouched).
+// ============================================================================
+
+test('W137/s14: flooded well exit reaches the high dry ledge via 30s goto + progress retry, no lateral oscillation', async () => {
+  const calls: Array<{ m: string; p: any }> = []
+  const gotoState = { n: 0 }
+  const ctx = campaignVm(`
+    state = { dimension: 'overworld', health: 20, food: 18, pos: { x: 14, y: 59, z: -1 }, inventory: {} };
+    sit = { surface: false, inWater: true, foes: 0, buried: false };
+    died = false;
+    log = () => {};
+    sense = async () => {};
+    act = async (m, p) => {
+      testCalls.push({ m, p });
+      if (m === 'refuge') return { status: 'interrupted', code: 'TACTICAL', detail: { code: 'IN_WATER' } };
+      if (m === 'surface') return { status: 'done', detail: { note: 'всё ещё в воде на 14,59,-1: ближайшее сухое место 14,67,-2' } };
+      if (m === 'goto') {
+        gotoState.n++;
+        if (gotoState.n === 1) { state.pos = { x: 14, y: 65, z: -1 }; return { status: 'failed', error: 'не дошёл за 30 с — до цели ещё 2 блоков' }; }
+        state.pos = { x: 14, y: 67, z: -2 }; sit.inWater = false; return { status: 'done', detail: {} };
+      }
+      return { status: 'done', detail: {} };
+    };
+    module.exports = { leaveWater, resetUndergroundWaterState };
+  `, { globals: { testCalls: calls, gotoState } })
+
+  ctx.module.exports.resetUndergroundWaterState()
+  const ok = await ctx.module.exports.leaveWater()
+  assert.equal(ok, true, 'must exit the flooded well via the high dry ledge')
+  const gotos = calls.filter(c => c.m === 'goto')
+  assert.equal(gotos.length, 2, 'first 30s goto fell short; the progress retry swims the last blocks')
+  assert.ok(gotos.every(g => g.p.timeoutSeconds === 30), 'dryHigh ledge gets a 30s budget (15s covered only 6 of 8 blocks)')
+  assert.ok(gotos.every(g => g.p.x === 14 && g.p.y === 67 && g.p.z === -2), 'both gotos aim at the dry ledge 14,67,-2')
+  assert.equal(calls.filter(c => c.m === 'tunnel').length, 0, 'no tunnel-up / lateral wet drifts — exit without oscillation')
+  const refuge = calls.find(c => c.m === 'refuge')
+  assert.ok(refuge && refuge.p.maxSeconds === 8, 'underground-water refuge cap stays 8s')
+})

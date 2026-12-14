@@ -286,8 +286,12 @@ test('W12-1b: loopNetherThreat uses boxAndDown instead of charging fight unarmor
   `, { globals: { testCalls: calls } })
 
   await ctx.module.exports.loopNetherThreat({ fails: new Map(), failureKey: (k: string) => k, cooling: () => false, netherThreatWaits: 0, threatBurrowAt: 0, threatHp0: 20 })
-  assert.equal(calls.some(c => c.method === 'fight'), false, `must NOT charge 3 crossbow Piglins unarmored when boxAndDown can seal us: ${JSON.stringify(calls)}`)
-  assert.ok(calls.some(c => c.method === 'refuge') && calls.some(c => c.method === 'shelter'), `must fall back to boxAndDown (refuge+shelter): ${JSON.stringify(calls)}`)
+  assert.equal(calls.some(c => c.method === 'fight'), false, `must NOT charge 3 crossbow Piglins unarmored when cover can seal us: ${JSON.stringify(calls)}`)
+  assert.ok(
+    calls.some(c => c.method === 'shelter' && c.params?.mode === 'box') ||
+    (calls.some(c => c.method === 'refuge') && calls.some(c => c.method === 'shelter')),
+    `must fall back to fast shelter(box) or boxAndDown: ${JSON.stringify(calls)}`
+  )
 })
 
 // ---------------------------------------------------------------------------

@@ -152,7 +152,7 @@ test('a nearby visible table returns before the interrupted native kit requests 
     f.port.act = async (method, params) => {
       f.actions.push(`${method}:${params.block ?? ''}`)
       if (params.block !== 'crafting_table') return
-      assert.deepEqual(params, { block: 'crafting_table', count: 1, radius: 3, fair: true, dry: true, timeoutSeconds: 15 })
+      assert.deepEqual(params, { block: 'crafting_table', count: 1, radius: 12, fair: true, dry: true, timeoutSeconds: 15 })
       if (mode === 'confirmed') f.state.inventory.crafting_table = 1
       if (mode === 'interrupted') interrupted = true
     }

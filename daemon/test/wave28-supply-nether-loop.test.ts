@@ -309,8 +309,11 @@ test('W28-5: enterNether crafts up to 2 stone_pickaxes from carried cobble+stick
     known: { portal: { x: 10, y: 64, z: 10 }, bastions: [] },
     state: { pos: { x: 10, y: 64, z: 10 }, health: 20, food: 20, inventory: inv },
     sit: { foes: 0, surface: true },
+    // W130/5: enterNether prices food before entry (netherFoodNeed) and guards Nether ping-pong with 0 food (FOOD).
+    FOOD: /^cooked_/,
     RAW: /^porkchop$/,
     LOGS: /_log$/,
+    netherFoodNeed: () => 6,
     have: (re: any) => typeof re === 'string' ? (inv[re] || 0) : Object.entries(inv).filter(([k]) => re.test(k)).reduce((a, [, v]) => a + v, 0),
     dim: () => 'overworld',
     lighter: () => true,

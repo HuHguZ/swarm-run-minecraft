@@ -30,6 +30,8 @@ test('W38-1: enterNether refuses to march >24 bl. across night surface (y>=50) f
     FOOD: /^cooked_/,
     RAW: /^beef$/,
     LOGS: /_log$/,
+    // W130/5: food before entering the Nether is priced against netherFoodNeed (base 6 without rods).
+    netherFoodNeed: () => 6,
     gameClock: { now: () => 500000 },
     dim: () => 'overworld',
     have: (q: any) => typeof q === 'string'
