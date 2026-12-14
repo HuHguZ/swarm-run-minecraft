@@ -4,7 +4,7 @@ import { EYES_NEED, BEDS_END, END_PREP_PRICE } from '../flags'
 import { strategyInterrupted, state, sit, died, known, bastionDry, endkitRuns, setEndkitRuns, setHuntWool, setWantBeds } from '../state'
 import { log } from '../log'
 import { have, dim, LOGS, COBBLE, FOOD, foodUnits, planksFor, fillersNow, nearBastion, shieldOn, spawnAtPortal, lighter,
-  pearlsNow, arrowsNow } from '../queries'
+  pearlsNow, arrowsNow, goldOn } from '../queries'
 import { sense, refresh, readMemory } from '../observe'
 import { READY, DONE, defStage, FOOD_STOCK, entrySupplies, stageRun } from './table'
 import { EXIT_KIT, obsShort, eyesWant, notePortalEyes, nextBastion, rodsWanted, PEARL_STYLE, pearlTrips, emptyForests,
@@ -15,13 +15,23 @@ import { nightGuard, recoverGuard } from '../guards'
 import { goToward, returnFromNether } from '../travel'
 import { craft, sticks, sticksReserve, spares, lumber, mineSeenAll, smeltAll } from '../kit'
 import { makeBed } from '../food'
-import { enterNether } from '../nether-trip'
+import { enterNether, goldUp } from '../nether-trip'
 import { OBSIDIAN_END, obsidianEnd, ARROWS_END, BUCKETS_END, fillNow, fillWant, waterWant, ENDKIT_OFF, END_SEAM,
   endPrepRelevant, endPrepOffer, pricedEndPrep, canHurtEnd, checkEndEntry, endkitPending, SH_NETHER, SH_BLIND, SH_NETHER_MIN,
   shRouteChoice, canLink, viaNetherTo, resetEndgameState } from '../endgame'
 import * as gameClock from '../../src/game-clock'
+// W199 (w198-l25/slot-1@66..75m): временный кулдаун на недостижимый warped_forest (15× goto NO_PATH/ROUTE_BLOCKED
+// и foxhole в 105 бл. от леса внутри чернитовой ямы без кирки); снимается при получении кирки или подходе <=24 бл.
+const unreachableForests = new Map<string, { fails: number, until: number, picks: number }>()
+const forestReachKey = (w: { x: number, z: number }) => `${Math.round(w.x / 16)},${Math.round(w.z / 16)}`
 defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye') < eyesWant(), async () => {
   if (dim() !== 'the_nether') {
+    // W186 (w185-l3 s3@133..134м): после возврата из Ада с hp<=12, сытостью<18 и 0 еды legacy recovery
+    // звал pearls, который сразу шагал обратно в портал (4× пинг-понг overworld↔the_nether!).
+    if ((state.health ?? 20) <= 12 && foodUnits() === 0 && (state.food ?? 20) < 18) {
+      log(`жемчуг: в Верхнем мире с хп ${Math.round(state.health ?? 0)}, сытость ${Math.round(state.food ?? 0)}, еды 0 — в Ад без еды и лечения не возвращаюсь`)
+      return
+    }
     if (known.portal && state.pos && Math.hypot(known.portal.x - state.pos.x, known.portal.z - state.pos.z) > 48) {
       for (let k = 0; k < 4 && !died; k++) { await nightGuard(); if (await goToward(known.portal, 6)) break }
     }
@@ -37,34 +47,225 @@ defStage('pearls', () => !!known.portal && have('ender_pearl') + have('ender_eye
   let warped = forestToHunt()
   const forestDistance = () => !warped || !state.pos ? Infinity :
     Math.hypot(warped.x - state.pos.x, (warped.y ?? state.pos.y) - state.pos.y, warped.z - state.pos.z)
+  if (warped && dim() === 'the_nether' && state.pos && forestDistance() > 24) {
+    const uRec = unreachableForests.get(forestReachKey(warped))
+    if (uRec && uRec.until > gameClock.now() && have(/_pickaxe$/) <= uRec.picks) {
+      if (have(/_pickaxe$/) === 0) {
+        log(`эндермены: искажённый лес ${warped.x},${warped.y},${warped.z} (${Math.round(forestDistance())} бл.) недостижим без кирки — пропускаю петлю goto`)
+        if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: искажённый лес недостижим без кирки')
+        return
+      }
+      warped = null
+    }
+  }
   if (!died && dim() === 'the_nether' && state.pos && !failedHuntSite(state.pos) && forestDistance() > 4) {
     const view: any = await call('perceive', { mode: 'entities', radius: 16 }).catch(() => null)
     if (view?.detail?.entities?.some(e => e.name === 'enderman' && e.seen && e.pos && Math.abs(e.pos.y - state.pos.y) <= 2)) {
       warped = { ...state.pos, note: 'вижу эндермена рядом на своём уровне' }
     }
   }
-  if (!warped && dim() === 'the_nether' && !died) {
-    log('эндермены: искажённого леса глазами не видел (или видел пустым) — разведка обзором до видимого нилия')
-    const ex = await act('explore', { block: 'warped_nylium', radius: 96, stepDistance: 64, timeoutSeconds: 240 })
-    await readMemory()
-    warped = forestToHunt()
-    const at = ex && ex.detail && ex.detail.found && ex.detail.at
-    if (!warped && at && !forestEmpty(at)) warped = { x: at.x, y: at.y + 1, z: at.z, note: 'увидел нилий разведкой' }
-    // S1f: не нашёл — неудача стратегии (директор отступает по времени и берёт другие: стержни), а не «успех без прогресса»: s1f-H1-1 —
-    // HuntEndermen выбран 17 раз подряд, 45 игр. мин разведки нилия без леса, крепость известна, к спавнеру не вернулся. ND_EM_FAIL=0 — прежнее.
-    if (!warped) { pearlTrips.zero = 2; log('эндермены: леса не нашёл — охоту не начинаю'); if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: искажённого леса не нашёл'); return }
+  if (!warped && dim() === 'the_nether' && !died && !strategyInterrupted) {
+    // W170 + W202 (w169-l25 s1@21.8м, w201-l25 s4@18.2м на (101,80,10) в 52.5 бл. от бастиона → Piglin Brute):
+    // открытый explore(warped_nylium, 96) и открытый goto в <=64 бл. от известного бастиона ведут прямо в брута.
+    // Сначала уходим закрытым штреком на 68 бл. наружу от бастиона (при наличии кирки), а если выйти >64 бл. не удалось
+    // или кирки нет — НИКОГДА не запускаем открытый explore/goto рядом с бастионом.
+    const bastionAt = (maxR = 64): { x: number, z: number } | null => {
+      if (!state.pos) return null
+      const list = [...(Array.isArray(known.bastions) ? known.bastions : []), known.bastion]
+        .filter((x): x is { x: number, z: number } => !!x && Number.isFinite(x.x) && Number.isFinite(x.z))
+      let best: { x: number, z: number } | null = null
+      let bestD = maxR
+      for (const b of list) {
+        const d = Math.hypot(state.pos.x - b.x, state.pos.z - b.z)
+        if (d <= bestD) { bestD = d; best = b }
+      }
+      return best
+    }
+    const exitBastionTunnel = async (b: { x: number, z: number }) => {
+      if (!state.pos || dim() !== 'the_nether' || died || strategyInterrupted) return
+      const from = { x: state.pos.x, y: state.pos.y, z: state.pos.z }
+      const dx = from.x - b.x
+      const dz = from.z - b.z
+      const d = Math.hypot(dx, dz)
+      const ux = d >= 2 ? dx / d : 1
+      const uz = d >= 2 ? dz / d : 0
+      // W185 + W202: ротация угла [0, ±60°, ±120°, 180°], подъём из подвала y<=52;
+      // выходим строго закрытым штреком на 68 бл. наружу — без открытого goto в зоне брута (<=64 бл.).
+      const attemptIdx = Number((known as any).bastionExitAngleIdx || 0)
+      ;(known as any).bastionExitAngleIdx = attemptIdx + 1
+      const deg = [0, 60, -60, 120, -120, 180][attemptIdx % 6]
+      const rad = deg * Math.PI / 180
+      const rx = ux * Math.cos(rad) - uz * Math.sin(rad)
+      const rz = ux * Math.sin(rad) + uz * Math.cos(rad)
+      const tx = Math.round(from.x + rx * 68)
+      const tz = Math.round(from.z + rz * 68)
+      const hasPick = have(/_pickaxe$/) > 0
+      if (hasPick) {
+        const liftY = from.y <= 52 && attemptIdx % 2 === 1 ? Math.min(78, Math.round(from.y) + 10) : null
+        log(`эндермены: стою у бастиона (${Math.round(d)} бл.) — выхожу закрытым штреком наружу к ${tx},${liftY !== null ? `${liftY},` : ''}${tz} (угол ${deg}°)`)
+        await act('nether_tunnel', { x: tx, ...(liftY !== null ? { y: liftY } : {}), z: tz, radius: 6, timeoutSeconds: 90 })
+        await refresh()
+      } else {
+        log(`эндермены: стою у бастиона (${Math.round(d)} бл.) без кирки — открытый выход мимо бастиона не запускаю`)
+      }
+    }
+    const nearB = bastionAt()
+    if (nearB) await exitBastionTunnel(nearB)
+    if (died || strategyInterrupted || dim() !== 'the_nether') return
+    // W194 (w193-l3/slot-3@40.3m Piglin): без золотой брони в Аду открытый explore(warped_nylium, radius:96, stepDistance:64)
+    // ведёт прямо в стаю пиглинов (DAMAGE hp16 → ne_burrow → flee: DIED). Сначала пробуем надеть/скрафтить золото (goldUp);
+    // если всё ещё !goldOn() — никакого открытого explore/goto по Аду: только локальный обзор, при кирке — один закрытый штрек.
+    if (!goldOn() && (have(/^golden_(helmet|chestplate|leggings|boots)$/) > 0 ||
+        have('gold_ingot') + 9 * have('gold_block') + Math.floor(have('gold_nugget') / 9) >= 4)) {
+      await goldUp()
+      if (died || strategyInterrupted || dim() !== 'the_nether') return
+    }
+    if (!goldOn()) {
+      await readMemory()
+      warped = forestToHunt()
+      if (!warped) {
+        const view: any = await call('perceive', { mode: 'entities', radius: 48 }).catch(() => null)
+        const em = (view?.detail?.entities || []).find((e: any) => e && e.name === 'enderman' && e.seen && e.pos)
+        if (em) warped = { x: em.pos.x, y: em.pos.y, z: em.pos.z, note: 'вижу эндермена — охота там' }
+      }
+      if (!warped && have(/_pickaxe$/) > 0 && state.pos) {
+        const targetY = Math.min(84, Math.max(36, Math.round(state.pos.y)))
+        log('эндермены: без золотой брони в Аду — открытый explore(96) не запускаю, смещаюсь закрытым штреком')
+        try { await act('nether_tunnel', { x: Math.round(state.pos.x + 48), y: targetY, z: Math.round(state.pos.z + 48), radius: 6, timeoutSeconds: 60 }) } catch {}
+        await refresh()
+        if (died || strategyInterrupted || dim() !== 'the_nether') return
+        await readMemory()
+        warped = forestToHunt()
+        if (!warped) {
+          const view: any = await call('perceive', { mode: 'entities', radius: 48 }).catch(() => null)
+          const em = (view?.detail?.entities || []).find((e: any) => e && e.name === 'enderman' && e.seen && e.pos)
+          if (em) warped = { x: em.pos.x, y: em.pos.y, z: em.pos.z, note: 'вижу эндермена — охота там' }
+        }
+      }
+      if (died || strategyInterrupted || dim() !== 'the_nether') return
+      if (!warped) {
+        pearlTrips.zero = 2
+        log('эндермены: без золотой брони в Аду открытую разведку нилия (96 бл.) не запускаю — нужен золотой предмет или другой этап')
+        if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: без золотой брони открытую разведку нилия не запускаю')
+        return
+      }
+    } else {
+      log('эндермены: искажённого леса глазами не видел (или видел пустым) — разведка обзором до видимого нилия')
+      // W139/9 (W130/5 «леса не нашёл — охоту не начинаю»): не сдаваться с первого захода — до 2 разведок с новой
+      // точки обзора и проверка видимых эндерменов (окоп radius 48); бросаем только после исчерпания попыток.
+      for (let attempt = 0; attempt < 2 && !warped && !died && !strategyInterrupted; attempt++) {
+        if (attempt > 0 && state.pos) {
+          const bStill = bastionAt()
+          if (bStill) {
+            await exitBastionTunnel(bStill)
+          } else {
+            // W162 + W189 (w188-l3 s3@55..56м: после explore «пути нет» в закрытой коробке 4/4
+            // открытый goto(+48,+48) вывел прямо в свинозомби hp 20→4→DIED): из закрытого укрытия или под угрозой
+            // уходим закрытым штреком (с киркой), а без кирки не вскрываем коробку открытым goto!
+            const targetY = Math.min(84, Math.max(36, Math.round(state.pos.y)))
+            const unsafeOpen = !!(sit.work?.sealed || (sit.foes ?? 0) > 0)
+            if (unsafeOpen) {
+              if (have(/_pickaxe$/) > 0) {
+                log(`эндермены: в укрытии/под угрозой (врагов ${sit.foes ?? 0}, золото ${goldOn() ? 'да' : 'нет'}) — смещаюсь закрытым штреком вместо открытого goto`)
+                try { await act('nether_tunnel', { x: Math.round(state.pos.x + 48), y: targetY, z: Math.round(state.pos.z + 48), radius: 6, timeoutSeconds: 60 }) } catch {}
+                await refresh()
+              } else {
+                log('эндермены: в укрытии/под угрозой без кирки — открытый goto не запускаю')
+                break
+              }
+            } else {
+              try { await act('goto', { x: state.pos.x + 48, y: targetY, z: state.pos.z + 48, range: 6, timeoutSeconds: 40, maxFallHp: 0 }) } catch {}
+              await refresh()
+            }
+          }
+          if (died || strategyInterrupted || dim() !== 'the_nether') return
+        }
+        // W197 (w196-l3/slot-1@35..36m Wither Skeleton): не запускаем открытый explore(warped_nylium, 96)
+        // при видимых wither_skeleton/blaze/piglin_brute рядом (<=24 бл.) — сначала уходим закрытым штреком
+        // от угрозы (с киркой), а без кирки или если угроза осталась рядом — не лезем в открытый explore.
+        const threatCheck: any = await call('perceive', { mode: 'entities', radius: 24 }).catch(() => null)
+        const lethalNear = (threatCheck?.detail?.entities || []).find((e: any) =>
+          e && e.seen && e.pos && /^(wither_skeleton|blaze|piglin_brute)$/.test(String(e.name || '')))
+        if (lethalNear) {
+          if (have(/_pickaxe$/) > 0 && state.pos) {
+            const dx = state.pos.x - lethalNear.pos.x
+            const dz = state.pos.z - lethalNear.pos.z
+            const dn = Math.hypot(dx, dz) || 1
+            const tx = Math.round(state.pos.x + (dx / dn) * 48)
+            const tz = Math.round(state.pos.z + (dz / dn) * 48)
+            const ty = Math.min(84, Math.max(36, Math.round(state.pos.y)))
+            log(`эндермены: рядом ${lethalNear.name} — ухожу от крепости/угрозы закрытым штреком к ${tx},${ty},${tz} вместо открытого explore`)
+            try { await act('nether_tunnel', { x: tx, y: ty, z: tz, radius: 6, timeoutSeconds: 60 }) } catch {}
+            await refresh()
+            if (died || strategyInterrupted || dim() !== 'the_nether') return
+            const recheck: any = await call('perceive', { mode: 'entities', radius: 24 }).catch(() => null)
+            const stillLethal = (recheck?.detail?.entities || []).some((e: any) =>
+              e && e.seen && /^(wither_skeleton|blaze|piglin_brute)$/.test(String(e.name || '')))
+            if (stillLethal) {
+              log(`эндермены: ${lethalNear.name} всё ещё рядом после штрека — открытый explore(96) не запускаю`)
+              break
+            }
+          } else {
+            log(`эндермены: рядом ${lethalNear.name} без кирки — открытый explore(96) не запускаю`)
+            break
+          }
+        }
+        // W202 (w201-l25/slot-4@18.2м): жёсткий запрет открытого explore(warped_nylium, 96) в <=64 бл. от известного бастиона!
+        // Если закрытый штрек не вывел за 64 бл. (или кирки нет) — отдаём ход графу без выхода в брута.
+        const stillNearB = bastionAt(64)
+        if (stillNearB) {
+          const bd = state.pos ? Math.round(Math.hypot(state.pos.x - stillNearB.x, state.pos.z - stillNearB.z)) : 0
+          log(`эндермены: всё ещё рядом с бастионом (${bd} бл. <= 64) — открытый explore(96) не запускаю`)
+          break
+        }
+        const ex = await act('explore', { block: 'warped_nylium', radius: 96, stepDistance: 64, timeoutSeconds: 240 })
+        if (died || strategyInterrupted || dim() !== 'the_nether') return
+        await readMemory()
+        warped = forestToHunt()
+        const at = ex && ex.detail && ex.detail.found && ex.detail.at
+        if (!warped && at && !forestEmpty(at)) warped = { x: at.x, y: at.y + 1, z: at.z, note: 'увидел нилий разведкой' }
+        if (!warped) {
+          const view: any = await call('perceive', { mode: 'entities', radius: 48 }).catch(() => null)
+          const em = (view?.detail?.entities || []).find((e: any) => e && e.name === 'enderman' && e.seen && e.pos)
+          if (em) warped = { x: em.pos.x, y: em.pos.y, z: em.pos.z, note: 'вижу эндермена — охота там' }
+        }
+      }
+      if (died || strategyInterrupted) return
+      // S1f: не нашёл — неудача стратегии (директор отступает по времени и берёт другие: стержни), а не «успех без прогресса»: s1f-H1-1 —
+      // HuntEndermen выбран 17 раз подряд, 45 игр. мин разведки нилия без леса, крепость известна, к спавнеру не вернулся. ND_EM_FAIL=0 — прежнее.
+      if (!warped) { pearlTrips.zero = 2; log('эндермены: леса не нашёл — охоту не начинаю'); if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: искажённого леса не нашёл'); return }
+    }
   }
   if (warped && dim() === 'the_nether' && state.pos && forestDistance() > 4) {
-    log(`эндермены: к искажённому лесу ${warped.x},${warped.y},${warped.z} (${Math.round(forestDistance())} бл., ${warped.note || ''})`)
+    const dBefore = forestDistance()
+    log(`эндермены: к искажённому лесу ${warped.x},${warped.y},${warped.z} (${Math.round(dBefore)} бл., ${warped.note || ''})`)
     await goToward({ x: warped.x, y: warped.y, z: warped.z }, 16)
     await refresh()
+    const dMid = forestDistance()
+    const picklessStalledFar = have(/_pickaxe$/) === 0 && dMid > 48 && dMid > dBefore - 8
     // Штрек кончается в толще у леса — окопу нужен открытый пол леса (s1c-E-1 06.10: «эндерменов не вижу», 5 заходов по 400 с
     // из штрека, 0 убийств): на сам увиденный нилий (запись — видимый блок + 1).
-    if (!died && dim() === 'the_nether') {
+    if (!died && !strategyInterrupted && dim() === 'the_nether' && !picklessStalledFar) {
       await act('goto', { x: warped.x, y: warped.y, z: warped.z, range: 2,
         ...(Number.isFinite(warped.y) ? { exactY: true, climb: true } : {}), timeoutSeconds: 60 })
       await refresh()
     }
+    const dAfter = forestDistance()
+    if (!died && !strategyInterrupted && dim() === 'the_nether' && dAfter > 24 && dAfter > dBefore - 16) {
+      const fKey = forestReachKey(warped)
+      const prev = unreachableForests.get(fKey)
+      const fails = (prev?.fails || 0) + 1
+      const picksNow = have(/_pickaxe$/)
+      if (picksNow === 0 || fails >= 2) {
+        unreachableForests.set(fKey, { fails, until: gameClock.now() + 300000, picks: picksNow })
+      } else {
+        unreachableForests.set(fKey, { fails, until: 0, picks: picksNow })
+      }
+      log(`эндермены: не дошёл до искажённого леса (${Math.round(dBefore)} → ${Math.round(dAfter)} бл., кирок ${picksNow}) — окоп вдали от леса не рою`)
+      if (process.env.ND_EM_FAIL !== '0') throw new Error('эндермены: не дошёл до искажённого леса — окоп вдали от леса не рою')
+      return
+    }
+    if (dAfter <= 24) unreachableForests.delete(forestReachKey(warped))
   }
   for (let i = 0; i < 8 && have('ender_pearl') + have('ender_eye') < eyesWant(); i++) {
     await recoverGuard()
@@ -121,8 +322,20 @@ function eyesCraftTarget () {
 defStage('eyes', () => have('ender_eye') < eyesCraftTarget() && have('ender_pearl') > 0 && (have('blaze_rod') + have('blaze_powder')) > 0, async () => {
   const want = Math.min(eyesCraftTarget() - have('ender_eye'), have('ender_pearl'))
   if (want <= 0) return
+  const beforeEyes = have('ender_eye')
   if (have('blaze_powder') < want) await craft('blaze_powder', Math.min(2 * have('blaze_rod'), want - have('blaze_powder') + 1))
   await craft('ender_eye', Math.min(want, have('blaze_powder')))
+  // W190: при забитом 36/36 рюкзаке (как в l25/s1 после бастиона+крепости) крафт может сорваться из-за нехватки слота —
+  // чистим мусор один раз и повторяем крафт очей, не задерживая LeaveNether.
+  if (have('ender_eye') < beforeEyes + want && !died && !strategyInterrupted && have('ender_pearl') > 0 && (have('blaze_rod') + have('blaze_powder')) > 0) {
+    await act('pack', { mode: 'tidy' }).catch(() => null)
+    await refresh()
+    const rem = Math.min(eyesCraftTarget() - have('ender_eye'), have('ender_pearl'))
+    if (rem > 0) {
+      if (have('blaze_powder') < rem) await craft('blaze_powder', Math.min(2 * have('blaze_rod'), rem - have('blaze_powder') + 1))
+      await craft('ender_eye', Math.min(rem, have('blaze_powder')))
+    }
+  }
 })
 defStage('endkit', () => endkitPending() && dim() === 'overworld', async () => {
   if (END_PREP_PRICE) { await pricedEndPrep(); return }
@@ -558,7 +771,7 @@ DONE.eyes = () => have('ender_eye') >= eyesWant()
 DONE.endkit = () => END_PREP_PRICE ? endPrepRelevant() && (ENDKIT_OFF || !endPrepOffer())
   : (have(/_bed$/) >= BEDS_END && obsidianEnd() >= OBSIDIAN_END && have('water_bucket') >= waterWant() &&
     have(/_boat$/) > 0 && fillNow() >= fillWant()) ||
-    (process.env.ND_END_GEAR_PRICE !== '0' && endkitRuns >= 3 && !!known.endPortal && canHurtEnd())
+    (process.env.ND_END_GEAR_PRICE !== '0' && endkitRuns >= 3 && (!!known.endPortal || have('ender_eye') >= Math.min(10, EYES_NEED)) && canHurtEnd())
 DONE.stronghold = () => process.env.ND_END_ENTRY !== '0' ? dim() === 'the_end' : !!known.endPortal
 
 defStage('dragon', () => !known.dragonWon && (dim() === 'the_end' || !!known.endPortal), async () => {

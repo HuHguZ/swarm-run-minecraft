@@ -373,8 +373,13 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   const cheaperRangedCover = state.owRangedApproachHp !== undefined && (state.buildCostHp ?? 0) < state.owRangedApproachHp
   // W24 (w23-l3-fullrun slot-2/4, w23-l2-ow slot-4): against a distant unshielded archer (>4.5 bl.) at <=14 HP or under
   // incoming fire, prefer local BlockOff/DigDown cover (95) over charging across an open cave into arrows (Fight 90).
+  // W152 (W151 r1/s2: hp 3, skeleton, no shield — died exposed while digging/running; r1/s1: archers by the
+  // iron mine): without a shield the shot line is the threat — a raised shield stops arrows from the front
+  // (sim-world SHIELDABLE arrow), so the body must not stand or fight exposed. One arrow (3-5) at low hp is
+  // near-certain death, so cover/retreat beats an open fight even when the build is not cheap: the buildCost
+  // gate (< half hp) stays for the healthy case, but at hp <= 8 cover is the only thing that breaks the line.
   const unshieldedRangedCover = !state.shield && !playerFoe && (state.health <= 14 || state.incomingProjectiles > 0) &&
-    !exposedBuild && (state.buildCostHp ?? 0) < state.health * 0.5 &&
+    !exposedBuild && ((state.buildCostHp ?? 0) < state.health * 0.5 || state.health <= 8) &&
     state.enemies.some(enemy => enemy.threatening && !enemy.player && /^(skeleton|stray|bogged|parched)$/.test(enemy.kind) && enemy.distance > 4.5)
   // Symmetric with DigDown: even after escapeExhausted (when buildReserve is skipped), a lethal BlockOff build
   // (buildCostHp >= health, e.g. zombie at d=1 during 1.5s box build at hp=4) must pay its HP cost so LastStand wins (W10-3).

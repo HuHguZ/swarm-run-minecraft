@@ -92,6 +92,10 @@ export function dropBehind(bot: MinecraftEntity, from: { x: number; z: number })
   for (let step = 1; step <= 4; step++) {
     const ox = Math.floor(me.x + (me.x - from.x) / length * step) - base.x
     const oz = Math.floor(me.z + (me.z - from.z) / length * step) - base.z
+    // W196 (w195-l25/slot-2@27m): a solid back wall stops knockback — the body cannot be thrown through a solid wall
+    // into a cavern drop behind it (also avoids x-raying floor cells behind an opaque wall).
+    if (bot.blockAt(base.offset(ox, 0, oz))?.boundingBox === 'block' ||
+        bot.blockAt(base.offset(ox, 1, oz))?.boundingBox === 'block') return false
     let floor = false
     for (let dy = 1; dy <= 4 && !floor; dy++) {
       const block = bot.blockAt(base.offset(ox, -dy, oz))
@@ -386,13 +390,16 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   // the body into the lava at y 28; b16-5-2: the same through a floor the blast broke). A sealed box stops the shot and its throw.
   // Any ghast in sight within 64 counts, not only one already shooting (c15-7-1 14.10: the first fireball at y 71 over the lava
   // sea - the swat missed, the blast threw the body 44 blocks down into the lava).
-  const ghastEdge = /nether/.test(dimension) && process.env.ND_GHAST_EDGE !== '0' && (Object.values(bot.entities || {}) as MinecraftEntity[]).some(entity =>
+  const ghastEdgeRaw = /nether/.test(dimension) && process.env.ND_GHAST_EDGE !== '0' && (Object.values(bot.entities || {}) as MinecraftEntity[]).some(entity =>
     entity?.name === 'ghast' && entity.position && entity.isValid !== false && entity.position.distanceTo(bot.entity.position) <= 64 &&
     dropBehind(bot, entity.position) && !!pick.aim(bot, entity, { range: 66 })?.point)
   const witchNear = enemies.some(enemy => enemy.threatening && !enemy.unseen && enemy.kind === 'witch' && enemy.distance <= 12)
-  if (!lava && !lavaEscapePending && (process.env.ND_TACTICS_WATER_HURT === '1' && session._tacticalWaterEscape && bot.entity.onGround || ghastEdge || enemies.some(enemy => enemy.threatening) && (bot.health < 16 || inspected.action !== 'fight' || owRangedApproachHp !== undefined || witchNear || !weapon && enemies.some(enemy => enemy.threatening && enemy.kind === 'enderman')))) {
+  if (!lava && !lavaEscapePending && (process.env.ND_TACTICS_WATER_HURT === '1' && session._tacticalWaterEscape && bot.entity.onGround || ghastEdgeRaw || enemies.some(enemy => enemy.threatening) && (bot.health < 16 || inspected.action !== 'fight' || owRangedApproachHp !== undefined || witchNear || !weapon && enemies.some(enemy => enemy.threatening && enemy.kind === 'enderman')))) {
     try { refuge = survival.refugeLook(session, { radius: 16 }) } catch {}
   }
+  // W196 (w195-l25/slot-2@27m: 3x 3..7-tick BlockOff at hp=20->20 aborting bastion on ghastEdge while already in cover):
+  // when the body is already inside a covered pocket/tunnel (refuge.pocket), a ghast fireball cannot throw it off an open ledge.
+  const ghastEdge = ghastEdgeRaw && !refuge?.pocket
   let fireResistance = false
   const hasMobEffect = (name: string, pascal: string): boolean => {
     const eff = bot.registry?.effectsByName?.[name] || bot.registry?.effectsByName?.[pascal]
@@ -630,9 +637,12 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
     // W17C-4: открытый бартер (pearls mode=seek/barter) сам ведёт уход от брутов (FOE_R=20) и торг с пиглинами:
     // не обрывать его на 20 HP по некритичным угрозам (w17b-l2-bastion-fresh s1: 8× TACTICAL с 36 слитками),
     // оставляя прерывание при hp < 12, стрелках (гаст/скелет/ифрит) или бруте/хоглине ближе 10 бл. (и L3/L4 авариях).
+    // W196 (w195-l25/slot-4@38..68m: 7x Fight/LastStand TACTICAL at hp=20->20 aborting sealed bastion over 1 skeleton@4):
+    // keep b2-5-1 protection (unshielded/unsealed, hit, incoming arrow, hp<16, ghast/blaze), but do not abort a healthy
+    // shielded/sealed bastion skill over a non-hitting Soul Sand Valley skeleton at full HP.
     niche: /nether/.test(dimension) && !!refuge?.niche && refuge.blocks >= 2, netherHide, ghastEdge,
     buildCostHp,
-    shelter, digDownCostHp, protectedEncounter: projectileWork || !!session._refugeBuild && (session._refugeBuild === session.current?.ctl || session._refugeBuild === locks.owner(session)?.ctl) && !session._refugeBuild.aborted || current === 'pearls' && /^(seek|barter)$/.test(String(session.current?.params?.mode || '')) && (bot.health ?? 0) >= 12 && !hostile.some(enemy => /^(ghast|skeleton|stray|bogged|parched|blaze)$/.test(enemy.kind) || (/^(piglin_brute|hoglin|zoglin)$/.test(enemy.kind) && enemy.distance <= 10)) || current === 'pearls' && (process.env.ND_HUNT_OPEN_GROUND === '1' && (!session.current?.params?.style || ['foxhole', 'tunnel'].includes(session.current.params.style)) ? ownsHuntCover(session) : !!session.current?.params?.style) && process.env.ND_PEARLS_OWN !== '0' && hostile.length > 0 && (hostile.every(enemy => enemy.kind === 'enderman') || foxholeHolds(bot, hostile)) || current === 'dragon' || current === 'blaze' && (process.env.ND_BLAZE_WORLD_STATE === '0' || !!session._blazeCombatCtl && session._blazeCombatCtl === session.current?.ctl) && !(S4D() && hostile.some(enemy => enemy.kind !== 'blaze' && !(process.env.ND_BLAZE_MELEE !== '0' && /^(wither_skeleton|magma_cube)$/.test(enemy.kind)) && !enemy.player && enemy.distance <= 4.5 && meleeReachable(enemy))) || current === 'bastion' && !hostile.some(enemy => /^(ghast|skeleton|stray|bogged|parched|blaze)$/.test(enemy.kind)) || !!current && (inspected.ourArmor || 0) >= 10 && (bot.health ?? 0) >= 16 && hostile.length > 0 && hostile.every(enemy => /^(silverfish|endermite)$/.test(enemy.kind)) || current === 'portal' && session.current?.params?.mode === 'enter' &&
+    shelter, digDownCostHp, protectedEncounter: projectileWork || !!session._refugeBuild && (session._refugeBuild === session.current?.ctl || session._refugeBuild === locks.owner(session)?.ctl) && !session._refugeBuild.aborted || current === 'pearls' && /^(seek|barter)$/.test(String(session.current?.params?.mode || '')) && (bot.health ?? 0) >= 12 && !hostile.some(enemy => /^(ghast|skeleton|stray|bogged|parched|blaze)$/.test(enemy.kind) || (/^(piglin_brute|hoglin|zoglin)$/.test(enemy.kind) && enemy.distance <= 10)) || current === 'pearls' && (process.env.ND_HUNT_OPEN_GROUND === '1' && (!session.current?.params?.style || ['foxhole', 'tunnel'].includes(session.current.params.style)) ? ownsHuntCover(session) : !!session.current?.params?.style) && process.env.ND_PEARLS_OWN !== '0' && hostile.length > 0 && (hostile.every(enemy => enemy.kind === 'enderman') || foxholeHolds(bot, hostile)) || current === 'dragon' || current === 'blaze' && (process.env.ND_BLAZE_WORLD_STATE === '0' || !!session._blazeCombatCtl && session._blazeCombatCtl === session.current?.ctl) && !(S4D() && hostile.some(enemy => enemy.kind !== 'blaze' && !(process.env.ND_BLAZE_MELEE !== '0' && /^(wither_skeleton|magma_cube)$/.test(enemy.kind)) && !enemy.player && enemy.distance <= 4.5 && meleeReachable(enemy))) || current === 'bastion' && !hostile.some(enemy => /^(ghast|blaze)$/.test(enemy.kind) || (/^(skeleton|stray|bogged|parched)$/.test(enemy.kind) && ((bot.health ?? 0) < 16 || !(shield || !!session.current?.params?.sealed) || recentHit || incomingProjectiles > 0))) || !!current && (inspected.ourArmor || 0) >= 10 && (bot.health ?? 0) >= 16 && hostile.length > 0 && hostile.every(enemy => /^(silverfish|endermite)$/.test(enemy.kind)) || current === 'portal' && session.current?.params?.mode === 'enter' &&
       (!session.current.ctl?.portalDeparture || session.current.ctl.portalDeparture === dimension) && !bruteOnPortalApproach &&
       !(process.env.ND_WITHER_HIDE === '1' && hostile.some(enemy => enemy.kind === 'wither_skeleton' && enemy.distance <= 10)) || protectedBoat || (aerialCombat || !!session.tempo) && /^(fight|retaliate|defend)$/.test(current) ||
       // Бой на арене с игроком (fight с arena): лечение, отход, щит ведёт сам PvP — тактика тело не отбирает (колизей 10.10:
@@ -669,6 +679,80 @@ export function commandedEscape(session: any, state?: TacticalState | null): boo
     const flying = session.bot?.entity?.elytraFlying === true
     const urgent = !!state && (state.explosion || state.burning && state.water || state.lava || state.drowning || state.criticalAir || state.embedded)
     return flying && !urgent
+  }
+  // Active fire/lava escape (`escape_fire`): let it finish climbing/swimming out of lava or stepping off fire
+  // instead of preempting it mid-climb with a competing tactical action (w175-l25 s2@51m: escape_fire aborted 3x
+  // by TACTICAL while climbing y=24->25->26 in lava -> DIED). Yield only to hazards escape_fire cannot self-handle
+  // (suffocation in blocks, underwater air emergency, or a non-lava blast).
+  if (c.name === 'escape_fire') {
+    const unhandled = !!state && (state.embedded || state.criticalAir || state.waterEmergency || (!state.lava && state.explosion))
+    return !unhandled
+  }
+  // Emergency short step off a burning/unclosable cell (`goto` with maxFallHp:0, descent:false, timeoutSeconds<=10, target<=8 bl):
+  // let the bot finish stepping 3-5 blocks off fire onto closable ground instead of preempting mid-step on dry fire
+  // (W203 w202-l25/s1@9.4m: goto 5 bl and goto 3 bl both aborted at 0 blocks moved -> DIED on (-33,59,-68);
+  //  W205 w204-l3/s1@106.4m: after climbing out of lava, lavaAhead stayed true 1-2 bl away so 6x goto(3) aborted -> hp 1->0).
+  // Yields immediately to actual immersion in lava, explosion, embedded, water air emergency, or close melee contact (<=3.5 bl).
+  if (c.name === 'goto' && !!state && (state.burning || state.hotFloor) && !state.lava &&
+      c.params?.maxFallHp === 0 && c.params?.descent === false &&
+      Number(c.params?.timeoutSeconds) > 0 && Number(c.params?.timeoutSeconds) <= 10 &&
+      Number.isFinite(c.params?.x) && Number.isFinite(c.params?.z) && session.bot?.entity?.position &&
+      Math.hypot(Number(c.params.x) - session.bot.entity.position.x, Number(c.params.z) - session.bot.entity.position.z) <= 8) {
+    const closeMelee = state.enemies.some(e => e.threatening && e.distance <= 3.5 && meleeReachable(e))
+    const unhandled = !!(state.explosion || state.embedded || state.criticalAir || state.waterEmergency || closeMelee)
+    return !unhandled
+  }
+  const dimName = String(state?.dimension || session.bot?.game?.dimension || '').replace(/^minecraft:/, '')
+  const posY = Number(session.bot?.entity?.position?.y)
+  const inOwCave = dimName === 'overworld' && Number.isFinite(posY) && posY < 55
+  // W206 (w205-l3/slot-3@12.6m & slot-4@16.6m: Overworld cave y=17..22 vs Skeleton, hp=2..9):
+  // protect cave refuge / shelter(enter) from instant 0.1s L2/L3 tactical preemption by ranged skeletons
+  // so the bot can finish sealing or escaping; always yield to L4 hazards, burning, enderman, or close melee (<=3.5 bl).
+  if (inOwCave && !!state && (c.name === 'refuge' || (c.name === 'shelter' && c.params?.mode === 'enter'))) {
+    const closeMeleeCave = state.enemies.some(e => e.threatening && e.distance <= 3.5 && meleeReachable(e))
+    const caveHazard = !!(state.lava || state.lavaAhead || state.explosion || state.embedded ||
+      state.criticalAir || state.waterEmergency || state.dangerousFall || state.endermanExposed ||
+      state.burning || (!state.cover && closeMeleeCave))
+    if (!caveHazard) return true
+  }
+  // Active Nether bunker (`ne_burrow`) or emergency instant box (`shelter({ mode: 'box' })`, W200 l3 s4 hp=8 under blazes):
+  // let it finish sealing walls/roof against blazes/ghasts/skeletons/piglins instead of aborting mid-seal on L3 dry fire
+  // or low-HP ranged pressure into open Flee (W192 w191-l25 s3 / l3 s3; W200 w199-l3/s4@80.7m blaze_rod x3).
+  // Yield immediately to hazards a box/burrow cannot handle (lava, explosion, embedded, water air emergency),
+  // to direct close melee (<=3.5 bl.) inside an unsealed shelter at hp<=10 or under Wither (W197),
+  // and (W204 w203-l25/s4 17->0 & l3/s3 13->0) to real incoming enemy damage (recentHit, incl. piglin crossbows >3.5 bl.)
+  // while unsealed at hp<=12 so ne_burrow/box never sits under fire until hp=0.
+  // W206: in Overworld caves (y<55), do not let an arrow that landed BEFORE shelter(box) started abort the instant box on tick 0.
+  if (c.name === 'ne_burrow' || (c.name === 'shelter' && c.params?.mode === 'box')) {
+    const meleeInBurrow = !!state && !state.cover && (state.wither || state.health <= 10) &&
+      state.enemies.some(e => e.threatening && e.distance <= 3.5 && meleeReachable(e))
+    const incident = session.autopilot?.lastHurt
+    const hitAt = Number(incident?.at)
+    const hitNow = Number.isFinite(state?.at) ? state!.at : clock.now()
+    if (c._startedAt === undefined) c._startedAt = hitNow
+    const hitSameWorld = !incident?.dimension || !state?.dimension || incident.dimension === state.dimension
+    const hitByEnemy = !!incident && (incident.byMob === true || incident.sourceId != null ||
+      /arrow|projectile|fireball|mob_attack|player_attack/i.test(String(incident.type || '')))
+    const preStartOwBoxHit = inOwCave && c.name === 'shelter' && c.params?.mode === 'box' &&
+      Number.isFinite(hitAt) && hitAt < Number(c._startedAt)
+    const recentEnemyHit = !preStartOwBoxHit && hitSameWorld && hitByEnemy && Number.isFinite(hitAt) && hitNow >= hitAt && hitNow - hitAt < 2500
+    const rangedHitUnsealed = !!state && !state.cover && state.health <= 12 && recentEnemyHit
+    const unhandled = !!state && (state.lava || state.lavaAhead || state.explosion || state.embedded || state.criticalAir || state.waterEmergency || meleeInBurrow || rangedHitUnsealed)
+    return !unhandled
+  }
+  // Active water surfacing / escape (`escape_water`, `clear_water`, `unstuck`/`surface`/`tunnel(up)` in water or low air,
+  // or W204 short underwater emergency `goto(timeoutSeconds<=15)` at inWater && (criticalAir || waterEmergency || oxygenLevel<18)):
+  // let the drowning bot reach air/dry ledge instead of preempting mid-escape (w190-l3 s4; w192-l3 s3; w203-l3 s1@12.7m).
+  const shortWaterGoto = c.name === 'goto' && Number(c.params?.timeoutSeconds) > 0 && Number(c.params?.timeoutSeconds) <= 15 &&
+    !!state && state.inWater && (state.criticalAir || state.waterEmergency || (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18))
+  const waterSurfacing = c.name === 'escape_water' || c.name === 'clear_water' || shortWaterGoto ||
+    ((c.name === 'unstuck' || c.name === 'surface' || (c.name === 'tunnel' && c.params?.direction === 'up')) && !!state && (
+      state.inWater || state.drowning || state.criticalAir || state.waterEmergency ||
+      (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18)
+    ))
+  if (waterSurfacing) {
+    const nonWaterLethal = !!state && (state.lava || state.explosion || state.embedded)
+    return !nonWaterLethal
   }
   // Active water escape (`refuge { shore: true }` or `flee` while already in water): let it finish swimming to shore
   // instead of preempting every 100ms with a conflicting tactical Surface/Flee; only lethal emergencies override (W4-3).

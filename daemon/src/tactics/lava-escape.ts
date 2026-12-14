@@ -323,7 +323,13 @@ export async function climbFromLava(session: Body, ctl: Controller): Promise<Res
   if (!target && startedWithFr && farOn()) return farOut(session, ctl)
   if (!target) return { ok: false, why: 'no loaded shore or usable wall with building blocks' }
   const startY = activeGoal?.startY ?? bot.entity.position.y
-  const goal = activeGoal || { at: target, deadline: clock.now() + 12000, startY, placed: 0, dimension: String(bot.game?.dimension || '') }
+  // W137/s15 (вход в Ад на hp12, боковой разлив лавы на сухой ячейке галереи, «lava climb budget exceeded» —
+  // смерть): при низком хп climb в лаве медленный (отброс от урона) и смерть приходит быстрее —
+  // расширяю окно простоя, чтобы медленный, но продвигающийся climb не объявлялся «budget exceeded»,
+  // и считаю partial подъём прогрессом.
+  const lowHp = (bot.health ?? 20) <= 12
+  const windowMs = lowHp ? 16000 : 12000
+  const goal = activeGoal || { at: target, deadline: clock.now() + windowMs, startY, placed: 0, dimension: String(bot.game?.dimension || '') }
   session._tacticalLavaClimbGoal = goal
   let lastProgress = goal.lastProgress ?? clock.now()
   let bestY = goal.bestY ?? bot.entity.position.y
@@ -335,10 +341,15 @@ export async function climbFromLava(session: Body, ctl: Controller): Promise<Res
   }
   const complete = (method: string): Result => ({ ok: true, placed, climbed: bot.entity.position.y - startY, method, target, at: bot.entity.position.clone() })
   const progress = () => {
-    if (bot.entity.onGround && bot.entity.position.y > bestY + .3) {
+    const rise = bot.entity.position.y - bestY
+    if (bot.entity.onGround && rise > .3) {
       bestY = bot.entity.position.y; lastProgress = clock.now()
       goal.bestY = bestY; goal.lastProgress = lastProgress
-      goal.deadline = lastProgress + 12000
+      goal.deadline = lastProgress + windowMs
+    } else if (lowHp && rise > .15) {
+      bestY = bot.entity.position.y; lastProgress = clock.now()
+      goal.bestY = bestY; goal.lastProgress = lastProgress
+      goal.deadline = lastProgress + windowMs
     }
   }
   try {
