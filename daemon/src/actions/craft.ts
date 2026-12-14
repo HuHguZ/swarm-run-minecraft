@@ -48,6 +48,29 @@ async function reclaimTable (session, ctl, table) {
   const here = bot.blockAt(at)
   if (!here || here.name !== 'crafting_table') { forgetOwnBlock(session, at); session._ndOwnTables?.delete(posKey(at)); return null }
   await closeStrayWindow(bot)
+  // W165 (w164-l3-fullrun s4@61.1m): never linger breaking/chasing a crafting_table under fire or near visible
+  // hostiles (especially in the Nether without gold armor!).
+  const dimName = String(bot.game?.dimension || '')
+  const inNether = /the_nether/.test(dimName)
+  const hpNow = typeof bot.health === 'number' ? bot.health : 20
+  let liveThreat = false
+  try {
+    const foesMod: typeof import('../combat/foes') = require('../combat/foes')
+    if (typeof foesMod.liveAttacker === 'function' && foesMod.liveAttacker(bot)) liveThreat = true
+    if (!liveThreat && typeof foesMod.nearestHostile === 'function') {
+      const worn = (require('../armor') as typeof import('../armor')).readWorn(bot)
+      const goldWorn = /golden_(helmet|chestplate|leggings|boots)/.test(JSON.stringify(worn || {}))
+      const host = foesMod.nearestHostile(bot, inNether && !goldWorn ? 16 : 10)
+      if (host) {
+        const pickMod: typeof import('../pick') = require('../pick')
+        if (typeof pickMod.aim !== 'function' || !!pickMod.aim(bot, host, { range: inNether && !goldWorn ? 16 : 10 })) liveThreat = true
+      }
+    }
+  } catch {}
+  const tacticsThreat = (session?.tactics?.last?.threatLevel ?? 0) >= 2
+  if (hpNow < 12 || liveThreat || tacticsThreat) {
+    return { kept: false, at: xyz(at), note: 'верстак оставил стоять: рядом угроза/урон — не забираю под огнём' }
+  }
   if (!bot.canDigBlock(here)) {
     return { kept: false, at: xyz(at), note: 'до верстака не дотянуться — оставил стоять, вернись за ним' }
   }
@@ -113,6 +136,20 @@ async function reclaimTable (session, ctl, table) {
   // успел», а через три минуты — y=29 без кирки и верстака).
   if (countOf(bot, 'crafting_table') <= before && !ctl.aborted) {
     await collectTableDrop(6, 6000, 6000, 8000)
+  }
+  // W139/5: не терять верстак — если дроп ещё лежат рядом и подбор не отложен из-за расстояния/воды (declined),
+  // дойти прямо к ближайшему дропу верстака и подобрать третьим заходом («сломал, но подобрать не успел»).
+  if (countOf(bot, 'crafting_table') <= before && !declined && !ctl.aborted) {
+    const dropEnts = (Object.values(bot.entities) as any[]).filter((e: any) => {
+      if (!e || e.name !== 'item' || !e.position) return false
+      try { return e.getDroppedItem()?.name === 'crafting_table' } catch { return false }
+    })
+    if (dropEnts.length && typeof bot.pathfinder?.goto === 'function') {
+      const nearest = dropEnts.sort((a: any, b: any) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+      try { await withTimeout(bot.pathfinder.goto(new goals.GoalNear(nearest.position.x, nearest.position.y, nearest.position.z, 1)), 8000, 'к дропу верстака') } catch {}
+      try { bot.pathfinder.setGoal(null) } catch {}
+      await collectTableDrop(4, 4000, 4000, 6000)
+    }
   }
 
   const kept = countOf(bot, 'crafting_table') > before
@@ -325,6 +362,58 @@ export function tableRecipes (bot, mcData, name, table) {
     delta: [...used, ...template.delta.filter(cell => cell.count > 0 || cell.id === mcData.itemsByName.stick.id)] }]
 }
 
+// W152-P2 (W151 diag: 111 зол.эквивалентов добыто, 0 жемчуга — брони нет, пиглины злые): зол.броня
+// крафтится только по jar-набору рецептов сервера (conversions-1.21.11.json; сверено data/minecraft/
+// recipe/golden_*.json в server-1.21.11.jar, sha256 совпадает), а minecraft-data 3.112 её не знает —
+// bot.recipesFor/recipesAll дают []. Для conversion-шага строим исполнимый рецепт из jar-набора:
+// сетка по реальному паттерну (пробел = пустая ячейка), верстак по реальной ширине/высоте паттерна.
+function pickJarIngredient (bot, candidates, conversionInputs) {
+  if (conversionInputs) for (const c of candidates) if (c in conversionInputs) return c
+  for (const c of candidates) if (countOf(bot, c) > 0) return c
+  return candidates.length ? candidates[0] : null
+}
+
+export function jarCraftRecipe (bot, mcData, name, conversionInputs, conversionTimes = 1) {
+  const R: typeof import('../conversions/registry') = require('../conversions/registry')
+  const times = conversionTimes || 1
+  const resultItem = mcData.itemsByName[name]
+  if (!resultItem) return null
+  for (const shape of R.jarCraftShapes(name)) {
+    const perCraft: Record<string, number> = {}
+    let inShape = null
+    let ingredients = null
+    if (shape.mechanism === 'crafting_shaped') {
+      inShape = shape.rows.map(row => row.map(cell => {
+        const item = cell.length ? pickJarIngredient(bot, cell, conversionInputs) : null
+        const id = item && mcData.itemsByName[item] ? mcData.itemsByName[item].id : undefined
+        if (id !== undefined) { perCraft[item] = (perCraft[item] || 0) + 1; return { id } }
+        return { id: -1 }
+      }))
+    } else {
+      const slots = shape.slots.map(cell => {
+        const item = cell.length ? pickJarIngredient(bot, cell, conversionInputs) : null
+        const id = item && mcData.itemsByName[item] ? mcData.itemsByName[item].id : undefined
+        if (id !== undefined) { perCraft[item] = (perCraft[item] || 0) + 1; return { id } }
+        return null
+      })
+      if (slots.some(s => s === null)) continue
+      ingredients = slots
+    }
+    // рецепт соответствует шагу плана: ингредиенты на один крафт × число крафтов = суммарные входы
+    const total: Record<string, number> = {}
+    for (const [k, v] of Object.entries(perCraft)) total[k] = v * times
+    const inputKeys = Object.keys(conversionInputs || {})
+    const totalKeys = Object.keys(total)
+    if (totalKeys.length !== inputKeys.length || !inputKeys.every(k => total[k] === conversionInputs[k])) continue
+    const delta = Object.entries(perCraft).map(([k, v]) => ({ id: mcData.itemsByName[k].id, count: -v }))
+    delta.push({ id: resultItem.id, count: shape.result.count })
+    return { id: shape.id, table: shape.table,
+      recipe: { requiresTable: shape.table, ...(inShape ? { inShape } : {}), ...(ingredients ? { ingredients } : {}),
+        result: { id: resultItem.id, count: shape.result.count }, delta } }
+  }
+  return null
+}
+
 function craftWithNudge (bot, recipe, times, table, ctl = null) {
   if (table) { try { bot.setControlState?.('sneak', false) } catch {} }
   if (bot.version === '1.21.11') return (require('../craft-confirmed') as typeof import('../craft-confirmed')).craftConfirmed(bot, recipe, times, table, () => !!ctl?.aborted)
@@ -363,11 +452,19 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
   const bot = session.bot
   // ownTableBack (ND_BAST_TABLE_BACK, кампания: верстака нет, досок < 4) — только вернуть свой брошенный верстак в рюкзак.
   if (ownTableBack) {
-    const t = ownTableFar(session)
+    // W139/5: надёжнее — повторный заход до верстака и перепроверка памяти (ownTableFar вычищает пропавшие записи),
+    // пока верстак не забран; «сломал, но подобрать не успел» чинит третий заход reclaimTable.
+    let t = ownTableFar(session)
     if (!t) return { made: 0, note: 'своего верстака в памяти нет' }
-    try { await withTimeout(bot.pathfinder.goto(new goals.GoalNear(t.position.x, t.position.y, t.position.z, 2)), 45000, 'до верстака не дошёл') } catch {}
-    try { bot.pathfinder.setGoal(null) } catch {}
-    const back = await reclaimTable(session, ctl, bot.blockAt(t.position))
+    let back: any = null
+    for (let attempt = 0; attempt < 2 && !back?.kept; attempt++) {
+      try { await withTimeout(bot.pathfinder.goto(new goals.GoalNear(t.position.x, t.position.y, t.position.z, 2)), 45000, 'до верстака не дошёл') } catch {}
+      try { bot.pathfinder.setGoal(null) } catch {}
+      const here = bot.blockAt(t.position)
+      if (!here || here.name !== 'crafting_table') { t = ownTableFar(session); if (!t) break; continue }
+      back = await reclaimTable(session, ctl, here)
+      if (!back?.kept) t = ownTableFar(session)
+    }
     return { made: 0, tableBack: !!back?.kept, note: back?.note || (back?.kept ? `свой верстак забрал с ${xyz(t.position).x},${xyz(t.position).y},${xyz(t.position).z}` : 'верстак не вернул') }
   }
   if (repair) return (require('../conversions/repair') as typeof import('../conversions/repair')).repairItems(session, ctl, { item: name, planOnly })
@@ -471,10 +568,18 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       return Object.keys(consumed).length === Object.keys(conversionInputs).length &&
         Object.entries(conversionInputs).every(([item, quantity]: [string, number]) => consumed[item] === quantity / conversionTimes)
     }
+    // W152-P2 (W151 diag: 111 зол.эквивалентов → 0 жемчуга — брони нет, пиглины злые): сервер крафтит по
+    // своему набору рецептов (jar 1.21.11), а minecraft-data 3.112 зол.броню не знает (golden_boots/helmet/
+    // chestplate/leggings — только jar-рецепты, сверено по server-1.21.11.jar). Если minecraft-data об
+    // предмете ничего не знает, а conversion-шапке подходит jar-рецепт — исполняем его (верстак по ширине).
+    const jar = conversionInputs ? jarCraftRecipe(bot, mcData, name, conversionInputs, conversionTimes) : null
+    const mdKnown = recipes.length > 0 || (typeof bot.recipesAll === 'function' && bot.recipesAll(itemData.id, null, true).length > 0)
+    const useJar = !!jar && conversionInputs && !mdKnown
+    const recipesAt = t => (useJar && jar ? [jar.recipe] : tableRecipes(bot, mcData, name, t))
 
     // В сетке 2×2 есть только свёртка «блок → 9 слитков», а план — самородки на верстаке: искать и с верстаком
     // (s1-full48 06.10: iron_block из сундука бастиона + самородки → «рецепт не совпал» ×4, кирки не сделаны).
-    if (!recipes.length || conversionInputs && !recipes.some(planned)) {
+    if (!useJar && (!recipes.length || conversionInputs && !recipes.some(planned))) {
       // W26 (w25-l3-fullrun slot-4@130m): never place a fresh crafting table on a tiny (<10s) timeout budget,
       // because breaking it back bare-handed takes ~3.75s + pickup and timing out strands our only crafting_table!
       const rawTimeout = timeoutSeconds ?? session._ndCraftTimeoutSec
@@ -491,20 +596,36 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       }
     }
 
-    if (!recipes.length) {
-      const known = bot.recipesAll(itemData.id, null, table || true)
-      if (!known.length) throw new Error(`не знаю рецепта для ${name}`)
-      const missing = describeMissing(bot, known, mcData)
-      // Everything is in the bag and it still will not craft: the only thing in
-      // the way is the 3x3 grid. Saying "не хватает ингредиентов" while the bot
-      // is carrying 64 cobblestone sends the brain hunting for the wrong thing.
-      if (!missing) throw new Error(`для ${name} нужен верстак, а его нет ни рядом, ни в инвентаре`)
-      throw new Error(`не хватает на ${name}: ${missing}` + (table ? '' : ' (и верстака рядом нет)'))
+    let recipe
+    if (useJar && jar) {
+      recipe = jar.recipe
+      if (jar.table && !table) {
+        const rawTimeout = timeoutSeconds ?? session._ndCraftTimeoutSec
+        const effTimeout = rawTimeout !== null && rawTimeout !== undefined ? Number(rawTimeout) : NaN
+        if (Number.isFinite(effTimeout) && effTimeout < 10 && !findTable(bot, mcData, 3)) {
+          throw new Error(`времени мало (${effTimeout}с) для постановки верстака — рецепт ${jar.id} требует сетку 3×3`)
+        }
+        table = await ensureTable(session, ctl)
+        if (!table) throw new Error(`для ${name} нужен верстак (рецепт ${jar.id} шире 2×2), а его нет ни рядом, ни в инвентаре`)
+        placed.push(table)
+        const aimPt = tableAimPoint(bot, table) || table.position.offset(0.5, 0.5, 0.5)
+        await bot.lookAt(aimPt, true)
+      }
+    } else {
+      if (!recipes.length) {
+        const known = bot.recipesAll(itemData.id, null, table || true)
+        if (!known.length) throw new Error(`не знаю рецепта для ${name}`)
+        const missing = describeMissing(bot, known, mcData)
+        // Everything is in the bag and it still will not craft: the only thing in
+        // the way is the 3x3 grid. Saying "не хватает ингредиентов" while the bot
+        // is carrying 64 cobblestone sends the brain hunting for the wrong thing.
+        if (!missing) throw new Error(`для ${name} нужен верстак, а его нет ни рядом, ни в инвентаре`)
+        throw new Error(`не хватает на ${name}: ${missing}` + (table ? '' : ' (и верстака рядом нет)'))
+      }
+      if (conversionInputs) recipes = recipes.filter(planned)
+      if (!recipes.length) throw new Error(`серверный рецепт для ${name} не совпал с планом преобразования`)
+      recipe = recipes[0]
     }
-
-    if (conversionInputs) recipes = recipes.filter(planned)
-    if (!recipes.length) throw new Error(`серверный рецепт для ${name} не совпал с планом преобразования`)
-    const recipe = recipes[0]
     const preserve = new Set(recipe.delta.filter(ingredient => ingredient.count < 0).map(ingredient => mcData.items[ingredient.id].name))
     // `count` is how many items the caller wants to own, and that is also how
     // recipesFor above read it (minResultCount). bot.craft reads the same number
@@ -576,7 +697,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       placed.push(fresh)
       const freshAim = tableAimPoint(bot, fresh) || fresh.position.offset(0.5, 0.5, 0.5)
       await bot.lookAt(freshAim, true)
-      const retry = tableRecipes(bot, mcData, name, fresh)
+      const retry = recipesAt(fresh)
       if (!retry.length) throw new Error(`после переустановки верстака рецепт ${name} не собрался`)
       await outputRoom()
       await craftWithNudge(bot, retry[0], times, fresh, ctl)
@@ -601,7 +722,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       if (fresh) {
         placed.push(fresh)
         await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true)
-        const again = tableRecipes(bot, mcData, name, fresh)
+        const again = recipesAt(fresh)
         if (again.length) {
           await outputRoom()
           try { await craftWithNudge(bot, again[0], times, fresh, ctl) } catch {}
@@ -701,4 +822,4 @@ function describeMissing (bot, recipes, mcData) {
   return best.parts.join(', ') + suffix
 }
 
-export { ensureTable, craft }
+export { ensureTable, craft, reclaimTable }

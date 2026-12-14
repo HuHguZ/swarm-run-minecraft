@@ -564,7 +564,7 @@ async function towerUp (bot, ctl, blocks = 1, { sneak = true, item = null, maxDi
 // Break the ceiling straight overhead and climb into the gap. Sand and gravel
 // pour into the shaft the moment they are unsupported, so the block above is
 // re-read every swing instead of trusting a plan made three swings ago.
-async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard = null, handSandstone = false }: any = {}) {
+async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard = null, handSandstone = false, handNetherrack = false, hand = false }: any = {}) {
   let dug = 0
   let stopped = null
   const threatened = () => {
@@ -591,10 +591,36 @@ async function digUp (bot, ctl, { blocks = 3, mcData = null, tower = true, guard
         return false
       }
     }
+    // W193 (w192-l3/s2@69.6m suffocated in a wall at (26,72,14) with 0 pickaxes):
+    // when digging upward bare-handed (hand:true), NEVER break a ceiling plug that has gravel/sand/red_sand
+    // directly on it or above it — breaking it dumps a falling column onto our head (in_wall death with 0 shovel)!
+    // Preserves ND_OW_GRAVEL_SETTLE (hand:false) re-digging in dig-up-gravel.test.ts.
+    if (hand && above.boundingBox !== 'empty') {
+      const over1 = bot.blockAt(above.position.offset(0, 1, 0))
+      const over2 = offset === 2 ? bot.blockAt(above.position.offset(0, 2, 0)) : null
+      if (FALLING.has(above.name) || (over1 && FALLING.has(over1.name)) || (over2 && FALLING.has(over2.name))) {
+        stopped = 'сверху сыплется блок — столб здесь не веду'
+        return false
+      }
+    }
     if (above.name === 'bedrock') { if (required) stopped = 'сверху бедрок'; return false }
+    // W171 (w170-l25 s1@y=124, s4@y=125, w170-l3 s4@y=123): жёсткий потолок копки вверх в Аду (y=108),
+    // чтобы не вкапываться в бедроковую крышу Ада (y=123..127), откуда без кирки уже не спуститься.
+    if (/nether/.test(String(bot?.game?.dimension || '')) && bot.entity.position.y >= 108) {
+      if (required) stopped = 'потолок Ада — выше не копаю'
+      return false
+    }
     if (mcData) {
       const problem = missingHarvestTool(bot, above, mcData)
-      if (problem && !(handSandstone && /^(sandstone|red_sandstone)$/.test(above.name))) { if (required) stopped = problem; return false }
+      // W168 (w167-l3 s1@49..150м): netherrack в 1.21.11 имеет твёрдость 0.4 (ломается рукой за 2.0 с) —
+      // при выходе из ямы (escapePit, handNetherrack: true) дроп не нужен, пробиваем потолок рукой и строим столб из блоков.
+      // W175 (w174-l3 s4@81..126м WATCHDOG:food at y=7 with hp=1, 0 pickaxes, 1 plank): when hand=true is explicitly
+      // passed for bare-hand emergency ascent out of a stone seal, allow breaking non-obsidian blocks (hardness<=5,
+      // e.g. stone 1.5 / deepslate 3.0) by hand without needing drops.
+      const allowHandBreak = (hand && typeof above.hardness === 'number' && above.hardness >= 0 && above.hardness <= 5) ||
+        (handSandstone && /^(sandstone|red_sandstone)$/.test(above.name)) ||
+        (handNetherrack && above.name === 'netherrack')
+      if (problem && !allowHandBreak) { if (required) stopped = problem; return false }
     }
     try {
       if (above.boundingBox !== 'empty') {
@@ -670,16 +696,32 @@ function inPit (bot) {
 async function escapePit (bot, ctl, { maxClimb = 24, mcData = null, session = null, toward = null }: any = {}) {
   if (!inPit(bot)) return { wasInPit: false, climbed: 0 }
   const startY = bot.entity.position.y
+  // W171 (w170-l25 s1@y=124, s4@y=125, w170-l3 s4@y=123): в Аду ограничиваем высоту выхода из ямы потолком
+  // Math.min(104, toward.y + 12) и без кирки не даём копать голыми руками бесконечный столб в потолок (<=4 бл. и y<86).
+  const inNether = /nether/.test(String(bot?.game?.dimension || ''))
+  const towardY = toward && Number.isFinite(toward.y) ? Math.round(toward.y) : null
+  const netherCeil = towardY != null ? Math.min(104, towardY + 12) : 104
+  const hasPick = ((bot.inventory?.items?.() || []) as any[]).some(it => it && /_pickaxe$/.test(it.name))
+  if (inNether && startY >= netherCeil) {
+    return { wasInPit: true, climbed: 0, stopped: 'потолок Ада — выше не поднимаюсь' }
+  }
+  if (inNether && !hasPick && startY >= 86) {
+    return { wasInPit: true, climbed: 0, stopped: 'высоко в Аду без кирки — вверх не лезу' }
+  }
+  const effMaxClimb = inNether && !hasPick ? Math.min(maxClimb, 4) : maxClimb
 
-  for (let i = 0; i < maxClimb && !(ctl && ctl.aborted); i++) {
+  for (let i = 0; i < effMaxClimb && !(ctl && ctl.aborted); i++) {
     if (!inPit(bot)) break
+    if (inNether && bot.entity.position.y >= netherCeil) {
+      return { wasInPit: true, climbed: Math.round(bot.entity.position.y - startY), stopped: 'потолок Ада — выше не поднимаюсь' }
+    }
     if (process.env.ND_BRUTE_MEMORY === '1') {
       const owner = session || (bot._ndGuard?.session?.bot === bot ? bot._ndGuard.session : { bot, mcData })
       const memory = await (require('./brute-shelter') as typeof import('./brute-shelter')).ensureShelterExit(owner, ctl, toward, { knownShelter: true })
       if (memory) return { wasInPit: true, climbed: Math.round(bot.entity.position.y - startY), stopped: 'brute memory: replan covered exit', memory }
     }
     const before = bot.entity.position.y
-    const r = await digUp(bot, ctl, { blocks: 1, mcData, tower: true })
+    const r = await digUp(bot, ctl, { blocks: 1, mcData, tower: true, handNetherrack: true })
     if (bot.entity.position.y - before < 0.5) {
       return { wasInPit: true, climbed: Math.round(bot.entity.position.y - startY), stopped: r.stopped || 'выше не поднимаюсь' }
     }

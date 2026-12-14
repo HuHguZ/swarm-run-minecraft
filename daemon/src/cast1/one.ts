@@ -235,6 +235,21 @@ async function oneCells (ox: OneCast) {
     // Лавы со столба нет — столб на соседнюю клетку берега (S8b 07.10: рамы 8/10–9/10 «лавы со столба не достать» — треть
     // таймаутов литья; верх рамы достаётся и из G(±1), а лава под ним — новые клетки озера). ND_CAST1_SHIFT=0 — выкл.
     while (!r.ok && r.fatal && /со столба|в досягаемости нет/.test(r.why) && !late(ox) && await shiftPillar(ox, t.h)) r = await castCell(ox, t)
+    // W159 (w158-l3-fullrun s3@+68m: 9/10 obsidian stopped on block #10 «луч к грани 220,-52,-74 упирается в 220,-52,-74»):
+    // when non-fatal aim occlusion hits the support block itself or exceeds reach, shift pillar sideways (or step +1
+    // higher on top bar) to get a clean downward ray to the target face instead of abandoning a 9/10 portal!
+    if (!r.ok && !r.fatal && /луч к грани .* упирается в|до грани .* не достать/.test(String(r.why || '')) &&
+        !late(ox) && !hazard(ox, bot.entity.position)) {
+      while (!r.ok && !r.fatal && /луч к грани .* упирается в|до грани .* не достать/.test(String(r.why || '')) &&
+          !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, t.h)) {
+        r = await castCell(ox, t)
+      }
+      if (!r.ok && !r.fatal && t.h > 0 && /луч к грани .* упирается в/.test(String(r.why || '')) &&
+          !late(ox) && !hazard(ox, bot.entity.position)) {
+        const wUp = await climb(ox, t.h + 1)
+        if (!wUp) r = await castCell(ox, t)
+      }
+    }
     // На блок ниже черпак достаёт дальше. Для первой перекладины нужна боковая грань над левой стойкой.
     if (!r.ok && r.fatal && /со столба/.test(r.why) && t.h > 0 && !late(ox) && !hazard(ox, bot.entity.position)) {
       const lower = t.top && topLeft(ox) > 1 ? { ...t, lava: [[g.at(-1, 3), g.u]] } : t

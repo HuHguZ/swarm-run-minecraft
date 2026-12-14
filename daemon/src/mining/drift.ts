@@ -58,7 +58,7 @@ async function tunnel (session, ctl, {
 }: any = {}) {
   // Вниз — колодец со своим чутьём (см. shaftDown); вверх — своим колодцем столбом (shaftUp).
   if (direction === 'down' || direction === 'вниз') return shaftDown(session, ctl, { length, timeoutSeconds, nightWork })
-  if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork, allowLowHp })
+  if (direction === 'up' || direction === 'вверх') return shaftUp(session, ctl, { length, timeoutSeconds, toY, nightWork, allowLowHp, hand })
   const ctx = startDrift(session, ctl, { direction, length, height, torchEvery, timeoutSeconds, nightWork, hand })
   if (allowLowHp) ctx.escapeHp = session.bot.health ?? 20
   for (let step = 1; step <= ctx.len; step++) {

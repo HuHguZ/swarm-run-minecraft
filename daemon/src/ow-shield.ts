@@ -14,7 +14,7 @@ const REACH = Math.sqrt(Math.fround(2.04)) - Math.fround(.6) // Mob.DEFAULT_ATTA
 const draws = new WeakMap<object, { id: number; from: any; to: any; until?: number }>()
 
 export function price({ inventory: inv, shield = false, hp = 20, night = false, surface = true, exposedDps = 0,
-  kitIron = 4, deathS = (Number(process.env.ND_DEATH_COST_MIN) || 60) * 60, ironS = 66 }: any) {
+  archers = 0, kitIron = 4, deathS = (Number(process.env.ND_DEATH_COST_MIN) || 60) * 60, ironS = 66 }: any) {
   const count = (re: RegExp) => Object.entries(inv || {}).reduce((n, [name, value]) => n + (re.test(name) ? Number(value) : 0), 0)
   const wood = count(/_planks$/) + count(/_(log|stem)$/) * 4
   const possible = !shield && !inv?.shield && inv?.iron_ingot >= 1 && wood >= 6 + (inv?.crafting_table ? 0 : 4)
@@ -26,8 +26,15 @@ export function price({ inventory: inv, shield = false, hp = 20, night = false, 
   // shortcut: cave risk uses the route's .02 underground prior and its .6 shield share; calibrate with paired iron scenes.
   const risk = surface ? bare : Math.min(.5, .02 * 20 / Math.max(1, hp))
   const riskWithShield = surface ? guarded : risk * .6
-  const avoidedS = Math.max(0, risk - riskWithShield) * deathS
-  return { take: enabled() && possible && avoidedS > costS, costS, avoidedS, replacementS, risk, riskWithShield }
+  // W152 (W151 r1/s1+r1/s2: skeleton/stray archers without a shield — arrows 3-5 kill at low hp; a raised
+  // shield stops arrows from the front, sim-world SHIELDABLE arrow): a threatening archer makes the arrow
+  // exposure real now, so the shield's avoided value carries the live archer threat on top of the route
+  // prior, not only night/surface. Priced against the same deathS; a crowd of archers weighs more, and an
+  // archer already dealing dps adds its share. The shield blocks the shot line, so riskWithShield keeps no
+  // archer term. archers defaults to 0 — existing callers and tests are unchanged.
+  const archerAvoided = archers > 0 ? Math.min(.4, .12 * archers + (exposedDps > 0 ? .1 : 0)) : 0
+  const avoidedS = Math.max(0, risk + archerAvoided - riskWithShield) * deathS
+  return { take: enabled() && possible && avoidedS > costS, costS, avoidedS, replacementS, risk, riskWithShield, archerAvoided }
 }
 
 export interface GuardPoint { id: number; point: { x: number; y: number; z: number }; kind: string }

@@ -143,15 +143,39 @@ async function eat (session, { item: name }: any = {}) {
   const offHand = consumeInOffhand(bot)
   const previousOff = bot.inventory.slots?.[45]
 
+  const targetHandItem = () => (offHand ? bot.inventory?.slots?.[45] : bot.heldItem)
   let failure = null
   try {
     await bot.equip(food, offHand ? 'off-hand' : 'hand')
+    // W170 (w169-l3-fullrun s4@24.6m: held='stone_pickaxe' with offHand='shield' froze eat() for 4s under Skeleton -> DIED):
+    // if another task/reflex immediately swapped a tool/weapon into the target hand, re-equip once or fail fast (<0.5s).
+    const afterEquip = targetHandItem()
+    if (afterEquip && afterEquip.name !== food.name && !stopped()) {
+      const freshFood = mealItems(bot).find(i => i.name === food.name)
+      if (freshFood) await bot.equip(freshFood, offHand ? 'off-hand' : 'hand')
+      const retryHeld = targetHandItem()
+      if (retryHeld && retryHeld.name !== food.name) {
+        failure = { during: 'взять еду в руку', error: `в руке остался ${retryHeld.name} вместо ${food.name}` }
+      }
+    }
   } catch (err) {
     failure = describeFailure(err, 'взять еду в руку')
   }
 
   if (!failure && !stopped()) {
     let thrown = null
+    let handStolenSince = 0
+    let handStolenBy: string | null = null
+    const handStolen = () => {
+      const held = targetHandItem()
+      if (held && held.name !== food.name) {
+        if (!handStolenSince) handStolenSince = gameClock.now()
+        if (gameClock.now() - handStolenSince >= 400) { handStolenBy = held.name; return true }
+        return false
+      }
+      handStolenSince = 0
+      return false
+    }
     // Started, never awaited as the verdict: its rejection is only evidence.
     const consuming = (offHand || food.name === 'honey_bottle' ? Promise.resolve().then(() => bot.activateItem(offHand)) : bot.consume()).then(() => null, err => { thrown = err })
     // Only one rejection is allowed to cut the watch short. "Food is full" is
@@ -159,11 +183,16 @@ async function eat (session, { item: name }: any = {}) {
     // other rejection — the cancelled bite above especially — still leaves a
     // meal in flight, and bailing on it would throw away a successful one.
     const fed = await untilFoodRises(bot, foodBefore, EAT_WATCH_MS,
-      () => owned(food.name) < hadCount || stopped() || !!thrown && /food is full/i.test(String((thrown && thrown.message) || thrown)))
+      () => owned(food.name) < hadCount || stopped() || handStolen() || !!thrown && /food is full/i.test(String((thrown && thrown.message) || thrown)))
     if (!fed && owned(food.name) >= hadCount) {
-      await consuming
-      failure = describeFailure(thrown, 'съесть') ||
-        { during: 'съесть', error: 'ошибки не было, но сытость не выросла за 4с' }
+      if (handStolenBy) {
+        try { bot.deactivateItem?.() } catch {}
+        failure = { during: 'съесть', error: `еду (${food.name}) сменили в руке на ${handStolenBy}` }
+      } else {
+        await consuming
+        failure = describeFailure(thrown, 'съесть') ||
+          { during: 'съесть', error: 'ошибки не было, но сытость не выросла за 4с' }
+      }
     }
   }
 

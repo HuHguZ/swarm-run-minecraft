@@ -13,7 +13,7 @@ import { acceptResult, sense, refresh, lavaBad, shoreDistance, stopLava } from '
 import { castNear, nightHold, weakAndHungry, lavaApproachSeconds } from './stages/table'
 import { pearlTrips } from './nether-plan'
 import { refugeRunning, awaitRefuge, afterRefuge, tunnelAway, hurtCause, hurtSource, awayFromDanger, answerThreat,
-  waitDugOut, mobInTheWay } from './danger'
+  waitDugOut, mobInTheWay, markFallingCeiling, markDryEscapeFire } from './danger'
 import { rest } from './guards'
 import { eatTo, ensurePick } from './kit'
 import { toSurface } from './underground'
@@ -71,6 +71,21 @@ async function act (method, params: any = {}, again = 0) {
   if (method === 'explore' && params.surface === true && dim() === 'overworld' && !died && !fighting && !resting && state.pos) {
     await sense()
     if (!sit.surface && y() < 56) { log('разведка поверху, а я внизу — сперва наверх'); await toSurface() }
+  }
+  // W176 (w175-l3 s1@90..91.6m: hp=8, 0 food on night surface -> legacy recovery prep launched explore(iron_ore, 60)
+  // straight into Drowned water -> DIED): defer non-fluid Overworld surface explore when wounded at night with 0 food
+  // or at critical hp<=6 under threat/night!
+  if (method === 'explore' && dim() === 'overworld' && !died && !fighting && !resting &&
+      typeof sit !== 'undefined' && sit.surface &&
+      !params.lavaSource && !params.waterSource && !/^(water|lava)$/.test(String(params.block || ''))) {
+    const hpExp = state.health ?? 20
+    const noFoodExp = typeof have === 'function' && typeof FOOD !== 'undefined' && typeof RAW !== 'undefined' && !have(FOOD) && !have(RAW)
+    const unsafeNightExplore = (sit.night && hpExp <= 10 && noFoodExp) ||
+      (hpExp <= 6 && (sit.night || (sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 2))
+    if (unsafeNightExplore) {
+      log(`разведка (${params.block || '?'}): на поверхности ${sit.night ? 'ночью' : 'под угрозой'} при хп ${Math.round(hpExp)} — откладываю`)
+      return { status: 'done', detail: { found: false, stopped: 'ночь/низкое хп на поверхности — разведка отложена' } }
+    }
   }
   if (method === 'explore' && !params.direction && dim() === 'overworld') {
     const away = awayFromDanger()
@@ -301,6 +316,13 @@ async function act (method, params: any = {}, again = 0) {
         if (roundtrip || lookout) log(`вода для литья: видел ${q.x},${q.y},${q.z}${roundtrip && lavaSourceKnown && known.lava ? `; путь через воду к лаве ≈ ${Math.round(waterPrice(q))} с` : ''}`)
       }
     }
+    if ((method === 'surface' || method === 'tunnel') && state.pos &&
+        /колонка (?:gravel|sand)|сыплется в забой|сверху сыплется блок/i.test(String(r.detail.stopped || ''))) {
+      if (typeof markFallingCeiling === 'function') markFallingCeiling(state.pos)
+    }
+  }
+  if (method === 'escape_fire' && !sit.inLava && typeof markDryEscapeFire === 'function') {
+    markDryEscapeFire()
   }
   if (!died && !fighting && (r.events || []).some(e => /^(buried|digging_out|still_buried)$/.test(e.type))) {
     await sense()

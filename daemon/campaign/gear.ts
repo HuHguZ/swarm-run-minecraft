@@ -10,10 +10,12 @@ let earlyShieldBusy = false
 let earlyShieldFailed = null
 async function earlyShield () {
   if (process.env.ND_OW_SHIELD === '0' || earlyShieldBusy || died || fighting || resting || strategyInterrupted || state.connected === false || state.playPolicy?.mode === 'free' || dim() !== 'overworld' || have('iron_ingot') < 1 || shieldOn()) return false
+  const archersHere = (sit.fight?.order || []).filter(o => o && o.ranged && /^(skeleton|stray|bogged|parched)$/.test(o.name || '')).length
   const quote = () => require('../src/ow-shield').price({ inventory: state.inventory, shield: shieldOn(), hp: state.health ?? 20,
     night: !!sit.night, surface: sit.surface !== false, kitIron: (known.portal ? 0 : 3 * Math.max(0, portalBuckets() - have(/bucket$/)) + (lighter() ? 0 : 1)) +
       (process.env.ND_OW_KIT_PICK === '1' && !have(PICK_IRON) ? 3 : 0),
     exposedDps: (sit.fight?.order || []).reduce((n, f) => n + (f.dps || 0), 0),
+    archers: archersHere,
     // ND_OW_SHIELD_KIT=1: слиток набора портала на щит — замена железа не 66 с, а заход за жилой (owC2-09: щит из слитка огнива на
     // 12-й мин ночью, огниво только на 31-й). 600 с — цена отсрочки портала, не запрет щита из лишнего железа.
     ...(process.env.ND_OW_SHIELD_KIT === '1' || process.env.ND_OW_FAST_KIT === '1' ? { ironS: 600 } : {}) })
@@ -24,6 +26,11 @@ async function earlyShield () {
   if (!p.take || earlyShieldFailed === cause) return false
   earlyShieldBusy = true
   try {
+    // Резерв досок под щит до верстака: 6 на щит + 4 на верстак, чтобы ensureTable не съел доски щита.
+    if (!have('crafting_table') && have(/_planks$/) < 10) {
+      const pl = planksFor()
+      if (pl) { await craft(pl, 4 * Math.ceil((10 - have(/_planks$/)) / 4)); await refresh() }
+    }
     await ensureTable()
     if (have(/_planks$/) < 6) { const pl = planksFor(); if (pl) await craft(pl, 4 * Math.ceil((6 - have(/_planks$/)) / 4)) }
     await refresh()
@@ -39,6 +46,10 @@ async function spendIron () {
   if (have('iron_nugget') >= 9) await craft('iron_ingot', Math.floor(have('iron_nugget') / 9))
   await earlyShield()
   const noShield = () => !have('shield') && !(state.offHand && /shield/.test(JSON.stringify(state.offHand)))
+  if (noShield() && have('iron_ingot') >= 1 && !have('crafting_table') && have(/_planks$/) < 10) {
+    const pl = planksFor()
+    if (pl) { await craft(pl, 4 * Math.ceil((10 - have(/_planks$/)) / 4)); await refresh() }
+  }
   const plan = known.portal ? [
     ['flint_and_steel', 1, () => !lighter() && have('flint') > 0],
     ['iron_pickaxe', 3, () => !have(PICK_IRON)],

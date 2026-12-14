@@ -1,7 +1,7 @@
 'use strict'
 // Под землю и наверх: спуск лестницей и подъём к поверхности.
 import { NIGHT_DOWN2, OW_DEEP, OW_SHAFT } from './flags'
-import { strategyInterrupted, state, sit, died, known, stairEntrance, surfaceShaft, setDescendLava, setFighting, setSurfaceShaft } from './state'
+import { stage, strategyInterrupted, state, sit, died, known, stairEntrance, surfaceShaft, setDescendLava, setFighting, setStairEntrance, setSurfaceShaft } from './state'
 import { log } from './log'
 import { have, y, dim, COBBLE, LOGS, PICK_STONE, fillerCount, todNow } from './queries'
 import { sense, stopLava } from './observe'
@@ -17,6 +17,7 @@ import * as gameClock from '../src/game-clock'
 // начинались, оставив жилу в стене вскрытой пещеры позади (оракул 21.10, R64 у спавна трёх сидов: в стенах пещер y16–31 — 50–100 руды,
 // в камне y40–55 руды в 3–5× меньше, чем на y8–24).
 async function descend (toY, { stopAtLava = false, short = false, wetCluster = false, oreRemaining = null, ironLook = null } = {}) {
+  const stratStopped = () => typeof strategyInterrupted !== 'undefined' && !!strategyInterrupted
   const shaftLike = OW_DEEP || process.env.ND_OW_SHAFT_DESCENT === '1'
   // Деревянная кирка годится для камня, но не для жилы железа на пути вниз (W120/s23).
   const missingIronTool = () => (oreRemaining || ironLook) && !have(PICK_STONE) && !have('copper_pickaxe')
@@ -52,7 +53,9 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
     z: wetStops.reduce((sum, p) => sum + p.z, 0) / wetStops.length
   } : last
   let caveSkips = 0
-  const stairTurns = new Map<string, number>()
+  let mobDownStalls = 0
+  let lastCaveFoe = null
+  const stairTurns = new Map()
   for (let i = 0; i < (oreRemaining ? 16 : process.env.ND_OW_STAIR_TURN === '1' ? 12 : 8) && y() > toY + 2 && (!oreRemaining || oreRemaining() > 0); i++) {
     await recoverGuard()
     if (died) return
@@ -71,8 +74,18 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
     if ((OW_DEEP || process.env.ND_OW_SHAFT_DESCENT === '1') && OW_SHAFT) {
       const shTop = state.pos ? { x: Math.floor(state.pos.x), y: Math.floor(state.pos.y), z: Math.floor(state.pos.z) } : null
       const shSurface = sit.surface
+      const yBeforeSh = y()
       const sh = await act('tunnel', { direction: 'down', length: Math.min(64, Math.round(y() - toY)), timeoutSeconds: 240 })
-      if (died) return
+      if (died || stratStopped()) return
+      // W198 (w197-l3/s2@40.5m Zombie at y=-33): if shaft tunnel(down) is interrupted by TACTICAL, NEVER fall
+      // straight through to dig_down(stairs) into the attacking cave pack — sense() and yield if foes or hp<=16!
+      if (sh && (sh.status === 'interrupted' || sh.code === 'TACTICAL')) {
+        if (typeof sense === 'function') await sense()
+        if (died || stratStopped() || (sit.foes ?? 0) > 0 || (state.health ?? 20) <= 16) {
+          log(`спуск: колодец прерван тактикой (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — не лезу лесенкой в мобов`)
+          return 'interrupted'
+        }
+      }
       if (shaftLike && shTop && shSurface && sh.detail && (sh.detail.descended || 0) >= 10 && sh.detail.depth && sh.detail.depth.x === shTop.x && sh.detail.depth.z === shTop.z) {
         setSurfaceShaft({ x: shTop.x, z: shTop.z, top: shTop.y, bottom: sh.detail.depth.y })
       }
@@ -80,10 +93,23 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
       if (missingIronTool()) continue // сначала spares, не пробовать ту же жилу лестницей
       if (shaftLike && /пустота|пещер/.test(String((sh.detail && sh.detail.stopped) || ''))) {
         const o = await act('observe', { radius: 48 })
-        if (!cavesFoes(o)) {
+        const foesNow = cavesFoes(o)
+        const nowCaveMs = typeof gameClock !== 'undefined' && typeof gameClock.now === 'function' ? gameClock.now() : Date.now()
+        if (foesNow && state.pos) {
+          lastCaveFoe = { x: state.pos.x, y: state.pos.y, z: state.pos.z, t: nowCaveMs, who: foesNow }
+        }
+        const hasShield = have('shield') > 0 || /shield/.test(JSON.stringify(state.offHand || ''))
+        const prevFoe = lastCaveFoe
+        const sameHostileCave = !foesNow && !hasShield && !!prevFoe && !!state.pos &&
+          (nowCaveMs - prevFoe.t) < 60000 &&
+          Math.hypot(state.pos.x - prevFoe.x, state.pos.z - prevFoe.z) <= 24 &&
+          Math.abs(state.pos.y - prevFoe.y) <= 12
+        if (!foesNow && !sameHostileCave) {
           if (!known.portal && have(/bucket$/) < 2 && have(/^(raw_iron|iron_ingot)$/) < 7) await act('mine', { block: 'iron_ore,deepslate_iron_ore', count: 7 - have(/^(raw_iron|iron_ingot)$/), radius: process.env.ND_IRON_WIDE !== '0' ? 24 : 14, timeoutSeconds: 90 })
           if (!known.portal && have(/^(coal|charcoal)$/) < 2) await act('mine', { block: 'coal_ore,deepslate_coal_ore', count: 3, radius: 16, timeoutSeconds: 45 })
-        } else log(`спуск: в пещере ${cavesFoes(o)} — руду в ней не беру`)
+        } else if (sameHostileCave) {
+          log(`спуск: рядом в этой пещере видел ${prevFoe.who}, без щита вниз за рудой не прыгаю`)
+        } else log(`спуск: в пещере ${foesNow} — руду в ней не беру`)
         const lv = (Array.isArray(o.detail && o.detail.blocks) ? o.detail.blocks : []).find(b => b && b.name === 'lava' && b.nearest)
         const foesNear = cavesFoes(o)
         if (lv && foesNear && stopAtLava) log(`спуск: в пещере видна лава ${lv.nearest.x},${lv.nearest.y},${lv.nearest.z}, но там ${foesNear} — мимо, вниз`)
@@ -91,6 +117,34 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
           setDescendLava({ ...lv.nearest })
           log(`спуск: в пещере видна лава ${lv.nearest.x},${lv.nearest.y},${lv.nearest.z} — к ней, спуск кончаю`)
           return
+        }
+      }
+      const shStopped = String((sh.detail && sh.detail.stopped) || '')
+      const mobShaftStop = /колодец бросаю|блоках (?:снизу|сверху|впереди)/.test(shStopped)
+      if (yBeforeSh - y() >= 2) mobDownStalls = 0
+      if (mobShaftStop) {
+        mobDownStalls++
+        // W190 (w189-l3/slot-4@6.3m Skeleton y=45): 16× повтор tunnel(down) на «spider в 5.x блоках снизу — колодец бросаю»
+        // с dy=0 потому что mobInTheWay видел foes===0 за камнем и возвращал true → continue!
+        // После 2 остановок подряд уходим вверх+вбок от пещеры с мобами; если вбок без щита тоже мобы — прерываем спуск.
+        if (mobDownStalls >= 2) {
+          const hasShieldMob = have('shield') > 0 || /shield/.test(JSON.stringify(state.offHand || ''))
+          let moved = false
+          if (caveSkips < 3) {
+            caveSkips++
+            await act('tunnel', { direction: 'up', length: 3, timeoutSeconds: 20 })
+            for (let k = 0; k < 4 && !moved && !died; k++) {
+              const dirAway = dirs[(i + caveSkips + k) % 4]
+              const t = await act('tunnel', { direction: dirAway, length: 8, torchEvery: 0, timeoutSeconds: 60 })
+              const tStop = String((t.detail && t.detail.stopped) || '')
+              const tMob = /блоках (?:впереди|снизу|сверху)|дойдёт до меня|колодец бросаю/.test(tStop)
+              moved = ((t.detail && t.detail.walked) || 0) >= 3 && (!tMob || hasShieldMob)
+            }
+          }
+          log(`спуск: колодец ${mobDownStalls}× упёрся в моба (${shStopped.slice(0, 60)}) — ${moved ? 'поднялся и ушёл вбок от пещеры' : 'вбок безопасно не вышло — спуск здесь кончаю'}`)
+          mobDownStalls = 0
+          if (moved) { i--; continue }
+          return 'mobBlocked'
         }
       }
       if (await mobInTheWay(sh)) continue
@@ -148,12 +202,36 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
         direction = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 'east' : 'west') : (dz > 0 ? 'south' : 'north')
       }
     }
+    // W198 (w197-l3/s2@40.5m Zombie at y=-33): re-check sense() before digging underground stairs so we never
+    // launch dig_down straight into cave mobs or at wounded HP (<16) right after a fight!
+    if (!sit.surface && typeof sense === 'function') {
+      await sense()
+      if (died || stratStopped()) return
+      if ((sit.foes ?? 0) > 0 && typeof answerThreat === 'function') {
+        await answerThreat('mob_attack')
+        if (!died) await sense()
+      }
+      if (died || stratStopped() || (sit.foes ?? 0) > 0 || (state.health ?? 20) < 16) {
+        log(`спуск: перед лестницей небезопасно (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — прерываю спуск до восстановления`)
+        return 'interrupted'
+      }
+    }
     const d = await act('dig_down', { mode: 'stairs', depth: Math.min(stairsDepth, y() - toY), torchEvery: have('torch') ? 8 : 0, direction, timeoutSeconds: 300 })
     if (await lavaStop(d)) return
     if (await mobInTheWay(d)) continue
-    if (died) return
+    if (died || stratStopped()) return
+    if (d && (d.status === 'interrupted' || d.code === 'TACTICAL')) {
+      if (typeof sense === 'function') await sense()
+      if (died || stratStopped() || (sit.foes ?? 0) > 0 || (state.health ?? 20) <= 16) {
+        log(`спуск: лестница прервана тактикой (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — не продолжаю спуск в мобов`)
+        return 'interrupted'
+      }
+    }
     if (missingIronTool()) continue
-    await lookIron(ironLook)
+    // W184 (w183-l3 s2@11.1m): when dig_down just stopped on water ("вода у 77,25,25"), skip lookIron
+    // so we immediately tunnel away from the flooded cave instead of walking back onto a Drowned water edge!
+    const digWet = /вода (?:у|на)|под ногами вода|я в воде/.test(String((d.detail && d.detail.stopped) || ''))
+    if (!digWet) await lookIron(ironLook)
     if (died) return
     if (d.detail && ((d.detail.dug ?? 0) >= 3 || (d.detail.steps ?? 0) >= 2) && !d.detail.stopped) continue
     const why = String((d.detail && d.detail.stopped) || d.error || '')
@@ -226,9 +304,25 @@ async function descend (toY, { stopAtLava = false, short = false, wetCluster = f
       continue
     }
     await spares(120)
-    await act('dig_down', { mode: 'stairs', depth: Math.min(12, y() - toY), direction: dirs[i % 4], torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 240 })
+    if (!sit.surface && typeof sense === 'function') {
+      await sense()
+      if (died || stratStopped() || (sit.foes ?? 0) > 0 || (state.health ?? 20) < 16) {
+        log(`спуск: перед запасной лестницей небезопасно (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — прерываю спуск`)
+        return 'interrupted'
+      }
+    }
+    const d2 = await act('dig_down', { mode: 'stairs', depth: Math.min(12, y() - toY), direction: dirs[i % 4], torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 240 })
+    if (died || stratStopped()) return
+    if (d2 && (d2.status === 'interrupted' || d2.code === 'TACTICAL')) {
+      if (typeof sense === 'function') await sense()
+      if (died || stratStopped() || (sit.foes ?? 0) > 0 || (state.health ?? 20) <= 16) {
+        log(`спуск: запасная лестница прервана тактикой (хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — прерываю спуск`)
+        return 'interrupted'
+      }
+    }
     if (missingIronTool()) continue
-    await lookIron(ironLook)
+    const digWet2 = /вода (?:у|на)|под ногами вода|я в воде/.test(String((d2 && d2.detail && d2.detail.stopped) || ''))
+    if (!digWet2) await lookIron(ironLook)
     await torches()
   }
 }
@@ -326,6 +420,18 @@ async function toSurface (tries = 4, deadline = Infinity) {
     await sense()
     if (died || sit.inWater) return false
   }
+  // W172 (w171-l3 s2@36..150m: returned to OW portal at y=-54 with 0 pickaxes and climbed bare-handed through deepslate):
+  // if underground below y=0 with 0 pickaxes and materials in bag to craft a pickaxe, craft it BEFORE climbing!
+  if (!died && !sit.surface && y() < 0 && typeof have === 'function' && !have(/_pickaxe$/) && typeof ensurePick === 'function') {
+    const logRe = typeof LOGS !== 'undefined' ? LOGS : /_(?:log|stem)$/
+    const canMakeStone = have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 && (have('stick') >= 2 || have(logRe) > 0 || have(/_planks$/) >= 2)
+    const canMakeWood = have(logRe) * 4 + have(/_planks$/) >= 5
+    if (canMakeStone || canMakeWood) {
+      await ensurePick()
+      await sense()
+      if (died) return false
+    }
+  }
   // Повторный вызов toSurface из той же тупиковой точки без новых блоков/кирки — не спамим surface,
   // сразу копаем 4 блока или уходим вбок на 28 блоков.
   if (typeof surfaceZeroSpot !== 'undefined' && surfaceZeroSpot && state.pos && typeof escapeSurfaceZeroProgress === 'function') {
@@ -349,7 +455,13 @@ async function toSurface (tries = 4, deadline = Infinity) {
   // W130/s5: подъём вывел выше и дальше от недоступной лестницы. Возврат по вырытому
   // ходу потерял 16 уровней. Снова проверим вход, когда окажемся ближе к нему.
   const stairDistance = e && state.pos ? Math.hypot(e.x - Math.floor(state.pos.x), e.z - Math.floor(state.pos.z)) : Infinity
-  const stairSkip = !!(blockedRec && blockedRec.key === stairKey && (
+  // W166 (w165 s2@90..92.2m): never walk across a high mountain ridge (y>=90) to a distant stairEntrance 15+ bl. higher.
+  const highCliffStair = !!(e && state.pos && y() >= 90 && (e.y - y()) >= 15 && stairDistance >= 16)
+  // W176 (w175-l3 s4@15..16.3m: hp=2 in cave (195,20,-79) -> toSurface walked 75 bl. via goto(walkOnly)
+  // toward stairEntrance (152,72,-45) straight into cave mob -> DIED): at critical HP (<=6) underground,
+  // never march > 12 bl. horizontally through a dark cave to a distant stairEntrance!
+  const lowHpFarStair = (state.health ?? 20) <= 6 && stairDistance > 12
+  const stairSkip = highCliffStair || lowHpFarStair || !!(blockedRec && blockedRec.key === stairKey && (
     (blockedRec.fails >= 2 && (gameClock.now() - blockedRec.at) < 180000) ||
     (state.pos && Math.floor(state.pos.y) > blockedRec.y && stairDistance > blockedRec.distance)))
   const retryCause = typeof process !== 'undefined' && process.env.ND_OW_STAIR_RETRY_CAUSE === '1' && dim() === 'overworld' && e && state.pos
@@ -360,8 +472,31 @@ async function toSurface (tries = 4, deadline = Infinity) {
     const stairFrom = { ...state.pos }
     const walkOwn = typeof process !== 'undefined' && process.env.ND_OW_BURIAL_STEP === '1'
     const stairs = await act('goto', { x: e.x, y: e.y, z: e.z, range: 1, timeoutSeconds: left(90), ...(walkOwn ? { walkOnly: true } : {}) })
-    if (died || walkOwn && stairs.status === 'interrupted') return false
-    if (walkOwn && stairs.detail?.code === 'ROUTE_BLOCKED') log(`own stairs blocked: ${stairs.detail.stopped}`)
+    if (died) return false
+    // W140 P1 + W158: своя вырытая лестница (goto walkOnly) прервана — при TACTICAL (моб/урон на лестнице)
+    // немедленно выходим, чтобы сработала обработка угрозы (не запускать tunnel up 24 под ударами!).
+    // При не-тактическом прерывании (cancelled/timeout) — fallback подъёма без повтора walkOnly.
+    const stairTactical = stairs.code === 'TACTICAL' || /tactical|тактик/i.test(String(stairs.detail?.stopped || stairs.error || ''))
+    if (walkOwn && stairs.status === 'interrupted' && stairTactical) return false
+    if (walkOwn && stairs.status === 'interrupted' && !sit.surface) {
+      if (typeof owStairBlocked !== 'undefined') {
+        const prev = owStairBlocked
+        owStairBlocked = { key: stairKey, fails: prev && prev.key === stairKey ? prev.fails + 1 : 1,
+          at: gameClock.now(), y: Math.floor(stairFrom.y), distance: stairDistance }
+      }
+      log(`своя лестница прервана (${String(stairs.detail?.stopped ?? 'interrupted').slice(0, 60)}) — fallback подъёма, walkOnly не повторяю`)
+      if (sit.inWater && typeof leaveWater === 'function') await leaveWater()
+      await sense()
+      if (!sit.surface && !died && left(10) >= 10) {
+        await act('tunnel', { direction: 'up', length: 24, torchEvery: 0, timeoutSeconds: left(45) })
+        if (died) return false
+        await sense()
+        if (sit.surface) return true
+      }
+      // не return false — падаем в общий цикл подъёма ниже
+    } else if (walkOwn && stairs.detail?.code === 'ROUTE_BLOCKED') {
+      log(`own stairs blocked: ${stairs.detail.stopped}`)
+    }
     await sense()
     const stairGainedY = state.pos && stairFrom ? state.pos.y - stairFrom.y : 0
     if (typeof owStairBlocked !== 'undefined') {
@@ -391,9 +526,32 @@ async function toSurface (tries = 4, deadline = Infinity) {
   for (let i = 0; i < tries; i++) {
     await sense()
     if (sit.surface) return true
+    // W179 (w178-l3 s3@57.8m: returned from Nether at y=-3 with food=5, 0 food -> wood/toSurface kept climbing onto
+    // NIGHT surface y=66 into 3 Skeletons unable to sprint -> DIED): stop non-food stages before breaking out onto
+    // night surface (y>=36) when hungry (food<=6, no sprint) and carrying 0 food! (Preserves W130/s6 food night exit.)
+    const noFoodClimb = typeof have === 'function' && have(/^(cooked_|bread|baked_potato|apple|golden_apple|carrot|melon_slice|pumpkin_pie|mushroom_stew|rabbit_stew|beetroot_soup|sweet_berries|glow_berries|dried_kelp|beef|porkchop|mutton|chicken|rabbit|cod|salmon)/) === 0
+    if (dim() === 'overworld' && sit.night && !sit.surface && y() >= 36 && (state.food ?? 20) <= 6 && noFoodClimb &&
+        (typeof stage === 'undefined' || stage !== 'food')) {
+      log(`подъём: ночь и сытость ${Math.round(state.food ?? 0)} ≤ 6 без еды (нет спринта) на y ${Math.round(y())} — на ночную поверхность под врагов не вылезаю`)
+      return false
+    }
     if (!left(1)) return false
     await spares(120)
     let pick = await ensurePick()
+    // W179 (w178-l3 s2@99.3m: returned from Nether at (56,-54,-105) with food=4, 0 food -> surface stepped into
+    // 4-mob cave at y=-43 -> DIED): when deep underground (y<36) unable to sprint (food<=6, 0 food) with pick + blocks,
+    // climb upward inside a sealed 1x1 vertical shaft (tunnel up) instead of open cave surface()!
+    if (dim() === 'overworld' && !sit.surface && !sit.inWater && !died && y() < 36 &&
+        (state.health ?? 20) > 4 && (state.food ?? 20) <= 6 && noFoodClimb && pick &&
+        (typeof fillerCount === 'function' ? fillerCount() >= 12 : true) && left(20) >= 20) {
+      const yBeforeShaft = y()
+      log(`подъём: сытость ${Math.round(state.food ?? 0)} ≤ 6 без еды на y ${Math.round(yBeforeShaft)} — поднимаюсь закрытым столбом (tunnel up) без выхода в пещеры`)
+      await act('tunnel', { direction: 'up', length: 24, timeoutSeconds: left(90) })
+      if (died) return false
+      await sense()
+      if (sit.surface) return true
+      if (y() - yBeforeShaft >= 2) continue
+    }
     // W76 (w75-l3-fullrun slot-3@79..149m: 69 min hand-climb from y=-54 while carrying raw_iron×3, coal×3, furnace×1, stick×2):
     // before falling back to bare-handed stone/deepslate climbing, smelt raw_iron->iron_pickaxe in place when furnace+fuel+sticks exist!
     if (!pick && !ironSmeltTried && !died && typeof dim === 'function' && dim() === 'overworld' &&
@@ -458,6 +616,24 @@ async function toSurface (tries = 4, deadline = Infinity) {
       }
       if (r.status !== 'interrupted' && from && state.pos && state.pos.y - from.y >= 0.75) continue
     }
+    // W182 (w181-l3 s3@21.8m drowned at (214,48,-294): surface interrupted by TACTICAL with "голова под водой"
+    // and dryLedge=(205,45,-293) -> goto(surface:false) died on preflight while drowning!):
+    // when submerged head-under-water on an interrupted/TACTICAL surface (or critical air), NEVER run goto(dryLedge);
+    // immediately get air via leaveWater() (preserves W11-3c where sit.inWater=false & no submerged note)!
+    const submergedHead = !!(sit.inWater || /голова под водой|всё ещё в воде/i.test(String((r.detail && r.detail.note) || '')))
+    if (submergedHead && !died && !strategyInterrupted && (
+      r.status === 'interrupted' || r.code === 'TACTICAL' ||
+      (state.tactics?.threatLevel ?? 0) >= 2 ||
+      (typeof state.oxygen === 'number' && state.oxygen <= 10)
+    )) {
+      log('подъём: голова под водой после прерванного surface — без goto(dryLedge), немедленный выход за воздухом (leaveWater)')
+      if (typeof leaveWater === 'function') await leaveWater()
+      if (died || strategyInterrupted) return false
+      await sense()
+      if (sit.surface) { if (typeof surfaceZeroSpot !== 'undefined') surfaceZeroSpot = null; return true }
+      if (sit.inWater) return false
+      continue
+    }
     // W11-3 (Slot 1 +15m): if surface reported an explicit dry-ledge coordinate in its note
     // (even on a tactical interrupt while submerged), follow it with goto(surface:false) instead of aborting!
     const dryLedge = typeof parseDryLedge === 'function' ? parseDryLedge(r) : null
@@ -470,7 +646,17 @@ async function toSurface (tries = 4, deadline = Infinity) {
       continue
     }
     if (r.status === 'interrupted') return false
-    if (r.detail && r.detail.out) return true
+    if (r.detail && r.detail.out) {
+      // W166 (w165 s2@90m): once surface already reached open sky away from the old staircase entrance,
+      // retire the stale stairEntrance so a follow-up toSurface() cannot walk across a mountain cliff to it.
+      if (e && state.pos && (Math.hypot(e.x - state.pos.x, e.z - state.pos.z) > 12 || (e.y - y()) >= 10)) {
+        if (typeof setStairEntrance === 'function') setStairEntrance(null)
+        if (typeof owStairBlocked !== 'undefined') {
+          owStairBlocked = { key: stairKey, fails: 2, at: gameClock.now(), y: Math.floor(state.pos.y), distance: stairDistance }
+        }
+      }
+      return true
+    }
     if (!left(1)) return false
     // An open space under a sand overhang needs a lateral exit, not another identical vertical dig.
     // W25 (w24-l3-fullrun slot-1, 40m hand-climb loop): NEVER walk back down to from.y when surface()
@@ -483,7 +669,7 @@ async function toSurface (tries = 4, deadline = Infinity) {
     // 1x1 shaft (tunnel up, allowLowHp:true) toward daytime surface food instead of freezing for 43m!
     if ((state.health ?? 20) <= 4 && /критически мало/.test(why0) && !sit.surface) {
       const hasAnyFood = typeof have === 'function' && have(/^(cooked_|bread|baked_potato|apple|golden_apple|carrot|melon_slice|pumpkin_pie|mushroom_stew|rabbit_stew|beetroot_soup|sweet_berries|glow_berries|dried_kelp|beef|porkchop|mutton|chicken|rabbit|cod|salmon)/) > 0
-      const canShaftStarve = dim() === 'overworld' && !sit.night && !sit.inWater && (state.food ?? 20) < 18 &&
+      const canShaftStarve = dim() === 'overworld' && !sit.night && !sit.inWater && (sit.foes ?? 0) === 0 && (state.food ?? 20) < 18 &&
         !hasAnyFood && typeof have === 'function' && have(/_pickaxe$/) > 0 &&
         (typeof fillerCount === 'function' ? fillerCount() >= 12 : false) && left(20) >= 20
       if (canShaftStarve) {
@@ -540,6 +726,19 @@ async function toSurface (tries = 4, deadline = Infinity) {
       await sticks(2)
       if (await craft(have(COBBLE) >= 1 ? 'stone_shovel' : 'wooden_shovel')) { log('сделал лопату — снег сверху копается'); continue }
     }
+    // W164 (w163-l3-fullrun s2@21.4m drown at (177,45,-152)): if surface stopped while still submerged
+    // ("голова под водой" / sit.inWater), get air FIRST via leaveWater instead of running 3x water-blocked
+    // tunnel/dig_down calls underwater until drowning!
+    const submergedNote = /голова под водой|всё ещё в воде/i.test(String((r.detail && r.detail.note) || ''))
+    if (!died && (sit.inWater || submergedNote)) {
+      log('подъём: всё ещё под водой — сперва выхожу за воздухом (leaveWater), не копаю штреки под водой')
+      if (typeof leaveWater === 'function') await leaveWater()
+      if (died) return false
+      await sense()
+      if (sit.surface) return true
+      if (sit.inWater) return false
+      continue
+    }
     const wet = /вода (?:у|на) (-?\d+),(-?\d+),(-?\d+)/.exec(String((r.detail && r.detail.stopped) || ''))
     if (wet && state.pos) {
       const dx = state.pos.x - +wet[1]
@@ -574,9 +773,22 @@ async function toSurface (tries = 4, deadline = Infinity) {
       }
       // Под озером штрек на этом уровне тоже упирается в воду над следующей клеткой (cl-b 14.10: десять кругов «подъём —
       // штрек» на месте, пауза этапа). Ниже на 3 и вбок на 16 — из-под воды, потом снова наверх.
+      // W185 (w184-l3 s1@26m): if dig_down(stairs, direction: dir) ITSELF stops on water without descending,
+      // do NOT poke tunnel(dir, 16) into the same water wall — drop away via dig_down(oppDir) / tunnel(down, 3) and tunnel(oppDir, 16)!
       if (!died && before && state.pos && tMoved < 2 && /вод/.test(tWhy)) {
-        await act('dig_down', { mode: 'stairs', depth: 3, direction: dir, torchEvery: 0, timeoutSeconds: 60 })
-        if (!died) await act('tunnel', { direction: dir, length: 16, torchEvery: 0, timeoutSeconds: 120 })
+        const yBeforeDrop = state.pos.y
+        const dd = await act('dig_down', { mode: 'stairs', depth: 3, direction: dir, torchEvery: 0, timeoutSeconds: 60 })
+        const ddWhy = String((dd && dd.detail && dd.detail.stopped) || (dd && dd.error) || '')
+        let outDir = dir
+        if (!died && state.pos && state.pos.y > yBeforeDrop - 2 && /вод/.test(ddWhy)) {
+          const oppDir = ({ east: 'west', west: 'east', north: 'south', south: 'north' })[dir] || dir
+          await act('dig_down', { mode: 'stairs', depth: 3, direction: oppDir, torchEvery: 0, timeoutSeconds: 60 })
+          if (!died && state.pos && state.pos.y > yBeforeDrop - 2) {
+            await act('tunnel', { direction: 'down', length: 3, torchEvery: 0, timeoutSeconds: 45 })
+          }
+          outDir = oppDir
+        }
+        if (!died) await act('tunnel', { direction: outDir, length: 16, torchEvery: 0, timeoutSeconds: 120 })
       }
       continue
     }
@@ -594,14 +806,51 @@ async function toSurface (tries = 4, deadline = Infinity) {
     // шаг вбок штреком и снова наверх, по очереди во все стороны.
     // Над головой колонка песка/гравия (пустыня: 3–5 бл. песка над песчаником): подъём здесь её не прокопает — шаг вбок
     // штреком и снова наверх (cl-r 14.10: 100 мин под пустыней, голод до 0 и хп 1, все этапы «пустой заход»).
-    if (/сыплется в забой/.test(why0) && i < tries - 1) {
-      await act('tunnel', { direction: ['east', 'south', 'west', 'north'][i % 4], length: pick ? 6 : 2,
-        torchEvery: 0, hand: !pick, timeoutSeconds: left(pick ? 45 : 80) })
+    // W185 (w184-l3 s4@43..44m): if bare-hand 2-bl. tunnel cannot clear the gravel column (>= 3 bl., e.g. hits stone),
+    // try remaining directions and fall back to sideways goto(surface:false) 6 bl. within remaining budget!
+    if (/сыплется в забой|колонка (?:gravel|sand)/i.test(why0) && i < tries - 1) {
+      const gStart = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+      const dirs = ['east', 'south', 'west', 'north']
+      let gMoved = 0
+      const firstLen = pick ? 6 : 2
+      for (let k = 0; k < 4 && !died; k++) {
+        const tBudget = left(pick ? 45 : 80)
+        if (tBudget <= 0) break
+        await act('tunnel', { direction: dirs[(i + k) % 4], length: k === 0 ? firstLen : (pick ? 6 : 4),
+          torchEvery: 0, hand: !pick, timeoutSeconds: tBudget })
+        if (died) return false
+        gMoved = gStart && state.pos ? Math.hypot(state.pos.x - gStart.x, state.pos.z - gStart.z) : 0
+        if (gMoved >= 3) break
+        if (left(20) <= 0) break
+      }
+      if (!died && gStart && state.pos && gMoved < 3 && left(20) > 0) {
+        const vecs = [[6, 0], [0, 6], [-6, 0], [0, -6]]
+        for (let k = 0; k < 4 && !died; k++) {
+          const gBudget = left(20)
+          if (gBudget <= 0) break
+          const [gx, gz] = vecs[(i + k) % 4]
+          await act('goto', { x: Math.round(state.pos.x + gx), y: Math.round(state.pos.y), z: Math.round(state.pos.z + gz),
+            range: 2, surface: false, timeoutSeconds: gBudget })
+          if (died) return false
+          gMoved = Math.hypot(state.pos.x - gStart.x, state.pos.z - gStart.z)
+          if (gMoved >= 3) break
+        }
+      }
+      if (gStart && gMoved < 2 && left(20) > 0) return false
       continue
     }
     if (/нужна кирка получше/.test(why0) && i < tries - 1) {
       // Мы уже выходим из шахты. Резерв на обратную дорогу блокировал обход руды при 36 ударах.
-      await act('tunnel', { direction: ['east', 'south', 'west', 'north'][i % 4], length: 4, torchEvery: 0, hand: true, timeoutSeconds: left(40) })
+      // W166 (w165 s2@69m): if the first cardinal direction also hits unmineable ore (e.g. deepslate_redstone_ore),
+      // try remaining cardinal directions until one actually moves >= 1 block instead of retrying the same blocked column.
+      const dirs = ['east', 'south', 'west', 'north']
+      for (let k = 0; k < 4 && !died; k++) {
+        const beforeSide = state.pos && { ...state.pos }
+        await act('tunnel', { direction: dirs[(i + k) % 4], length: 4, torchEvery: 0, hand: true, timeoutSeconds: left(40) })
+        if (died) return false
+        const sideMoved = beforeSide && state.pos ? Math.hypot(state.pos.x - beforeSide.x, state.pos.z - beforeSide.z) : 0
+        if (sideMoved >= 1) break
+      }
       continue
     }
     if (typeof isSurfaceZeroProgress === 'function' && typeof escapeSurfaceZeroProgress === 'function' && isSurfaceZeroProgress(r, from, state.pos)) {

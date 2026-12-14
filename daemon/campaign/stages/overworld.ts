@@ -219,7 +219,12 @@ defStage('wood', () => !have(/_pickaxe$/) ||
       return
     }
   }
-  if (!firstPick && !sit.surface && !sit.night) {
+  // W182 (w181-l3 s4@107m: at y=-32, hp=3, 0 pickaxes after "рядом враг", wood stage called shelter(exit)
+  // stepping out of its sealed 1x1 column straight into a cave Skeleton -> DIED): skip shelter(exit) deep
+  // underground without a pickaxe when critically low HP (<=4) or under threat!
+  const unsafeDeepWoodExit = !have(/_pickaxe$/) && typeof y === 'function' && y() < 40 &&
+    ((state.health ?? 20) <= 4 || (sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1)
+  if (!firstPick && !sit.surface && !sit.night && !unsafeDeepWoodExit) {
     const ex = await act('shelter', { mode: 'exit' })
     const exWhy = String((ex && ex.detail && ex.detail.stopped) || (ex && ex.error) || '')
     // W31 (w30-l3-fullrun slot-2@148.3m): trapped in a dirt hole sealed with a stone/deepslate cap and 0 pickaxes.
@@ -320,10 +325,14 @@ defStage('wood', () => !have(/_pickaxe$/) ||
     if (!known.lava) await act('observe', { radius: 48 })
     return
   }
-  const planks = planksFor() || (firstPick ? Object.keys(state.inventory || {}).find(k => /_planks$/.test(k) && have(k)) : null)
+  // W160 (#694, w159-l3-fullrun s3@63..126m: returned from Nether with crimson_planks×100, acacia_planks×4,
+  // stick×7, crafting_table×1, 0 logs, 0 pickaxes -> planksFor() was null and !firstPick threw «брёвен нет»,
+  // causing a 63-minute OW deadlock!): accept carried *_planks whenever wood stage needs to craft a pickaxe!
+  const logPlanks = planksFor()
+  const planks = logPlanks || Object.keys(state.inventory || {}).find(k => /_planks$/.test(k) && have(k) > 0) || null
   if (!planks) throw new Error('брёвен нет')
   const boards = firstPick ? starterPlanks() : 12
-  if (have(/_planks$/) < boards) await craft(planks, boards - have(/_planks$/))
+  if (logPlanks && have(/_planks$/) < boards) await craft(logPlanks, boards - have(/_planks$/))
   if (!have('crafting_table')) await craft('crafting_table')
   await sticks(firstPick ? 2 : 6)
   // W66 (w65-l3-fullrun slot-4@53m): when resupplying wood after portal exists with cobble already in hand,
@@ -653,7 +662,11 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     try {
       const stop = await descend(16, { wetCluster: dim() === 'overworld', ironLook,
         ...(visibleLegs ? { oreRemaining: () => want - ironNow() } : {}) })
-      if (stop === 'needStonePick') return
+      if (stop === 'needStonePick' || stop === 'interrupted') return
+      if (stop === 'mobBlocked') {
+        log(`железо: спуск упёрся в пещеру с мобами на y ${Math.round(y())} — не пробиваю вниз в пачку мобов`)
+        return
+      }
     } catch (e) {
       const msg = String((e && e.message) || e)
       if ((e && e.stopCampaign) || !/не смог отойти от воды/.test(msg)) throw e
@@ -675,8 +688,15 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     const fromColumn = wetColumn()
     const shiftPos0 = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
     log(`железо: спуск встал высоко (y ${Math.round(y())}) — смещаюсь на 8 бл. (${shiftDir}) и до-спускаюсь к y 16`)
-    await act('tunnel', { direction: shiftDir, length: 8, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 60 })
+    const shShift = await act('tunnel', { direction: shiftDir, length: 8, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 60 })
     if (died || strategyInterrupted) return
+    const shiftStopped = String((shShift?.detail && shShift.detail.stopped) || '')
+    const shiftMobBlocked = /блоках (?:впереди|снизу|сверху)|дойдёт до меня|колодец бросаю/.test(shiftStopped)
+    const hasShieldShift = have('shield') > 0 || /shield/.test(JSON.stringify(state.offHand || ''))
+    if (shiftMobBlocked && !hasShieldShift && ((shShift?.detail && shShift.detail.walked) || 0) < 3) {
+      log(`железо: боковой штрек (${shiftDir}) упёрся в моба без щита (${shiftStopped.slice(0, 60)}) — вниз здесь не бурю`)
+      continue
+    }
     // W78 (w77-l3-fullrun slot-1: 140 min trapped at (16,58,0) where all 4 horizontal tunnel dirs stopped with
     // "не смог шагнуть в X,58,Z" and surface returned "и так на y=58"): if horizontal tunnel made <1 bl. progress,
     // immediately unclip via unstuck and lift 4 blocks up via tunnel up before re-descending!
@@ -711,7 +731,7 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
         Math.floor(state.pos.z) !== Math.floor(shiftPos0.z))) ironBlocked.delete(fromColumn)
     try {
       const stop = await descend(16, { wetCluster: true, ironLook, ...(visibleLegs ? { oreRemaining: () => want - ironNow() } : {}) })
-      if (stop === 'needStonePick') return
+      if (stop === 'needStonePick' || stop === 'mobBlocked' || stop === 'interrupted') return
     } catch (e) {
       const msg = String((e && e.message) || e)
       if ((e && e.stopCampaign) || !/не смог отойти от воды/.test(msg)) throw e
@@ -749,8 +769,16 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
   const maxShieldLegs = (confirmedSkyLava || y() > 24) ? 0 : 2
   let shieldExtraLegs = 0
   let portalCoreExtraLegs = 0
-  const maxSnakeLegs = dim() === 'overworld' && y() > 28 ? 4 : (snake ? 28 : 14 * 32 / ironLegLength)
+  // W160 (w159-l3-fullrun s4@65->127m: MineBastionIron at y=-54 burned all 4 stone_pickaxes to 0 in deepslate where
+  // iron ore is ultra-rare, stranding bot bare-handed 120 bl. underground for 45 min!):
+  // below ore_iron_middle (y < -24) with an already-lit portal, cap strip-mine to 4 legs and stop at pickLeft < 180!
+  const deepPortalIron = !!known.portal && dim() === 'overworld' && y() < -24
+  const maxSnakeLegs = deepPortalIron ? 4 : (dim() === 'overworld' && y() > 28 ? 4 : (snake ? 28 : 14 * 32 / ironLegLength))
   for (let i = 0; i < maxSnakeLegs && ironNow() < want; i++) {
+    if (deepPortalIron && (sit.pickLeft ?? 0) < 180) {
+      log(`железо у глубокого портала (y=${Math.round(y())}): берегу кирки (${sit.pickLeft ?? 0} < 180) — не выжигаю в глубинном сланце`)
+      break
+    }
     if (!known.portal && kitShield && ironNow() >= coreWant) {
       if (shieldExtraLegs >= maxShieldLegs) {
         log(`железо: ядро набора собрано (${ironNow()}/${coreWant}), за доп. слитком на щит дальше не копаю (колен сверх ядра: ${shieldExtraLegs})`)
@@ -762,8 +790,9 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     // allow up to 4 short snake legs (2 drifts + 2 connectors ≈ 30s) to finish iron_pickaxe before smelting so the bot
     // enters Nether with iron_pickaxe for bastion gold instead of bouncing back via ReturnHomeForSupply!
     if (!known.portal && !castSurfaceFailed && kitPick && ironNow() >= portalCore && ironNow() < coreWant) {
-      if (portalCoreExtraLegs >= 4) {
-        log(`железо: база портала собрана (${ironNow()}/${portalCore}), за необязательной железной киркой больше 4 колен не копаю — иду плавить`)
+      const extraPickCap = y() <= 24 ? 6 : 4
+      if (portalCoreExtraLegs >= extraPickCap) {
+        log(`железо: база портала собрана (${ironNow()}/${portalCore}), за необязательной железной киркой больше ${extraPickCap} колен не копаю — иду плавить`)
         break
       }
       portalCoreExtraLegs++
@@ -830,6 +859,19 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
       }
     }
     const tFrom = ironCell()
+    // W197 (w196-l3/s4@22.2m Creeper 2 bl. after flee:TACTICAL -> immediately started tunnel(east, 3) -> blown up):
+    // before starting a tunnel leg, verify no Creeper is right beside us (<=6 bl.) — break distance first!
+    const crOrderIron = (sit.fight && Array.isArray(sit.fight.order)) ? sit.fight.order : []
+    const creeperRightHere = !sit.surface && (
+      (sit.first?.name === 'creeper' && (sit.first.dist ?? 99) <= 6) ||
+      crOrderIron.some(o => o && o.name === 'creeper' && (o.dist ?? 99) <= 6)
+    )
+    if (creeperRightHere && !died) {
+      log('штрек: крипер всё ещё ≤6 бл. — не начинаю tunnel в упор, рву дистанцию (flee)')
+      await act('flee', { timeoutSeconds: 15 })
+      if (!died && typeof sense === 'function') await sense()
+      continue
+    }
     const t = await act('tunnel', { direction: tdir, length: legLength, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
     // У обрыва закрыто продолжение от последнего шага, сам пройденный штрек доступен.
     if (t.detail?.noFooting && state.pos) ironBlocked.add(`${ironCell()}:${tdir}`)
@@ -887,7 +929,10 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
     // золото на броню и бартер берётся в Аду, здесь — только попутно из построек. Штреки кончаются по железу.
     if (i >= (known.portal ? 1 : 4) && ironNow() >= (known.portal ? want : 8)) break
   }
-  if (have('raw_iron') && !have(/^(coal|charcoal)$/) && woodNow() < 6 && ironToSmelt() > 0) {
+  const keepFuelLogs = have('crafting_table') ? 1 : 2
+  const surplusPlanksIron = Math.max(0, have(LOGS) * 4 + have(/_planks$/) - keepFuelLogs * 4)
+  const needsFuelDetour = !(process.env.ND_OW_PLANK_FUEL === '1' && surplusPlanksIron * 1.5 >= ironToSmelt()) && woodNow() < 6
+  if (have('raw_iron') && !have(/^(coal|charcoal)$/) && needsFuelDetour && ironToSmelt() > 0) {
     await smeltAll('raw_iron', 'iron_ingot', { fetchCoal: true, max: ironToSmelt() })
     if (have('raw_iron') && ironToSmelt() > 0 && !died && !strategyInterrupted) {
       await sense()
@@ -942,6 +987,12 @@ defStage('water', () => have(/^bucket$/) > 0 && !have('water_bucket') && !known.
     const r = await act('bucket', { fluid: 'water', radius: 32 })
     if (have('water_bucket')) break
     if (r.detail && r.detail.need) break
+    // W167 (w166 s1@18..22m): if bucket repeatedly misses on an obstructed shoreline ("черпак мимо"),
+    // sidestep 8 bl. along the shore instead of retrying the exact same 6 blocked cells.
+    if (sit.surface && /черпак мимо/.test(String(r.detail?.stopped || '')) && !died) {
+      await walkAway(8, Math.PI / 2)
+      await sense()
+    }
     if (!(await toSurface())) break
     await nightGuard()
     const r2 = await act('bucket', { fluid: 'water', radius: 32 })
@@ -952,7 +1003,7 @@ defStage('water', () => have(/^bucket$/) > 0 && !have('water_bucket') && !known.
     const waterKey = knownWater && `${knownWater.x},${knownWater.y},${knownWater.z}`
     const legKey = waterKey && state.pos && `${waterKey}:${Math.floor(state.pos.x / 8)},${Math.floor(state.pos.z / 8)}`
     if (process.env.ND_OW_WATER_MEMORY === '1' && knownWater && state.pos && !waterMemoryTried.has(waterKey) && !waterMemoryTried.has(legKey) &&
-        Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) > 20 && Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) < 320) {
+        Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) > 8 && Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) < 320) {
       const target = { ...knownWater }
       const before = Math.hypot(target.x - state.pos.x, target.z - state.pos.z)
       log(`вода: видел у ${knownWater.x},${knownWater.y},${knownWater.z} — иду туда`)
@@ -968,10 +1019,14 @@ defStage('water', () => have(/^bucket$/) > 0 && !have('water_bucket') && !known.
     const from = state.pos && { ...state.pos }
     const e = await act('explore', { block: 'water', waterSource: true, radius: 48, stepDistance: 80, direction,
       newView: process.env.ND_OW_KIT_WATER !== '0', timeoutSeconds: 150 })
-    if (!(e.detail && e.detail.found)) await walkAway(60, Math.PI / 4)
+    const foundAt = e.detail?.found ? e.detail.at : null
+    const foundKey = foundAt && Number.isFinite(foundAt.x) && Number.isFinite(foundAt.z)
+      ? `${Math.round(foundAt.x / 4)},${Math.round((foundAt.y ?? 64) / 4)},${Math.round(foundAt.z / 4)}` : null
+    if (!foundAt || (foundKey && waterExploreTried.has(foundKey))) await walkAway(60, Math.PI / 4)
     // Источник виден дальше радиуса ведра (32) — explore отвечает «уже видно», ведро «не вижу»: подойти к нему.
-    else if (e.detail.at && state.pos && Math.hypot(e.detail.at.x - state.pos.x, e.detail.at.y - state.pos.y, e.detail.at.z - state.pos.z) > 6) {
-      await act('goto', { x: e.detail.at.x, y: e.detail.at.y, z: e.detail.at.z, range: 4, timeoutSeconds: 60 })
+    else if (state.pos && Math.hypot(foundAt.x - state.pos.x, foundAt.y - state.pos.y, foundAt.z - state.pos.z) > 6) {
+      if (foundKey) waterExploreTried.add(foundKey)
+      await act('goto', { x: foundAt.x, y: foundAt.y, z: foundAt.z, range: 4, timeoutSeconds: 60 })
     }
     if (process.env.ND_OW_KIT_WATER !== '0' && !e.detail?.found && from && state.pos &&
         Math.hypot(from.x - state.pos.x, from.y - state.pos.y, from.z - state.pos.z) < 1) {
@@ -985,6 +1040,8 @@ defStage('water', () => have(/^bucket$/) > 0 && !have('water_bucket') && !known.
 let castRuns = 0
 
 const waterMemoryTried = new Set<string>()
+const waterExploreTried = new Set<string>()
+const obsSearchMemo = { dir: 0, dryBudgets: 0, relocRot: 0 }
 
 // Литьё без воды в ведре невозможно (портал из лавы и воды; «одно ведро: вода с собой»): этап cast без water_bucket падал сразу
 // «нет воды в ведре», дважды — пауза, а вода сама в паузе (ocr0-fp1-s11-1-kit-941 16.10: 7-я–24-я мин без шага). ND_CAST_NEEDS_WATER=0 — прежнее.
@@ -1104,15 +1161,44 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
   }
   if (known.lava && state.pos && Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) > 16) {
     const distBefore = Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z)
-    await goToward(known.lava, 8)
-    // W19 (w18-l2-ow slot-3): если далёкое озеро (>120 бл.) заблокировано рельефом/водой и подход почти не сдвинул нас
-    // (всё ещё >110 бл. и продвижение <45 бл.) при готовом наборе — сразу в deepCast вместо ещё 5 мин ходьбы!
-    const distAfter = known.lava && state.pos ? Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) : 0
-    if (!died && !strategyInterrupted && distBefore >= 120 && distAfter > 110 && (distBefore - distAfter) < 45 &&
-        (OW_DEEP || state.playPolicy?.mode === 'speedrun') && have('water_bucket') > 0 && lighter() && typeof deepCast === 'function') {
-      log(`литьё: далёкое озеро (${Math.round(distBefore)} → ${Math.round(distAfter)} бл.) тяжело досягаемо при готовом наборе — перехожу к deepCast`)
-      await deepCast()
-      return
+    // W159 + W163 (w158-l3-fullrun s4@+41m; w162-l3-fullrun s2@100..147m: at y=-2/-18 underground, known.lava
+    // at y=-55 missed y()<=-30 -> ran 12x 120s 2D goToward timeouts -> WATCHDOG:food):
+    // whenever underground (!sit.surface) and known.lava is deep (y <= -30):
+    // within <= 32 bl. horizontally AND <= 12 bl. vertically try one 3D goto; otherwise (or if not reached),
+    // drop the occluded deep cave lava marker and run deepCast() cleanly to y=-54!
+    const deepUndergroundLava = !sit.surface && typeof known.lava.y === 'number' && known.lava.y <= -30
+    if (deepUndergroundLava) {
+      const dyDeep = Math.abs((known.lava.y ?? y()) - y())
+      if (distBefore <= 32 && dyDeep <= 12) {
+        await act('goto', { x: known.lava.x, y: known.lava.y + 1, z: known.lava.z, range: 4, surface: false, descent: false, timeoutSeconds: 45 })
+        if (died || strategyInterrupted) return
+        await sense()
+      }
+      const deepReached = !!known.lava && !!state.pos &&
+        Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) <= 12 &&
+        Math.abs((known.lava.y ?? y()) - y()) <= 8
+      if (!deepReached && (OW_DEEP || state.playPolicy?.mode === 'speedrun') &&
+          have('water_bucket') > 0 && lighter() && typeof deepCast === 'function') {
+        log(`литьё у дна: далёкая пещерная лава (${Math.round(distBefore)} бл. на y=${known.lava?.y}, я на y=${Math.round(y())}) не достигнута по уровню — забываю метку и продолжаю deepCast на месте`)
+        known.lava = null
+        setLavaSourceKnown(false)
+        await deepCast()
+        return
+      }
+    } else {
+      await goToward(known.lava, 8)
+      // W19 (w18-l2-ow slot-3) + W163 (underground stalled goToward -> deepCast instead of spinning):
+      // если озеро заблокировано рельефом/водой и подход почти не сдвинул нас при готовом наборе — сразу в deepCast!
+      const distAfter = known.lava && state.pos ? Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) : 0
+      const farBlocked = distBefore >= 120 && distAfter > 110 && (distBefore - distAfter) < 45
+      const undergroundStalled = !sit.surface && distAfter >= distBefore - 2
+      if (!died && !strategyInterrupted && (farBlocked || undergroundStalled) &&
+          (OW_DEEP || state.playPolicy?.mode === 'speedrun') && have('water_bucket') > 0 && lighter() && typeof deepCast === 'function') {
+        log(`литьё: озеро (${Math.round(distBefore)} → ${Math.round(distAfter)} бл.) тяжело досягаемо при готовом наборе — перехожу к deepCast`)
+        if (undergroundStalled) { known.lava = null; setLavaSourceKnown(false) }
+        await deepCast()
+        return
+      }
     }
   }
   // W11-1: only detour for nearby structure chests before casting if we still lack lighter or gold armor;
@@ -1128,7 +1214,8 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
     return
   }
   // W11-1: if structure looting or flint search walked us away from known.lava (>12 bl.), return to the lava shore before casting.
-  if (known.lava && state.pos && Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) > 12 && typeof goToward === 'function') {
+  const deepLavaBlockedY = !sit.surface && known.lava && typeof known.lava.y === 'number' && known.lava.y <= -30 && Math.abs(known.lava.y - y()) > 12
+  if (known.lava && !deepLavaBlockedY && state.pos && Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) > 12 && typeof goToward === 'function') {
     await goToward(known.lava, 8)
     if (died || strategyInterrupted) return
   }
@@ -1142,6 +1229,7 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
     }
     known.lava = null; setLavaSourceKnown(false); setSkyLookAt(null)
   }
+  let surfaceShoreRetry = false
   for (let i = 0; i < 6 && !known.portal; i++) {
     await recoverGuard()
     if (died) return
@@ -1177,14 +1265,23 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
     }
     // W25 (w24-l3-fullrun slot-4): underground cast at y=-54 needs windows:true to carve a solid bank
     // instead of failing "берег не твёрдый (107)" 20x in a row.
+    // W167 (w166 s1@22m): after a surface "места на берегу нет" refusal, also enable windows/maxDig:64
+    // so shoreline grass/hills can be cleared instead of rejecting the lake!
     const r = await castForKit({
       mode: 'cast',
-      ...(!sit.surface ? { windows: true, maxDig: 64, keep: 8, radius: 12 } : {}),
+      ...(!sit.surface || surfaceShoreRetry ? { windows: true, maxDig: 64, keep: 8, radius: 12 } : {}),
       timeoutSeconds: 540
     })
     await readMemory()
     if (known.portal && !died) { if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit(); break }
-    if (died) break
+    if (died || strategyInterrupted) break
+    // W189 (w188-l3 s2@31.9m lava death on 2nd portal(cast) right after TACTICAL "лава не застыла"):
+    // NEVER immediately loop into a 2nd portal(cast) after a TACTICAL interrupt — sense, escape_fire if hot, and exit!
+    if (r.status === 'interrupted' || r.code === 'TACTICAL') {
+      await sense()
+      if ((sit.inLava || sit.onFire) && !died) await act('escape_fire')
+      break
+    }
     if (process.env.ND_OW_KIT_FRAME !== '0' && r.detail?.retryBlocked) {
       if (known.lava) {
         log(`литьё: источники у ${known.lava.x},${known.lava.y},${known.lava.z} не изменились — забываю озеро`)
@@ -1205,6 +1302,27 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
       log('литьё: рядом magma_block — отхожу в сторону для безопасного берега')
       await walkAway(6, Math.PI / 2, y())
       continue
+    }
+    // W159 (w158-l3-fullrun s1@+21..22m: CAST_UNSAFE: iron_golem 3x at village ruined portal -> 22 min lost):
+    // neutral iron_golem / polar_bear / enderman is NOT in sit.foes, so answerThreat does nothing!
+    // Step around to the opposite shore once; if still blocked at this lake, blacklist site and pivot to deepCast.
+    if (/CAST_UNSAFE:.*(iron_golem|polar_bear|enderman)/i.test(why) && (sit.foes ?? 0) === 0 && !died) {
+      const nKey = known.lava ? `neutral:${Math.round(known.lava.x / 8)},${Math.round(known.lava.z / 8)}` : 'neutral:here'
+      const nFails = (castSiteFails.get(nKey) || 0) + 1
+      castSiteFails.set(nKey, nFails)
+      if (nFails < 2) {
+        log(`литьё: нейтральный моб у озера (${why.slice(0, 60)}) — обхожу с другой стороны берега`)
+        await walkAway(10, Math.PI / 2, y())
+        continue
+      }
+      log(`литьё: нейтральный моб мешает у озера (${nFails}×) — бросаю это место`)
+      if (known.lava) dropBadLava(known.lava)
+      if ((OW_DEEP || state.playPolicy?.mode === 'speedrun') && have('water_bucket') > 0 &&
+          typeof lighter === 'function' && lighter() && typeof deepCast === 'function') {
+        await deepCast()
+        return
+      }
+      break
     }
     // W3-3b: пересохшее озеро («лава кончилась») немедленно заносится в чёрный список и очищается из known.lava,
     // чтобы не крутить десятки повторных поисков/слухов у пустой лужи (слот 3).
@@ -1242,7 +1360,7 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
       break
     }
     const badCastReason = /не вижу лавы|места на берегу нет|места под раму/.test(why) ||
-      (castProgress === 0 && /подпорка|грань постановки не видна|расчистить место|не встал на|перемычка/.test(why))
+      (castProgress === 0 && /подпорка|грань постановки не видна|расчистить место|не встал на|перемычка|луч к грани/.test(why))
     // W20 (w19-l2-ow slot-4): маленькая лужа <10 источников («всего 4 (10)») физически не может отлить портал;
     // недостижимая пещерная лава (y<40 под землёй) с 2 отказами «не вижу лавы-источника» бросается сразу в deepCast.
     const tinyMatch = castProgress === 0 ? /места на берегу нет:.*всего\s+(\d+)\s*\(10\)/.exec(why) : null
@@ -1276,6 +1394,18 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
         if (surfaceTinyBeforeSearch) {
           log('литьё: малая лужа поверху днём — сначала ищу поверхностное озеро перед deepCast')
           continue
+        }
+        // W178 (w177-l3 s1@25m->47m: after 4 fails on tiny surface ruin puddle (21,63,10), break exited cast
+        // without running lavaLookout(), wasting 21 min diving to y=-54 and climbing back up where lookout
+        // immediately found surface lake (-71,63,15) and cast in 60s!): scan surface horizon before giving up!
+        if (sit.surface && !sit.night && !OW_DEEP && !died && !strategyInterrupted &&
+            typeof skyLavaLook === 'function') {
+          if (await skyLavaLook()) continue
+          if (!known.lava && !died && !strategyInterrupted && typeof lavaLookout === 'function') {
+            await lavaLookout()
+            if (typeof refresh === 'function') await refresh()
+            if (known.lava) continue
+          }
         }
         break
       }
@@ -1338,7 +1468,19 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
       }
       continue
     }
-    if (/места под раму|места на берегу нет/.test(why)) { await walkAway(12, Math.PI / 2, y()); continue }
+    if (/места под раму|места на берегу нет/.test(why)) {
+      surfaceShoreRetry = true
+      // W167 (w166 s1@22m): standing 7-10 bl. back from a surface lava pool occluded half the sources behind
+      // the grass rim ("лавы 6"); step up to range 3 of known.lava on the first shore miss instead of walking 12 bl. away!
+      const lavaDist = known.lava && state.pos ? Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) : 0
+      if (i === 0 && sit.surface && known.lava && lavaDist > 3.5 && lavaDist <= 16 && typeof act === 'function') {
+        log(`литьё: подхожу ближе к кромке лавы ${known.lava.x},${known.lava.y},${known.lava.z} для обзора всех источников`)
+        await act('goto', { x: known.lava.x, y: known.lava.y, z: known.lava.z, range: 3, surface: true, timeoutSeconds: 30 })
+      } else {
+        await walkAway(12, Math.PI / 2, y())
+      }
+      continue
+    }
     if (castProgress === 0 && /не встал на/.test(why)) {
       // W9-3 (Slot 3 +44m) + W77 (w76-l3-fullrun slot-1@25.3m): underground at y<=-40, NEVER run explore(surface:false)
       // next to aquifer lava lakes — shift safely via a 6-bl. lateral tunnel instead!
@@ -1418,21 +1560,26 @@ defStage('obsidian', () => have('obsidian') < 10 && !known.portal, async () => {
     return
   }
   const dirs = ['north', 'east', 'south', 'west']
-  const OPP: Record<string, string> = { north: 'south', south: 'north', east: 'west', west: 'east' }
-  let obsDir = 0
+  const OPP = { north: 'south', south: 'north', east: 'west', west: 'east' }
+  const obsMemo = typeof obsSearchMemo !== 'undefined' ? obsSearchMemo : { dir: 0, dryBudgets: 0, relocRot: 0 }
+  let obsDir = Number(obsMemo.dir || 0) % 4
   let straightRun = 0
   let hearOff = 0
-  let lastHeardDir: string | null = null
+  let lastHeardDir = null
   let castTriedHere = false
-  const steppedUpAt = new Set<string>()
+  let sawLavaOrObs = false
+  let obsDriftMoved = 0
+  let obsDryLegs = 0
+  const steppedUpAt = new Set()
   for (let i = 0; i < 10 && have('obsidian') < 10 && !known.portal; i++) {
     await recoverGuard()
     if (died || strategyInterrupted) return
     const beforeObs = have('obsidian')
     const r = await act('obsidian', { count: 10 - beforeObs, radius: 24, timeoutSeconds: 300 })
-    if (have('obsidian') >= 10 || known.portal) break
-    if (have('obsidian') > beforeObs) { castTriedHere = false; straightRun = 0 }
+    if (have('obsidian') >= 10 || known.portal) { obsMemo.dryBudgets = 0; break }
+    if (have('obsidian') > beforeObs) { castTriedHere = false; straightRun = 0; sawLavaOrObs = true; obsMemo.dryBudgets = 0 }
     const why = String((r.detail && r.detail.stopped) || r.error || '')
+    if (/лава есть|не смог вылить воду/.test(why)) sawLavaOrObs = true
     if (r.detail && r.detail.need && r.detail.need.what === 'water_bucket') break
     if (r.detail && r.detail.need && /pickaxe/.test(r.detail.need.what)) break
     // W10-2: when lava IS visible right here but obsidian couldn't pour water / find a flat bank (Slot 4 lines 802/805/817),
@@ -1441,9 +1588,9 @@ defStage('obsidian', () => have('obsidian') < 10 && !known.portal, async () => {
       castTriedHere = true
       await castForKit({ mode: 'cast', windows: true, maxDig: 64, keep: 8, radius: 12, timeoutSeconds: 180 })
       await readMemory()
-      if (known.portal && !died) { if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit(); return }
+      if (known.portal && !died) { obsMemo.dryBudgets = 0; if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit(); return }
       if (died || strategyInterrupted) return
-      if (have('obsidian') >= 10) break
+      if (have('obsidian') >= 10) { obsMemo.dryBudgets = 0; break }
     }
     if (/лав/.test(why) || /не вижу/.test(why) || /не смог вылить воду/.test(why) || !(r.detail && r.detail.got)) {
       await unclutter()
@@ -1453,6 +1600,7 @@ defStage('obsidian', () => have('obsidian') < 10 && !known.portal, async () => {
         if (died || strategyInterrupted) return
         const heard = h.detail?.heard?.[0] ?? null
         if (heard && dirs.includes(heard.dir)) {
+          sawLavaOrObs = true
           if (lastHeardDir && OPP[lastHeardDir] === heard.dir) {
             hearOff = 3
             lastHeardDir = null
@@ -1471,6 +1619,7 @@ defStage('obsidian', () => have('obsidian') < 10 && !known.portal, async () => {
       const t = await act('tunnel', { direction: dirs[obsDir], length: 24, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 180 })
       if (died || strategyInterrupted) return
       const tWhy = String((t.detail && t.detail.stopped) || t.error || '')
+      if (/лава/.test(tWhy)) sawLavaOrObs = true
       // W27 (w26-l3-fullrun slot-4@124m): tunnel at y=-54 stopped 1 block short of y=-55 aquifer lava ("в 1 впереди снизу")
       // 6x in a row! Step up 1 block to y=-53 and probe 4 blocks forward to expose the lava cavern to honest LOS.
       if (/лава (?:у|на) .*снизу/.test(tWhy) && y() <= -53.5 && state.pos) {
@@ -1488,17 +1637,45 @@ defStage('obsidian', () => have('obsidian') < 10 && !known.portal, async () => {
       const posAfter = state.pos
       const moved = posBefore && posAfter ? Math.hypot(posAfter.x - posBefore.x, posAfter.z - posBefore.z) : 0
       const walkedEmptyOld = t.detail && t.detail.dug === 0 && (t.detail.walked ?? 0) > 0
-      // W10-2 & W27: dig straight drifts (NOT 32x32 squares!), rotating when blocked, re-walking an old tunnel, or after 64 bl.,
-      // and suppress listen:16 for 2 legs after a blocked/stopped leg so sound doesn't immediately steer right back into the same wall!
-      if (moved >= 1 && !walkedEmptyOld && !t.detail?.stopped) straightRun += moved
+      // W10-2 & W27 & W200: cap straight blind drift at 48 bl. and track dry legs for surface sector relocation.
+      if (moved >= 1 && !walkedEmptyOld && !t.detail?.stopped) { straightRun += moved; obsDriftMoved += moved }
       else straightRun = 0
-      if (moved < 1 || walkedEmptyOld || !!t.detail?.stopped || straightRun >= 64) {
+      if (!sawLavaOrObs && moved >= 8) obsDryLegs++
+      if (moved < 1 || walkedEmptyOld || !!t.detail?.stopped || straightRun >= 48) {
         obsDir = (obsDir + 1) % 4
         straightRun = 0
         if (moved < 1 || walkedEmptyOld || !!t.detail?.stopped) { hearOff = Math.max(hearOff, 2); lastHeardDir = null }
       }
+      obsMemo.dir = obsDir
       castTriedHere = false
+      // W200 (w199-l3/s2@142..150m stuck on y=-54 in stageObsidian): after 5 dry legs (>=72 bl.) with 0 lava/sound/obsidian,
+      // stop drilling the barren slate aquifer, climb all the way to surface (y>=58) and relocate 64 bl. horizontally!
+      if (!sawLavaOrObs && obsDryLegs >= 5 && obsDriftMoved >= 72 && y() <= -40) break
     }
+  }
+  if (!died && !strategyInterrupted && !known.portal && have('obsidian') < 10 && !sawLavaOrObs &&
+      obsDriftMoved >= 24 && y() <= -40) {
+    const dryCount = (Number(obsMemo.dryBudgets) || 0) + 1
+    obsMemo.dryBudgets = dryCount
+    if (dryCount >= 2 || obsDryLegs >= 5) {
+      obsMemo.dryBudgets = 0
+      log('обсидиан: сухие проходы на глубине без лавы — поднимаюсь наверх и смещаюсь на 64 бл. для смены сектора')
+      for (let upLeg = 0; upLeg < 3 && !died && !strategyInterrupted && y() < 58; upLeg++) {
+        const yBeforeUp = y()
+        const sr = await act('surface', { targetY: 64, timeoutSeconds: 120, preferPillar: true })
+        if (!sr || sr.status === 'interrupted' || sr.code === 'TACTICAL' || died || strategyInterrupted) break
+        if (y() - yBeforeUp < 2) break
+      }
+      if (!died && !strategyInterrupted && state.pos && y() >= 54) {
+        const relocRot = Number(obsMemo.relocRot) || 0
+        obsMemo.relocRot = relocRot + 1
+        const offsets = [[64, 0], [0, 64], [-64, 0], [0, -64]]
+        const [rx, rz] = offsets[relocRot % 4]
+        await act('goto', { x: Math.round(state.pos.x + rx), z: Math.round(state.pos.z + rz), range: 4, surface: 'strict', timeoutSeconds: 45 })
+      }
+    }
+  } else if (sawLavaOrObs) {
+    obsMemo.dryBudgets = 0
   }
 })
 

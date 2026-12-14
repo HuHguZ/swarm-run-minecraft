@@ -4,7 +4,7 @@
 const gameClock: typeof import('../game-clock') = require('../game-clock')
 const { goals }: typeof import('mineflayer-pathfinder') = require('mineflayer-pathfinder')
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
-const { sleep, xyz, travelXZ }: typeof import('../movement') = require('../movement')
+const { sleep, xyz, travelXZ, inWater, escapeWater }: typeof import('../movement') = require('../movement')
 const { equipBestTool, missingHarvestTool, countItems, diffItems, resolveBlockIds }: typeof import('../items') = require('../items')
 const { withTimeout, FACES }: typeof import('../build') = require('../build')
 const { visibleOf }: typeof import('../sight') = require('../sight')
@@ -37,6 +37,11 @@ async function reachBlock (bot, block, ctl) {
     if (left <= 0) break
     try {
       await withTimeout(bot.pathfinder.goto(make()), left, `не подошёл за ${budget} с`)
+      // W138/s11: подход завёл тело в воздух над пустотой — продолжать нельзя, падение глубже безопасного;
+      // блок недостижим без моста/опоры (mine берёт следующий видимый), путь через пустоту не заводится.
+      if (!bot.entity.onGround && voidDepth(bot, bot.entity.position.floored()) > safeFallDepth(bot)) {
+        throw new Error(`подход через пустоту: падение ${voidDepth(bot, bot.entity.position.floored())} бл. под телом`)
+      }
       if (bot.canDigBlock(block)) return
     } catch (e) {
       last = e
@@ -107,9 +112,41 @@ function underFeet (bot) {
 // достаёт — 2026-09-29 13:04 гравий для огнива, 150 с на плаву над травой.
 const UNDERWATER = /^(water|bubble_column|seagrass|tall_seagrass|kelp|kelp_plant)$/
 function underWater (bot, p) {
-  const up = bot.blockAt(p.offset(0, 1, 0))
-  return ((require('../movement') as typeof import('../movement')).waterBudgetOn?.() ?? false) ? (require('../movement') as typeof import('../movement')).waterCell?.(up) : !!up && UNDERWATER.test(up.name)
+  const mov = require('../movement') as typeof import('../movement')
+  const isW = b => (mov.waterBudgetOn?.() ?? false) ? !!mov.waterCell?.(b) : !!b && UNDERWATER.test(b.name)
+  if (isW(bot.blockAt(p.offset(0, 1, 0)))) return true
+  // W175 (w174-l3 s1@12.2m Drowned during mine(coal_ore, dry:true)): a wall block whose only open face is water
+  // (no dry air face on any horizontal side) forces swimming in water even when the block above it is solid stone.
+  let waterSide = false
+  let dryAirSide = false
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    const n = bot.blockAt(p.offset(dx, 0, dz))
+    if (!n) continue
+    if (isW(n)) waterSide = true
+    else if (n.boundingBox === 'empty') dryAirSide = true
+  }
+  return waterSide && !dryAirSide
 }
+
+// W138/s11: путь к гравию у края пещеры завёл тело в воздух — падение y 12.7 → −39 (52 блока),
+// клатч молчал (no_blocks + пустое ведро). Глубина пустоты под клеткой — только загруженные клетки
+// (глаза клиента); жидкости падение останавливают. Безопасная глубина: урон = глубина − 3,
+// не выше четверти хп (freeDrop) — глубже тело не доживает до цели.
+function voidDepth (bot, p, cap = 24) {
+  let d = 0
+  let q = p.offset(0, -1, 0)
+  while (d < cap) {
+    const b = bot.blockAt(q)
+    if (!b || b.boundingBox !== 'empty') break
+    if (/^(water|lava|bubble_column)$/.test(b.name)) break
+    d++
+    q = q.offset(0, -1, 0)
+  }
+  return d
+}
+const safeFallDepth = (bot) => Math.max(3, Math.floor((bot.health ?? 20) / 4) + 3)
+// Сыпучие блоки: копка над пустотой теряет блок (падение в бездну), а подход к краю — падение тела.
+const FALLING_BLOCK = /^(gravel|sand|red_sand)$/
 
 function priceResources (bot, candidates) {
   const prices = new Map<any, number>(candidates.map(b => [b, bot.entity.position.distanceTo(b.position) + ((require('../movement') as typeof import('../movement')).waterApproachCost?.(bot, b.position) ?? 0)]))
@@ -183,7 +220,10 @@ async function mine (session, ctl, { block: name, count = 1, radius = 32, fair, 
       // minY — не ниже этой высоты (земля для вышки обзора: без ямы под собой, owC2-09: 10 земли — тело в яме на 5 ниже, обзор сорван).
       skip: p => (targetPos && !targetPos.equals(p)) || floor.some(f => f.equals(p)) || (Number.isFinite(minY) && p.y < minY) ||
         castSite?.has(`${p.x},${p.y},${p.z}`) ||
-        unreachable.has(`${p.x},${p.y},${p.z}`) || lavaBeside(p) || (dry && underWater(bot, p))
+        unreachable.has(`${p.x},${p.y},${p.z}`) || lavaBeside(p) || (dry && underWater(bot, p)) ||
+        // W138/s11: гравий/песок над глубокой пустотой — блок падает в бездну, край не подходит.
+        // skip получает позицию клетки, имя блока берём из blockAt.
+        (FALLING_BLOCK.test(bot.blockAt(p)?.name || '') && voidDepth(bot, p) > safeFallDepth(bot))
     })
 
     if (!visible.length) {
@@ -236,6 +276,14 @@ async function mine (session, ctl, { block: name, count = 1, radius = 32, fair, 
       // W138/s11: после подхода или смены инструмента сама цель может
       // поддерживать край тела. Исключим её и проверим другие видимые блоки.
       if (underFeet(bot).some(f => f.equals(target.position))) {
+        unreachable.add(posKey(target.position))
+        continue
+      }
+      // W138/s11: перед копкой сыпучего блока (гравий/песок) у края — если тело в воздухе над глубокой
+      // пустотой, копка не спасает от падения (падение 52 бл., клатч молчал): цель недостижима, взять другую.
+      // Только сыпучие: копка камня/руды у края тело не роняет и обычный mine не ломает.
+      if (FALLING_BLOCK.test(target.name) && !bot.entity.onGround &&
+          voidDepth(bot, bot.entity.position.floored()) > safeFallDepth(bot)) {
         unreachable.add(posKey(target.position))
         continue
       }
@@ -390,7 +438,22 @@ async function explore (session, ctl, {
     const mv = bot.pathfinder.movements
     const dug = mv ? mv.canDig : undefined
     const scaffold = mv ? mv.scafoldingBlocks : undefined
-    if (walkTop && mv) { mv.canDig = false; mv.scafoldingBlocks = [] }
+    const parkour0 = mv ? mv.allowParkour : undefined
+    const sprint0 = mv ? mv.allowSprinting : undefined
+    const drop0 = mv ? mv.maxDropDown : undefined
+    // W170 (w169-l3-fullrun s2@26.6m at y=111 without water_bucket during water explore):
+    // on high Overworld mountains (y>=95) without a water bucket for MLG, disable parkour gap-jumps & sprinting
+    // and cap drop-downs to <=5 (<=4-block physical step = <=1 HP) during surface explore legs.
+    const highMountainNoWater = walkTop && !isNether && !!mv && (bot.entity?.position?.y ?? 0) >= 95 &&
+      !(bot.inventory?.items?.() || []).some((it: any) => it && it.name === 'water_bucket')
+    if (walkTop && mv) {
+      mv.canDig = false; mv.scafoldingBlocks = []
+      if (highMountainNoWater) {
+        mv.allowParkour = false
+        mv.allowSprinting = false
+        if (typeof mv.maxDropDown === 'number') mv.maxDropDown = Math.min(mv.maxDropDown, 5)
+      }
+    }
     // ND_GRAPH2_EXPLORE_NODIG=1 (поток graph2 sr27, выкл.): в Аду разведка (стебли, камень кирки, эндермены) — взгляд по открытому, а не
     // копка pathfinder'ом сквозь незерак к точке луча: AcquireNetherTools ел 16 % взмахов Ада (7.2 тыс. на 127 прогонов sr27), ища дерево
     // на кирки. Нет пути без копки — следующий луч.
@@ -405,7 +468,10 @@ async function explore (session, ctl, {
     finally {
       session.surfaceWalk = false
       session.scoutFromY = null
-      if (walkTop && mv) { mv.canDig = dug; mv.scafoldingBlocks = scaffold }
+      if (walkTop && mv) {
+        mv.canDig = dug; mv.scafoldingBlocks = scaffold
+        if (highMountainNoWater) { mv.allowParkour = parkour0; mv.allowSprinting = sprint0; mv.maxDropDown = drop0 }
+      }
       if (noDig) mv.canDig = dug
     }
   }
@@ -426,6 +492,19 @@ async function explore (session, ctl, {
       legs.push(`desert canopy ${tree.name} ${tree.pos.x},${tree.pos.z}; raised ${look.raised}`)
     }
   }
+  // W147 (deaths #5): prefer dry path — направления, чей целевой столбец вода, идут последними
+  // (заход в воду = риск утопления; Drowned×2 + drown×1 в W147 r3/s1, r3/s3).
+  // typeof-гейт: песочницы тестов загружают explore без Vec3/bot.blockAt — тогда прежнее SWEEP-порядок.
+  const canRankDry = typeof Vec3 === 'function' && typeof bot.blockAt === 'function'
+  const wetTarget = ([dx, dz]: number[]) => {
+    if (!canRankDry) return 0
+    const rot = Math.atan2(dz, dx)
+    const x = Math.round(from.x) + Math.round(Math.cos(rot) * stepDistance)
+    const z = Math.round(from.z) + Math.round(Math.sin(rot) * stepDistance)
+    const b = bot.blockAt(new Vec3(x, Math.floor(bot.entity.position.y), z))
+    return b && /^(water|bubble_column)$/.test(b.name) ? 1 : 0
+  }
+  const sweepOrdered = canRankDry ? SWEEP.slice().sort((a, b) => wetTarget(a) - wetTarget(b)) : SWEEP
   while (gameClock.now() < deadline && !ctl.aborted) {
     const mem = remembered()
     if (mem) {
@@ -439,7 +518,7 @@ async function explore (session, ctl, {
       if (hit) return { found: hit.name, at: xyz(hit.position), from, now: xyz(bot.entity.position), legs, note: 'видел раньше — подошёл' }
       continue
     }
-    const [dx, dz] = direction && COMPASS[direction] ? COMPASS[direction] : SWEEP[i % SWEEP.length]
+    const [dx, dz] = direction && COMPASS[direction] ? COMPASS[direction] : sweepOrdered[i % sweepOrdered.length]
     const spread = direction ? i + 1 : 1 + Math.floor(i / SWEEP.length)
     const here = from // Rays share an origin; relative rays return to the start after east/south/west/north.
     // И без копки: разведка — это взгляд с поверхности, а не штрек сквозь
@@ -466,6 +545,15 @@ async function explore (session, ctl, {
         return { found: null, from, now: xyz(bot.entity.position), legs, stuck: true, note: `пути нет ни в одну из ${SWEEP.length} сторон отсюда — смени место или цель` }
       }
     } else { failStreak = 0; failFrom = null }
+    // W147 (deaths #5 r3/s1, r3/s3: Drowned×2 + drown×1 — explore в воду, «не нашёл путь из воды»,
+    // утопление): если отрезок завёл в воду и выход не удался — не крутить стороны из воды (кислород
+    // тратится), остановиться и отдать вызывающему (отход/leaveWater). Проба выхода с бо́льшим радиусом.
+    // typeof-гейт: песочницы тестов заглушают ./movement без inWater/escapeWater — тогда просто продолжаем.
+    if (!r.ok && typeof inWater === 'function' && inWater(bot) && typeof escapeWater === 'function') {
+      const esc = await escapeWater(bot, ctl, { timeoutMs: 15000, radius: 16 })
+      if (!esc.ok) return { found: hit, from, now: xyz(bot.entity.position), legs, note: 'вода: не вышел из воды — поиск остановлен, нужен отход' }
+      legs.push('выход из воды с бо́льшим радиусом')
+    }
     // Отрезок отказал сразу (в воде без пути из неё: escapeWater и travelXZ возвращаются без единого таймера) — цикл крутился
     // одними микрозадачами: игровые часы не шли, срок не наступал, пакеты и keepalive не обрабатывались, память росла
     // (s5c-f4-4 06.10: демон 100 % CPU и 2.7 ГБ 12+ мин, профиль — explore → firstVisible; сервер: Disconnected). Пауза

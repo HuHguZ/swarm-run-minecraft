@@ -287,6 +287,8 @@ function startTunnel (session, ctl, target, opts): TunnelCtx {
   const deadline = opts.deadline ?? gameClock.now() + 15 * 60000
   const segLen = opts.seg ?? 18
   const nb = opts.noBreachNear || null
+  const noBreach = !!opts.noBreach
+  const avoidPiglins = !!opts.avoidPiglins
   const S: any = { own: new Set(), exposed: true, dug: 0, moves: 0, fills: 0, ores: 0, bonusBlocks: 0, goldPassed: 0, plans: 0, fails: [], planMs: 0, walks: 0, noBonus: !opts.bonus, deadline } // bonus — добор золотой руды в стенах (ne-gold-first, ND_NE_GOLD_FIRST)
   const body = () => { const f = feetNow(); return [f, f.offset(0, 1, 0)] }
   // Прежние штреки — свои, если клетка и сейчас воздух (проверка по живому миру).
@@ -311,9 +313,10 @@ function startTunnel (session, ctl, target, opts): TunnelCtx {
   // И не вскрывать туда, где рядом хоглин/брут/зоглин (chain6 30.09: 3 смерти от хоглинов у 63–69,34–48,92–108
   // — план к стене вскрыл западный край бастиона).
   tc.foes = []
-  const refreshFoes = () => { tc.foes = (Object.values(bot.entities || {}) as any[]).filter((e : any) => e && e.position && /^(hoglin|zoglin|piglin_brute|magma_cube|ghast)$/.test(e.name || '')).map((e : any) => e.position) }
+  const foeRe = avoidPiglins ? /^(hoglin|zoglin|piglin|piglin_brute|magma_cube|ghast)$/ : /^(hoglin|zoglin|piglin_brute|magma_cube|ghast)$/
+  const refreshFoes = () => { tc.foes = (Object.values(bot.entities || {}) as any[]).filter((e : any) => e && e.position && foeRe.test(e.name || '')).map((e : any) => e.position) }
   const nearFoe = k => { const [x, y, z] = k.split(',').map(Number); return tc.foes.some(p => Math.abs(p.x - x) < 8 && Math.abs(p.y - y) < 5 && Math.abs(p.z - z) < 8) }
-  const breachFn = (ck, nk) => farFromNb(ck) && farFromNb(nk) && !nearFoe(nk)
+  const breachFn = (ck, nk) => !noBreach && farFromNb(ck) && farFromNb(nk) && !nearFoe(nk)
   const out = (ok, why?: any) => {
     // Запомнить штрек для обратного пути.
     rememberOwn(session, S.own)
@@ -382,7 +385,7 @@ async function turnStart (tc: TunnelCtx, fr: TunnelTurn) {
     // с правом вскрыть на ходу только вне noBreachNear: финальный подход не должен обходить запрет
     // двора у бастиона (chain6: хоглин у открытого края сдвинул тело в лаву).
     let breachF = false
-    if (!rF.ok) { rF = await SL.plan({ ...baseF, breachOk: breachFn, breachCost: 25 }); breachF = rF.ok }
+    if (!rF.ok && !opts.noBreach) { rF = await SL.plan({ ...baseF, breachOk: breachFn, breachCost: 25 }); breachF = rF.ok }
     S.plans++; S.planMs += gameClock.wall.now() - t0
     log('штрек по Аду: план к цели', { ok: rF.ok, moves: rF.ok ? rF.path.length : 0, nodes: rF.nodes, ms: gameClock.wall.now() - t0, why: rF.ok ? undefined : rF.why })
     if (rF.ok && rF.path.length) {
@@ -471,7 +474,7 @@ async function planSegment (tc: TunnelCtx, fr: TunnelTurn) {
       if (!r.ok) local = null
     }
   }
-  if (!r.ok && !leg) {
+  if (!r.ok && !leg && !tc.opts?.noBreach) {
     // Стена пещеры на пути: вскрыть можно (за спиной засыплется), лаву — нет; у бастиона — нельзя.
     // По маршруту — никогда: он проложен сквозь толщу с запасом, пробой там — ошибка (ревью Codex 30.09).
     refreshFoes()
@@ -489,7 +492,7 @@ async function planSegment (tc: TunnelCtx, fr: TunnelTurn) {
   refreshFoes()
   const ingressStart = SL.key(me.x, me.y, me.z)
   const ingressEnd = SL.key(Math.round(me.x + ux * 8), me.y, Math.round(me.z + uz * 8))
-  if (!r.ok && (!leg || portalIngress) && !st.segs && !st.stepped && fails >= 1 &&
+  if (!r.ok && !tc.opts?.noBreach && (!leg || portalIngress) && !st.segs && !st.stepped && fails >= 1 &&
       farFromNb(ingressStart) && farFromNb(ingressEnd) && !nearFoe(ingressStart) && !nearFoe(ingressEnd)) {
     // Со старта не войти в толщу (площадка портала из обсидиана, кругом открыто: chain3-1 — 15 раз
     // «куска нет» у портала 3,69,2) — несколько шагов ногами к цели, и снова штреком.

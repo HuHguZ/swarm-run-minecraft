@@ -93,7 +93,24 @@ async function flintGrind (session, ctl, { max = 40, timeoutSeconds = 90 }: any 
     const r = await placeBlockAt(bot, spot, { item: 'gravel', honest: true, prop: spot.offset(0, -1, 0), ctl })
     const g = bot.blockAt(spot)
     if (!g || g.name !== 'gravel') { why = `гравий не встал: ${r.reason || (g ? g.name : '?')}`; break }
-    try { await equipBestTool(bot, g); await digVisible(bot, g, 4000) } catch (e) { why = `не копается: ${e.message}`; break }
+    // W159 (w158-l3-fullrun s3@+19m: 3x «не копается: Digging aborted» on 400 TPS right after equipBestTool):
+    // retry transient Digging aborted up to 2x after a short tick settle instead of aborting flintGrind on try 1.
+    let digErr: any = null
+    for (let dTry = 0; dTry < 3 && !ctl.aborted && gameClock.now() < deadline; dTry++) {
+      const cur = bot.blockAt(spot)
+      if (!cur || cur.name !== 'gravel') { digErr = null; break }
+      try {
+        await equipBestTool(bot, cur)
+        await digVisible(bot, cur, 4000)
+        digErr = null
+        break
+      } catch (e: any) {
+        digErr = e
+        if (!/Digging aborted/i.test(String(e?.message || e)) || dTry >= 2) break
+        await gameClock.sleep(100)
+      }
+    }
+    if (digErr) { why = `не копается: ${digErr.message}`; break }
     // Подбор: дроп падает в соседнюю клетку — подтянется за несколько тиков.
     const t0 = gameClock.now()
     while (gameClock.now() - t0 < 1500 && count('flint') === flint0 && count('gravel') < before && !ctl.aborted) await gameClock.sleep(50)

@@ -6,7 +6,7 @@ import { placeBlockAt } from '../build'
 import { countOf, visible, approach, sleep } from './basics'
 import { GOLEM_PILLAR, golemSpotNear, golemTopNear, golemReach, golemSpot } from './golem-spot'
 
-export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 85 }: any = {}) {
+export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 85, angry: forceAngry = false }: any = {}) {
   const bot = session.bot
   const t0 = gameClock.now()
   const deadline = t0 + Math.max(20, Math.min(110, timeoutSeconds)) * 1000
@@ -31,7 +31,7 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
   // Следующий RPC может не успеть нанести ни одного нового удара, но голем
   // помнит предыдущие. Ключ — объект сущности: новый моб с тем же id не наследует злость.
   const angerOn = process.env.ND_GOLEM_ANGER !== '0'
-  const angry = () => out.hits > 0 || (angerOn && !!session._golemAngry?.has(bot.entities[id] || g))
+  const angry = () => !!forceAngry || out.hits > 0 || (angerOn && !!session._golemAngry?.has(bot.entities[id] || g))
   let gone = false
   const onGone = e => { if (e && e.id === id) gone = true }
   bot.on('entityGone', onGone)
@@ -61,6 +61,14 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
       if (!sideAir) break
     }
     if (h >= 2) { base = f.offset(0, -h, 0); mark(`уже на столбе ${h}`) }
+    // W189 (w188-l3 s1@6.6m Iron Golem): if already perched safely above an angry golem (e.g. pillar built
+    // next to a house wall/step so sideAir stopped at h<2), KEEP the perch instead of setting base=null and
+    // calling approach() straight off the pillar onto the ground into the angry golem!
+    else if (angry() && safe() && g && f.y >= Math.floor(g.position.y) + GOLEM_PILLAR) {
+      const perchH = Math.max(GOLEM_PILLAR, Math.min(6, f.y - Math.floor(g.position.y)))
+      base = f.offset(0, -perchH, 0)
+      mark(`уже на возвышении ${perchH} над злым големом`)
+    }
   }
   const hp0 = bot.health
   const prevRefugeBuild = session._refugeBuild
@@ -85,6 +93,11 @@ export async function golemKill (session, ctl, { radius = 48, timeoutSeconds = 8
         g = bot.entities[id]
         if (!g) { gone = true; break }
         if (!seen(g)) { mark('потерял голема из виду'); break }
+        // W189 (w188-l3 s1@6.6m): NEVER walk on the ground (!base) toward an already-angry Iron Golem!
+        if (angry()) {
+          mark('злой голем на земле — не подхожу')
+          break
+        }
         if (!(await approach(bot, ctl, { position: g.position.clone() }, 3, Math.min(20000, deadline - gameClock.now())))) { mark('не подошёл'); continue }
         bot.pathfinder.setGoal(null)
         await sleep(150, ctl)

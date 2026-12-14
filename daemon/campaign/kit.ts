@@ -22,10 +22,23 @@ async function eatTo (target = 18, interrupted = () => false) {
 }
 
 const TABLE_ITEMS = /_(pickaxe|sword|axe|shovel|hoe|chestplate|leggings|helmet|boots)$|^(shield|bucket|furnace|flint_and_steel|bow|chest|_bed)$|_bed$/
+// W165 (w164-l3-fullrun s4@61.1m): never run crafting_table mine/reclaim under fire, active foes, or unarmored Nether damage.
+function unsafeTableRecovery () {
+  const hp = state.health ?? 20
+  const threat = state.tactics?.threatLevel ?? 0
+  const foes = sit.foes ?? 0
+  const inNether = dim() === 'the_nether'
+  const noGoldNether = inNether && !/golden_(helmet|chestplate|leggings|boots)/.test(JSON.stringify(state.armor || {}))
+  return hp < 12 || !!sit.inLava || !!sit.onFire || foes > 0 || threat >= 2 || (noGoldNether && (hp < 18 || threat >= 1))
+}
 async function ensureTable ({ cooking = false } = {}) {
   if (have('crafting_table')) return true
   if (died || strategyInterrupted) return false
-  if ((state.health ?? 20) >= 12) {
+  const recoveryUnsafe = typeof unsafeTableRecovery === 'function'
+    ? unsafeTableRecovery()
+    : ((state.health ?? 20) < 12 || (typeof sit !== 'undefined' && (!!sit.inLava || !!sit.onFire || (sit.foes ?? 0) > 0)) ||
+      (state.tactics?.threatLevel ?? 0) >= 2)
+  if (!recoveryUnsafe) {
     const recovered = await act('mine', { block: 'crafting_table', count: 1, radius: 3, fair: true, dry: true, timeoutSeconds: 15 })
     await refresh()
     if (recovered.status === 'interrupted' || died || strategyInterrupted) return false
@@ -46,7 +59,7 @@ async function ensureTable ({ cooking = false } = {}) {
     if (have(/_planks$/) < 4) { const p = planksFor(); if (p) await act('craft', { item: p, count: 4 }) }
   }
   // ND_BAST_TABLE_BACK=1 (поток bast 27.10): досок нет — свой брошенный верстак (память тела, до 64 бл.), а не поход за стеблями.
-  if (have(/_planks$/) < 4 && process.env.ND_BAST_TABLE_BACK === '1' && (state.health ?? 20) >= 12) {
+  if (have(/_planks$/) < 4 && process.env.ND_BAST_TABLE_BACK === '1' && !recoveryUnsafe) {
     await act('craft', { item: 'crafting_table', ownTableBack: true, timeoutSeconds: 60 })
     await refresh()
     if (have('crafting_table')) return true
@@ -100,22 +113,30 @@ async function craft (item, count = 1, { localOnly = false } = {}) {
   if (r.detail && r.detail.tableBack === false) {
     await refresh()
     const note = String(r.detail.note || '')
-    const m = /crafting_table@(-?\d+),(-?\d+),(-?\d+)/.exec(note)
-    if (!have('crafting_table') && m) {
-      // W126/s23: на клетке дропа уже стоим. Освобождаем слот, иначе goto мог надстроить 13 блоков под собой.
-      const p = state.pos
-      if (p && Math.floor(p.x) === +m[1] && Math.floor(p.y) === +m[2] && Math.floor(p.z) === +m[3]) await unclutter()
-      else await act('goto', { x: +m[1], y: +m[2], z: +m[3], range: 0, timeoutSeconds: 20, surface: false })
-    }
-    await refresh()
-    if (!have('crafting_table')) await act('mine', { block: 'crafting_table', count: 1, radius: 12, timeoutSeconds: 30 })
-    await refresh()
-    if (!have('crafting_table') && (state.health ?? 20) >= 12) {
-      await act('craft', { item: 'crafting_table', ownTableBack: true, timeoutSeconds: 30 })
+    const recoveryUnsafeNow = () => typeof unsafeTableRecovery === 'function'
+      ? unsafeTableRecovery()
+      : ((state.health ?? 20) < 12 || (typeof sit !== 'undefined' && (!!sit.inLava || !!sit.onFire || (sit.foes ?? 0) > 0)) ||
+        (state.tactics?.threatLevel ?? 0) >= 2)
+    if (recoveryUnsafeNow()) {
+      log(`верстак не забираю под угрозой (${note.slice(0, 80)}) — оставляю на месте`)
+    } else {
+      const m = /crafting_table@(-?\d+),(-?\d+),(-?\d+)/.exec(note)
+      if (!have('crafting_table') && m) {
+        // W126/s23: на клетке дропа уже стоим. Освобождаем слот, иначе goto мог надстроить 13 блоков под собой.
+        const p = state.pos
+        if (p && Math.floor(p.x) === +m[1] && Math.floor(p.y) === +m[2] && Math.floor(p.z) === +m[3]) await unclutter()
+        else await act('goto', { x: +m[1], y: +m[2], z: +m[3], range: 0, timeoutSeconds: 20, surface: false })
+      }
       await refresh()
+      if (!have('crafting_table') && !recoveryUnsafeNow()) await act('mine', { block: 'crafting_table', count: 1, radius: 12, timeoutSeconds: 30 })
+      await refresh()
+      if (!have('crafting_table') && !recoveryUnsafeNow()) {
+        await act('craft', { item: 'crafting_table', ownTableBack: true, timeoutSeconds: 30 })
+        await refresh()
+      }
+      if (!have('crafting_table') && (have(/_planks$/) >= 4 || have(LOGS) >= 1)) await ensureTable()
+      if (!have('crafting_table')) log(`верстак не вернул (${note.slice(0, 120)}) — новый сделаю из запаса`)
     }
-    if (!have('crafting_table') && (have(/_planks$/) >= 4 || have(LOGS) >= 1)) await ensureTable()
-    if (!have('crafting_table')) log(`верстак не вернул (${note.slice(0, 120)}) — новый сделаю из запаса`)
   }
   return r.status === 'done' && !(r.detail && r.detail.need)
 }
@@ -181,16 +202,21 @@ async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
   const needPicks0 = Math.ceil(needSwings0 / 131)
   const sticksTotal = () => have('stick') + 4 * Math.floor((have(/_planks$/) + 4 * have(LOGS)) / 2)
   const woodNeeded = needPicks0 > 0 && sticksTotal() < needPicks0 * 2
-  // W8-2a/W8-3a: before a deep descent (wantSwings >= 250, e.g. DeepLavaPortal), stock >= 12 planks-equivalent wood
-  // and a crafting_table on the surface (3s) so we never trigger a 15-minute RecoverNetherWood climb from Y=-54!
-  const deepWoodShort = wantSwings >= 250 && !have('diamond_pickaxe') && (
+  // W8-2a/W8-3a + W159 + W176 + W201: trigger surface wood reserve at wantSwings >= 210 (leaves default spares(200) untouched!)
+  // and stock >= 32 planks-equiv (8 logs) on calm daytime surface so DeepLavaPortal descent + Nether enter with plenty of sticks/picks!
+  const woodPlanksNow = have(LOGS) * 4 + have(/_planks$/)
+  const deepWoodShort = wantSwings >= 210 && !have('diamond_pickaxe') && (
     ((sit.pickLeft ?? 0) < 260 && have(LOGS) < 2 && sticksTotal() < Math.max(4, needPicks0 * 2)) ||
-    ((have(LOGS) * 4 + have(/_planks$/) < 12 || !have('crafting_table')) && (sit.pickLeft ?? 0) < wantSwings)
+    ((woodPlanksNow < 12 || !have('crafting_table')) && (sit.pickLeft ?? 0) < wantSwings) ||
+    (typeof lumber === 'function' && sit.surface && !sit.night && (sit.foes ?? 0) === 0 &&
+      (typeof y !== 'function' || y() >= 40) &&
+      (woodPlanksNow < 32 || !have('crafting_table')))
   )
   if ((woodNeeded || deepWoodShort) && typeof dim === 'function' && dim() === 'overworld' && !sit.night && !died &&
-      !(typeof strategyInterrupted !== 'undefined' && strategyInterrupted) && (sit.surface || (typeof y === 'function' && y() >= 50))) {
-    const wantLogs = Math.min(6, Math.max(4, Math.ceil(Math.max(0, needPicks0 * 2 - have('stick')) / 8) + 2))
-    log(`кирки (${sit.pickLeft ?? 0}/${wantSwings}), дерева/палок мало (${sticksTotal()} палок) — добываю ${wantLogs} брёвен перед спуском`)
+      !(typeof strategyInterrupted !== 'undefined' && strategyInterrupted) && (sit.surface || (typeof y === 'function' && y() >= 50)) &&
+      typeof lumber === 'function') {
+    const wantLogs = Math.min(8, Math.max(4, Math.ceil(Math.max(0, 32 - woodPlanksNow) / 4), Math.ceil(Math.max(0, needPicks0 * 2 - have('stick')) / 8) + 2))
+    if (typeof log === 'function') log(`кирки (${sit.pickLeft ?? 0}/${wantSwings}), дерева/палок мало (${sticksTotal()} палок) — добываю ${wantLogs} брёвен перед спуском`)
     await lumber(wantLogs)
     await refresh()
     if (!have('crafting_table') && typeof ensureTable === 'function') await ensureTable()
@@ -219,7 +245,9 @@ async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
       }
     }
   }
-  await stoneFromBag(Math.min(131, wantSwings))
+  // W162: before a deep descent (wantSwings >= 200) while carrying an iron_pickaxe, craft up to 2 stone_pickaxes
+  // (262 expendable swings) from carried cobble+sticks so y=65->-54 + deep cast never burns the sole iron_pickaxe.
+  await stoneFromBag(Math.min(Array.isArray(sit.picks) && typeof sticks === 'function' ? 262 : 131, wantSwings))
   if ((sit.pickLeft ?? 0) >= wantSwings) return
   const netherSpare = typeof dim === 'function' && dim() === 'the_nether'
   const expendablePick = /^(wooden|golden|stone)_pickaxe$/
@@ -270,17 +298,27 @@ async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
   }
 }
 
-// Защита предпортального набора (W2-4b / W8-2a, слот 3): перед входом в Ад гарантировать верстак,
-// >= 4 брёвен (или >= 12 досок) и лучшую кирку (алмазная при >= 3 алмазах, железная при >= 3 железа).
+// Защита предпортального набора (W2-4b / W8-2a / W201): перед входом в Ад гарантировать верстак,
+// >= 8 брёвен (или >= 32 досок-эквивалента) и лучшую кирку (алмазная при >= 3 алмазах, железная при >= 3 железа).
 async function ensurePreNetherKit () {
-  const woodOkNow = () => have(LOGS) >= 4 || have(/_planks$/) >= 12
+  const NE_WOOD_PLANKS = 4
+  const NE_WOOD_LOGS = 1
+  const woodOkNow = () => (have(LOGS) * 4 + have(/_planks$/)) >= 32
+  const woodReserveMet = () => have(/_planks$/) >= NE_WOOD_PLANKS || have(LOGS) >= NE_WOOD_LOGS
+  const shieldPresent = () => have('shield') > 0 || /shield/.test(JSON.stringify(state.offHand || ''))
+  const plankFromLog = () => {
+    const inv = state.inventory || {}
+    const logs = Object.keys(inv).filter(k => inv[k] > 0 && LOGS.test(k))
+    const log = logs.find(k => !/^stripped_/.test(k)) || logs[0]
+    return log ? log.replace(/^stripped_/, '').replace(/_(log|stem)$/, '_planks') : null
+  }
   await refresh()
   if (dim() !== 'overworld' || died || strategyInterrupted) {
-    return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow() }
+    return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow(), woodReserveOk: woodReserveMet() }
   }
   await sense()
   if (died || strategyInterrupted) {
-    return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow() }
+    return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow(), woodReserveOk: woodReserveMet() }
   }
   const reclaimOrCraftTable = async () => {
     if (have('crafting_table')) return true
@@ -288,11 +326,15 @@ async function ensurePreNetherKit () {
     await ensureTable()
     await refresh()
     if (have('crafting_table')) return true
-    if ((state.health ?? 20) >= 12 && !died && !strategyInterrupted) {
+    const kitRecoveryUnsafe = () => typeof unsafeTableRecovery === 'function'
+      ? unsafeTableRecovery()
+      : ((state.health ?? 20) < 12 || (typeof sit !== 'undefined' && (!!sit.inLava || !!sit.onFire || (sit.foes ?? 0) > 0)) ||
+        (state.tactics?.threatLevel ?? 0) >= 2)
+    if (!kitRecoveryUnsafe() && !died && !strategyInterrupted) {
       await act('mine', { block: 'crafting_table', count: 1, radius: 12, fair: true, dry: true, timeoutSeconds: 20 })
       await refresh()
     }
-    if (!have('crafting_table') && (state.health ?? 20) >= 12 && !died && !strategyInterrupted) {
+    if (!have('crafting_table') && !kitRecoveryUnsafe() && !died && !strategyInterrupted) {
       await act('craft', { item: 'crafting_table', ownTableBack: true, timeoutSeconds: 45 })
       await refresh()
     }
@@ -307,17 +349,34 @@ async function ensurePreNetherKit () {
   await reclaimOrCraftTable()
   // 2) Если не хватает дерева (меньше 4 брёвен и 12 досок) или нет верстака — добрать в верхнем мире, пока безопасно.
   if ((!woodOkNow() || !have('crafting_table')) && !died && !strategyInterrupted) {
-    const needLogs = Math.max(4, Math.ceil(Math.max(0, 12 - have(/_planks$/)) / 4) - have(LOGS) + (!have('crafting_table') ? 1 : 0))
-    if (sit.surface || (y() >= 50 && !sit.night)) {
-      log(`перед Адом: дерева мало (брёвен ${have(LOGS)}, досок ${have(/_planks$/)}, верстак ${have('crafting_table')}) — добираю ${Math.min(6, needLogs)} брёвен`)
-      await lumber(Math.min(6, needLogs))
-      await refresh()
-    } else if (!sit.night && y() >= 0 && have(/_pickaxe$/) > 0 && (!have('crafting_table') || (have(LOGS) === 0 && have(/_planks$/) < 4))) {
-      const { toSurface }: typeof import('./underground') = require('./underground')
-      if (await toSurface(2)) {
-        await lumber(Math.min(6, needLogs))
+    const needLogs = Math.max(4, Math.ceil(Math.max(0, 32 - (have(LOGS) * 4 + have(/_planks$/))) / 4) + (!have('crafting_table') ? 1 : 0))
+    // W141 fix 6/7: кап попыток добора — повторные вызовы ensurePreNetherKit не залокиждают «дерева мало» 77×.
+    // Счётчик на состоянии кампании; после капа идём в Ад с тем, что есть (дерево — цена, не жёсткий ворот).
+    const st = state as any
+    // W142 P5: инкремент только при фактической рубке (не когда пропущена под землёй/ночью — neither
+    // branch ran); сброс при успехе (дерева достаточно) и при смене измерения (контекст).
+    if (woodOkNow()) st._ndLumberAttempts = 0
+    else if (st._ndLumberDim !== undefined && st._ndLumberDim !== dim()) st._ndLumberAttempts = 0
+    st._ndLumberDim = dim()
+    const attempts = Number(st._ndLumberAttempts) || 0
+    if (attempts >= 6) {
+      log(`перед Адом: добор дерева ограничен (кап ${6} попыток) — досок ${have(/_planks$/)}/${NE_WOOD_PLANKS}, брёвен ${have(LOGS)}/${NE_WOOD_LOGS}`)
+    } else {
+      let chopped = false
+      if (sit.surface || (y() >= 50 && !sit.night)) {
+        log(`перед Адом: дерева мало (брёвен ${have(LOGS)}, досок ${have(/_planks$/)}, верстак ${have('crafting_table')}) — добираю ${Math.min(8, needLogs)} брёвен`)
+        await lumber(Math.min(8, needLogs))
         await refresh()
+        chopped = true
+      } else if (!sit.night && y() >= 0 && have(/_pickaxe$/) > 0 && (!have('crafting_table') || (have(LOGS) === 0 && have(/_planks$/) < 4))) {
+        const { toSurface }: typeof import('./underground') = require('./underground')
+        if (await toSurface(2)) {
+          await lumber(Math.min(8, needLogs))
+          await refresh()
+          chopped = true
+        }
       }
+      if (chopped) st._ndLumberAttempts = attempts + 1
     }
     await reclaimOrCraftTable()
   }
@@ -334,6 +393,17 @@ async function ensurePreNetherKit () {
     if (have('iron_ingot') < 3 && have('raw_iron') > 0) {
       await smeltAll('raw_iron', 'iron_ingot', { max: 3 - have('iron_ingot'), fetchCoal: false })
       await refresh()
+      // W171 (w170-l3-fullrun s1@21m: crafting table did not open at portal/water rim -> 3x smelt failed with
+      // iron_ingot×1 + raw_iron×2 -> entered Nether without iron_pickaxe -> instant ReturnHomeForSupply):
+      // step 4 bl. off the obstructed rim on calm surface and retry smelting once so iron_pickaxe crafts cleanly.
+      if (have('iron_ingot') < 3 && have('raw_iron') > 0 && sit.surface && !(sit.foes ?? 0) && !died && !strategyInterrupted && state.pos) {
+        log('перед Адом: плавка железа не пошла на этой клетке — отхожу на 4 бл. и повторяю')
+        await act('goto', { x: Math.round(state.pos.x + 4), z: Math.round(state.pos.z + 4), range: 2, surface: 'strict', timeoutSeconds: 15 })
+        if (!died && !strategyInterrupted) {
+          await smeltAll('raw_iron', 'iron_ingot', { max: 3 - have('iron_ingot'), fetchCoal: false })
+          await refresh()
+        }
+      }
     }
     if (have('iron_ingot') >= 3 && !have(PICK_IRON)) {
       await reclaimOrCraftTable()
@@ -347,8 +417,98 @@ async function ensurePreNetherKit () {
   // 4) После крафта кирки снова гарантировать, что верстак остался в рюкзаке (вернуть до R12 / ownTableBack / перекрафтить).
   await refresh()
   if (!have('crafting_table')) await reclaimOrCraftTable()
+  // W165 + W172 (w171-l3 s2/s3/s4 entered Nether with 0 wood -> early ReturnHomeForSupply):
+  // right before entering a lit 10/10 portal, craft up to 3–4 stone_pickaxes from carried stone + wood,
+  // preserving an unspendable 12-plank wood reserve (once >= 2 expendable stone pickaxes are ready) so the bot
+  // enters the Nether with >= 12–16 planks for 8+ additional stone pickaxes from carried cobble/deepslate!
+  const stoneBag = () => have(/^(cobblestone|cobbled_deepslate|blackstone)$/)
+  const woodPlanksEq = () => have(/_planks$/) + 4 * have(LOGS)
+  const wantStonePicks = stoneBag() >= 24 && woodPlanksEq() + Math.floor(have('stick') / 2) >= 20 ? 4 : 3
+  if (have('stone_pickaxe') < wantStonePicks && stoneBag() >= 3 && !died && !strategyInterrupted) {
+    await reclaimOrCraftTable()
+    if (have('crafting_table')) {
+      const maxByStone = Math.floor(stoneBag() / 3)
+      const reservePlanks = have('stone_pickaxe') >= 2 ? 12 : 4
+      const spendableWoodPlanks = Math.max(0, woodPlanksEq() - reservePlanks)
+      const handlesAvail = have('stick') + 4 * Math.floor(spendableWoodPlanks / 2)
+      const need = Math.min(wantStonePicks - have('stone_pickaxe'), maxByStone, Math.floor(handlesAvail / 2))
+      if (need >= 1) {
+        if (have('stick') < 2 * need) await sticks(2 * need)
+        await refresh()
+        const affordable = Math.min(need, Math.floor(have('stick') / 2), Math.floor(stoneBag() / 3))
+        if (!died && !strategyInterrupted && affordable >= 1 && await craft('stone_pickaxe', affordable)) {
+          await refresh()
+          log(`перед Адом: скрафтил запасные stone_pickaxe×${affordable} из рюкзака (итого stone_pickaxe×${have('stone_pickaxe')})`)
+        }
+      }
+    }
+  }
+  // W132/8: перед бастионом гарантировать >= 1 расходуемую кирку (stone/wooden/golden) — кирка не должна быть тупиком
+  // (блэкстоун не ломается без кирки; W132/8: добит brute без расходуемой кирки). Куём из рюкзака: булыжник+палки или доски+палки.
+  const expendableOk = () => have(/^(wooden|golden|stone)_pickaxe$/) > 0
+  if (!expendableOk() && !died && !strategyInterrupted) {
+    await reclaimOrCraftTable()
+    if (have('stick') < 2) await sticks(2)
+    await refresh()
+    if (have('crafting_table') && have('stick') >= 2 && have(/^(cobblestone|cobbled_deepslate)$/) >= 3 && await craft('stone_pickaxe')) {
+      await refresh(); log('перед бастионом: скрафтил запасную stone_pickaxe (расходуемая кирка)')
+    } else if (have('crafting_table') && have('stick') >= 2 && have(/_planks$/) >= 3 && await craft('wooden_pickaxe')) {
+      await refresh(); log('перед бастионом: скрафтил запасную wooden_pickaxe')
+    }
+  }
+  if (expendableOk() && !died && !strategyInterrupted) {
+    if (have('stick') < 2 && have(/_planks$/) >= 2) { await sticks(2); await refresh() }
+  }
+  // Единый предпортальный контракт: если в рюкзаке есть сырое/готовое и сытость < 18 — доесть до регена до входа.
+  if (!died && !strategyInterrupted && (state.food ?? 20) < 18 && have(FOOD) > 0) {
+    await eatTo(18)
+    await refresh()
+  }
+  if (!shieldPresent() && !died && !strategyInterrupted && (have('iron_ingot') >= 1 || have('raw_iron') > 0)) {
+    await reclaimOrCraftTable()
+    if (have('iron_ingot') < 1 && have('raw_iron') > 0) {
+      await smeltAll('raw_iron', 'iron_ingot', { max: 1, fetchCoal: false })
+      await refresh()
+    }
+    if (have(/_planks$/) < 6) {
+      const p = plankFromLog()
+      if (p) { await craft(p, 4 * Math.ceil((6 - have(/_planks$/)) / 4)); await refresh() }
+    }
+    if (have('crafting_table') && have(/_planks$/) >= 6 && have('iron_ingot') >= 1) {
+      if (await craft('shield')) { await refresh(); log('перед Адом: скрафтил щит (6 досок + 1 слиток железа)') }
+    }
+  }
+  // W174 (w173-l3 s1@10m entered Nether with 0 food -> instant 12m ReturnHomeForSupply & NO_FOOD=94):
+  // when portal is ready on calm daytime OW surface with 0 food in bag and hp>=16, do one fast (<=20s) local
+  // check for visible passive animals or melons within 24 bl. (<50ms if none visible — preserves 10m entry tempo!).
+  const foodRePre = typeof FOOD !== 'undefined' ? FOOD : /^(cooked_[a-z_]+|bread|baked_potato|golden_carrot|apple|carrot|melon_slice|sweet_berries)$/
+  const rawRePre = typeof RAW !== 'undefined' ? RAW : /^(beef|porkchop|mutton|chicken|rabbit|cod|salmon|potato)$/
+  if (!died && !strategyInterrupted && dim() === 'overworld' && typeof known !== 'undefined' && !!known.portal &&
+      sit.surface && !sit.night && !sit.inWater && !(sit.foes ?? 0) && (state.health ?? 20) >= 16 &&
+      !have(foodRePre) && !have(rawRePre)) {
+    const obs = await act('observe', { radius: 32 })
+    if (!died && !strategyInterrupted) {
+      const ents = Array.isArray(obs?.detail?.entities) ? obs.detail.entities : []
+      const blks = Array.isArray(obs?.detail?.blocks) ? obs.detail.blocks : []
+      const nearPrey = ents
+        .filter((e: any) => e && /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/i.test(String(e.name || '')) && (e.dist ?? 99) <= 24)
+        .sort((a: any, b: any) => (a.dist ?? 99) - (b.dist ?? 99))[0]
+      const nearMelon = blks.some((b: any) => b && b.name === 'melon' && (b.dist ?? 99) <= 24)
+      if (nearMelon) {
+        log('перед Адом: 0 еды, рядом видны арбузы — быстро добираю (≤15 с)')
+        await act('mine', { block: 'melon', count: 3, radius: 24, dry: true, timeoutSeconds: 15 })
+        await refresh()
+      } else if (nearPrey) {
+        const preyKind = String(nearPrey.name).toLowerCase()
+        log(`перед Адом: 0 еды, рядом виден ${preyKind} (${Math.round(nearPrey.dist ?? 0)} бл.) — быстро добираю (≤20 с)`)
+        await act('fight', { target: preyKind, timeoutSeconds: 20, retreatAtHealth: 10, purpose: 'food' })
+        await refresh()
+      }
+    }
+  }
   await refresh()
-  return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow() }
+  return { table: have('crafting_table') > 0, ironPick: have(PICK_IRON) > 0, woodOk: woodOkNow(), woodReserveOk: woodReserveMet(),
+    expendablePick: have(/^(wooden|golden|stone)_pickaxe$/) > 0, planksOk: have(/_planks$/) >= 4, shield: shieldPresent() }
 }
 
 // S1f: запас блоков в Аду (незерак под ногами — везде): без него не встаёт ни коробка отхода, ни столб обзора (s1f-B0b-1: мост и
@@ -366,6 +526,9 @@ async function netherFillers (min = 24, want = 48) {
   log(`запас блоков в Аду: ${before} → ${fillersNow()}${r.error ? ' — ' + String(r.error).slice(0, 80) : ''}`)
 }
 
+// W158: убран ночной/подземный climbOutForWood (вытаскивал бота ночью на поверхность);
+// счётчик lumberNoLogStreak просто останавливает livelock «не вижу any_log» под землёй/в воде.
+let lumberNoLogStreak = 0
 async function lumber (want = 10, extra = 0) {
   await refresh()
   if (want <= 0) return
@@ -375,17 +538,20 @@ async function lumber (want = 10, extra = 0) {
     // Под кроной небо закрыто листвой — «не на поверхности», а брёвна вот они (cl-h 14.10: спуск за железом с 2 брёвнами,
     // внизу «плавить нечем» и кирки кончились). Глубоко под землёй (y < 50) — не рубить.
     if ((!sit.surface && y() < 50) || (sit.night && !canWorkAtNight())) return
+    if ((lumberNoLogStreak >= 2 && !sit.surface) || sit.inWater) {
+      if (sit.inWater) lumberNoLogStreak++
+      return
+    }
     const m = await act('mine', { block: 'any_log', count: want - have(LOGS) + extra, radius: 40, timeoutSeconds: 180 })
     if (died || strategyInterrupted || m.status === 'interrupted' || have(LOGS) >= want) return
-    if (!(m.detail && m.detail.dug)) {
-      const e = await act('explore', { block: 'any_log', radius: 48, stepDistance: 60, timeoutSeconds: 90 })
-      if (!(e.detail && e.detail.found)) return
-      const at = e.detail?.at
-      if (at && state.pos && Math.hypot(at.x - state.pos.x, at.z - state.pos.z) > 36) {
-        await act('goto', { x: at.x, z: at.z, range: 8, surface: 'strict', timeoutSeconds: 45 })
-      } else if (/уже видно/.test(String(e.detail?.note || ''))) {
-        return
-      }
+    if (m.detail && m.detail.dug) { lumberNoLogStreak = 0; continue }
+    const e = await act('explore', { block: 'any_log', radius: 48, stepDistance: 60, timeoutSeconds: 90 })
+    if (!(e.detail && e.detail.found)) { lumberNoLogStreak++; return }
+    const at = e.detail?.at
+    if (at && state.pos && Math.hypot(at.x - state.pos.x, at.z - state.pos.z) > 36) {
+      await act('goto', { x: at.x, z: at.z, range: 8, surface: 'strict', timeoutSeconds: 45 })
+    } else if (/уже видно/.test(String(e.detail?.note || ''))) {
+      return
     }
   }
 }
@@ -421,13 +587,20 @@ async function reserve () {
 
 async function ensurePick () {
   await refresh()
-  if (have(/_pickaxe$/)) return true
+  // W154 (#10, diag r3/s2 «кирки нет и не из чего» при deepslate×243, y−50): кирка стёрта/отсутствует, а
+  // булыжник/deepslate в рюкзаке — каменная кирка крафтится из имеющегося камня (3 stone_like + 2 палки,
+  // recipe 1.21.11; cobbled_deepslate/blackstone входят в minecraft:stone_tool_materials), а не «не из чего».
+  // Стёртая расходная кирка + камень — замена для худших условий, не отказ (гибкость 06.10). Порог стирания
+  // 60 уд. — тот же, что NE_PICK_WORN_SWINGS / nether-trip wornWithoutIron.
+  const wornPick = have(/_pickaxe$/) > 0 && sit.pickLeft != null && sit.pickLeft < 60
+  if (have(/_pickaxe$/) > 0 && !wornPick) return true
   if (have(/_planks$/) < 9 && have(LOGS)) { const p = planksFor(); if (p) await craft(p, Math.min(16, have(LOGS) * 4)) }
   await refresh()
   if (!have('crafting_table') && have(/_planks$/) >= 4) await craft('crafting_table')
   if (have('crafting_table')) {
     await sticks(2)
-    if (have('stick') < 2) return false
+    // стёртая кирка ещё в рюкзаке — «нет кирки» правда только когда её вовсе нет; замена не собралась → не отказ.
+    if (have('stick') < 2) return have(/_pickaxe$/) > 0
     if (have(COBBLE) >= 3 && await craft('stone_pickaxe')) return true
     if (have(/_planks$/) >= 3 && await craft('wooden_pickaxe')) return true
   }
@@ -506,9 +679,21 @@ async function smeltAll (from, into, { fetchCoal = false, max = Infinity } = {})
   if (smeltUnsafe()) return
   await unclutter()
   if (!have('furnace')) await ensureTable({ cooking: RAW.test(from) })
-  if (fetchCoal && have(/^(coal|charcoal)$/) * 8 < left()) {
+  // W175 (w174-l3 s1@12.2m: after 7/7 iron with 3 oak_logs in bag, fetchCoal ran mine(coal_ore, radius:32) off an
+  // 8-bl. cliff into underground water -> Drowned): skip coal detour when ND_OW_PLANK_FUEL already has enough surplus
+  // planks to smelt left(), and when underground coal IS needed bound minY=y-4 (keeping W4-4c radius=32) so we never dive off cliffs!
+  const keepPlanksFuel = have('crafting_table') ? 4 : 8
+  const logCntFuel = typeof LOGS !== 'undefined' ? have(LOGS) : have(/_(?:log|stem)$/)
+  const surplusPlanksFuel = Math.max(0, logCntFuel * 4 + have(/_planks$/) - keepPlanksFuel)
+  const hasPlankFuel = process.env.ND_OW_PLANK_FUEL === '1' && /^raw_(iron|gold)$/.test(from) &&
+    (typeof dim !== 'function' || dim() === 'overworld') && surplusPlanksFuel * 1.5 >= left()
+  if (fetchCoal && !hasPlankFuel && have(/^(coal|charcoal)$/) * 8 < left()) {
+    const underground = !(typeof sit !== 'undefined' && sit?.surface)
     await mineSeenAll('coal_ore,deepslate_coal_ore', 24)
-    if (have(/^(coal|charcoal)$/) * 8 < left()) await act('mine', { block: 'coal_ore,deepslate_coal_ore', count: 3, radius: 32, timeoutSeconds: 60 })
+    if (have(/^(coal|charcoal)$/) * 8 < left()) {
+      const minYOpt = underground && typeof y === 'function' && Number.isFinite(y()) ? { minY: Math.floor(y()) - 4 } : {}
+      await act('mine', { block: 'coal_ore,deepslate_coal_ore', count: 3, radius: 32, ...minYOpt, timeoutSeconds: 60 })
+    }
   }
   const inv = () => Object.keys(state.inventory || {})
   const cooking = RAW.test(from)
@@ -578,6 +763,7 @@ async function smeltAll (from, into, { fetchCoal = false, max = Infinity } = {})
     } else if (!metal && /печки нет/.test(String(r.error || ''))) {
       break
     }
+    if (r.status === 'failed' && /не из чего плавить|нужен верстак|некуда поставить печь/.test(String(r.error || ''))) break
     if (r.status !== 'done' && !coal && !wood) break
   }
 }

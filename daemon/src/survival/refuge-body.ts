@@ -64,10 +64,14 @@ async function refuge (session, ctl, p: any = {}) {
               }
             }
           }
-          // W126/s20: все попытки выйти на берег делят время одного запроса.
+          // W126/s20 + W164 (w163-l3-fullrun s2@21.4m drown): all shore attempts share one deadline,
+          // and when underground with head submerged we MUST reserve 2.5s before deadline for digAirPocket
+          // so an 8s refuge(shore) call never expires inside toShore/escapeWater before cutting an air pocket!
+          const airReserveMs = underground && headSubmerged ? 2500 : 0
           const canRetry = () => !r.ok && !r.shoreProgress && !ctl.aborted && (bot.health ?? 0) > 0 && gameClock.now() < deadline && inWater(bot)
-          const shoreCapMs = Math.min(underground ? 6000 : 20000, deadline - gameClock.now())
-          if (canRetry()) {
+          const shoreBudget = Math.max(0, deadline - gameClock.now() - airReserveMs)
+          const shoreCapMs = Math.min(underground ? (headSubmerged ? 3000 : 6000) : 20000, shoreBudget)
+          if (canRetry() && shoreCapMs >= 500) {
             if (underground || shoreCapMs < 20000) {
               const subCtl: any = { aborted: false, onAbort: [] as Array<() => void>, abort () { if (this.aborted) return; this.aborted = true; for (const fn of [...this.onAbort]) { try { fn() } catch {} } } }
               const forwardAbort = () => subCtl.abort()
@@ -83,14 +87,29 @@ async function refuge (session, ctl, p: any = {}) {
               r = await toShore(session, ctl, { step, timeoutMs: shoreCapMs })
             }
           }
-          if (canRetry()) {
+          if (canRetry() && (deadline - gameClock.now() - airReserveMs) >= 500) {
             const land = typeof findNearestLand === 'function' ? findNearestLand(bot, 24) : null
             // W19 (w18-l2-ow slot-1): под потолком затопленной пещеры "ближайшая суша" часто на поверхности выше на 8+ бл.
             // Плыть горизонтально в стену к недостижимой суше над сводом бессмысленно — сразу копаем воздушный карман.
             const landReachable = !!land && (!underground || !feet || (land.y <= feet.y + 3 && land.y >= feet.y - 3))
             if (landReachable || !underground) {
-              r = await emergencySwimToLand(bot, ctl, Math.min(underground ? 4000 : 8000, deadline - gameClock.now()), step)
+              r = await emergencySwimToLand(bot, ctl, Math.min(underground ? 4000 : 8000, Math.max(500, deadline - gameClock.now() - airReserveMs)), step)
             }
+          }
+          // W137/s14 (колодец (14,59,-1), сухой край (14,67,-2) в 8 бл. выше, кислород полный): toShore уже
+          // не вышел и тело всё ещё в воде — прежде чем повторно карман, вскрываем путь вверх escapeWater'ом:
+          // он копдит потолок/воздушный карман либо плывёт по маршруту на сушу/воздух. Это bracing-связь
+          // shore-цикла (refuge IN_WATER ↔ мокрые дрейфы из danger.ts), а не просто сжигание кислорода.
+          const swimBudget = Math.max(0, deadline - gameClock.now() - airReserveMs)
+          if (canRetry() && typeof escapeWater === 'function' && inWater(bot) && swimBudget >= 500) {
+            const swimMs = Math.min(underground && headSubmerged ? 2500 : 10000, swimBudget)
+            try {
+              const swim = await escapeWater(bot, ctl, { timeoutMs: swimMs, radius: 16, visibleOnly: true })
+              if (swim && swim.ok) {
+                step(`вышел из-под воды escapeWater (${swim.exit || swim.kind || 'swim'}, ${Math.round(swimMs)} ms)`)
+                r = { ok: true, target: swim.target || xyz(bot.entity.position.floored()) }
+              }
+            } catch {}
           }
           // Затопленная пещера/водоносный слой без сухого берега рядом: копаем воздушный карман 1×2 в стену/потолок (W5-1b).
           if (canRetry()) {
@@ -511,6 +530,13 @@ async function tryRefuge (rf: RefugeRun, how): Promise<RefugeTurn> {
       step('прохода в сторону нет, враги ниже — поднимаюсь по колодцу')
       return pillarRefuge(rf)
     }
+    // W166 (w165 s4@48.5m: hp 17->0 fleeing 2 cave zombies): a 2-3 block pillar puts us above zombie melee reach
+    // in ~1s; do NOT discard pillar at d <= 8 when there are no shooters/creepers! Only skip hole at d <= 8 or
+    // pillar when a shooter/creeper threatens or a mob is already overlapping our cell (d <= 2.2).
+    if (how === 'pillar' && rf.a.pillar && !rf.a.shooters && !rf.a.creeper && (!rf.a.nearest || rf.a.nearest.d > 2.2)) {
+      step(`столб против ближних (${rf.a.nearest ? `${rf.a.nearest.name} в ${rf.a.nearest.d} бл.` : 'врагов'}) вместо бегства`)
+      return pillarRefuge(rf)
+    }
     if (rf.a.nearest && rf.a.nearest.d <= 8) { step(`${how}: ${rf.a.nearest.name} в ${rf.a.nearest.d} бл. — не успеть, бегство`); return 'next' }
     if (!(how === 'hole' && rf.a.nether && rf.a.ghastThreat) && outrun(rf.a, how)) {
       const near = rf.a.nearest
@@ -693,20 +719,80 @@ async function pocketRefuge (rf: RefugeRun): Promise<RefugeTurn> {
 }
 
 // Бегство: оторваться, в тихом месте поесть; подошли — снова.
+// W166 (w165 s4@48.5m: hp 17->0 fleeing 2 cave zombies for 10.2s): pass chaseExit when no creeper is present so
+// smartFlee stops after 3s if cave zombies stay on our heels; recover via pillar / cover-wall+box / defensive fight
+// instead of looping blind cave fleeing until death.
 async function fleeRefuge (rf: RefugeRun): Promise<RefugeTurn> {
   const { session, ctl, bot, flee, minHp, deadline, out, step } = rf
   out.how = 'flee'
   if (rf.pick.code) out.code = rf.pick.code
+  let defensiveTries = 0
   // Круги «оторваться — поесть»: зомби 2.3 бл/с, кусок 1.6 с — на круг один-два куска.
   for (let k = 0; k < 10 && !ctl.aborted && gameClock.now() < deadline && (bot.health ?? 0) > 0; k++) {
     session._refugeActive = ctl
     let f
-    try { f = await flee.smartFlee(session, ctl, { timeoutMs: Math.min(15000, Math.max(3000, deadline - gameClock.now())), safeDist: 16 }) }
+    try {
+      f = await flee.smartFlee(session, ctl, {
+        timeoutMs: Math.min(15000, Math.max(3000, deadline - gameClock.now())),
+        safeDist: 16,
+        chaseExit: !rf.a?.creeper
+      })
+    }
     finally { if (session._refugeActive === ctl) delete session._refugeActive }
     out.ran = (out.ran || 0) + (f.ran || 0)
     step(`бегство: ${f.mode}`)
     if (!ctl.aborted && (bot.health ?? 0) > 0 && typeof inWater === 'function' && typeof bot.blockAt === 'function' && inWater(bot)) {
       await emergencySwimToLand(bot, ctl, Math.min(5000, Math.max(1000, deadline - gameClock.now())), step)
+    }
+    if ((f.chased || f.cornered) && !ctl.aborted && (bot.health ?? 0) > 0 && !rf.a?.creeper && defensiveTries < 2) {
+      defensiveTries++
+      const nowLook = typeof refugeLook === 'function' ? refugeLook(session, { stayIn: !!out.stayIn }) : rf.a
+      if (nowLook) rf.a = nowLook
+      // 1) Fast vertical pillar above melee reach when ceiling & blocks permit and no shooters/fire.
+      if (rf.a?.pillar && !rf.a.shooters && !rf.a.creeper && !rf.a.onFire && !rf.a.hotFloor) {
+        if (rf.a.nearest && rf.a.nearest.d <= 2.8 && typeof flee?.hostilesAround === 'function') {
+          const close = flee.hostilesAround(bot, 4).find(h => refugeFoe(bot, h.e, session) && h.d <= 3.0 && h.doc.radius > 0 && !/^(creeper|piglin_brute)$/.test(h.e.name || ''))
+          if (close && await shoveCloseFoe(bot, close.e, ctl)) step(`не оторваться — отбросил ${close.e.name} перед столбом`)
+        }
+        step('не оторваться в пещере — встаю на столб')
+        const pr = await pillarRefuge(rf)
+        if (pr === 'stop') return 'stop'
+      }
+      // 2) 2-block cover plug + box when blocks >= 2 and a melee pursuer is right behind us.
+      if (!ctl.aborted && (bot.health ?? 0) > 0 && (rf.a?.blocks ?? 0) >= 2 && typeof emergencyCoverWall === 'function' && typeof flee?.hostilesAround === 'function' && typeof bot.blockAt === 'function') {
+        const pursuer = flee.hostilesAround(bot, 5.5).find(h =>
+          refugeFoe(bot, h.e, session) && h.d <= 5 && Math.abs(h.e.position.y - bot.entity.position.y) <= 2.5 &&
+          h.doc.radius > 0 && h.e.name !== 'creeper')
+        if (pursuer) {
+          const wall = await emergencyCoverWall(session, ctl, pursuer, step)
+          if (wall.placed > 0) {
+            out.placed = (out.placed || 0) + wall.placed
+            rf.a = typeof refugeLook === 'function' ? refugeLook(session, { stayIn: !!out.stayIn }) : rf.a
+            if (rf.a?.cell && rf.a.canBreakOut) {
+              const br = await boxRefuge(rf, 'box')
+              if (br === 'stop') return 'stop'
+            }
+          }
+        }
+      }
+      // 3) Armed and healthy enough (hp >= 8): turn and fight the pursuer instead of dying to backstabs.
+      if (!ctl.aborted && (bot.health ?? 0) >= 8 && typeof flee?.hostilesAround === 'function') {
+        const weapon = (() => { try { return (require('.././items') as typeof import('.././items')).bestWeapon?.(bot) } catch { return null } })()
+        const melee = weapon ? flee.hostilesAround(bot, 6).find(h =>
+          refugeFoe(bot, h.e, session) && h.d <= 6 && h.doc.radius > 0 && !/^(creeper|piglin_brute)$/.test(h.e.name || '')) : null
+        if (melee) {
+          step(`не оторваться (${f.mode}) — отбиваюсь от ${melee.e.name} в ближнем бою`)
+          try {
+            const combat: typeof import('.././combat') = require('.././combat')
+            if (typeof combat?.fight === 'function') {
+              await combat.fight(session, ctl, { target: '#' + melee.e.id, timeoutSeconds: 12, retreatAtHealth: 4, purpose: 'defense' })
+            }
+          } catch {}
+          if (ctl.aborted || (bot.health ?? 0) <= 0) break
+          if ((bot.health ?? 0) >= minHp) break
+          continue
+        }
+      }
     }
     if (f.cornered) { out.code = 'CORNERED'; break }
     rf.hold = await holdOut(session, ctl, { kind: 'open', minHp, deadline, note: step })

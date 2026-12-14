@@ -7,12 +7,12 @@ import { have, dim, PICK_STONE, portalFar, portalBuckets, todNow, lighter, FOOD,
 import { sense, refresh } from '../observe'
 import { castNear, nightHold, nightDigWood, READY, stageProgress, stageRun, near3 } from '../stages/table'
 import { act, setNightTrip } from '../act'
-import { leaveWater, waitDugOut, answerThreat } from '../danger'
+import { leaveWater, waitDugOut, answerThreat, markSealedBurrow } from '../danger'
 import { toSurface } from '../underground'
 import { structureValue, lavaLookout } from '../scout'
 import { enterNether } from '../nether-trip'
 import { netherSupply, netherSupplyState } from '../nether-plan'
-import { nightWorkEnabled, nightWorkHere, nightWorkStep } from '../night-work-step'
+import { nightWorkEnabled, nightWorkHere, nightWorkStep, boxOrDigDown } from '../night-work-step'
 import type { CampaignTurn, TurnFlow } from './turn'
 import * as gameClock from '../../src/game-clock'
 let nightDigAt = 0
@@ -23,6 +23,7 @@ let nightDeepAt = 0
 let nightIronEmpty = 0
 let nightKitEmpty = 0
 const nightLooked = new Set<string>()
+const nightSkyCastTried = new Set<string>()
 let nightSurfaceStall: { x: number; y: number; z: number; t: number } | null = null
 
 async function tryNightSurface (loop: CampaignTurn): Promise<boolean> {
@@ -50,6 +51,12 @@ async function tryNightSurface (loop: CampaignTurn): Promise<boolean> {
 }
 
 async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
+  // W203 (w202-l3/s2@30.3m: portal(cast) at y=-52 interrupted by lava DAMAGE at night -> loopNight stole the turn
+  // and ran stageRun('water') while standing in lava instead of escape_fire!): yield immediately to loopSelect so
+  // quenchLava + escape_fire execute BEFORE any night stage!
+  if (!died && (sit.inLava || (sit.onFire && !state.fireResistance && !state.tactics?.state?.fireResistance))) {
+    return
+  }
   const safeWaitDugOut = async () => {
     if (typeof waitDugOut !== 'function') return
     try { await waitDugOut() } catch (e: any) { if (e && e.stopCampaign) throw e; if (!died) log(`освобождение от завала ночью: ${String(e?.message || e).slice(0, 100)}`) }
@@ -105,7 +112,10 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
       // W39-2 (w38-l3-fullrun slot-1@95.7m): at critical HP<=4 on night surface with 0 pickaxes or active foes,
       // instant 0.4s shelter box beats a 10s bare-hand depth:3 hole (or crafting pickaxes in the open under fire!).
       if ((!have(/_pickaxe$/) || (sit.foes ?? 0) > 0) && !died) {
-        await act('shelter', { mode: 'box' })
+        // W147 (wiring #1): unclosable box → копка вниз вместо повтора коробки. typeof-гейт на
+        // boxOrDigDown: песочницы тестов заглушают night-work-step без него — фолбэк прежний box.
+        const bx = await act('shelter', { mode: 'box' })
+        if (typeof boxOrDigDown === 'function') await boxOrDigDown(bx, 'ночь: критическое хп без еды')
         await sense()
       }
       let hole: any = { detail: {} }
@@ -190,14 +200,42 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
         try { await enterNether() } catch (e) { if (e.stopCampaign) throw e; log(`рассвет в Ад: ${e.message}`) }
         return 'continue'
       }
+      // W159 (w158-l3-fullrun s3@+84m: interrupted mid-cast at y=-55 standing in own water -> bucket was empty,
+      // so deepCastDown became false and dawn climbed 125 blocks up to y=70, abandoning lava at 227,-55,-159!):
+      // if carrying an empty bucket at deep y < 40 while in water or right beside known.lava, scoop water first.
+      if (!known.portal && (state.pos?.y ?? 64) < 40 && have('bucket') > 0 && !have('water_bucket') &&
+          (sit.inWater || (!!known.lava && near3(known.lava, 24)))) {
+        await act('bucket', { fluid: 'water', radius: 6, timeoutSeconds: 15 })
+        await refresh()
+        await sense()
+      }
       const needKitDown = have(/bucket$/) < portalBuckets() || !lighter()
-      const deepCastDown = have('water_bucket') > 0 && lighter() && !skyLavaSeen &&
+      const hasDeepWater = have('water_bucket') > 0 ||
+        (have('bucket') > 0 && (state.pos?.y ?? 64) <= -30 && !!known.lava && near3(known.lava, 32))
+      const deepCastDown = hasDeepWater && lighter() && !skyLavaSeen &&
         (process.env.ND_OW_DEEP_LAVA === '1' || (!!known.lava && near3(known.lava, 64)))
-      const stayDown = process.env.ND_OW_DAWN_STAY_DOWN === '1' && !known.portal && (state.pos?.y ?? 64) < 40 && have(PICK_STONE) > 0 &&
-        (needKitDown || deepCastDown) && (state.health ?? 20) >= 12 && (state.food ?? 20) >= 8
-      if (stayDown) log(needKitDown
-        ? 'рассвет: набор не собран, я на глубине железа — продолжаю здесь, наверх с набором'
-        : 'рассвет: полный набор с водой уже на глубине — продолжаю спуск к глубокой лаве без подъёма')
+      // W164 (w163-l3-fullrun s3@19..55m: stayed down at y=1 with <48 pick swings and 0 sticks/logs -> snapped
+      // both stone pickaxes at y=-40 -> 35 min bare-handed climb!): only stay down for deepCast when we either
+      // have enough pick swings to reach y=-54 + cast OR can craft a replacement stone_pickaxe in bag.
+      const canCraftDownPick = (have('crafting_table') > 0 || have(/_planks$/) + 4 * have(/_(log|stem)$/) >= 4) &&
+        (have('stick') >= 2 || have(/_planks$/) >= 2 || have(/_(log|stem)$/) >= 1) &&
+        have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3
+      const deepPickNeed = Math.max(90, Math.round(Math.max(0, (state.pos?.y ?? 0) + 54) * 1.5 + 40))
+      const deepPickEnough = !deepCastDown || canCraftDownPick || sit.pickLeft == null || sit.pickLeft >= deepPickNeed
+      // W198 (w197-l3/s1@39..43m): when portal is already lit (not right here <=24 bl.) and bot is already at iron depth
+      // (y -16..28) mining the final 1-3 iron for iron_pickaxe (MineBastionIron), stay down at dawn instead of climbing
+      // 46 blocks to y=62 only to dig straight back down to y=16!
+      const needBastionIronDown = !!known.portal && !known.netherPortal && !near3(known.portal, 24) &&
+        !have(/^(iron|diamond|netherite)_pickaxe$/) && have('iron_ingot') + have('raw_iron') < 3 &&
+        (state.pos?.y ?? 64) <= 28 && (state.pos?.y ?? 64) >= -16
+      const stayDown = process.env.ND_OW_DAWN_STAY_DOWN === '1' && (state.pos?.y ?? 64) < 40 && have(PICK_STONE) > 0 &&
+        ((!known.portal && (needKitDown || (deepCastDown && deepPickEnough))) || needBastionIronDown) &&
+        (state.health ?? 20) >= 12 && (state.food ?? 20) >= 8
+      if (stayDown) log(needBastionIronDown
+        ? 'рассвет: портал готов, я на глубине железа за железной киркой — добираю железо здесь без подъёма и повторного спуска'
+        : needKitDown
+          ? 'рассвет: набор не собран, я на глубине железа — продолжаю здесь, наверх с набором'
+          : 'рассвет: полный набор с водой уже на глубине — продолжаю спуск к глубокой лаве без подъёма')
       else { setStage('-'); log('рассвет — наверх своей лестницей'); await tryNightSurface(loop) }
     }
   }
@@ -273,7 +311,12 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
         try { await stageRun('portal')() } catch (e) { if (e.stopCampaign) throw e; log(`ночной портал: ${e.message}`) }
         await refresh()
       }
-      if (!known.portal && have('water_bucket') && known.lava && near3(known.lava, 64) && !died) {
+      // W161 (w160-l3-fullrun s3@51m: bot built a safe surface night box at y=67, then nightKit marched 22 bl. across
+      // open night surface y=66 to cast at known.lava=(115,66,81) -> died to Zombie):
+      // underground cave lava (y < 50) may walk up to 64 bl.; surface lava (y >= 50) only if already beside it (<= 6 bl., W123/s8).
+      const deepCaveLava = !!known.lava && (known.lava.y ?? 64) < 50 && (state.pos?.y ?? 64) < 50 && near3(known.lava, 64)
+      const rightAtSurfaceLava = !!known.lava && near3(known.lava, 6)
+      if (!known.portal && have('water_bucket') && (deepCaveLava || rightAtSurfaceLava) && !died) {
         setStage('cast')
         log(`ночь, набор и вода есть, лава видена у ${known.lava.x},${known.lava.y},${known.lava.z} — литьё`)
         try { await stageRun('cast')() } catch (e) { if (e.stopCampaign) throw e; log(`ночное литьё внизу: ${e.message}`) }
@@ -328,12 +371,18 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
       }
       const surfWater = !have('water_bucket') && knownWater && (knownWater.y ?? 0) >= 55 && state.pos &&
         Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) <= 96
+      // W161 (w160-l3-fullrun s3@52.6m: unshielded bot exited night shelter onto open night surface 115,66,81 -> Zombie):
+      // only risk open-surface night cast when carrying a shield, with 0 nearby foes, and at most 1x per sky lake!
+      const skyShieldOk = have('shield') > 0 || /shield/.test(JSON.stringify(state.offHand || ''))
+      const skyKey = skyLavaSeen && Number.isFinite(skyLavaSeen.x) && Number.isFinite(skyLavaSeen.z)
+        ? `${Math.round(skyLavaSeen.x / 16)},${Math.round(skyLavaSeen.z / 16)}` : ''
       if (process.env.ND_OW_NIGHT_SKY_CAST === '1' && (have('water_bucket') || surfWater) && !known.portal && !died && skyLavaSeen && !skyLavaSeen.hint &&
           Number.isFinite(skyLavaSeen.x) && state.pos && Math.hypot(skyLavaSeen.x - state.pos.x, skyLavaSeen.z - state.pos.z) <= 128 &&
-          (state.health ?? 20) >= 14) {
+          (state.health ?? 20) >= 14 && skyShieldOk && (sit.foes ?? 0) === 0 && (!skyKey || !nightSkyCastTried.has(skyKey))) {
         const t = todNow()
         const toDawn = t !== null && t >= 11840 && t < 23460 ? (23460 - t) / 20 : 0
         if (toDawn > 60) {
+          if (skyKey) nightSkyCastTried.add(skyKey)
           log(`ночь: набор и вода есть, озеро под небом ${skyLavaSeen.x},${skyLavaSeen.y},${skyLavaSeen.z} — наверх и литьё ночью (до рассвета ${Math.round(toDawn)} с)`)
           known.lava = { x: skyLavaSeen.x, y: skyLavaSeen.y, z: skyLavaSeen.z }
           setLavaSourceKnown(true)
@@ -391,6 +440,11 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
               ((state.health ?? 20) >= 16 && (state.food ?? 20) >= 13)
             if (near3(known.portal, 24) && !died && READY.nether()) {
               if (fedDeepCast) {
+                if (typeof kitMod.ensurePreNetherKit === 'function' && (sit.foes ?? 0) === 0 && !sit.inLava && !sit.onFire) {
+                  try { await kitMod.ensurePreNetherKit() } catch (e) { if (e.stopCampaign) throw e }
+                  await refresh()
+                }
+                if (died) return 'continue'
                 setStage('nether')
                 log('ночная глубокая лава: портал отлит рядом — сразу вхожу в Ад')
                 try { await enterNether() } catch (e) { if (e.stopCampaign) throw e; log(`ночью в Ад после глубокого литья: ${e.message}`) }
@@ -409,6 +463,12 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
             }
             if (dryN >= 2 && !died && !sit.surface && dim() === 'overworld' && toDawn > 180 && (state.health ?? 20) > 12) {
               ;(loopNight as any)._deepDry = 0
+              // W163 (w162-l3-fullrun s2@98..147m): clear stale deep cave lava marker when leaving the exhausted sector
+              // so dawn cast does not spend 45 min trying to goto a blocked y=-55 lava pocket from y=-2!
+              if (known.lava && (known.lava.y ?? 64) < 0) {
+                known.lava = null
+                if (typeof setLavaSourceKnown === 'function') setLavaSourceKnown(false)
+              }
               log('ночная глубокая лава: 2 полных бюджета без лавы — поднимаюсь наверх для смены сектора')
               await tryNightSurface(loop)
             }
@@ -438,10 +498,40 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     if (dim() === 'overworld' && !sit.surface && !sit.inWater && !sit.buried && !died && !sit.work?.sealed && nightThreatOrLowHp && !unsealedSkip) {
       log(`ночь под землёй: не закрыт (стен ${sit.work?.walls ?? 0}/4, хп ${Math.round(state.health ?? 0)}, врагов ${sit.foes ?? 0}) — закрываюсь до ночной работы`)
       const sealPos0 = state.pos && { x: state.pos.x, y: state.pos.y, z: state.pos.z }
-      await act('shelter', { mode: 'box' })
+      // W147 (wiring #1): unclosable box → копка вниз (нора с крышей) вместо повтора. typeof-гейт на
+      // boxOrDigDown: песочницы тестов без него — фолбэк прежний box (нижний вход уже по walls>=2 ниже).
+      const bx = await act('shelter', { mode: 'box' })
+      const bxUnclosable = /клетка не закрывается/.test(String(bx?.detail?.stopped || bx?.detail?.why || ''))
+      const woundedUnderFoe = (sit.foes ?? 0) > 0 && (state.health ?? 20) <= 14
+      if (typeof boxOrDigDown === 'function') await boxOrDigDown(bx, 'ночь под землёй')
+      else if (bxUnclosable && woundedUnderFoe && !died && !sit.inWater) {
+        log(`ночь под землёй: unclosable при хп ${Math.round(state.health ?? 0)} и врагах (${sit.foes}) — не копаю яму под ударами, разрываю дистанцию (flee)`)
+        await act('flee', { timeoutSeconds: 15 })
+      }
       if (!died) await sense()
       if (sit.buried && !died && typeof waitDugOut === 'function') { await safeWaitDugOut(); return 'continue' }
-      if (!died && !sit.work?.sealed && ((sit.foes ?? 0) > 0 || ((state.health ?? 20) <= 10 && (sit.work?.walls ?? 0) < 4)) &&
+      // W205 (w204-l3/s3@136m hp=4): if shelter(box) was unclosable and we are STILL unsealed at critical hp<=6,
+      // step 3 bl. off the unclosable tile (or flee if foes>0) and retry shelter(box) immediately instead of standing exposed!
+      if (!died && !sit.work?.sealed && bxUnclosable && (state.health ?? 20) <= 6) {
+        if ((sit.foes ?? 0) > 0) {
+          log(`ночь под землёй: unclosable при критическом хп ${Math.round(state.health ?? 0)} и врагах (${sit.foes}) — отхожу (flee)`)
+          await act('flee', { timeoutSeconds: 10, safeDist: 16, reason: 'ночь под землёй: unclosable при критическом хп' }).catch(() => null)
+          return 'continue'
+        } else if (state.pos) {
+          const stepDirs: Array<[number, number]> = [[3, 0], [0, 3], [-3, 0], [0, -3]]
+          const idx = ((loopNight as any)._unclosableRot = (((loopNight as any)._unclosableRot || 0) + 1) % 4)
+          const [dx, dz] = stepDirs[idx]
+          log(`ночь под землёй: unclosable при критическом хп ${Math.round(state.health ?? 0)} — шаг на 3 бл. и повтор shelter(box)`)
+          await act('goto', { x: Math.round(state.pos.x + dx), z: Math.round(state.pos.z + dz), range: 1, descent: false, maxFallHp: 0, timeoutSeconds: 6 }).catch(() => null)
+          if (!died) {
+            await act('shelter', { mode: 'box' }).catch(() => null)
+            await sense()
+          }
+          if (sit.work?.sealed) return 'continue'
+        }
+      }
+      if (!died && !sit.work?.sealed && !(bxUnclosable && (sit.foes ?? 0) > 0 && (state.health ?? 20) <= 14) &&
+          ((sit.foes ?? 0) > 0 || ((state.health ?? 20) <= 10 && (sit.work?.walls ?? 0) < 4)) &&
           (sit.work?.walls ?? 0) >= 2 && typeof have === 'function' && have(/_pickaxe$/) > 0) {
         await act('shelter', { mode: 'enter', depth: 2 })
         if (!died) await sense()
@@ -500,22 +590,47 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
             ;(loopNight as any)._nwNoop = streak
             const threshold = nwElapsed < 1500 ? 2 : 3
             if (streak >= threshold) {
+              // W190 (w189-l3/slot-2@51m): у глубокого портала (y < 40, <= 24 бл.) ночью с 0 еды и голодом < 13
+              // (или hp < 16) сам loopNight:525 уже отказал во входе (W37-1/W66-1c). Не сбрасывать управление
+              // в граф (где ночью с y=-54 EnterNether перевесит FindFood → мгновенный ReturnHomeForSupply и смерть в Аду):
+              // безопасно ждём рассвета у портала, чтобы днём подняться за едой!
+              const fedNightEnterHere = (typeof FOOD !== 'undefined' && have(FOOD) > 0) ||
+                (typeof RAW !== 'undefined' && have(RAW) > 0) ||
+                ((state.health ?? 20) >= 16 && (state.food ?? 20) >= 13)
+              const hungryDeepPortalNight = !!known.portal && !sit.surface && (state.pos?.y ?? 64) < 40 &&
+                near3(known.portal, 24) && !fedNightEnterHere
+              // W195 (w194-l3/s2@15.4m): wounded (hp<=8) at night with 0 food and food<18 cannot regen and must NOT
+              // drop out of loopNight into surface FindFood when sit.foes flickers to 0 inside a night box!
+              const lowHpNoFoodNightHold = dim() === 'overworld' && sit.night && (state.health ?? 20) <= 8 &&
+                (state.food ?? 20) < 18 &&
+                !(typeof FOOD !== 'undefined' && have(FOOD) > 0) &&
+                !(typeof RAW !== 'undefined' && have(RAW) > 0)
               // W78 (w77-l3-fullrun slot-1: 140m stuck at (16,58,0) with all 4 tunnels returning "не смог шагнуть"):
               // try one physical unstuck at this cell when foes===0 before sleeping 15s!
               const nwCellKey = state.pos ? `${Math.round(state.pos.x)},${Math.round(state.pos.y)},${Math.round(state.pos.z)}` : ''
               // W128/s30: отказы еды и крафта внутри укрытия не говорят о застревании в проходе.
-              if (!worked.stationaryOnly && streak === threshold && (sit.foes ?? 0) === 0 && (state.health ?? 20) >= 12 &&
+              if (!worked.stationaryOnly && !hungryDeepPortalNight && !lowHpNoFoodNightHold && streak === threshold && (sit.foes ?? 0) === 0 && (state.health ?? 20) >= 12 &&
                   nwCellKey && (loopNight as any)._nwUnstuckKey !== nwCellKey) {
                 ;(loopNight as any)._nwUnstuckKey = nwCellKey
                 log(`ночная работа: ${streak} пустых шагов без сдвига на ${nwCellKey} — пробую unstuck`)
                 await act('unstuck', {})
               }
-              if (!sit.foes && state.playPolicy?.mode === 'speedrun') {
+              if (!sit.foes && state.playPolicy?.mode === 'speedrun' && !hungryDeepPortalNight && !lowHpNoFoodNightHold) {
                 log('ночная работа на месте исчерпана — выбираю следующий этап')
                 return
               }
-              log(`ночная работа: ${streak} пустых шагов подряд без сдвига — повторная оценка через 15 с`)
-              await act('wait', { seconds: 15 })
+              if (hungryDeepPortalNight || lowHpNoFoodNightHold) {
+                const t = typeof todNow === 'function' ? todNow() : null
+                const toDawn = t !== null && t >= 12542 && t < 23460 ? (23460 - t) / 20 : 20
+                const waitSec = Math.min(30, Math.max(15, Math.ceil(toDawn)))
+                log(hungryDeepPortalNight
+                  ? `ночь у глубокого портала без еды (голод ${Math.round(state.food ?? 0)}, хп ${Math.round(state.health ?? 0)}) — не вхожу голодным в Ад, жду рассвета (${waitSec} с)`
+                  : `ночь, мало хп (${Math.round(state.health ?? 0)}) без еды — не выхожу из укрытия, жду рассвета (${waitSec} с)`)
+                await act('wait', { seconds: waitSec })
+              } else {
+                log(`ночная работа: ${streak} пустых шагов подряд без сдвига — повторная оценка через 15 с`)
+                await act('wait', { seconds: 15 })
+              }
             }
           } else {
             ;(loopNight as any)._nwNoop = 0
@@ -566,7 +681,21 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     if (sit.surface) {
       setStage('-')
       const exposed = sit.foes > 0 && state.pos && { ...state.pos }
-      const hole = await act('shelter', { mode: 'enter', depth: 3 })
+      // W160 (w159-l3-fullrun s1@36.3m: 3 zombies on night surface -> shelter enter depth:3 interrupted 2x by reflex
+      // with open ceiling -> DIED): under active surface foes, instant 0.4s shelter box beats slow 4s depth:3 hole!
+      if ((sit.foes ?? 0) > 0 && !died) {
+        const bxFast = await act('shelter', { mode: 'box' })
+        await sense()
+        if (died) return 'continue'
+        if (bxFast?.detail?.sealed || !sit.surface) {
+          if (typeof markSealedBurrow === 'function') markSealedBurrow()
+          if (exposed && state.pos?.y < exposed.y) {
+            setDangerZone({ ...exposed, until: gameClock.now() + 300000, why: 'враги над норой', exitAttempt: 0 })
+          }
+          return 'continue'
+        }
+      }
+      const hole = await act('shelter', { mode: 'enter', depth: (sit.foes ?? 0) > 0 ? 2 : 3 })
       await sense()
       // W130/s6: крыша отрезала видимость, но выход прямо под мобом остался опасным.
       if (exposed && !died && !sit.surface && sit.work?.sealed && state.pos?.y < exposed.y) {
@@ -581,7 +710,10 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
       // Вниз не вышло (вода под дёрном, болото, берег — cl-p 14.10 / w20-l2-ow slot-1): сначала пробуем прямую коробку
       // shelter box (4 стены + крыша), если и refuge не закрылся — отходим на 4 с от мокрой ямы вместо 25 повторов на месте!
       if (sit.surface && !died) {
-        const bx = await act('shelter', { mode: 'box' })
+        // W147 (wiring #1): unclosable box → копка вниз вместо повтора/релока. typeof-гейт на
+        // boxOrDigDown: песочницы тестов без него — фолбэк прежний box.
+        const bx0 = await act('shelter', { mode: 'box' })
+        const bx = typeof boxOrDigDown === 'function' ? await boxOrDigDown(bx0, 'ночь поверху') : bx0
         await sense()
         if (bx?.detail?.sealed || !sit.surface || died) return 'continue'
         const r = await act('refuge', { minHp: 20, maxSeconds: 60, stayIn: true, why: 'ночь: вниз здесь нельзя — коробка' })
@@ -603,7 +735,24 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
               if (!died && movedAfter < 1) await act('wait', { seconds: 10 })
             }
           } else {
-            await act('wait', { seconds: 5 })
+            // W144 (fresh1 s3: NO_BLOCKS ×20 всю ночь + wait 5 → Zombie 13м; fresh2 s2 → Skeleton 18м):
+            // укрытие не закрывается на той же клетке — не wait вечно, а сместиться на другую землю.
+            const stopped = String(r?.detail?.stopped || r?.error || hole.detail?.stopped || bx?.detail?.stopped || '')
+            const noBlocks = /NO_BLOCKS|под ногами пустота|копать нечего/.test(stopped)
+            const p = state.pos
+            const key = p ? `${Math.round(p.x / 4)},${Math.round(p.y / 4)},${Math.round(p.z / 4)}` : ''
+            const nb = (loopNight as any)._surfNb
+            const streak = noBlocks && nb && nb.key === key ? (nb.streak || 0) + 1 : (noBlocks ? 1 : 0)
+            if (noBlocks) (loopNight as any)._surfNb = { key, streak }
+            if (streak >= 2 && (sit.foes ?? 0) === 0 && p) {
+              const rot = ((loopNight as any)._surfNbRot || 0) + Math.PI * 0.6
+              ;(loopNight as any)._surfNbRot = rot
+              log(`ночь поверху: refuge «${stopped}» ${streak}× на месте — смещаюсь на 20 бл. к другой земле`)
+              await act('goto', { x: Math.round(p.x + Math.cos(rot) * 20), z: Math.round(p.z + Math.sin(rot) * 20), range: 2, surface: 'strict', timeoutSeconds: 20 })
+              ;(loopNight as any)._surfNb = null
+            } else {
+              await act('wait', { seconds: streak >= 2 ? 20 : 5 })
+            }
           }
         }
       }
@@ -628,8 +777,17 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
     // (cl-y 14.10: нора у воды с открытым боком залилась, ожидание по 20 с под водой — утонул).
     setStage('-')
     await sense()
+    const hungryDeepPortalFallback = !!known.portal && !sit.surface && (state.pos?.y ?? 64) < 40 &&
+      near3(known.portal, 24) &&
+      !((typeof FOOD !== 'undefined' && have(FOOD) > 0) ||
+        (typeof RAW !== 'undefined' && have(RAW) > 0) ||
+        ((state.health ?? 20) >= 16 && (state.food ?? 20) >= 13))
+    const lowHpNoFoodFallback = dim() === 'overworld' && sit.night && (state.health ?? 20) <= 8 &&
+      (state.food ?? 20) < 18 &&
+      !(typeof FOOD !== 'undefined' && have(FOOD) > 0) &&
+      !(typeof RAW !== 'undefined' && have(RAW) > 0)
     if (sit.inWater) await leaveWater()
-    else if (state.playPolicy?.mode === 'speedrun' && !sit.foes) return
+    else if (state.playPolicy?.mode === 'speedrun' && !sit.foes && !hungryDeepPortalFallback && !lowHpNoFoodFallback) return
     else {
       // Ждать — в закрытом: на ступенях своей лестницы скелет из пещеры стрелял, а ожидание шло по 20 с под стрелами (cl-an2
       // 14.10: «wait 20» ×5 между боями со скелетом, смерть на 12-й мин). Замкнутый карман refuge признаёт сразу, коробка — 2–3 с.

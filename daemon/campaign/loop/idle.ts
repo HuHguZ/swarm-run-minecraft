@@ -8,12 +8,12 @@ import { refresh, sense, readMemory } from '../observe'
 import { STAGES, OTHER_WORLD } from '../stages/table'
 import { rodsWanted, netherRetryState } from '../nether-plan'
 import { act } from '../act'
-import { leaveWater, answerThreat, waitDugOut } from '../danger'
+import { leaveWater, answerThreat, waitDugOut, inSealedBurrow } from '../danger'
 import { nightGuard } from '../guards'
 import { walkAway, returnFromNether } from '../travel'
 import { toSurface } from '../underground'
 import { continueFortressChoice, changeNetherCause, shouldBurrowInNether } from '../nether-trip'
-import { craft } from '../kit'
+import { craft, ensurePick } from '../kit'
 import type { CampaignTurn, TurnFlow } from './turn'
 import * as gameClock from '../../src/game-clock'
 import { have, FOOD, RAW } from '../queries'
@@ -236,10 +236,12 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
       const p0 = state.pos && { ...state.pos }
       log('взаперти под землёй без кирки — пробиваюсь 2 бл. вбок из-под каменной пробки')
       let sidestepped = false
+      const lowHpCalm = (state.health ?? 20) <= 5 && (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 1
       for (const dir of ['north', 'east', 'south', 'west']) {
         if (died) break
         // W128/s31: 2 шага × 2 блока камня по 7,5 с рукой, колотого глубинного сланца — по 17,5 с.
-        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, hand: true, timeoutSeconds: 80 })
+        // W175 (w174-l3 s4@81..126m): pass allowLowHp when calm at hp<=5 so side-breakout doesn't abort on block 0.
+        const t = await act('tunnel', { direction: dir, length: 2, torchEvery: 0, hand: true, ...(lowHpCalm ? { allowLowHp: true } : {}), timeoutSeconds: 80 })
         if (died) break
         if (t && t.detail && ((t.detail.walked ?? 0) >= 1 || (t.detail.dug ?? 0) >= 2)) { sidestepped = true; break }
       }
@@ -257,12 +259,38 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
       }
       return escaped
     }
+    const tryLowHpUpClimb = async (origin: { x: number; y: number; z: number } | null) => {
+      if (!(dim() === 'overworld' && !sit.surface && !sit.night && !sit.inWater && !died &&
+          (state.health ?? 20) <= 5 && (state.food ?? 20) < 18 &&
+          (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 1 &&
+          typeof have === 'function' && typeof FOOD !== 'undefined' && typeof RAW !== 'undefined' &&
+          !have(FOOD) && !have(RAW))) return false
+      const towerBlocks = have(/^(cobblestone|cobbled_deepslate|netherrack|blackstone|dirt|stone|andesite|diorite|granite|tuff|basalt|sandstone|gravel)$|_planks$/)
+      if (have(/_pickaxe$/) === 0 && typeof ensurePick === 'function' &&
+          have(/_(?:log|stem)$/) * 4 + have(/_planks$/) >= (have('crafting_table') ? 3 : 7)) {
+        await ensurePick()
+        await refresh()
+      }
+      const hasPick = have(/_pickaxe$/) > 0
+      if (!hasPick && towerBlocks < 4) return false
+      log(`под землёй при хп ${Math.round(state.health ?? 0)} и 0 еды surface отказал — поднимаюсь закрытым столбом (tunnel up${hasPick ? '' : ' hand'}) к еде`)
+      await act('tunnel', { direction: 'up', length: hasPick ? 24 : 16, timeoutSeconds: hasPick ? 90 : 180, allowLowHp: true, ...(hasPick ? {} : { hand: true }) })
+      await refresh()
+      await sense()
+      if (sit.surface || (state.pos && origin && state.pos.y - origin.y >= 2)) {
+        ;(loop as any).surfaceStallAt = null
+        if (!died) loop.lastProgressAt = gameClock.now()
+        return true
+      }
+      return false
+    }
     const stall = (loop as any).surfaceStallAt
     const pos = state.pos
     const recentlyStalled = !!(stall && pos && (gameClock.now() - stall.t) < 60000 &&
       Math.hypot(pos.x - stall.x, pos.y - stall.y, pos.z - stall.z) < 4)
     if (recentlyStalled) {
       if (await trySideBreakout()) return
+      if (await tryLowHpUpClimb(pos ? { ...pos } : null)) return
       if (!sit.surface && (state.health ?? 20) <= 5) {
         log(`подъём здесь не дал прогресса при критически малом хп (${Math.round(state.health ?? 0)}) под землёй — вглубь пещеры вбок не иду`)
         // W70 (w69-l3-fullrun slot-2@49m WATCHDOG:stone at hp=4, food=20): when hunger>=18 allows natural regen,
@@ -296,23 +324,9 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
     // (pit/canopy mismatch). Force a lateral walkAway so idle actually changes viewpoint instead of spinning!
     const noProgress = hasPos && (((!ok || !sit.surface) && dy <= 0 && moved < 2) || (dy < 2 && moved < 4))
     if (noProgress) {
-      // W19 (w18-l2-ow slot-4): под землёй днём при хп <= 5, сытости < 18 и 0 еды surface отказывает
-      // «здоровья 3 — критически мало, поешь», создавая тупик. Безопасный столб 1×1 вверх (tunnel up) выводит к еде.
-      const lowHpNoFood = dim() === 'overworld' && !sit.surface && !sit.night && !sit.inWater && !died &&
-        (state.health ?? 20) <= 5 && (state.food ?? 20) < 18 &&
-        typeof have === 'function' && typeof FOOD !== 'undefined' && typeof RAW !== 'undefined' &&
-        !have(FOOD) && !have(RAW) && have(/_pickaxe$/) > 0
-      if (lowHpNoFood) {
-        log(`под землёй при хп ${Math.round(state.health ?? 0)} и 0 еды surface отказал — поднимаюсь закрытым столбом (tunnel up) к еде`)
-        await act('tunnel', { direction: 'up', length: 24, timeoutSeconds: 90, allowLowHp: true })
-        await refresh()
-        await sense()
-        if (state.pos && before && state.pos.y - before.y >= 2) {
-          ;(loop as any).surfaceStallAt = null
-          if (!died) loop.lastProgressAt = gameClock.now()
-          return
-        }
-      }
+      // W19 (w18-l2-ow slot-4) + W175 (w174-l3 s4@81..126m): под землёй днём при хп <= 5, сытости < 18 и 0 еды
+      // surface отказывает «критически мало». Безопасный столб 1×1 вверх (tunnel up, с hand:true без кирки) выводит к еде.
+      if (await tryLowHpUpClimb(before)) return
       if (await trySideBreakout()) return
       ;(loop as any).surfaceStallAt = { x: after.x, y: after.y, z: after.z, t: gameClock.now() }
       if (!sit.surface && (state.health ?? 20) <= 5) {
@@ -380,6 +394,16 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   }
   if (causePaused.length && !died && !sit.night && !sit.dusk && (state.tactics?.threatLevel ?? 0) < 1) {
     // select already offered useful graph alternatives. Deferred food must not suppress this view change.
+    // W174 (w173-l3 s2@5.3m: hp=1, 0 food, FindFood+MineIron paused -> walkAway(64) straight into Skeleton -> DIED):
+    // at critical HP (<=4), never launch a 64-bl. open surface view-change march under foes or while regen is active!
+    const critHpIdle = dim() === 'overworld' && (state.health ?? 20) <= 4
+    if (critHpIdle && ((sit.foes ?? 0) > 0 || (state.food ?? 20) >= 18)) {
+      log(`этапы закрыты при критическом хп (${Math.round(state.health ?? 0)}) — дальний марш не начинаю, жду/восстанавливаюсь`)
+      await act('wait', { seconds: 10 })
+      await refresh()
+      await sense()
+      return 'continue'
+    }
     const probe = causePaused[0][1]
     if ((probe.views || 0) >= 6) {
       // Спидран не сдаётся (owC2-06, owC1-13: БЛОКЕР и выход кампании на 9-й и 22-й мин): полный круг обзоров без смены причины —
@@ -389,8 +413,41 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
     }
     probe.views = (probe.views || 0) + 1
     log('этапы закрыты прежней причиной — иду к новому обзору, затем пересчитываю граф')
-    if (!sit.surface) await trySurfaceOrWalk(64)
-    else await walkAway(64, Math.PI / 3)
+    const viewDist = critHpIdle ? 16 : 64
+    const viewPos0 = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
+    if (!sit.surface) await trySurfaceOrWalk(viewDist)
+    else await walkAway(viewDist, Math.PI / 3)
+    // W192 (w191-l3 s2@60..90.3m Phantom on mountain peak (65,121,10), hp=1, food=0, 0 pickaxes):
+    // walkAway passes descent:false, so on a steep peak all 6 radial goto calls return NO_PATH with 0 movement!
+    // When surface walkAway moves <1.5 bl. with 0 foes, descend carefully with maxFallHp:0 (descent:true + bridge:true),
+    // falling back to a 4-step hand stair descent (maxFallHp:0) off high peaks (y>=76) so FindFood/AcquireWood can proceed!
+    const viewMoved = viewPos0 && state.pos
+      ? Math.hypot(state.pos.x - viewPos0.x, state.pos.y - viewPos0.y, state.pos.z - viewPos0.z)
+      : 1
+    if (!died && sit.surface && viewPos0 && viewMoved < 1.5 && (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 1) {
+      const peakDirs: Array<[string, number, number]> = [['east', 16, 0], ['south', 0, 16], ['west', -16, 0], ['north', 0, -16]]
+      const peakIdx = ((loop as any)._peakDir || 0) % peakDirs.length
+      ;(loop as any)._peakDir = peakIdx + 1
+      const [peakDir, pdx, pdz] = peakDirs[peakIdx]
+      const tx = Math.round(viewPos0.x + pdx)
+      const tz = Math.round(viewPos0.z + pdz)
+      log(`смена обзора не сдвинула с места на поверхности (${Math.round(viewPos0.x)},${Math.round(viewPos0.y)},${Math.round(viewPos0.z)}) — пробую осторожный спуск (${peakDir}, maxFallHp:0)`)
+      await act('goto', { x: tx, z: tz, range: 4, timeoutSeconds: 30, surface: false, descent: true, maxFallHp: 0, bridge: true })
+      const afterDesc = viewPos0 && state.pos
+        ? Math.hypot(state.pos.x - viewPos0.x, state.pos.y - viewPos0.y, state.pos.z - viewPos0.z)
+        : 0
+      if (!died && afterDesc < 1.5 && viewPos0.y >= 76) {
+        log(`крутой пик (y=${Math.round(viewPos0.y)}): goto(descent:true) не сошёл — спускаюсь ступенями вниз (${peakDir}, maxFallHp:0)`)
+        await act('dig_down', { mode: 'stairs', direction: peakDir, depth: 4, maxFallHp: 0, hand: true, timeoutSeconds: 45 })
+      }
+      const afterPeak = viewPos0 && state.pos
+        ? Math.hypot(state.pos.x - viewPos0.x, state.pos.y - viewPos0.y, state.pos.z - viewPos0.z)
+        : 0
+      if (!died && afterPeak >= 2) {
+        probe.views = 0
+        loop.lastProgressAt = gameClock.now()
+      }
+    }
     await refresh()
     await sense()
     await readMemory()
@@ -403,12 +460,36 @@ async function loopIdle (loop: CampaignTurn, need: any[], turnStart: number): Pr
   const isCoolingOrCausePaused = (x: any) => cooling(x) || (causePaused.length > 0 && dim() === 'overworld')
   const blocked = need.every(x => !x.defer() && (isCoolingOrCausePaused(x) || !x.ready()))
   log(`${blocked ? 'нет доступного шага' : 'нужные этапы отложены'} (${need.map(x => `${x.name}${cooling(x) ? '·пауза' : ''}${x.ready() ? '' : '·нечем'}${x.defer() ? '·отложен' : ''}`).join(', ')}) — жду${paused.length ? `: ближайшая пауза кончится через ${Math.min(...paused)} мин` : ' изменения обстановки'}`)
-  if (dim() === 'the_nether' && process.env.ND_NE_STAY === '1') {
-    const b = safeBurrow('жду конца паузы')
-    if (b.allow) { await act('ne_burrow', { why: 'жду конца паузы', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) }); await refresh() }
-  } else
-  if (dim() === 'the_nether') await returnFromNether()
-  else if ((sit.night || (NIGHT_DOWN2() && sit.dusk)) && sit.surface && dim() === 'overworld') await nightGuard({ dusk: true })
+  if (dim() === 'the_nether') {
+    if (process.env.ND_NE_STAY === '1') {
+      const b = safeBurrow('жду конца паузы')
+      if (b.allow) { await act('ne_burrow', { why: 'жду конца паузы', ...(b.sealBlock ? { item: b.sealBlock, preferSoft: true } : {}) }); await refresh() }
+    } else {
+      const returned = await returnFromNether()
+      // P2 (W150 r1/s3): возврат домой провалился (путь не прошёл — travel.ts «переход пешком не запускаю») — НЕ
+      // ждать под угрозой: цикл «жду изменения обстановки» у открытого тела → смерть Piglin. Выжить: укрытие
+      // (ne_burrow при мягком пломбе, иначе shelter box) + отхил; открытый ход без cover не повторяю — тело под
+      // укрытием, а recovery-штрек к порталу пробует travel.ts (P2) на следующих заходах.
+      if (!returned && !died && dim() === 'the_nether' && !inSealedBurrow()) {
+        const n = ((loopIdle as any)._neReturnFails || 0) + 1
+        ;(loopIdle as any)._neReturnFails = n
+        const cover = shouldBurrowInNether({ why: 'возврат домой не удался — укрытие вместо ожидания', requireThreat: false })
+        if (cover.allow) {
+          log(`возврат домой не удался (${n}) — не жду открытым телом, закрываюсь штреком (ne_burrow)`)
+          await act('ne_burrow', { why: 'возврат домой не удался — укрытие вместо ожидания', ...(cover.sealBlock ? { item: cover.sealBlock, preferSoft: true } : {}) })
+        } else {
+          log(`возврат домой не удался (${n}) — не жду открытым телом, укрытие (shelter box)`)
+          await act('shelter', { mode: 'box' })
+        }
+        if (!died) await act('refuge', { minHp: 16, maxSeconds: 30, stayIn: true, why: 'возврат не удался — отхил в укрытии' })
+        await refresh()
+        // ждать уже под укрытием (не открытым телом): паузы/кулдауны истекают, а следующий заход пробует возврат
+        // с дрейфом к порталу (travel.ts P2). Открытым телом не стоим — именно этого «жду изменения обстановки»
+        // у открытого тела и боялись (смерть Piglin в W150).
+      }
+      if (returned) (loopIdle as any)._neReturnFails = 0
+    }
+  } else if ((sit.night || (NIGHT_DOWN2() && sit.dusk)) && sit.surface && dim() === 'overworld') await nightGuard({ dusk: true })
   // Верхний мир: граф молчит из-за угрозы (select: threatLevel ≥ 2), тело у тактики — короткое ожидание, а не 60 с: угроза
   // снята через секунды, и ожидание шло впустую (S8b s8b-a1-3: ×10+ «жду» по 60 с ночью, ~6 игр. мин без хода; S8c).
   const threatWait = dim() === 'overworld' && (state.tactics?.threatLevel ?? 0) >= 1 && process.env.ND_OW_THREAT_WAIT !== '0'

@@ -36,7 +36,7 @@ export function lavaSearchSeconds(s: WorldState): number {
 }
 
 type Point = { x: number; y: number; z: number }
-interface Reply { status?: string; error?: string; detail?: any }
+interface Reply { status?: string; code?: string; error?: string; detail?: any }
 export interface DeepLavaPort {
   now(): number
   stopped(): boolean
@@ -47,21 +47,54 @@ export interface DeepLavaPort {
   act(method: string, params: Record<string, unknown>): Promise<Reply>
   cast(params: Record<string, unknown>): Promise<Reply>
   hear: boolean
+  initialTurn?: number
 }
+// W169 (w168-l3-fullrun s1@65..150m): persist horizontal aquifer drift heading & failed zones across
+// consecutive runDeepLava calls on a monotonically advancing game clock so restarting DeepLavaPortal
+// after crafting a pickaxe never resets turn=0 ('north') and walks back through its own south tunnel!
+let lastDeepMemo: { pos: Point; at: number; turn: number; triedZones: Point[]; straightRun?: number; dryBudgets?: number; noCastBudgets?: number } | null = null
+let dryRelocRot = 0
+export function resetDeepLavaMemory () { lastDeepMemo = null; dryRelocRot = 0 }
 /** Bounded staircase from the kit site. Lava must be seen again before casting.
  * Sound selects a direction only; no hidden coordinates or fluid-hazard target. */
 export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promise<string> {
   const deadline = p.now() + Math.max(1, budgetSeconds) * 1000
   const dirs = ['north', 'east', 'south', 'west']
   const OPP: Record<string, string> = { north: 'south', south: 'north', east: 'west', west: 'east' }
-  let turn = 0, blocked = 0, shaftStuck = false, shaftBypassCount = 0
+  const startPos = p.position()
+  const resumeMemo = p.initialTurn === undefined && !!lastDeepMemo && !!startPos &&
+    startPos.y <= DEEP_LAVA_Y + 14 &&
+    p.now() > lastDeepMemo.at && (p.now() - lastDeepMemo.at) < 600000 &&
+    Math.hypot(startPos.x - lastDeepMemo.pos.x, startPos.z - lastDeepMemo.pos.z) <= 80
+  let turn = Number.isInteger(p.initialTurn) ? (p.initialTurn as number) : (resumeMemo && lastDeepMemo ? lastDeepMemo.turn : 0)
+  let blocked = 0, shaftStuck = false, shaftBypassCount = 0
   let nightRiskTurns = 0, nightRiskLit = false
   let hearOff = 0, lastHeardDir: string | null = null, heardAboveStreak = 0
-  let waterSearchLegs = 0, straightRun = 0
+  let waterSearchLegs = 0, straightRun = resumeMemo && lastDeepMemo ? (lastDeepMemo.straightRun || 0) : 0
+  const prevDryBudgets = resumeMemo && lastDeepMemo ? (lastDeepMemo.dryBudgets || 0) : 0
+  const prevNoCastBudgets = resumeMemo && lastDeepMemo ? (lastDeepMemo.noCastBudgets || 0) : 0
+  let sawLavaOrSound = false, totalDriftMoved = 0
   let floorLavaLedge = false, surfaceWaterRelocates = 0, stepUpFails = 0
+  let pickRefills = 0, oreSidesteps = 0
   const shaftOn = typeof process !== 'undefined' && process.env.ND_OW_DEEP_SHAFT === '1'
   const tried = new Set<string>()
-  const triedZones: Point[] = []
+  const triedZones: Point[] = resumeMemo && lastDeepMemo ? lastDeepMemo.triedZones.slice(-16) : []
+  // W183 (w182-l3 s2@61..91m) + W194 (w193-l3 s4@80..150m 70m blind y=-54 drilling) + W205 (w204-l3 s2/s3/s4 112-115m):
+  // carry straightRun, dryBudgets & noCastBudgets across budgets (surviving <=80 bl. LavaPoolPortal detours);
+  // rotate 90 deg after >=32 bl. straight at budget end (or >=48 bl. mid-budget), and surface+relocate 96 bl.
+  // after 3 consecutive dry budgets OR 4 total deep budgets without casting a portal (even if unreachable lava sounded)!
+  const saveDeepMemo = (rotateOnBudget = false) => {
+    const pos = p.position()
+    if (pos && pos.y <= DEEP_LAVA_Y + 14) {
+      const rotate = rotateOnBudget && straightRun >= 32
+      const nextTurn = rotate ? (turn + 1) % 4 : turn % 4
+      const nextStraight = rotate ? 0 : straightRun
+      const nextDry = sawLavaOrSound ? 0 : (rotateOnBudget && totalDriftMoved >= 24 ? prevDryBudgets + 1 : prevDryBudgets)
+      const nextNoCast = rotateOnBudget && totalDriftMoved >= 16 ? prevNoCastBudgets + 1 : prevNoCastBudgets
+      lastDeepMemo = { pos: { ...pos }, at: p.now(), turn: nextTurn, triedZones: triedZones.slice(-16), straightRun: nextStraight, dryBudgets: nextDry, noCastBudgets: nextNoCast }
+    }
+  }
+  const shoreAdjusts = new Map<string, number>()
   const isTriedLava = (pt: Point) => tried.has(JSON.stringify(pt)) ||
     triedZones.some(z => Math.hypot(z.x - pt.x, z.z - pt.z) <= 12 && Math.abs(z.y - pt.y) <= 6)
   const steppedUpAt = new Set<string>()
@@ -115,6 +148,7 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       }
     }
     if (lava && p.water()) {
+      sawLavaOrSound = true
       const key = JSON.stringify(lava), at = p.position()
       if (!at) return 'нет положения'
       if (Math.hypot(lava.x - at.x, lava.y - at.y, lava.z - at.z) > 8) {
@@ -126,8 +160,30 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       const r = await step('cast', { mode: 'cast', windows: true, maxDig: 80, radius: 12, timeoutSeconds: 240 })
       if (!r || !active()) break
       if (r.detail?.need) return `литью нужно ${JSON.stringify(r.detail.need)}`
-      tried.add(key) // A failed site needs new lava, not the same immediate cast again.
       const castWhy = String(r.detail?.stopped || r.error || '')
+      const zoneKey = `${Math.round(lava.x / 12)},${Math.round(lava.z / 12)}`
+      const adj = shoreAdjusts.get(zoneKey) || 0
+      // W159 (w158-l3-fullrun s4@+32m..+136m: 24x «места на берегу нет: с земли 9, всего 9» from a 1-wide
+      // deepslate tunnel mouth at y=-53..-54 immediately blacklisted the entire 24x24 aquifer lava sea!):
+      // on a deep aquifer (y <= -50), adjust shore up to 2x (step down from y=-53 to y=-54 or widen 4 bl.
+      // perpendicular to the lava edge) before blacklisting the whole zone.
+      const aquiferTightShore = lava.y <= DEEP_LAVA_Y + 4 && at.y <= DEEP_LAVA_Y + 4 &&
+        /лавы в досягаемости|лава за породой|берег не твёрдый|не встал на берег/.test(castWhy)
+      if (aquiferTightShore && adj < 2) {
+        shoreAdjusts.set(zoneKey, adj + 1)
+        const dxL = lava.x - at.x, dzL = lava.z - at.z
+        const perp: [string, string] = Math.abs(dxL) >= Math.abs(dzL) ? ['north', 'south'] : ['east', 'west']
+        if (adj === 0 && at.y > lava.y + 1.5) {
+          floorLavaLedge = false
+          await step('tunnel', { direction: 'down', length: 1, nightWork: true, timeoutSeconds: 20 })
+        }
+        const widenDir = perp[adj % 2]
+        await step('tunnel', { direction: widenDir, length: 4, nightWork: true, torchEvery: 8, timeoutSeconds: 45 })
+        blocked = 0
+        straightRun = 0
+        continue
+      }
+      tried.add(key) // A failed site needs new lava, not the same immediate cast again.
       if (/места на берегу нет|лава кончилась/.test(castWhy)) triedZones.push(lava)
       turn++
     }
@@ -154,6 +210,7 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       if (!h || !active()) break
       heard = h.detail?.heard?.[0] ?? null
       if (heard) {
+        if (p.water()) sawLavaOrSound = true
         const flip = !!(lastHeardDir && OPP[lastHeardDir] === heard.dir)
         if (heard.above) heardAboveStreak++
         else heardAboveStreak = 0
@@ -215,12 +272,17 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       : await step(down ? 'dig_down' : 'tunnel', down
       ? { mode: 'stairs', depth: Math.min(8, Math.ceil(before.y - DEEP_LAVA_Y)), direction, maxFallHp: 0, nightWork: true, torchEvery: 8, timeoutSeconds: 90 }
       : { direction, length: driftLen, nightWork: true, torchEvery: 8, timeoutSeconds: 90 })
-    if (!r || !active()) break
+    if (!r) break
     if (!p.water()) waterSearchLegs++
     const after = p.position()
     const movedDist = after ? Math.hypot(after.x - before.x, after.y - before.y, after.z - before.z) : 0
     const moved = movedDist >= 1
     const why = String(r.detail?.stopped || r.error || '')
+    if (!active()) {
+      const walkedEmptyFinal = !down && r.detail?.dug === 0 && (r.detail?.walked ?? 0) > 0
+      if (!down && moved && !walkedEmptyFinal) { straightRun += movedDist; totalDriftMoved += movedDist }
+      break
+    }
     if (why || !(r.detail?.walked > 0)) drift = null
     // W20 (w19-l2-ow s2/s3/s4): при остановке колодца на пещере/воде/застое («колодец не идёт»)/NIGHT_RISK
     // не повторять колодец в той же клетке и не сдавать DeepLavaPortal — сдвинуться на 6 бл. вбок и продолжить спуск!
@@ -231,14 +293,21 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       shaftStuck = shaftBlocked
       if (moved && !shaftBlocked) { blocked = 0; continue }
       const origin = after || before
-      if (shaftRisk && moved) {
-        blocked = 0
-        await step('shelter', { mode: 'light', timeoutSeconds: 15 })
+      // W205 (w204-l3/s3@84..86m): tunnel(down) NIGHT_RISK with moved=false used to skip lighting/sidestep
+      // and abort DeepLavaPortal 5x in a row; light once & sidestep 4 bl. up to 2 times even when !moved!
+      if (shaftRisk && (moved || nightRiskTurns < 2)) {
+        if (!moved) nightRiskTurns++
+        else blocked = 0
+        if (!nightRiskLit || moved) {
+          nightRiskLit = true
+          await step('shelter', { mode: 'light', timeoutSeconds: 15 })
+        }
         const side = await step('tunnel', { direction: dirs[turn % 4], length: 4, nightWork: true, torchEvery: 8, timeoutSeconds: 45 })
         if (!side || !active()) break
         const posSide = p.position()
         if (posSide && Math.hypot(posSide.x - origin.x, posSide.z - origin.z) >= 2) {
           shaftStuck = false
+          blocked = 0
           turn++
           continue
         }
@@ -311,7 +380,30 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
     if (!down && moved && !/NIGHT_RISK/.test(why)) { nightRiskTurns = 0; nightRiskLit = false }
     // Gold/redstone on a stair is a route obstruction, not a reason to require an iron pick for lava.
     const oreTool = /_ore/.test(why) && /кирк|инструмент/.test(why)
-    if (/NIGHT_RISK|MOB_|NO_FOOD/.test(why) || !oreTool && /кирк|инструмент/.test(why)) return why
+    // W169 (w168 s1@147..149m):
+    // 1) Low pickaxe reserve warning ("У кирки осталось ~41 удар") during a horizontal y=-54 drift:
+    //    refill in place via p.prepare(160) instead of exiting runDeepLava and resetting direction!
+    if (!down && !oreTool && /У кирки осталось/i.test(why) && pickRefills < 3) {
+      pickRefills++
+      await p.prepare(160)
+      if (!active()) break
+      blocked = 0
+      continue
+    }
+    // 2) Horizontal y=-54 drift hitting unmineable ore (deepslate_redstone_ore/deepslate_gold_ore):
+    //    sidestep 2 blocks perpendicularly and keep advancing along the SAME main heading instead of turning 90 deg into a square!
+    if (!down && oreTool && oreSidesteps < 4) {
+      oreSidesteps++
+      const sideDir = dirs[(turn + 1) % 4]
+      const sideRes = await step('tunnel', { direction: sideDir, length: 2, nightWork: true, torchEvery: 8, timeoutSeconds: 30 })
+      if (!sideRes || !active()) break
+      const afterSide = p.position()
+      if (afterSide && Math.hypot(afterSide.x - curPos.x, afterSide.z - curPos.z) >= 1) {
+        blocked = 0
+        continue
+      }
+    }
+    if (/NIGHT_RISK|MOB_|NO_FOOD/.test(why) || !oreTool && /кирк|инструмент/.test(why)) { saveDeepMemo(); return why }
     blocked = moved ? 0 : blocked + 1
     // W8-3a / W9-3 / W11-2: allow 3 rotations around open cave ledges, 4 cardinal directions on surface water
     // or deep lava edges; if all 4 directions hit sea-level water (Slot 3 +23m/+24m), relocate 24 bl. inland once!
@@ -348,8 +440,9 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
     // That is normal forward progress, NOT an obstruction — continue straight until blocked, dug===0, or straightRun>=64!
     const dugFresh = (Number(r.detail?.dug) || 0) >= 4 || (r.detail?.dug === undefined && movedDist >= 4)
     const freshTimeout = !down && moved && !walkedEmptyOld && /время вышло/i.test(why) && dugFresh
-    if (!down && moved && !walkedEmptyOld) straightRun += movedDist
+    if (!down && moved && !walkedEmptyOld) { straightRun += movedDist; totalDriftMoved += movedDist }
     else straightRun = 0
+    if (/лава/.test(why)) sawLavaOrSound = true
     // W8-3a: match the solid-footing alternative ("лесенку с direction=...") rather than the first
     // "direction=<same>" in the maxFallHp retry hint (Slot 3 re-probed north 3x and lost 20 min!).
     const altHint = /лесенку с direction=(north|east|south|west)/.exec(why)?.[1]
@@ -358,7 +451,7 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       turn = dirs.indexOf(altHint)
       straightRun = 0
       hearOff = Math.max(hearOff, 2)
-    } else if (!moved || (!!r.detail?.stopped && !freshTimeout) || walkedEmptyOld || straightRun >= 64) {
+    } else if (!moved || (!!r.detail?.stopped && !freshTimeout) || walkedEmptyOld || straightRun >= 48) {
       // W11-2: if a heard sound directed us into a 0-progress block (Slot 3 repeated west 2x at -61,-54,20),
       // suppress re-listening for 2 legs and rotate past the blocked direction!
       if (!moved && heard) {
@@ -374,5 +467,33 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       straightRun = 0
     }
   }
+  const endPos = p.position()
+  const dryReloc = !sawLavaOrSound && totalDriftMoved >= 24 && prevDryBudgets + 1 >= 3
+  const noCastReloc = totalDriftMoved >= 16 && prevNoCastBudgets + 1 >= 4
+  if (!p.portal() && !p.stopped() && (dryReloc || noCastReloc) &&
+      endPos && endPos.y <= DEEP_LAVA_Y + 14) {
+    lastDeepMemo = null
+    // W199 (w198-l3/s2@66..140m) + W205 (w204-l3/s2,s3,s4 112-115m):
+    // climb up to 3 surface legs while making >=2 bl. vertical progress until y>=58, then step 96 bl. horizontally
+    // on the surface so the next DeepLavaPortal/ScoutLava starts in a genuinely fresh sector outside <=80 bl. memo!
+    for (let upLeg = 0; upLeg < 3 && !p.stopped() && !p.portal(); upLeg++) {
+      const yBefore = p.position()?.y ?? 64
+      if (yBefore >= 58) break
+      const sr = await p.act('surface', { targetY: 64, timeoutSeconds: 120, preferPillar: true })
+      if (!sr || sr.status === 'interrupted' || sr.code === 'TACTICAL' || p.stopped() || p.portal()) break
+      const yAfter = p.position()?.y ?? yBefore
+      if (yAfter - yBefore < 2) break
+    }
+    const surfPos = p.position()
+    if (surfPos && surfPos.y >= 54 && !p.stopped() && !p.portal()) {
+      const offsets: Array<[number, number]> = [[96, 0], [0, 96], [-96, 0], [0, -96]]
+      const [rx, rz] = offsets[dryRelocRot++ % 4]
+      await p.act('goto', { x: Math.round(surfPos.x + rx), z: Math.round(surfPos.z + rz), range: 4, surface: 'strict', timeoutSeconds: 60 })
+    }
+    return dryReloc
+      ? 'сухие проходы на глубине без лавы — выхожу наверх для смены сектора'
+      : '4 глубоких прохода без отливки портала — выхожу наверх для смены сектора'
+  }
+  saveDeepMemo(!p.portal() && !p.stopped())
   return p.portal() ? 'портал подтверждён' : p.stopped() ? 'прервано' : 'бюджет глубокого пути исчерпан'
 }

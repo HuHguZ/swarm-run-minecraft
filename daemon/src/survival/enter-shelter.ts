@@ -100,11 +100,24 @@ function isSolidFloor (b) {
 }
 
 async function sinkOne (bot, mcData, handSandstone = false) {
-  const feet = bot.entity.position.floored()
-  const below = bot.blockAt(feet.offset(0, -1, 0))
-  const under = bot.blockAt(feet.offset(0, -2, 0))
+  let feet = bot.entity.position.floored()
+  let below = bot.blockAt(feet.offset(0, -1, 0))
+  let under = bot.blockAt(feet.offset(0, -2, 0))
   if (!below) return { stopped: 'мир под ногами не прогружен' }
-  if (below.boundingBox === 'empty') return { stopped: 'под ногами пустота — копать нечего' }
+  // W158: fast single-step edge check only (no 24x pathfinder.goto loops under damage).
+  if (below.boundingBox === 'empty') {
+    const filler = pickFiller(bot)
+    if (filler) {
+      try {
+        const r = await placeBlockAt(bot, below.position, { item: filler.name, timeoutMs: 1200, honest: true })
+        if (r && r.ok) {
+          below = bot.blockAt(feet.offset(0, -1, 0))
+          under = bot.blockAt(feet.offset(0, -2, 0))
+        }
+      } catch {}
+    }
+  }
+  if (below && below.boundingBox === 'empty') return { stopped: 'под ногами пустота — копать нечего' }
   if (below.name === 'bedrock') return { stopped: 'под ногами бедрок' }
 
   if (!under) return { stopped: 'мир под ногами не прогружен' }
@@ -224,6 +237,22 @@ async function enterShelter (session, ctl, { depth, torch, box = true, maxSwings
   const swingCap = maxSwings || want * 3
   let fellThrough = false
   while (depthNow() < want && swings < swingCap && !ctl.aborted && gameClock.now() < deadline) {
+    // W158: fast open-ceiling guard only (no slow acquireFiller mining under foes).
+    const above = bot.blockAt(bot.entity.position.floored().offset(0, 2, 0))
+    const roofOpen = !(above && above.boundingBox === 'block')
+    if (depthNow() > 0 && (bot.health ?? 20) <= 10 && roofOpen) {
+      const filler = pickFiller(bot)
+      if (filler && above) {
+        const roof = await placeBlockAt(bot, above.position, { timeoutMs: 2500, item: filler.name, honest: true, steady: true, visibleOccupantsOnly: true, ctl })
+        if (roof.ok || roof.already) continue
+      }
+      stopped = `хп ${Math.round(bot.health ?? 0)} — уже в яме с открытым потолком, закрыться нечем — не копаю глубже (ПОТОЛОК ОТКРЫТ)`
+      break
+    }
+    if ((bot.health ?? 20) <= 6 && roofOpen && !pickFiller(bot)) {
+      stopped = `хп ${Math.round(bot.health ?? 0)} — потолок открыт и нечем закрыть, с открытым потолком не копаю`
+      break
+    }
     // center (refuge): тело, сдвинутое к краю клетки (толкнул моб), стоит и на
     const was = depthNow()
     const step = await sinkOne(bot, mcData, handDesert)
@@ -454,7 +483,9 @@ async function boxShelter (session, ctl, explain = false) {
   const fortify: typeof import('.././fortify') = require('.././fortify')
   try {
     const box = await fortify.boxIn(bot, { roof: true, ctl, timeoutMs: 800, hard: false })
-    if (!ctl.aborted && !box.sealed && box.plan) await fortify.patch(bot, box.plan, { timeoutMs: 800, ctl }).catch(() => 0)
+    // W182 (#900, w181-l25 s3@20m): when boxIn already reported unclosable (cliff/open void),
+    // skip fortify.patch() instead of burning 10x800ms standing in fire!
+    if (!ctl.aborted && !box.sealed && !box.unclosable && box.plan) await fortify.patch(bot, box.plan, { timeoutMs: 800, ctl }).catch(() => 0)
     if (!box.cell || !fortify.enclosure(bot, box.cell).sealed) return explain
       ? { stopped: `не удалось закрыться на месте: ${box.failed?.join('; ') || box.why || 'остались открытые стены или крыша'}`, sealed: false }
       : null

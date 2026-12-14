@@ -79,9 +79,9 @@ const GROUPS = {
 // ---------------------------------------------------------------- tools
 
 function toolKindFor (blockName) {
-  if (/_log$|_wood$|planks|_door$|crafting_table|chest|bookshelf|barrel|fence|ladder|sign/.test(blockName)) return 'axe'
+  if (/_log$|_wood$|_stem$|_hyphae$|planks|_door$|crafting_table|chest|bookshelf|barrel|fence|ladder|sign/.test(blockName)) return 'axe'
   if (/dirt|grass_block|sand|gravel|clay|soul_sand|soul_soil|podzol|mycelium|farmland|snow/.test(blockName)) return 'shovel'
-  if (/leaves|wool|web/.test(blockName)) return null
+  if (/leaves|wool|web|wart_block|shroomlight|hay_block|sponge|^target$|moss_block|sculk|crimson_roots|warped_roots|nether_sprouts|crimson_fungus|warped_fungus|weeping_vines|twisting_vines|glowstone/.test(blockName)) return null
   return 'pickaxe'
 }
 

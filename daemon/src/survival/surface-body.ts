@@ -133,12 +133,21 @@ async function stairStep (bot, mcData, ctl, feet, dir, deadline, guard = null) {
   return { dug, reason: `не смог шагнуть на ${spot(stand)}` }
 }
 
-async function sideStep (bot, mcData, ctl, deadline, away) {
+async function sideStep (bot, mcData, ctl, deadline, away, preferMineableCeiling = false) {
   const feet = bot.entity.position.floored()
   let dug = 0
   // Furthest from the hazard first; a bearing that walks into it is not an
   // escape, and one that walks back is how a bot paces between two squares.
-  const order = SIDES.slice().sort((a, b) => flat(feet.plus(b), away) - flat(feet.plus(a), away))
+  const ceilHard = (d) => {
+    if (!preferMineableCeiling) return 0
+    const to = feet.plus(d)
+    for (const h of [2, 3]) {
+      const b = bot.blockAt(to.offset(0, h, 0))
+      if (b && b.boundingBox !== 'empty' && (b.name === 'bedrock' || (missingHarvestTool(bot, b, mcData) && !handBreaks(bot, b)))) return 1
+    }
+    return 0
+  }
+  const order = SIDES.slice().sort((a, b) => (ceilHard(a) - ceilHard(b)) || (flat(feet.plus(b), away) - flat(feet.plus(a), away)))
   for (const d of order) {
     if (ctl.aborted || gameClock.now() >= deadline) break
     const to = feet.plus(d)
@@ -469,6 +478,117 @@ function visibleSurfaceStep (bot) {
   return null
 }
 
+const DRY_STEP_UNBREAKABLE = /^(bedrock|obsidian|crying_obsidian|reinforced_deepslate|barrier|end_portal_frame|spawner)$/
+
+// W167 (w166-l3-fullrun s2@55..150m 95m stuck + s4@69.2m drowned): in an underground water pocket where
+// jumpOutOfFluid fails ("нет низкой грани для выхода из воды") because adjacent cave walls occupy y+1/y+2,
+// carve a dry 1x2 step alcove into the fastest non-flooded side wall (y+1, y+2), place a floor at y if needed,
+// and step/climb out of the water onto dry rock (works both with pickaxes and bare-handed!).
+async function carveDryWaterStep (c: Climb): Promise<boolean> {
+  const { ctl, bot, deadline } = c
+  if (ctl.aborted || gameClock.now() >= deadline || !bot?.entity?.position || typeof bot.blockAt !== 'function') return false
+  const feet = bot.entity.position.floored()
+  const isFluid = (b: any) => !!b && /water|bubble_column|lava/.test(b.name || '')
+  const dryDigMs = (b: any): number => {
+    if (!b || b.boundingBox === 'empty') return 0
+    if (DRY_STEP_UNBREAKABLE.test(b.name || '') || isFluid(b)) return Infinity
+    try {
+      const tools: typeof import('../tools') = require('../tools')
+      if (typeof tools?.bestFor === 'function') {
+        const g = Object.create(bot)
+        g.entity = Object.create(bot.entity)
+        g.entity.onGround = true
+        g.entity.isInWater = false
+        const r = tools.bestFor(g, b)
+        if (r && Number.isFinite(r.ms)) return r.ms
+      }
+    } catch {}
+    try {
+      const t = b.digTime(null, false, false, false, [], bot.entity.effects)
+      if (Number.isFinite(t)) return t
+    } catch {}
+    return Infinity
+  }
+  const alcoveSafe = (pos: any): boolean => {
+    for (const off of [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]]) {
+      const nb = pos.offset(off[0], off[1], off[2])
+      if (nb.x === feet.x && nb.z === feet.z && (nb.y === feet.y || nb.y === feet.y + 1)) continue
+      if (isFluid(bot.blockAt(nb))) return false
+    }
+    return true
+  }
+  const hasFiller = !!pickFiller(bot, { steady: true })
+  const cands: Array<{ d: any; floorPos: any; alc1: any; alc2: any; floorSolid: boolean; ms: number }> = []
+  for (const d of SIDES) {
+    const floorPos = feet.plus(d)
+    const alc1 = floorPos.offset(0, 1, 0)
+    const alc2 = floorPos.offset(0, 2, 0)
+    const fb = bot.blockAt(floorPos)
+    const b1 = bot.blockAt(alc1)
+    const b2 = bot.blockAt(alc2)
+    if (!fb || !b1 || !b2) continue
+    if (isFluid(b1) || isFluid(b2)) continue
+    if (!alcoveSafe(alc1) || !alcoveSafe(alc2)) continue
+    const floorSolid = fb.boundingBox === 'block' && !isFluid(fb)
+    if (!floorSolid) {
+      if (!hasFiller || /lava|fire|cobweb/.test(fb.name || '')) continue
+      const under = bot.blockAt(floorPos.offset(0, -1, 0))
+      if (!under || under.boundingBox !== 'block') continue
+    }
+    const ms1 = dryDigMs(b1)
+    const ms2 = dryDigMs(b2)
+    // Allow up to 20s dry dig total (handles both pickaxe <2s and bare-handed stone ~15s when trapped in water).
+    if (!Number.isFinite(ms1 + ms2) || ms1 + ms2 > 20000) continue
+    cands.push({ d, floorPos, alc1, alc2, floorSolid, ms: ms1 + ms2 })
+  }
+  cands.sort((a, b) => (Number(b.floorSolid) - Number(a.floorSolid)) || (a.ms - b.ms))
+  for (const cand of cands) {
+    if (ctl.aborted || gameClock.now() >= deadline) break
+    let ok = true
+    for (const pos of [cand.alc1, cand.alc2]) {
+      if (ctl.aborted || gameClock.now() >= deadline) { ok = false; break }
+      const b = bot.blockAt(pos)
+      if (!b || b.boundingBox === 'empty') continue
+      try {
+        await digToolForSurface(bot, b)
+        const leftMs = Math.max(2000, Math.min(25000, deadline - gameClock.now()))
+        await withTimeout(bot.dig(b), leftMs, `${b.name} не ломается`)
+        c.dug++
+        await sleep(100)
+      } catch {
+        try { bot.stopDigging() } catch {}
+        ok = false
+        break
+      }
+      const after = bot.blockAt(pos)
+      if (after && after.boundingBox === 'block') { ok = false; break }
+    }
+    if (!ok || ctl.aborted) continue
+    const fbNow = bot.blockAt(cand.floorPos)
+    if (!fbNow || fbNow.boundingBox !== 'block') {
+      const laid = await placeBlockAt(bot, cand.floorPos, { steady: true, honest: true, timeoutMs: 1200, ctl })
+      if (!laid.ok) continue
+    }
+    if (await stepUpInto(bot, ctl, cand.alc1) && !inWater(bot)) {
+      c.aside++
+      c.wetRun = 0
+      c.dir = null
+      return true
+    }
+    if (hasFiller && !ctl.aborted) {
+      const up = await digUp(bot, ctl, { blocks: 1, mcData: null, tower: true })
+      c.dug += up.dug || 0
+      if (!inWater(bot)) {
+        c.pillar++
+        c.wetRun = 0
+        c.dir = null
+        return true
+      }
+    }
+  }
+  return false
+}
+
 // В воде: выбраться — и дальше подъём; вылезал слишком часто без подъёма — стоп.
 async function wetLevel (c: Climb): Promise<Turn> {
   const { ctl, bot, deadline, plugs } = c
@@ -484,6 +604,18 @@ async function wetLevel (c: Climb): Promise<Turn> {
   if (w.ok) return 'next'
   if (ctl.aborted) { c.stopped = 'прервано'; return 'stop' }
   if (gameClock.now() >= deadline) { c.stopped = 'время вышло'; return 'stop' }
+  // W163 (w162-l3-fullrun s1@54..150m: 96m stuck in water pocket (96,53,14) with 307 blocks and 0 pickaxes):
+  // when escapeWater leaves head breathing in air (no swim shore reachable) and we carry solid filler blocks,
+  // pillar 1 block up out of the water via digUp/towerUp (native jumpOutOfFluid) instead of looping waterStop!
+  if ((w as any).breathing && pickFiller(bot, { steady: true })) {
+    const up = await digUp(bot, ctl, { blocks: 1, mcData: handClimb ? null : c.mcData, tower: true })
+    c.dug += up.dug || 0
+    if (!inWater(bot)) { c.pillar++; c.wetRun = 0; return 'next' }
+    if (up.stopped) w.tried.push(`столб из воды: ${up.stopped}`)
+  }
+  // W167 (w166 s2@55..150m + s4@69.2m): jumpOutOfFluid failed ("нет низкой грани для выхода из воды") or
+  // overhead ceiling blocked swimming -> carve a dry 1x2 side step alcove into the adjacent wall and step out!
+  if (!ctl.aborted && gameClock.now() < deadline && await carveDryWaterStep(c)) return 'next'
   c.stopped = waterStop(bot, w.tried)
   return 'stop'
 }
@@ -662,6 +794,27 @@ async function stepAside (c: Climb, blocked, feet): Promise<Turn> {
     }
     c.aside++
     c.dir = null // the bearing that worked under the old column means nothing here
+    return 'next'
+  }
+
+  // W166 (w165-l3-fullrun s2@69m): unmineable ore directly overhead (e.g. redstone_ore / deepslate_redstone_ore
+  // with wooden/stone pickaxe) stalls both stairs and pillar on the same column; sidestep 1-2 blocks into a
+  // mineable column instead of failing surface and breaking pickaxes.
+  const hardOver = [2, 3].some(h => {
+    const b = bot.blockAt(feet.offset(0, h, 0))
+    return !!b && b.boundingBox !== 'empty' && !/water|lava/.test(b.name) && b.name !== 'bedrock' &&
+      !!missingHarvestTool(bot, b, mcData) && !handBreaks(bot, b)
+  })
+  if (hardOver) {
+    if (c.aside >= ASIDE_LIMIT) {
+      c.stopped = `${blocked}; отошёл на ${c.aside} и всё ещё под твёрдой породой`
+      return 'stop'
+    }
+    const off = await sideStep(bot, mcData, ctl, deadline, feet, true)
+    c.dug += off.dug
+    if (!off.ok) return undefined
+    c.aside++
+    c.dir = null
     return 'next'
   }
   return undefined

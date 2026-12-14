@@ -9,7 +9,7 @@ import { have, y, dim, LOGS, COBBLE, RAW, FOOD, PICK_STONE, PICK_IRON, portalFar
 import { sense, refresh, readMemory } from './observe'
 import { READY, netherFoodNeed, near3, lavaApproachSeconds, stageRun, foodReturnOffer } from './stages/table'
 import { act } from './act'
-import { leaveWater, awayFromWater, waitDugOut, MOB_BLOCKED, CAVE_FOES } from './danger'
+import { leaveWater, awayFromWater, waitDugOut, MOB_BLOCKED, CAVE_FOES, waterNear } from './danger'
 import { spares, smeltAll, torches, ensurePreNetherKit, lumber } from './kit'
 import { toSurface } from './underground'
 import { spendIron } from './gear'
@@ -32,6 +32,37 @@ let nightWorkFoes = ''
 let nightWorkLavaView = ''
 const nightWorkCastCause = () => JSON.stringify([known.lava, nightWorkLavaView])
 const nightWorkItems = re => JSON.stringify(Object.entries(state.inventory || {}).filter(([k]) => re.test(k)).sort())
+// W153 P2: реальный maxFallHp вместо жёсткого 0. Ночной спуск в открытую пещеру стопорился на
+// «прыжок стоит N хп из 0» (W152: все четыре направления лестницы отказали, deadEnd → простой → смерть).
+// Платим только то, что оставляет хп не ниже резерва падения; unsafe-посадки (лава/вода/мобы у
+// приземления/«дна не видно»/резерв) уже отсекает judgeDrop — тот же гейт, что у лестницы и колодца
+// (fallReserve = cfg.lowHealth + 1 = 9 при lowHealth 8). Это цена и риск от состояния, а не отказ.
+const FALL_RESERVE = 9
+const nightFallHp = () => Math.max(0, Math.round(state.health ?? 20) - FALL_RESERVE)
+// W153 P2: лесенка вниз с потреблением ledge-подсказки отказа. В W152 все четыре направления
+// лестницы отказали «под ступенькой пусто (грань постановки не видна)» при maxFallHp=0 — мёртвый
+// текст, deadEnd → простой → смерть. Здесь тот же отказ превращается в действие: колодец (твёрдый
+// пол подо мной), лесенка с другой стороны (опора есть), подмостка камнем (stone_like); прыжок,
+// который по карману, оплачивается maxFallHp — unsafe-посадку (лава/мобы/глубина/резерв) отсекает
+// judgeDrop. Подсказки уже посчитаны stair-steps ledgeReport, а не угадываются вслепую.
+async function nightDownStairs (direction, depth) {
+  const budget = nightFallHp()
+  const base = { mode: 'stairs', direction, depth, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120, maxFallHp: budget }
+  const r = await act('dig_down', base)
+  const ledge = r?.detail?.ledge
+  // W158: dig_down returns status:'done' WITH detail.stopped & detail.ledge! Checking r?.status === 'done'
+  // previously made all ledge.shaft / ledge.other / ledge.mine fallbacks 100% dead code.
+  if (!ledge || !r?.detail?.stopped || died || strategyInterrupted) return r
+  if (ledge.shaft) return act('dig_down', { mode: 'shaft', depth, maxFallHp: budget, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 })
+  if (ledge.other) return act('dig_down', { ...base, direction: ledge.other })
+  const need = Number(ledge.mine) || 0
+  if (need > 0 && have(COBBLE) + have('dirt') + have('gravel') < need) {
+    await act('mine', { block: 'stone_like', count: Math.min(need, 16), radius: 6, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 60 })
+    await refresh(); await sense()
+    return act('dig_down', base)
+  }
+  return r
+}
 // Повтор оценивает тот же открытый проём, а не стены, которые сами поставили после отказа.
 function nightWorkMouthDependency (r) {
   const seconds = r.seconds, hp = state.health, night = sit.night, fight = sit.fight
@@ -88,6 +119,39 @@ function nightWorkBlocked (id, cause) {
     ? ['x', 'y', 'z'].every(axis => Math.floor(state.pos[axis]) === f.mouth.from[axis])
     : Math.hypot(state.pos.x - f.at.x, state.pos.y - f.at.y, state.pos.z - f.at.z) < 8
 }
+// W147 (wiring #1: гейт ((foes>0)||hp≤8)&&pickaxe не открывался — все unclosable-боксы шли при
+// hp 10-20 без врагов; 8/9 боксов были на др. вызовах loop/night.ts, где релок вместо копки).
+// Общий хелпер для ВСЕХ box-вызовов: «клетка не закрывается целыми стенами» — геометрия, повтор
+// коробки не помогает; ночью вместо повтора копаю вниз (нора с крышей: shelter enter depth 2).
+// Гейт смягчён: кирка + не в воде, без привязки к врагам/хп. unclosable логируется всегда отдельной строкой.
+async function boxOrDigDown (bx, why = 'cover') {
+  const unclosable = /клетка не закрывается целыми стенами/.test(String(bx?.detail?.stopped || bx?.detail?.why || ''))
+  if (!unclosable) return bx
+  log(`${why}: unclosable — клетка не закрывается целыми стенами, повтор коробки не помогает`)
+  // W190 (w189-l3/slot-3@53.1m Zombie y=9): при unclosable в открытой пещере с живым врагом и hp<=14
+  // нельзя стоять и копать 2-блоковую яму вниз (shelter enter прервался по TACTICAL, hp 11→5 → смерть):
+  // сразу рвём дистанцию через flee(15)! При foes===0 или полном хп сохраняем W147/W154 нору вниз.
+  if (!died && !sit.inWater && (sit.foes ?? 0) > 0 && (state.health ?? 20) <= 14) {
+    log(`${why}: unclosable при хп ${Math.round(state.health ?? 0)} и врагах (${sit.foes}) — не копаю яму под ударами, разрываю дистанцию (flee)`)
+    await act('flee', { timeoutSeconds: 15 })
+    return bx
+  }
+  if (!died && !sit.inWater && have(/_pickaxe$/) > 0) {
+    // W154 (#7, W153 Drowned r1/s3: нора под затопленной клеткой → «нора залита водой», потолок не ставлю,
+    // хп 2 → 0): не выбираю затопленную нору — видимая вода рядом означает, что копка вниз зальёт нору
+    // (утопление). Вместо копки в воду остаюсь в коробке.
+    if (await waterNear(5)) {
+      log(`${why}: вода видна рядом — нору вниз не копаю (затопленная нора = утопление), остаюсь в коробке`)
+      return bx
+    }
+    log(`${why}: вместо повтора коробки копаю вниз (нора с крышей, shelter enter)`)
+    // Копка вниз — SIDE-EFFECT (бот уходит в нору с крышей); возврат прежний bx, чтобы маркер
+    // «не удалось закрыться» сохранился и cover остался в blacklist (не повторяется), а шаг-движок
+    // не счёл потраченный блок прогрессом и не оборвал остальные работы (gravel/tunnel).
+    await act('shelter', { mode: 'enter', depth: 2, torch: false })
+  }
+  return bx
+}
 // M: all alternatives are priced to a portal, not to one cheap digging action.
 const nightKitRoute = () => process.env.ND_NIGHT_KIT_ROUTE === '1' && nightWorkSafe &&
   !known.portal && have(/bucket$/) >= portalBuckets() && !!lighter()
@@ -135,7 +199,7 @@ async function nightKitPath (q, water = false) {
         !/вода|water/.test(String(r.detail?.stopped || ''))) return r
     log('ночной набор: над колонкой вода — сначала сухой штрек к кромке')
   }
-  if (dy < -2) return act('dig_down', { mode: 'stairs', direction, depth: Math.min(8, -dy), maxFallHp: 0, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
+  if (dy < -2) return act('dig_down', { mode: 'stairs', direction, depth: Math.min(8, -dy), maxFallHp: nightFallHp(), torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
   if (remaining <= 0) return { detail: { stopped: 'берег рядом, источник пока недоступен' } }
   return act('tunnel', { direction, length: Math.min(8, remaining), torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
 }
@@ -164,7 +228,7 @@ function nightWorkHere (dawn = false) {
 async function nightWorkPath (q) {
   const dx = q.x - state.pos.x, dz = q.z - state.pos.z, dy = q.y + 1 - y()
   const direction = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 'east' : 'west') : (dz > 0 ? 'south' : 'north')
-  if (dy < -2) return act('dig_down', { mode: 'stairs', direction, depth: Math.min(8, Math.ceil(-dy)), maxFallHp: 0, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
+  if (dy < -2) return act('dig_down', { mode: 'stairs', direction, depth: Math.min(8, Math.ceil(-dy)), maxFallHp: nightFallHp(), torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
   if (dy > Math.max(2, Math.hypot(dx, dz))) return act('tunnel', { direction: 'up', length: Math.min(8, Math.ceil(dy)), timeoutSeconds: 90 })
   return act('tunnel', { direction, length: Math.min(8, Math.max(1, Math.ceil(Math.hypot(dx, dz) - 2))), torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 90 })
 }
@@ -249,7 +313,11 @@ async function nightWorkStepInner () {
   const foodOffer = known.foodReturnSeconds && netherOwes ? foodReturnOffer() : null
   if (foodOffer?.repeat > 0) add('food-supply', foodOffer.forage, 'FindFood',
     () => JSON.stringify([state.pos, known.foodReturnSeconds, state.food]), () => stageRun('food')())
-  if (known.portal && netherOwes && READY.nether() && portalFar() < 96) {
+  // W203 (w202-l3/s1@94..96m): at night deep underground (y=12, >=16 bl. below a distant surface portal y>=50),
+  // NEVER schedule night `enter` (climbing 52 bl. through flooded dark caves into night surface mobs -> LOW_HP death)!
+  const deepBelowNightSurfacePortal = !!sit.night && !sit.surface && !!known.portal &&
+    (known.portal.y ?? 64) >= 50 && (known.portal.y ?? 64) - y() >= 16 && portalFar() > 24
+  if (known.portal && netherOwes && READY.nether() && portalFar() < 96 && !deepBelowNightSurfacePortal) {
     const cause = () => JSON.stringify([known.portal, state.dimension])
     // W121/s17: из ночного укрытия можно сближаться с глубокой рамой лестницей, не выходя на поверхность.
     const depth = y() - known.portal.y - 1
@@ -299,7 +367,12 @@ async function nightWorkStepInner () {
         (!lighter() && !have('flint') && have('gravel') > 0)
       const alreadyCorridor = (w.walls ?? 0) >= 3 && w.roof === true && !sit.foes && !hasStationary && (state.health ?? 20) >= 16
       if (!w.sealed && (dark || sit.foes) && !alreadyCorridor) add('cover', w.coverSeconds || 3, null,
-        () => JSON.stringify(w), () => act('shelter', { mode: 'box' }))
+        () => JSON.stringify(w), async () => {
+          const bx = await act('shelter', { mode: 'box' })
+          // W146→W147 (R2/s4 box ×4 «клетка не закрывается»): общий хелпер boxOrDigDown —
+          // unclosable → копать вниз (нора с крышей), гейт смягчён (не привязан к врагам/хп).
+          return boxOrDigDown(bx, 'cover')
+        })
       const needPick = have('iron_ingot') + have('raw_iron') >= 3 || (process.env.ND_OW_TORCH_MATERIALS === '1' && have('stone_pickaxe') === 1)
       const saveSticksForPick = needPick && !have(PICK_IRON) && !have(LOGS) && have(/_planks$/) < 2 && have('stick') <= 2
       if (dark && !have('torch') && have(/^(coal|charcoal)$/) >= 2 && !saveSticksForPick) add('torches', 1.6, null,
@@ -327,9 +400,15 @@ async function nightWorkStepInner () {
     const wantOre = have('raw_iron') + have('iron_ingot') < ironNeed
     const wantCoal = have(/^(coal|charcoal)$/) < 2 && (wantOre || have('raw_iron') || have(RAW))
     const wantGravel = !lighter() && !have('flint') && !have('gravel')
+    // W195 (w194-l3/s2@15.4m Zombie after fight + refuge:NO_FOOD at y=80, hp=5, 0 food, sealed box):
+    // at night on shallow ground (y>=45, hp<=8) or anywhere with foes nearby (hp<=12) while carrying 0 food,
+    // NEVER open the night shelter for non-survival foraging/mining (gravel, ore, water, lava-path, down, tunnel)!
+    const noFoodInBag = !have(FOOD) && !have(RAW)
+    const lowHpNoFoodNight = dim() === 'overworld' && sit.night && noFoodInBag &&
+      ((y() >= 45 && (state.health ?? 20) <= 8) || ((sit.foes ?? 0) > 0 && (state.health ?? 20) <= 12))
     const ledger: any = await call('mine_seen', { limit: 40 })
     for (const p of ledger.detail?.spots || []) {
-      if ((p.fromMe ?? Infinity) > 24 || !(wantOre && /^(deepslate_)?iron_ore$/.test(p.name) || wantCoal && /^(deepslate_)?coal_ore$/.test(p.name))) continue
+      if (lowHpNoFoodNight || (p.fromMe ?? Infinity) > 24 || !(wantOre && /^(deepslate_)?iron_ore$/.test(p.name) || wantCoal && /^(deepslate_)?coal_ore$/.test(p.name))) continue
       add(`ore:${p.name}:${JSON.stringify(p.at)}`, 10, 'MineIron', () => JSON.stringify(p.at),
         () => nightWorkSafe && !near3(p.at, 3) ? nightWorkPath(p.at) : act('mine_seen', { at: p.at, timeoutSeconds: 90 }))
     }
@@ -339,7 +418,7 @@ async function nightWorkStepInner () {
     const gravelTries: Map<string, number> = (nightWorkStepInner as any)._gravelTries || ((nightWorkStepInner as any)._gravelTries = new Map<string, number>())
     if (have('gravel') > 0 || have('flint') > 0 || lighter()) { badGravel.clear(); gravelTries.clear() }
     const gravel = blocks.find(b => b.name === 'gravel' && b.nearest && !badGravel.has(JSON.stringify(b.nearest)))
-    if (wantGravel && gravel) add('gravel', 15, 'MineIron', () => JSON.stringify(gravel.nearest),
+    if (wantGravel && gravel && !lowHpNoFoodNight) add('gravel', 15, 'MineIron', () => JSON.stringify(gravel.nearest),
       async () => {
         const gKey = JSON.stringify(gravel.nearest)
         const nearStart = near3(gravel.nearest, 3)
@@ -356,9 +435,9 @@ async function nightWorkStepInner () {
         }
         return res
       })
-    if (!known.portal && have('bucket') && !have('water_bucket')) add('water', 40, 'GetWater',
+    if (!known.portal && have('bucket') && !have('water_bucket') && !lowHpNoFoodNight) add('water', 40, 'GetWater',
       () => JSON.stringify(knownWater), () => nightWorkSafe ? nightWorkWater() : kitWaterHere())
-    if (!known.portal && kit && have('water_bucket')) {
+    if (!known.portal && kit && have('water_bucket') && !lowHpNoFoodNight) {
       // Observe may have discovered lava since the job list was started.
       if (near3(known.lava, 12) && nightKitCastHere() && !jobs.some(j => j.id === 'cast')) castJob()
       else if (known.lava && (!near3(known.lava, 12) || !nightKitCastHere())) add('lava-path', lavaApproachSeconds(known.lava, lavaSourceKnown), 'LavaPoolPortal',
@@ -398,25 +477,50 @@ async function nightWorkStepInner () {
             () => act('tunnel', { direction, length, torchEvery: nightWorkSafe && have('torch') ? 8 : 0, timeoutSeconds: 90 }))
         }
       }
+      // W162 (w160-l3-fullrun s2: crafted iron_pickaxe@9m, then nightWork burned all 250 swings on stone tunnels
+      // because sit.pickLeft counted the sole iron_pickaxe -> entered Nether@29m with iron_pickaxe=0):
+      // exclude 1 iron_pickaxe reserve (matching kit.ts stoneFromBag) from expendable night-dig swings.
+      const hasHighPick = have(/^(diamond|netherite)_pickaxe$/) > 0
+      const ironReserve = !hasHighPick && Array.isArray(sit.picks)
+        ? Math.min(250, Math.max(0, ...sit.picks.filter(p => p && p.name === 'iron_pickaxe').map(p => Number(p.left) || 0)))
+        : 0
+      const expendablePickLeft = typeof sit.pickLeft === 'number' ? Math.max(0, sit.pickLeft - ironReserve) : null
       const hasTableOrPlanks = have('crafting_table') > 0 || have(/_planks$/) + 4 * have(LOGS) >= 4
       const canCraftPick = hasTableOrPlanks &&
         (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1) &&
         (have(COBBLE) >= 3 || have('iron_ingot') >= 3 || have(/_planks$/) >= 3)
-      const pickTooLow = typeof sit.pickLeft === 'number' && sit.pickLeft < 45 && !canCraftPick
+      const canCraftStonePick = have('crafting_table') > 0 &&
+        (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1) &&
+        have(COBBLE) >= 3
+      const pickTooLow = expendablePickLeft !== null && expendablePickLeft < 45 &&
+        !(ironReserve > 0 ? canCraftStonePick : canCraftPick)
+      // W168 (w167-l3-fullrun s3@35..44.4m): do NOT dig deeper (dig_down stairs) from shallow y>30 into dark caves
+      // when carrying 0 food and wounded (hp <= 10) or hungry (food < 16) — stay shallow until dawn/food!
+      const unsafeToDescend = lowHpNoFoodNight || (dim() === 'overworld' && noFoodInBag && y() > 30 && ((state.health ?? 20) <= 10 || (state.food ?? 20) < 16))
+      // W174 (w173-l3 s4@15.3m at y=72, hp=7, 0 food, Skeleton 4.8 bl. outside night box -> 4x tunnel:east -> DIED):
+      // at night on shallow ground (y>=45) when wounded (hp<=8) without food, do NOT break out sideways via tunnel!
+      const unsafeShallowTunnel = lowHpNoFoodNight || (dim() === 'overworld' && sit.night && noFoodInBag && y() >= 45 && (state.health ?? 20) <= 8)
+      // W179 (w178-l3 s1@15..17m: nightWork dug tunnel(north, 16) at y=59 right under sandy riverbed y=62 ->
+      // sand x11 collapsed in water -> suffocation DIED): skip shallow horizontal tunnels right under sea level
+      // (y 56..63) when nearby surface water or sand is already observed — descend via down:* first!
+      const nearSeaWater = !!(typeof knownWater !== 'undefined' && knownWater && state.pos &&
+        Math.hypot(knownWater.x - state.pos.x, knownWater.z - state.pos.z) <= 24 && (knownWater.y ?? 62) >= y() - 2)
+      const shallowRiverbedTunnel = dim() === 'overworld' && sit.night && y() >= 56 && y() <= 63 &&
+        (nearSeaWater || have('sand') >= 2 || have('red_sand') >= 2)
       if (!pickTooLow) {
         for (const direction of ['north', 'east', 'south', 'west']) {
           const remaining = Math.max(0, y() - goal), depth = Math.min(12, Math.ceil(remaining))
           const searchPrice = remaining * 3.25 + (!kit ? structureValue.SECONDS.iron : 60)
           // shortcut: stairs 3.25 s/level (467 receipts A1-A5), horizontal leg ~2 s/block; verify on paired snapshots.
-          if (depth) add(`down:${direction}`, searchPrice, 'MineIron', () => `${purpose}:${goal}`,
-            () => act('dig_down', { mode: 'stairs', direction, depth, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
-          add(`tunnel:${direction}`, searchPrice + 16 * 2, 'MineIron', () => `${purpose}:${goal}`,
+          if (depth && !unsafeToDescend) add(`down:${direction}`, searchPrice, 'MineIron', () => `${purpose}:${goal}`,
+            () => nightDownStairs(direction, depth))
+          if (!unsafeShallowTunnel && !shallowRiverbedTunnel) add(`tunnel:${direction}`, searchPrice + 16 * 2, 'MineIron', () => `${purpose}:${goal}`,
             () => act('tunnel', { direction, length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
         }
       } else if (!sit.night) {
         add('wood-for-pick', 35, null,
           () => nightWorkItems(/_pickaxe$|_log$|_planks$|^stick$/), async () => {
-            log(`рассвет: кирка на исходе (${sit.pickLeft ?? 0}), дерева нет — наверх за брёвнами`)
+            log(`рассвет: кирка на исходе (${expendablePickLeft ?? sit.pickLeft ?? 0}${ironReserve > 0 ? `, берегу iron_pickaxe ${ironReserve}` : ''}), дерева нет — наверх за брёвнами`)
             if (!sit.surface && typeof toSurface === 'function') await toSurface(2)
             await sense()
             if ((sit.surface || y() >= 50) && typeof lumber === 'function') {
@@ -427,7 +531,16 @@ async function nightWorkStepInner () {
           })
       }
     }
-    if ((sit.pickLeft ?? 0) < 48) add('pick', 20, null,
+    const pickIronReserve = have(/^(diamond|netherite)_pickaxe$/) > 0 || !Array.isArray(sit.picks)
+      ? 0
+      : Math.min(250, Math.max(0, ...sit.picks.filter(p => p && p.name === 'iron_pickaxe').map(p => Number(p.left) || 0)))
+    const pickSpendLeft = Math.max(0, (sit.pickLeft ?? 0) - pickIronReserve)
+    const canRefillStone = pickIronReserve === 0 || (
+      have('crafting_table') > 0 &&
+      (have('stick') >= 2 || have(/_planks$/) >= 2 || have(LOGS) >= 1) &&
+      have(COBBLE) >= 3
+    )
+    if (pickSpendLeft < 48 && canRefillStone) add('pick', 20, null,
       () => nightWorkItems(/_pickaxe$|_log$|_planks$|^stick$|^crafting_table$|^(cobblestone|cobbled_deepslate|iron_ingot)$/), () => spares(48))
   }
   if (nightKitRoute()) {
@@ -453,7 +566,11 @@ async function nightWorkStepInner () {
     const open = Math.min(...work.map(j => j.price))
     const shut = Math.min(...work.map(j => j.seconds + nightWorkSafety.price({ ...view, sealed: true }, j.seconds)))
     if (Number.isFinite(close) && close >= 0 && closing + shut < open) add('cover', closing, null,
-      () => JSON.stringify(sit.work), () => act('shelter', { mode: 'box' }))
+      () => JSON.stringify(sit.work), async () => {
+        const bx = await act('shelter', { mode: 'box' })
+        // W146→W147: общий хелпер boxOrDigDown — unclosable → копать вниз (нора с крышей), гейт смягчён.
+        return boxOrDigDown(bx, 'cover')
+      })
   }
   const reasons = []
   const kitOnly = process.env.ND_IRON_FINISH_HERE === '1' && !sit.night && !known.portal && !READY.cast()
@@ -482,6 +599,14 @@ async function nightWorkStepInner () {
       if (e.stopCampaign) throw e
       if (e.strategyInterrupted || died) return { progress: false }
       r = { error: e.message }
+    }
+    // W174 (w173-l3 s4@15.3m): record 0-move TACTICAL interruptions on tunnel:/down: so nightWork never hammers
+    // the exact same Skeleton-blocked tunnel direction 3-4x in 1 second!
+    if (r?.status === 'interrupted' && !died && /^(tunnel:|down:)/.test(job.id) &&
+        Math.hypot(at.x - (state.pos?.x ?? at.x), at.y - (state.pos?.y ?? at.y), at.z - (state.pos?.z ?? at.z)) < 1) {
+      const tacWhy = String(r?.detail?.stopped || 'прервано тактикой')
+      nightWorkFailures.set(job.id, { at, cause: job.cause(), why: tacWhy, need: r?.detail?.need,
+        mouth: r?.detail?.nightRefusal, dependency: nightWorkDependency(tacWhy, r?.detail?.need, r?.detail?.nightRefusal) })
     }
     if (r?.status === 'interrupted' || died || strategyInterrupted) return { progress: false }
     if (process.env.ND_NIGHT_WATER_ROUTE_MEMORY === '1' && job.id !== 'water' && (r?.detail?.dug || 0) > 0) nightWaterRoutes.clear()
@@ -534,7 +659,15 @@ async function nightWorkStepInner () {
   if (sit.surface) return null
   if (!nightWorkSafe) await act('refuge', { minHp: 20, maxSeconds: 60, stayIn: true, why })
   if (!died) await act('wait', { seconds: 5 }) // observation polling, never re-admits a refused job
-  return { progress: false, stationaryOnly: !!sit.work?.sealed && jobs.every(job => stationary.test(job.id)) }
+  // W173 (w172-l3 s3@94..95.6m: light "факел не встал" inside a sealed night box was excluded from `stationary`,
+  // setting stationaryOnly=false -> loopNight fired unstuck{} 4x and ejected bot out of its safe night box into Skeletons):
+  // include cover/light in stationaryOnly so sealed shelters never trigger physical unstuck!
+  // W173 + W203 (w202-l3/s1@49..53m): include cover/light AND NIGHT_RISK-refused/blocked `enter` in stationaryOnly
+  // so sealed night shelters waiting out NIGHT_RISK on a far surface portal never fire unstuck{} onto the night surface!
+  const stationaryDone = /^(cover|light|torches|eat|pick|craft|cook|smelt|flint)$/
+  const jobStationaryOrNightBlockedEnter = (job: any) =>
+    stationaryDone.test(job.id) || (job.id === 'enter' && (!!job.refused || (nightWorkSafe && job.extra > job.seconds)))
+  return { progress: false, stationaryOnly: !!sit.work?.sealed && jobs.every(jobStationaryOrNightBlockedEnter) }
 }
 
-export { nightWorkEnabled, nightWorkHere, nightWorkStep }
+export { nightWorkEnabled, nightWorkHere, nightWorkStep, boxOrDigDown }

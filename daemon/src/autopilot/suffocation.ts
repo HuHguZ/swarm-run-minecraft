@@ -13,7 +13,11 @@ const exitBudget = (bot, digMs = Infinity) => {
   const lifeMs = Math.max(0, (bot.health ?? 20) - 1) * 500
   // If mining still fits, leave its time available after unsuccessful probes.
   const probeMs = wallRescue(bot) ? Math.max(digMs, confirmedProbeMs(bot)) : digMs
-  return Math.max(50, Math.min(probeMs, digMs < lifeMs ? lifeMs - digMs : lifeMs))
+  // W179 (w178-l3 s1@16.9m: sand fell in underwater tunnel -> stepOutOfWall burned 9.2s sneaking into solid sand
+  // walls (hp 19->1), expiring the 6s freeIfBuried loop without ever digging the sand!): cap underwater wall-probe
+  // to <= 2500ms so freeIfBuried always retains HP & time to dig the block at the eyes!
+  const underwaterCap = bot.entity?.isInWater ? 2500 : Infinity
+  return Math.max(50, Math.min(probeMs, underwaterCap, digMs < lifeMs ? lifeMs - digMs : lifeMs))
 }
 const FALLS = new Set([
   'gravel', 'suspicious_gravel', 'sand', 'red_sand', 'suspicious_sand',
@@ -136,7 +140,7 @@ async function freeIfBuried (this: any, bot, { ctl = null, force = false }: any 
     try {
       if (during && !force) await this.takeTheMouth(bot)
       if (ctl) ctl.onAbort.push(() => { try { bot.stopDigging() } catch {} })
-      const until = gameClock.now() + 6000
+      const until = gameClock.now() + (bot.entity?.isInWater ? 10000 : 6000)
       let noExit = null
       for (let i = 0; i < 12 && gameClock.now() < until && !ctl?.aborted; i++) {
         const now = this.buriedBy(bot)

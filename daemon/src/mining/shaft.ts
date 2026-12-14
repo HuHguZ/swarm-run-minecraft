@@ -187,7 +187,7 @@ async function shaftDown (session, ctl, { length = 16, timeoutSeconds = 180, nig
 // копается, если надо, с проверкой жидкости за ним; прыжок и блок под ноги, towerUp). Нужен глубокому пути: вода
 // штреками у y 16 не нашлась (ow-P1: 2 из 8 прогонов без воды до конца), а поверху она почти всегда видна — подняться
 // своим колодцем, зачерпнуть и снова вниз. toY — до какой высоты ног (устье колодца); моб, который дотянется, — стоп.
-async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY = null, nightWork = false, allowLowHp = false }: any = {}) {
+async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY = null, nightWork = false, allowLowHp = false, hand = false }: any = {}) {
   const bot = session.bot
   const mcData = session.mcData
   const build: typeof import('../build') = require('../build')
@@ -227,7 +227,7 @@ async function shaftUp (session, ctl, { length = 16, timeoutSeconds = 120, toY =
     // W127/s25: при выходе к еде не тратим ещё 24 блока на столб над поверхностью.
     if (allowLowHp && toY === null && bot.game?.dimension === 'overworld' &&
         (require('../survival/surface-body') as typeof import('../survival/surface-body')).surfaceExit(bot)) break
-    const r = await build.digUp(bot, ctl, { blocks: 1, mcData, tower: true, guard })
+    const r = await build.digUp(bot, ctl, { blocks: 1, mcData, tower: true, guard, hand })
     if (bot.entity.position.y - y < 0.5) { stopped = r.stopped || 'выше не поднимаюсь'; break }
   }
   return { from, to: xyz(bot.entity.position), climbed: Math.round(bot.entity.position.y - startY), stopped: stopped || undefined }

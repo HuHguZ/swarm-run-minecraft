@@ -2,9 +2,9 @@
 // Литьё в глубине: лава по слуху, у штрека, вода через шахту, подход к лаве для литья.
 import { OW_HEAR, DEEP_Y } from './flags'
 import { strategyInterrupted, state, sit, died, known, descendLava, deepLava, heardLava, surfaceShaft, shaftWaterSeen,
-  knownWater, setDeepLava, setHeardLava, setKnownWater, setLavaSourceKnown, setSurfaceShaft, setWaterDeepFailAt } from './state'
+  knownWater, skyLavaSeen, setDeepLava, setHeardLava, setKnownWater, setLavaSourceKnown, setSurfaceShaft, setWaterDeepFailAt } from './state'
 import { log } from './log'
-import { have, y, dim, LOGS, COBBLE, lighter } from './queries'
+import { have, y, dim, LOGS, COBBLE, FOOD, lighter } from './queries'
 import { refresh, readMemory, stopLava, lavaBad } from './observe'
 import { near3 } from './stages/table'
 import { act } from './act'
@@ -130,6 +130,20 @@ async function deepCast () {
       }
     }
   }
+  // W167 + W172 (w171-l3 s2/s3/s4 all entered Nether from y=-54 with 0 logs/planks despite 150-418 stone ->
+  // early ReturnHomeForSupply back into y=-54 with 0 pickaxes -> 30-114m bare-hand deepslate climb):
+  // before descending from daytime surface to y=-54, guarantee >= 32 planks-equiv (8 logs) so the bot still carries
+  // >= 16-24 planks into the Nether after digging to -54 (enough for 8-12 extra stone pickaxes in the Nether!).
+  const logReDive = typeof LOGS !== 'undefined' ? LOGS : /_(?:log|stem)$/
+  const woodPlanksBeforeDive = have(logReDive) * 4 + have(/_planks$/)
+  if (!died && !strategyInterrupted && dim() === 'overworld' && sit.surface && !sit.night && !sit.inWater && !sit.foes &&
+      y() >= 40 && woodPlanksBeforeDive < 32) {
+    const needLogs = Math.max(4, Math.min(8, Math.ceil((32 - woodPlanksBeforeDive) / 4)))
+    log(`литьё глубоко: спускаюсь к −54 с малым запасом дерева (${woodPlanksBeforeDive}/32 досок) — сначала беру ${needLogs} брёвен поверху на кирки и Ад`)
+    await act('mine', { block: 'any_log', count: needLogs, radius: 32, dry: true, timeoutSeconds: 60 })
+    if (typeof refresh === 'function') await refresh()
+    if (died || strategyInterrupted) return
+  }
   // W5-3b: перед глубоким спуском к -54 переплавить >= 3 raw_iron и сделать железную кирку (быстрее и не стопорится на gold/diamond руде).
   if (!died && !strategyInterrupted && typeof spares === 'function') await spares(300)
   if (died || strategyInterrupted) return
@@ -147,12 +161,17 @@ async function deepCast () {
   for (let k = 0; k < 3 && !deepLava && y() > DEEP_Y + 3 && !died && !strategyInterrupted; k++) {
     const startY = y()
     log(`литьё глубоко: ${k ? 'спуск ещё раз' : 'лавы поверху не вижу'} — вниз к ${DEEP_Y} (водоносная лава ниже −54)`)
+    let descStop = null
     try {
-      await descend(DEEP_Y, { stopAtLava: true })
-    } catch (e: any) {
+      descStop = await descend(DEEP_Y, { stopAtLava: true })
+    } catch (e) {
       if (e && e.stopCampaign) throw e
       log(`литьё глубоко: спуск к ${DEEP_Y} прервался (${String((e && e.message) || e).slice(0, 120)}) — обход вбок`)
     }
+    // W198 (w197-l3/s2@40.5m): if descend() aborted on TACTICAL/mobs/low HP, return cleanly so the main loop
+    // heals & clears threats instead of immediately firing tunnel() or dig_down(depth:12) straight into cave mobs!
+    if (descStop === 'interrupted' || descStop === 'mobBlocked' || died || strategyInterrupted ||
+        (sit.foes ?? 0) > 0 || (state.health ?? 20) < 16) return
     if (descendLava && !isBadDeepLava(descendLava) && (descendLava.y ?? 64) < 50) setDeepLava(descendLava)
     if (y() <= DEEP_Y + 12 || deepLava || died || strategyInterrupted) break
     if (startY - y() < 2) {
@@ -197,11 +216,13 @@ async function deepCast () {
   let lastHeard = null
   let hearOff = 0
   let upTried = 0
+  let straightRun = 0
   let lastDeepListen: { x: number; y: number; z: number } | null = null
   const steppedUpAt = new Set<string>()
   const shoreShiftedAt = new Set<string>()
   const twoBucketRetriedAt = new Set<string>()
   const deepStartMs = typeof gameClock !== 'undefined' && typeof gameClock.now === 'function' ? gameClock.now() : 0
+  const deepStartPos = state.pos ? { x: state.pos.x, z: state.pos.z } : null
   for (let i = 0; i < 10 && !known.portal && !died; i++) {
     if (i > 0 && !(deepLava && near3(deepLava, 8)) && deepStartMs > 0 && typeof gameClock !== 'undefined' &&
         typeof gameClock.now === 'function' && gameClock.now() - deepStartMs >= 360000) {
@@ -286,6 +307,27 @@ async function deepCast () {
           castProgress = Array.isArray(r.detail?.cast) ? r.detail.cast.length : 0
         }
       }
+      // W188 (w187-l3 s3@88m: cast poured 7/10 obsidian then stopped on "лава кончилась" while carrying
+      // obsidian×6 + diamond_pickaxe + flint_and_steel -> abandoned frame and starved into 110m WATCHDOG!):
+      // when partial cast + carried obsidian >= 10 with a diamond/netherite pickaxe and lighter, harvest the
+      // remaining obsidian directly from the poured frame and build+light the portal on the spot!
+      if (!died && !strategyInterrupted && !known.portal && castProgress > 0 && lighter() &&
+          have(/^(diamond|netherite)_pickaxe$/) > 0 && have('obsidian') + castProgress >= 10) {
+        const needObs = Math.max(0, 10 - have('obsidian'))
+        log(`литьё глубоко: отлито ${castProgress}/10 и в рюкзаке ${have('obsidian')} обсидиана (есть алмазная кирка) — добираю ${needObs} обсидиана из рамы и строю портал на месте`)
+        if (needObs > 0) {
+          await act('mine', { block: 'obsidian', count: needObs, radius: 16, dry: true, timeoutSeconds: 120 })
+          if (typeof refresh === 'function') await refresh()
+        }
+        if (!died && !strategyInterrupted && have('obsidian') >= 10) {
+          const rb = await act('portal', { mode: 'build', timeoutSeconds: 180 })
+          if (typeof readMemory === 'function') await readMemory()
+          if ((known.portal || (rb && rb.detail && rb.detail.lit)) && !died) {
+            if (typeof ensurePreNetherKit === 'function') await ensurePreNetherKit()
+            return
+          }
+        }
+      }
       // W63 (w62-l3-fullrun s4@21m "всего 8", s4@37m "всего 9", s1@30m "всего 8") + W77 (w76-l3-fullrun slot-1@25.3m):
       // on a near-miss aquifer shore (5–9 sources reachable from a narrow tunnel mouth), shift once laterally via a safe
       // 6-bl. tunnel perpendicular to lava (built-in lava-edge stop, NEVER explore(surface:false) into y=-57 lava!).
@@ -346,8 +388,11 @@ async function deepCast () {
     if (died || strategyInterrupted) return
     let len = 24
     // W4-4a: слушать лаву в deepCast только у целевого горизонта (<= DEEP_Y + 20) и не чаще раза на 12 бл. горизонтали / 8 бл. глубины.
+    // W187 (w186-l3 s2@39..40m): after a short heard-lava tunnel (e.g. 13 bl. -> pack(tidy) stepped 3 bl. back = 10 bl. < 12),
+    // use an 8-bl. threshold when actively tracking lastHeard so we re-listen right over the lava instead of walking 225 bl. past it!
+    const listenStep = lastHeard ? 8 : 12
     const movedForListen = !lastDeepListen || !state.pos ||
-      Math.hypot(state.pos.x - lastDeepListen.x, state.pos.z - lastDeepListen.z) >= 12 ||
+      Math.hypot(state.pos.x - lastDeepListen.x, state.pos.z - lastDeepListen.z) >= listenStep ||
       Math.abs(state.pos.y - lastDeepListen.y) >= 8
     if (OW_HEAR && hearOff > 0) hearOff--
     else if (OW_HEAR && y() <= DEEP_Y + 20 && movedForListen) {
@@ -468,7 +513,13 @@ async function deepCast () {
       lastHeard = null
       continue
     }
-    if (why) dir = nextDir(dir)
+    if (why) { dir = nextDir(dir); straightRun = 0 }
+    else {
+      // W183 (w182-l3 s2@130..137m): rotate 90 deg after >=72 bl. straight without lava so deepCast sweeps 2D
+      // instead of digging 108+ blocks straight south in one barren line!
+      straightRun += Math.max(0, Number(t.detail?.walked) || 0)
+      if (straightRun >= 72) { dir = nextDir(dir); straightRun = 0 }
+    }
   }
   if (known.portal) {
     ;(deepCast as any)._dryRuns = 0
@@ -476,16 +527,27 @@ async function deepCast () {
     // W33 (w32-l3-fullrun slot-3@139.1m WATCHDOG:cast) + W63 (w62-l3-fullrun s1/s3/s4 50–80m underground trap):
     // surface to check/relocate for surface lava after 2 dry passes OR after >=5 real game minutes spent underground
     // without casting a portal during daytime (!sit.night).
+    // W187 (w186-l3 s2@46m & 69m): when well-supplied at y=-54 (water + lighter + picks + food, no known sky lava)
+    // and actively sweeping new aquifer rock (>=40 bl.), do NOT yo-yo climb 118 bl. up after pass 1 only for
+    // DeepLavaPortal to dive right back down at the same X,Z! Keep sweeping y=-54 until dryRuns >= 3 (or low supplies/stalled).
     const dryRuns = ((deepCast as any)._dryRuns || 0) + 1
     ;(deepCast as any)._dryRuns = dryRuns
     const deepElapsedMs = deepStartMs > 0 && typeof gameClock !== 'undefined' && typeof gameClock.now === 'function'
       ? gameClock.now() - deepStartMs : 0
-    const timedOutDay = deepElapsedMs >= 300000 && !sit.night
-    if ((dryRuns >= 2 || timedOutDay) && !sit.surface && typeof toSurface === 'function') {
+    const deepSwept = deepStartPos && state.pos ? Math.hypot(state.pos.x - deepStartPos.x, state.pos.z - deepStartPos.z) : 0
+    const deepModeOrHeard = process.env.ND_OW_DEEP_LAVA === '1' || !!lastHeard
+    const hasFoodDeep = (typeof FOOD !== 'undefined' && have(FOOD) > 0) || (state.food ?? 20) >= 12
+    const wellSuppliedDeep = have('water_bucket') > 0 && !!lighter() &&
+      (have(pickStoneRe) >= 2 || (sit.pickLeft ?? 0) >= 150) &&
+      hasFoodDeep &&
+      !(typeof skyLavaSeen !== 'undefined' && skyLavaSeen && !skyLavaSeen.hint)
+    const keepSweepingDeep = deepModeOrHeard && wellSuppliedDeep && deepSwept >= 40 && dryRuns < 3
+    const timedOutDay = deepElapsedMs >= 300000 && !sit.night && !keepSweepingDeep
+    if ((dryRuns >= (keepSweepingDeep ? 3 : 2) || timedOutDay) && !sit.surface && typeof toSurface === 'function') {
       ;(deepCast as any)._dryRuns = 0
       log(timedOutDay
         ? `литьё глубоко: ${Math.round(deepElapsedMs / 60000)} мин на глубине без портала днём — поднимаюсь наверх для поиска/смены сектора`
-        : 'литьё глубоко: 2 сухих прохода на глубине без лавы — поднимаюсь наверх для смены сектора')
+        : 'литьё глубоко: сухие проходы на глубине без лавы — поднимаюсь наверх для смены сектора')
       await toSurface()
     }
   }

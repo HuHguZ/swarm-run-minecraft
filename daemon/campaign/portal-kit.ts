@@ -12,7 +12,7 @@ import { structureValue } from './scout'
 import { graphFact, intelligence } from './strategy-bridge'
 import * as gameClock from '../src/game-clock'
 let castKitSupplyFailure = ''
-let castSourceRecoveryFailure = ''
+let castSourceRecoveryFailure: any = null
 let failedSurfaceWaterLeg = ''
 
 // Воду действительно видели с поверхности. Ценим выход к ней против такого же перехода на рассвете.
@@ -69,20 +69,37 @@ async function castForKit (params) {
   // Nearby remembered lava can be a flow or hidden from this view; distance alone cannot admit another cast.
   if (process.env.ND_CAST_SOURCE_RECOVER === '1' && known.lava && r.status !== 'interrupted' && !died && !strategyInterrupted &&
       /^не вижу лавы-источника/.test(String(r.detail?.stopped || ''))) {
-    const viewKey = () => JSON.stringify([state.dimension, state.pos && ['x', 'y', 'z'].map(axis => Math.floor(state.pos[axis])), known.lava, sit.work])
-    if (castSourceRecoveryFailure === viewKey()) return { ...r, detail: { ...r.detail, retryBlocked: true } }
+    // W183 (w182-l3 s4@56..63m): check <=12-bl. radial proximity (no grid-boundary aliasing!) so 1-2 bl. shifts
+    // around a flowing hillside lava waterfall don't re-run explore(30s) 5+ times on the same non-source flow!
+    const nearSrcFail = () => {
+      const f = castSourceRecoveryFailure
+      if (!f || typeof f !== 'object' || f.dim !== state.dimension || f.sealed !== !!(sit.work && sit.work.sealed)) return false
+      if (!state.pos || !f.pos || !f.lava) return false
+      const dPos = Math.hypot(state.pos.x - f.pos.x, state.pos.y - f.pos.y, state.pos.z - f.pos.z)
+      const dLava = Math.hypot(known.lava.x - f.lava.x, (known.lava.y ?? state.pos.y) - f.lava.y, known.lava.z - f.lava.z)
+      return dPos <= 12 && dLava <= 12
+    }
+    if (nearSrcFail()) return { ...r, detail: { ...r.detail, retryBlocked: true } }
     log('литьё: лава в памяти, источника отсюда нет — новая точка обзора, бюджет 30 с')
     const view = await act('explore', { block: 'lava', lavaSource: true, newView: true, radius: 24,
       stepDistance: 8, surface: !!sit.surface, timeoutSeconds: 30 })
     if (view.status === 'interrupted' || died || strategyInterrupted) return view
     if (view.detail?.found === 'lava') {
-      castSourceRecoveryFailure = ''
+      castSourceRecoveryFailure = null
       r = await act('portal', args)
     }
-    if (r.status !== 'interrupted' && !died && !strategyInterrupted && /^не вижу лавы-источника/.test(String(r.detail?.stopped || ''))) castSourceRecoveryFailure = viewKey()
+    if (r.status !== 'interrupted' && !died && !strategyInterrupted && /^не вижу лавы-источника/.test(String(r.detail?.stopped || ''))) {
+      castSourceRecoveryFailure = {
+        dim: state.dimension,
+        sealed: !!(sit.work && sit.work.sealed),
+        pos: state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null,
+        lava: known.lava ? { x: known.lava.x, y: known.lava.y ?? (state.pos ? state.pos.y : 0), z: known.lava.z } : null
+      }
+    }
   }
   if (process.env.ND_OW_KIT_FRAME !== '0' && one && r.status !== 'interrupted' && !died && !strategyInterrupted &&
       /места на берегу нет|лавы со столба не достать|лавы в досягаемости нет/.test(String(r.detail?.stopped || ''))) {
+    const castPos = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
     const supplyKey = () => JSON.stringify([state.pos, have('iron_ingot'), have('raw_iron'), have(/bucket$/), r.detail?.site, r.detail?.stopped])
     if (have(/bucket$/) < 2 && castKitSupplyFailure !== supplyKey()) {
       const s = await intelligence.environment.observe()
@@ -106,7 +123,15 @@ async function castForKit (params) {
         if (have(/bucket$/) < 2) castKitSupplyFailure = supplyKey()
       }
     }
-    if (have(/bucket$/) >= 2) return act('portal', { ...params, one: undefined, hint: undefined })
+    if (have(/bucket$/) >= 2) {
+      // W183 (w182-l3 s2@123m): smelt/craft/mine(crafting_table) stepped 1-3 bl. back behind tunnel wall,
+      // causing 2-bucket portal(cast) to return "не вижу лавы-источника" and blacklist a valid lava lake!
+      if (castPos && state.pos && Math.hypot(state.pos.x - castPos.x, state.pos.y - castPos.y, state.pos.z - castPos.z) >= 0.8) {
+        const back = await act('goto', { x: Math.round(castPos.x), y: Math.round(castPos.y), z: Math.round(castPos.z), range: 1, surface: false, timeoutSeconds: 20 })
+        if (back && (back.status === 'interrupted' || died || strategyInterrupted)) return back
+      }
+      return act('portal', { ...params, one: undefined, hint: undefined })
+    }
     return r
   }
   if (one && r.status !== 'interrupted' && !died && have(/bucket$/) >= 2 && /места на берегу нет/.test(String(r.detail?.stopped || ''))) {

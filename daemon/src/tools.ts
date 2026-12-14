@@ -147,8 +147,11 @@ function install (bot) {
     }
     if (ctl?.aborted) throw new Error('прервано')
     // A covered search may walk an already open passage, but must return for supply before a slow hand dig.
+    // W165 (w164-l3-fullrun s1@54m): soft/hoe/axe/shovel blocks (e.g. nether_wart_block, shroomlight, stems)
+    // do not benefit from pickaxes and must NEVER trigger a false BASTION_SEARCH_SUPPLY!
+    const nonPickMat = !!(block?.material && /^mineable\/(hoe|axe|shovel)$/.test(String(block.material)) && !block.harvestTools)
     if (bot._ndBastionSearchReserve && /^(minecraft:)?the_nether$/.test(bot.game?.dimension) &&
-        breakable(block) && toolKindFor(block.name) === 'pickaxe' &&
+        breakable(block) && !nonPickMat && toolKindFor(block.name) === 'pickaxe' &&
         bot.inventory.items().some(it => /^(iron|diamond|netherite)_pickaxe$/.test(it.name)) && !bestFor(bot, block).item) {
       throw new Error(`BASTION_SEARCH_SUPPLY: no expendable tool for visible ${block.name}; preserve the gold-harvesting pick`)
     }

@@ -123,7 +123,12 @@ export async function escapeWater (bot, ctl, { timeoutMs = 25000, visibleOnly = 
           opened = true
           try {
             if (budget) bot.clearControlStates()
-            if (budget && bot.ndPlayPolicy?.mode === 'speedrun' && !bot.entity.onGround && owAirEmergency(bot)) {
+            // W137/s14: застрявший под потолком с малым воздухом — bracing-копка потолка (блок под ноги + прыжок),
+            // даже без ND_OW_DEATH_WATER: owAirEmergency требовал флаг, и на полном/средном воздухе столб в воде
+            // не вставал, а карман за потолком не вскрывался (колодец у затопленного колодца, 46 мин осцилляции).
+            const bracedStuck = !bot.entity.onGround && airTicks(bot) <= 8 * 15
+            if ((budget && bot.ndPlayPolicy?.mode === 'speedrun' && !bot.entity.onGround && owAirEmergency(bot)) ||
+                (budget && bracedStuck)) {
               await braceRoofDig(bot, ctl, roof, Math.min(lifeTicks() * 50, deadline - gameClock.now()))
               if (ctl.aborted || gameClock.now() >= deadline) break
               if (!headWet(bot) || !lazyPick().blockSeen(bot, roof.position)) continue
