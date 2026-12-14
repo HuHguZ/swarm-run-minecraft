@@ -326,7 +326,10 @@ function prepareSlot (s, { seed, fresh, world }: any) {
     motd: `NeuroDown farm ${s.i}`,
     'max-players': Number(process.env.FARM_MAX_PLAYERS) || (Number.isInteger(savedCapacity) && savedCapacity > 0 ? savedCapacity : 6),
     // FARM_VIEW_DISTANCE (12.10, арена: Колизей 160×160 — с края до края дальше 8 чанков, боты не видели игрока).
-    'view-distance': Number(process.env.FARM_VIEW_DISTANCE) || 8,
+    // W143/W158 прорисовка (AGENTS.md, правило 12.12.2026): выкрутить загрузку чанков выше дефолта — легально
+    // (настройка живого игрока); видно только загруженные чанки (край прорисовки), не сквозь стены.
+    // Дефолт 12 чанков (192 бл.) — баланс для 4×400 TPS; управляется через FARM_VIEW_DISTANCE (8..24).
+    'view-distance': Math.min(24, Math.max(8, Number(process.env.FARM_VIEW_DISTANCE) || 12)),
     'simulation-distance': 8,
     'spawn-protection': 0,
     'online-mode': 'false',
@@ -597,6 +600,11 @@ async function cmdRun (args, sceneArgs) {
     const keepPhase = (extra.ND_NIGHT_KIT_SNAPSHOT ?? process.env.ND_NIGHT_KIT_SNAPSHOT) === '1' &&
       (extra.KEEP_STATE ?? process.env.KEEP_STATE) === '1'
     if (path.basename(scene) === 'try-lab-fresh.js' && !keepPhase) checkedReply('time set 1000', await slotRcon(slot(i), 'time set 1000'))
+    // W158: опциональный детерминированный спавн для контролируемых A/B (до входа игрока в свежий мир).
+    const deterministicSpawn = (extra.DETERMINISTIC_SPAWN ?? process.env.DETERMINISTIC_SPAWN) === '1'
+    if (deterministicSpawn && !keepPhase) {
+      checkedReply('gamerule respawn_radius 0', await slotRcon(slot(i), 'gamerule respawn_radius 0'))
+    }
     const ticks = await configureTick(command => slotRcon(slot(i), command), rate)
     const st = readState()
     if (st.slots?.[i]) { st.slots[i].tickRate = rate; writeState(st) }

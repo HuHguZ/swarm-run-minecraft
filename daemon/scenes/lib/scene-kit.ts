@@ -298,6 +298,29 @@ function connect (url = process.env.ND_WS || 'ws://127.0.0.1:8765', { followCloc
 
 // ------------------------------------------------------------------ the kit
 
+// W158: единый разбор соли ГСЧ для /random reset: одиночный int, per-slot список «s1,s2,s3,s4»,
+// или детерминированная соль от номера слота при DETERMINISTIC_SPAWN=1; без флагов — случайная.
+function resolveRngSeed (seed: unknown, { slot = process.env.FARM_SLOT, deterministic = false }: { slot?: unknown; deterministic?: boolean } = {}): number {
+  let raw = seed
+  if (typeof raw === 'string' && raw.includes(',')) {
+    const parts = raw.split(',').map(x => x.trim())
+    const slotNum = Math.trunc(Number(slot))
+    const idx = Number.isSafeInteger(slotNum) && slotNum >= 1 ? (slotNum - 1) % parts.length : 0
+    raw = parts[idx]
+  }
+  if (raw != null && String(raw).trim() !== '') {
+    const salt = Math.trunc(Number(raw))
+    if (!Number.isSafeInteger(salt) || Math.abs(salt) > 2 ** 31 - 1) throw new ArenaError(`соль ГСЧ «${seed}» — не int`)
+    return salt
+  }
+  if (deterministic) {
+    const slotNum = Math.trunc(Number(slot))
+    const offset = Number.isSafeInteger(slotNum) && slotNum >= 0 ? slotNum : 1
+    return 15800 + offset
+  }
+  return Math.floor(Math.random() * 2 ** 31)
+}
+
 function createKit ({ call, heard = [], logFile = DEFAULT_LOG, player = 'NeuroDown', replyMs = 6000 }: any = {} as Record<string, any>) {
   if (typeof call !== 'function') throw new ArenaError('набору нужен call(method, params) — RPC демона')
   const serverLog = createServerLog(logFile, player)
@@ -453,9 +476,13 @@ function createKit ({ call, heard = [], logFile = DEFAULT_LOG, player = 'NeuroDo
   // В Аду — отдельной командой: у Paper последовательности могут быть свои у каждого мира, лишний сброс той же солью безвреден.
   // Ответ «Reset N random sequence(s)» сервер в журнал не пишет (RandomCommand: sendSuccess(…, false)) — он только в чате
   // тела, поэтому через RPC ask. Соль — int (resetAllSequencesAndSetNewDefaults(…, int, boolean, boolean)).
-  async function randomReset (seed: unknown = process.env.RNG_SEED) {
-    const salt = seed != null && String(seed).trim() !== '' ? Math.trunc(Number(seed)) : Math.floor(Math.random() * 2 ** 31)
-    if (!Number.isSafeInteger(salt) || Math.abs(salt) > 2 ** 31 - 1) throw new ArenaError(`соль ГСЧ «${seed}» — не int`)
+  async function randomReset (seed?: unknown) {
+    const useDefault = seed === undefined
+    const raw = useDefault ? process.env.RNG_SEED : seed
+    const salt = resolveRngSeed(raw, {
+      slot: process.env.FARM_SLOT,
+      deterministic: useDefault && process.env.DETERMINISTIC_SPAWN === '1'
+    })
     for (const dim of [null, 'the_nether']) {
       const command = inWorld(dim, `random reset * ${salt}`)
       const r = await call('ask', { command, match: 'random sequence', ms: replyMs })
@@ -560,6 +587,6 @@ function classify (rec: any = {} as Record<string, any>, text = '') {
 export {
   MAX_CMD, MAX_FILL, MAX_FORCELOAD_CHUNKS, DEFAULT_LOG, LANES,
   ArenaError, checkCommand, inWorld, normBox, volume, splitBox, chunkSpan, lane,
-  createServerLog, describe, connect, createGameBot, createKit, sleep,
+  createServerLog, describe, connect, createGameBot, resolveRngSeed, createKit, sleep,
   campaignFacts, deathCause, mainDeathCause, classify
 }

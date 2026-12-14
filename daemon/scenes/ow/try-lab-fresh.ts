@@ -45,6 +45,8 @@ const KEEP_INV = process.env.KEEP_INV === 'true' || process.env.KEEP_INV === '1'
 const START_Y = process.env.START_Y !== undefined && process.env.START_Y !== '' ? Number(process.env.START_Y) : null
 // KEEP_STATE=1 — сцена со снимка перед этапом (16.10): мир, тело, рюкзак и время суток — как в снимке; только /random reset и правила.
 const KEEP_STATE = process.env.KEEP_STATE === '1'
+// DETERMINISTIC_SPAWN=1 (W158): фиксированный спавн (gamerule respawn_radius 0) + стабильная per-slot соль ГСЧ для A/B.
+const DETERMINISTIC_SPAWN = process.env.DETERMINISTIC_SPAWN === '1'
 // A replacement KIT is a separate laboratory fixture; preserve snapshot position, health and day phase.
 const KIT_REPLACE = process.env.KIT_REPLACE === '1'
 const STEPS = ['kit', 'portal', 'nether', 'rods', 'pearls', 'eyes', 'endportal', 'end', 'dragon']
@@ -111,13 +113,16 @@ async function scene () {
     }
   }
   // Сиды мира и копии мира независимы только со сброшенными последовательностями ГСЧ (AGENTS.md: ферма).
-  await kit.randomReset()
+  const rngSeed = await kit.randomReset()
   await kit.cmd('/gamemode survival')
   await kit.setDifficulty('normal')
   // Правило пользователя 02.10: в боевом режиме спидрана инвентарь при смерти не сохраняется — смерть = провал прогона.
   // KEEP_INV=true — старые серии (до 02.10 17:15) для сравнения.
   await kit.gamerule('keep_inventory', KEEP_INV ? 'true' : 'false')
   await kit.gamerule('send_command_feedback', 'true')
+  if (DETERMINISTIC_SPAWN && !KEEP_STATE) {
+    await kit.gamerule('respawn_radius', '0')
+  }
   if (!KEEP_STATE) {
     await kit.cmd('/clear @s')
     await kit.cmd('/effect clear @s')
@@ -170,6 +175,7 @@ async function scene () {
   // HUNGER=1 — голод на секунду (сытость ~15): без естественного лечения, как ночью в сериях.
   if (process.env.HUNGER === '1') { await kit.cmd('/effect give @s minecraft:hunger 1 200'); await sleep(1500) }
   if (process.env.HEALTH) await kit.cmd(`/damage @s ${Math.max(0, 20 - Number(process.env.HEALTH))} minecraft:generic`)
+  return rngSeed
 }
 
 async function status () {
@@ -194,13 +200,15 @@ async function main () {
     }
   }
   const t0 = gameClock.now()
+  let rngSeed: unknown = null
   for (let k = 0; ; k++) {
-    try { await scene(); break } catch (e) {
+    try { rngSeed = await scene(); break } catch (e) {
       if (k >= 3 || !/Timeout waiting for|chunks/.test(String(e.message))) throw e
       await sleep(8000)
     }
   }
   await sleep(1000)
+  const startPos = DETERMINISTIC_SPAWN ? ((await status()).pos || null) : null
   const size = logSize()
   const dragonKill = UNTIL === 'dragon' ? kit.serverLog.followDragonKill(size) : () => null
   const clog = OUT.replace(/\.jsonl$/, '') + '-' + new Date().toISOString().slice(11, 19).replace(/:/g, '') + '.campaign.log'
@@ -276,6 +284,8 @@ async function main () {
     ...(START_Y !== null ? { startY: START_Y } : {} as Record<string, any>),
     keepInv: KEEP_INV,
     map: mapLevel,
+    ...(DETERMINISTIC_SPAWN ? { deterministicSpawn: true, ...(startPos ? { startPos } : {} as Record<string, any>) } : {} as Record<string, any>),
+    ...(typeof rngSeed === 'number' && Number.isSafeInteger(rngSeed) ? { rngSeed } : {} as Record<string, any>),
     ...(process.env.MAP_LAVA === '1' ? { lavaHint } : {} as Record<string, any>),
     ok,
     minutes: Math.round((gameClock.now() - tc) / 6000) / 10,
