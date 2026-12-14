@@ -245,10 +245,34 @@ function wire (this: Session): void {
     bot.on('respawn', () => { bot._ndBodyTrail = []; bot._ndLastDryGround = null })
     // Падение в выкопанную клетку перед следующей копкой — не проезжать её (steerIntoDig выше). Узлы — живой массив
     // pathfinder'а (path_update отдаёт тот же массив, что он сдвигает по ходу).
+    // Глубина пустоты под клеткой (только загруженные — глаза клиента); жидкости падение останавливают.
+    const voidDepthBelow = (p) => {
+      let depth = 0, y = p.y - 1
+      while (depth < 8) {
+        let b = null
+        try { b = bot.blockAt(new Vec3(p.x, y, p.z)) } catch {}
+        if (!b || b.boundingBox !== 'empty' || /^(water|lava|bubble_column)$/.test(b.name)) break
+        depth++; y--
+      }
+      return depth
+    }
+    // Сухой путь сбоку (воздух + твёрдый пол рядом на моём уровне) — есть куда уйти вместо колонны.
+    const dryLateral = () => {
+      const feet = bot.entity.position.floored()
+      return [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dz]) => {
+        let air = null, floor = null
+        try { air = bot.blockAt(feet.offset(dx, 0, dz)); floor = bot.blockAt(feet.offset(dx, -1, dz)) } catch {}
+        return !!air && air.boundingBox === 'empty' && !!floor && floor.boundingBox === 'block'
+      })
+    }
     bot.on('physicsTick', () => {
       try {
         const nodes = this.pathNodes
         if (!nodes || !nodes.length || !bot.pathfinder || !bot.pathfinder.isMoving()) return
+        // W138/s11: под ботом глубокая пустота и есть сухой путь сбоку — не вести в колонну узла над
+        // бездной и не гасить управление при падении в пустоту (клатч/сторож падения справятся сам):
+        // руль в колонну над 52-блочной пропастью — смерть (падение y 12.7 → −39, клатч молчал).
+        if (voidDepthBelow(bot.entity.position.floored()) > 4 && dryLateral()) return
         const c = steerIntoDig(bot.entity, nodes[0])
         if (!c) return
         bot.look(c.yaw, bot.entity.pitch, true).catch(() => {})

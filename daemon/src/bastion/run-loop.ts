@@ -1,7 +1,7 @@
 // Бастион (bastion()) — цикл добычи и торга (прежний while в bastion()): каждый оборот — шаги по порядку; шаг возвращает
 // 'next' (следующий оборот), 'stop' (конец цикла; с bx.ret — возврат этого итога из bastion()) или ничего (дальше).
 import {
-  log, sleep, xyz, mobs, seesMob, goals, walkGoal, gameClock, reachSet, threatens, takeGoldBlock, inLava, lavaEscape,
+  log, sleep, xyz, mobs, seesMob, goals, gameClock, reachSet, threatens, takeGoldBlock, inLava, lavaEscape,
   lavaEscapeDeep, makeIronPick, countOf, Vec3, unpackGold, keyOf, goldWorn, nearestTrader, survey, nextTarget, lootChest
 } from './take-gold-block'
 import { towerScan, routeGold } from './tower-scan'
@@ -21,14 +21,72 @@ const MINE_STEPS: ((bx: BastionRun) => Turn | Promise<Turn>)[] = [
 ]
 
 export async function mineLoop (bx: BastionRun) {
-  const { ctl, deadline } = bx
-  turn: while (!ctl.aborted && gameClock.now() < deadline - 12000) {
-    await new Promise<void>(resolve => setImmediate(resolve)) // оборот без ввода-вывода не держит пакеты (см. sealedGold)
-    for (const step of MINE_STEPS) {
-      const r = await step(bx)
-      if (r === 'stop') break turn
-      if (r === 'next') continue turn
+  const { ctl, deadline, bot } = bx
+  // W198 (w197-l3 s4@134.7м: без золотой брони bastion просел с hp=20 до hp=1 до тактического срыва → flee: DIED):
+  // без золотой брони держим 200мс сторож хп <= 12, чтобы немедленно прерывать внутренний closedBore/entry/sealedGold и выходить лечиться!
+  const sub: any = { aborted: !!ctl.aborted, onAbort: [] as (() => void)[] }
+  const forwardAbort = () => {
+    if (sub.aborted) return
+    sub.aborted = true
+    for (const cb of sub.onAbort) { try { cb() } catch {} }
+  }
+  ctl.onAbort?.push(forwardAbort)
+  let unarmoredLowHp = false
+  let bruteCloseBail = false
+  const setInt = typeof gameClock?.setInterval === 'function' ? gameClock.setInterval : (typeof setInterval === 'function' ? setInterval : null)
+  const clrInt = typeof gameClock?.clearInterval === 'function' ? gameClock.clearInterval : (typeof clearInterval === 'function' ? clearInterval : null)
+  const watch = setInt ? setInt(() => {
+    if (sub.aborted || ctl.aborted) return
+    const hasGold = typeof goldWorn === 'function' ? goldWorn(bot) : true
+    // W200 + W203 (w199-l3 s1@44.7м; w200-l25 s1 / w201-l25 s4: порог 10 бл. рвал bastion() через щель/из закрытого штрека с 0 зол.бл.!):
+    // экстренный обрыв срабатывает ТОЛЬКО если тело НЕ запечатано в своём закрытом штреке, а брут в <=6.5 бл. по прямому лучу и на нашем этаже (|dy|<=3.5)!
+    const mePosW = bot?.entity?.position
+    const ownSetW = bx.st?.sealedState?.own
+    const inSealedOwnW = !!(mePosW && ownSetW && typeof ownSetW.has === 'function' && !bx.st?.sealedState?.exposed &&
+      ownSetW.has(`${Math.floor(mePosW.x)},${Math.floor(mePosW.y)},${Math.floor(mePosW.z)}`))
+    const bruteInLosClose = !inSealedOwnW && typeof mobs === 'function' && typeof seesMob === 'function' &&
+      mobs(bot, 'piglin_brute', 6.5).some(e =>
+        (!mePosW || !e?.position || Math.abs(e.position.y - mePosW.y) <= 3.5) && seesMob(bot, e)
+      )
+    if (bruteInLosClose) {
+      bruteCloseBail = true
+      forwardAbort()
+      try { bot.pathfinder?.setGoal?.(null) } catch {}
+      return
     }
+    if (!hasGold && (bot.health ?? 20) <= 12) {
+      unarmoredLowHp = true
+      forwardAbort()
+      try { bot.pathfinder?.setGoal?.(null) } catch {}
+    }
+  }, 200) : null
+  const prevCtl = bx.ctl
+  bx.ctl = sub
+  try {
+    turn: while (!sub.aborted && !ctl.aborted && gameClock.now() < deadline - 12000) {
+      await new Promise<void>(resolve => setImmediate(resolve)) // оборот без ввода-вывода не держит пакеты (см. sealedGold)
+      for (const step of MINE_STEPS) {
+        let r: Turn
+        try {
+          r = await step(bx)
+        } catch (err) {
+          if (unarmoredLowHp || bruteCloseBail) break turn
+          throw err
+        }
+        if (r === 'stop' || unarmoredLowHp || bruteCloseBail) break turn
+        if (r === 'next') continue turn
+      }
+    }
+    if (bruteCloseBail && !bx.ret) {
+      bx.ret = report(bx, 'брут рядом (<=6.5 бл. по лучу) — немедленный выход')
+    } else if (unarmoredLowHp && !bx.ret) {
+      bx.ret = report(bx, `без золотой брони хп ${Math.round(bot.health ?? 0)} <= 12 — выхожу лечиться`)
+    }
+  } finally {
+    bx.ctl = prevCtl
+    if (watch != null && clrInt) clrInt(watch)
+    const idx = ctl.onAbort?.indexOf(forwardAbort) ?? -1
+    if (idx >= 0) ctl.onAbort.splice(idx, 1)
   }
 }
 
@@ -36,7 +94,12 @@ export async function mineLoop (bx: BastionRun) {
 async function stepSafe (bx: BastionRun): Promise<Turn> {
   const { session, ctl, bot, st, mode } = bx
   if (inLava(bot)) { if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); return 'next' }
-  if ((bot.health ?? 20) < 8) { bx.ret = report(bx, `хп ${Math.round(bot.health)} — ухожу лечиться`); return 'stop' }
+  const hasGold = typeof goldWorn === 'function' ? goldWorn(bot) : true
+  const minHp = hasGold ? 8 : 13
+  if ((bot.health ?? 20) < minHp) {
+    bx.ret = report(bx, `${hasGold ? '' : 'без золотой брони '}хп ${Math.round(bot.health)} — ухожу лечиться`)
+    return 'stop'
+  }
   await eatIfHungry(session, ctl)
   if (await answerAttack(session, ctl, st)) return 'next'
   if (await bruteDefense(session, ctl, st)) return 'next'
@@ -125,7 +188,12 @@ async function stepGoldOver (bx: BastionRun): Promise<Turn> {
       const g = A.gearOf([5, 6, 7, 8].map(i => bot.inventory.slots[i]))
       const wr = bruteWalkRisk(brutesNear, { threatens: b => threatens(bot, b, reach), nearTrader: b => !!tr && b.position.distanceTo(tr.e.position) < 14,
         hit: A.afterArmor(13, g.armor, g.tough), hp: bot.health ?? 20 })
-      if (!wr.go || memBruteAtTrader) { log('бартер: к торговцам — брут', { ...wr, brutes: brutesNear.length, memBruteAtTrader }); await hunker(session, ctl, st, 'брут рядом — к торговцам не иду').catch(() => null); st.lastBarter = 'брут рядом'; return 'stop' }
+      if (!wr.go || memBruteAtTrader) {
+        log('бартер: к торговцам — брут', { ...wr, brutes: brutesNear.length, memBruteAtTrader })
+        await hunker(session, ctl, st, 'брут рядом — к торговцам не иду').catch(() => null)
+        st.lastBarter = 'брут рядом'
+        return 'stop'
+      }
     }
     if (!tr || bx.barterWalks >= 8) { st.lastBarter = st.lastBarter || 'пиглинов рядом нет'; return 'stop' }
     bx.barterWalks++
@@ -161,7 +229,7 @@ async function stepSealed (bx: BastionRun): Promise<Turn> {
         for (const [cx, cy, cz] of (P?.chests || [])) {
           const v = bp.toWorld(c, cx, cy, cz)
           const k = keyOf(v)
-          if (!st.chestSeen.has(k) && !st.looted.has(k)) st.chestSeen.set(k, { pos: v, seen: gameClock.now(), pred: true, hyp: c.hyp })
+          if (!st.chestSeen.has(k) && !st.looted.has(k)) st.chestSeen.set(k, { pos: v, seen: gameClock.now(), pred: true, wall: c, hyp: c.hyp })
         }
       }
     }
@@ -248,6 +316,22 @@ async function stepSealed (bx: BastionRun): Promise<Turn> {
       bx.goldPhaseEnd = gameClock.now()
       return 'next'
     }
+    // W149-P2: «копать по шаблону зол.ячейки, а не горизонтальные зонды». Если бастион узнан кусками
+    // (st.pieces), но pred пуст (фокус стёр цели без стены / goldEvidence неclaimed), севаем зол.ячейки
+    // шаблона (bastion-pieces.goldDigest по jar 1.21.11) в pred — штрек/stepPredicted копат известное золото
+    // в ячейках структуры, а не слепые горизонтальные зонды в центр (W149 r3/s1: зонды «по шаблону ничего не дал»).
+    if (blind && st.pred.size === 0 && st.gold.size === 0 && Array.isArray(st.pieces) && st.pieces.length && !st.tplSeeded) {
+      st.tplSeeded = true
+      const bp: typeof import('.././bastion-pieces') = require('.././bastion-pieces')
+      const refuted = HF.refutedOf(bot)
+      const cells = bp.goldDigest(st.pieces.filter((c: any) => !refuted.pieces.has(HF.pieceKey(c))))
+      let n = 0
+      for (const { pos, piece, wall } of cells) {
+        const k = keyOf(pos)
+        if (!st.pred.has(k) && !st.gold.has(k)) { st.pred.set(k, { pos, piece, rank: (wall && wall.slot != null ? 100 + wall.slot : 1), wall }); n++ }
+      }
+      if (n) { log('бастион: зол.ячейки шаблона → pred (копать по шаблону, не зонды)', { pieces: st.pieces.length, pred: st.pred.size }); return 'next' }
+    }
     return sealedSurvey(bx)
   }
 }
@@ -309,7 +393,7 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
   // shortcut: три перехода только по видимому полу; если не хватит, добавить поиск по пеленгам.
   // Вслепую — и с золотом не ходить по бастиону открыто: бруты бьют при любом золоте (g4-9-1: обзор по двору на ботинках —
   // брут, смерть на 3-й мин); обзор — зондом закрытого штрека ниже.
-  if (goldWorn(bot) && bx.vantage < 3 && !(require('.././nether-cover') as typeof import('.././nether-cover')).blind()) {
+  if (bx.vantage < 3 && !(require('.././nether-cover') as typeof import('.././nether-cover')).blind() && goldWorn(bot)) {
     const eyes: typeof import('.././perception/eyes') = require('.././perception/eyes')
     const view = { blockAt: pos => eyes.seesNow(bot, pos) ? bot.blockAt(pos) : null }
     const me = bot.entity.position.clone()
@@ -348,10 +432,19 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
   // Проецируем цель зонда на 24–28 бл. ВГЛУБЬ массива кирпичей (probe 1 — прямо через стену, probe 2..4 — фланги ±55°/+110°).
   const NC: typeof import('.././nether-cover') = require('.././nether-cover')
   const centerDist0 = center ? Math.hypot(center.x - bot.entity.position.x, center.z - bot.entity.position.z) : 999
-  // W36 (w35-l25-ne-run s2/s3/s4): если тело уже у/внутри чернитных стен бастиона (st.bricks.size > 0 или <= 36 бл.),
+  // W158 + W160 + W196 (w195-l25 s2@33.8..34.9, s4@41.7): на входе (probes === 0) принимаем бастион до 42 бл.
+  // (раньше жёсткий порог >32 бл. за 4с отбрасывал бастион как «не узнан» без единого зонда!);
+  // уже начатый внутри зонд не обрываем (w159-l25 s4@19м) — следующий зонд направляем обратно к center.
+  if (NC.blind() && center && (st.probes || 0) === 0 && centerDist0 > 42 && !st.bricks.size && !st.gold.size && !st.pred.size) {
+    log('бастион: слишком далеко для зонда (>42 бл.) — подход выполняет stages/nether', { dist: Math.round(centerDist0) })
+    st.sealedDone = true
+    st.notRecognized = true
+    return 'stop'
+  }
+  // W36 + W196: если тело уже у/внутри чернитных стен бастиона (st.bricks.size > 0 или <= 44 бл.),
   // даём до 6 закрытых зондов (включая честный пеленг F3-пирога chest и спуск на этажи y=44..56), чтобы найти видимые
   // gold_block / chest даже без совпадения шаблона pieces!
-  const maxProbes = (st.bricks.size > 0 || centerDist0 <= 36) ? 6 : 3
+  const maxProbes = (st.bricks.size > 0 || centerDist0 <= 44) ? 6 : 3
   if (NC.blind() && (st.probes || 0) < maxProbes && gameClock.now() < deadline - 30000) {
     // W22 (w21-l2-bastion s3/s4): докрафтить каменные кирки из blackstone/cobblestone перед зондом;
     // если каменных нет и у единственной железной осталось <= 40 взмахов — не тратить её на слепой зонд, беречь под золото!
@@ -363,20 +456,49 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
       st.sealedDone = true
       return 'stop'
     }
-    // W43 (w42-l2-bastion s3: 6 зондов по 36 шагов сожгли 346 взмахов чернита 381→35 до добычи золота!):
-    // ограничиваем слепой обзор бюджетом <= 90 копок, когда каменных кирок мало, чтобы беречь прочность на золото и будку бартера.
+    // W43 + W161: перед отменой обзора при lowUses < 40 сначала пробуем докрафтить каменную кирку из чернита в рюкзаке.
     if ((st.surveyDug || 0) >= 90 && TN.lowUses(bot) < 40 && !st.gold.size && !st.pred.size) {
-      log('бастион: бюджет слепого обзора исчерпан (90 копок) — берегу кирки под добычу и торг', { surveyDug: st.surveyDug, probes: st.probes || 0, lowUses: TN.lowUses(bot) })
-      st.sealedDone = true
-      st.notRecognized = true
-      return 'stop'
+      if (TN.pickBudget?.(bot, session.mcData)?.craftable > 0 && typeof TN.restockPicks === 'function') {
+        try { await TN.restockPicks(session, ctl, 2) } catch {}
+      }
+      if (TN.lowUses(bot) < 40) {
+        log('бастион: бюджет слепого обзора исчерпан (90 копок) — берегу кирки под добычу и торг', { surveyDug: st.surveyDug, probes: st.probes || 0, lowUses: TN.lowUses(bot) })
+        st.sealedDone = true
+        st.notRecognized = true
+        return 'stop'
+      }
     }
     // W17C-5: перед зондом к центру бастиона — проверить видимого брута, и рвать зонд на устье с брутом в ≤14 бл.
     if (await bruteDefense(session, ctl, st)) return 'next'
     st.probes = (st.probes || 0) + 1
-    const pieAim = st.probes >= 2 ? bastionChestPieAim(bot, bot.entity.position, st.pieYaws || [], 28) : null
-    if (pieAim) { (st.pieYaws ||= []).push(pieAim.yaw) }
-    const aim = pieAim || probeTarget(bot.entity.position, center, st.bricks, st.probes)
+    // W161 (w160-l3 s2@y=33): на уровне моря лавы/пола бастиона (y<=36) без подъёма зонд копает под полом бастиона;
+    // на зонде >=2 без целей делаем безопасный закрытый подъём на 8 бл. вверх к комнатам/сундукам (y=41..46).
+    const centerDistPre = center ? Math.hypot(center.x - bot.entity.position.x, center.z - bot.entity.position.z) : 0
+    if (bot.entity.position.y <= 36 && st.probes >= 2 && !(st.lowAscended) && (st.bricks.size > 0 || centerDistPre <= 36) &&
+        !st.gold.size && !st.pred.size && !ctl.aborted && mobs(bot, 'piglin_brute', 14).length === 0 &&
+        gameClock.now() < deadline - 30000) {
+      st.lowAscended = true
+      try {
+        const buildMod: any = require('.././build')
+        if (typeof buildMod.digUp === 'function') {
+          const y0 = bot.entity.position.y
+          const upRes = await buildMod.digUp(session, ctl, { blocks: 8, mcData: session.mcData }).catch(() => ({ dug: 0 }))
+          const rose = Math.max(0, bot.entity.position.y - y0)
+          log('бастион: подъём из нижнего уровня (y<=36) к этажам бастиона', { fromY: Math.round(y0), toY: Math.round(bot.entity.position.y), rose: Math.round(rose), dug: upRes?.dug || 0 })
+          if (rose >= 3) { survey(bot, st, 56); st.probes = Math.max(0, st.probes - 1); return 'next' }
+        }
+      } catch {}
+    }
+    // W149-P1 + W196: pie-детект сундуков (F3-пирог «рядом сундуки») с probes>=1 при <= 44 бл. и кирке в руках.
+    const pieCenterDist = center ? Math.hypot(center.x - bot.entity.position.x, center.z - bot.entity.position.z) : 999
+    const hasPick = ((bot.inventory && bot.inventory.items && bot.inventory.items()) || []).some((i: any) => /^(stone|iron|diamond|netherite)_pickaxe$/.test(i.name))
+    const pieAim = (st.probes >= 1 && pieCenterDist <= 44 && hasPick) ? bastionChestPieAim(bot, bot.entity.position, st.pieYaws || [], 28) : null
+    // W161 (w160-l3 s4): НЕ баним pieAim.yaw до выполнения зонда — иначе после короткого зонда в 12 шагов
+    // следующий зонд отворачивает ОТ сундука! Фиксируем yaw в st.pieYaws после зонда (при застревании или >=2 проходах).
+    // W160 (w159-l25 s4@19м): если предыдущий зонд увёл тело >24 бл. от центра, следующий зонд возвращаем к центру бастиона.
+    const aim = (st.probes >= 2 && center && pieCenterDist > 24 && !st.bricks.size)
+      ? probeTarget(bot.entity.position, center, null, 1)
+      : (pieAim || probeTarget(bot.entity.position, center, st.bricks, st.probes))
     const targets = () => st.gold.size + [...st.chestSeen.keys()].filter(k => !st.looted.has(k)).length
     // W29 + W33 + W35 + W36 + W45 (w44-l2-bastion s3@y65, s4@y54 Treasure: золото на y=33..45 не было видно с y=54!):
     // с зонда >= 2 при y > 44 спускаемся до y=40 и даём запас шагов floorDescend + 8, чтобы пробить стену в ядро Treasure.
@@ -392,15 +514,22 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
     // W49 (w48-l25-ne-run s3: 36 мин на y=68..70 над бастионом (-75,71,10), т.к. highCeilingDescend требовал y>=72!):
     // спускаемся до y=42 уже с y>=62 в пределах 40 бл. от бастиона.
     const midCeilingDescend = highCeilingDescend > 0 ? highCeilingDescend : (bot.entity.position.y >= 62 && centerDist <= 40 ? Math.min(20, Math.floor(bot.entity.position.y - 42)) : 0)
+    // W148-P3 + W161: на y<=48 не стаскивать зонд 2 вниз к y=41 (w160-l3 s4@y=48) — сначала даём зондам 1..3 пройти по уровню/пирогу, спуск на зонде >=4.
+    const treasureDescend = bot.entity.position.y <= 48 && (st.bricks.size > 0 || centerDist <= 36) &&
+      st.probes >= 4 && !targets() && !st.pred.size
+      ? Math.min(10, Math.max(2, Math.floor(bot.entity.position.y - 38)))
+      : 0
     const deepFloorDescend = highCeilingDescend > 0
       ? highCeilingDescend
       : midCeilingDescend > 0
         ? midCeilingDescend
         : floorDescend > 0
           ? Math.max(floorDescend, Math.min(16, Math.floor(bot.entity.position.y - 42)))
-          : (st.probes >= 2 && bot.entity.position.y > 46 && (st.bricks.size > 0 || centerDist <= 36) ? Math.min(16, Math.floor(bot.entity.position.y - 42)) : 0)
+          : treasureDescend > 0
+            ? treasureDescend
+            : (st.probes >= 3 && bot.entity.position.y > 50 && (st.bricks.size > 0 || centerDist <= 36) ? Math.min(16, Math.floor(bot.entity.position.y - 42)) : 0)
     const probeSteps = Math.min(36, Math.max(st.probes <= 1 ? 22 : 16, Math.ceil(centerDist) + 10))
-    const cappedProbeSteps = Math.min(probeSteps, st.probes <= 1 ? 16 : 12)
+    const cappedProbeSteps = pieAim ? Math.min(24, probeSteps) : Math.min(probeSteps, st.probes <= 1 ? 16 : 12)
     const effectiveProbeSteps = deepFloorDescend > 0 ? Math.max(cappedProbeSteps, Math.min(24, deepFloorDescend + 8)) : cappedProbeSteps
     // W50 (treasure 0/30: на y=62..71 на 1-м зонде не тратить все шаги на вертикальный спуск до y=42 мимо базальтовых
     // колонн mid_wall на y=53..85 — спускаемся до 10 бл. и оставляем >=14 горизонтальных шагов вглубь стены бастиона!):
@@ -430,6 +559,14 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
       }, stop: v => !!(v && (v.seen > 0 || v.brute))
     })
     st.surveyDug = (st.surveyDug || 0) + (r?.dug || 0)
+    if (pieAim && aim === pieAim) {
+      const bucket = Math.round(((pieAim.yaw % 360) + 360) % 360 / 25)
+      st.pieYawRuns = st.pieYawRuns || {}
+      st.pieYawRuns[bucket] = (st.pieYawRuns[bucket] || 0) + 1
+      if ((r?.moved || 0) < 4 || r?.danger || st.pieYawRuns[bucket] >= 2) {
+        ;(st.pieYaws ||= []).push(pieAim.yaw)
+      }
+    }
     if (st.supplyNeeded) return 'stop'
     // W30 (w29-l25-ne-run s2: на Y=81 digDownInPlace встал на lavaBelow/под полом air с down=0, moved=0 → «не узнан»):
     // если спуск не прошёл без опасности, сразу пробить горизонтальный зонд в стену без descendFirst!
@@ -462,12 +599,15 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
     }
     survey(bot, st, 56)
     log('бастион: штреком к центру', { n: st.probes, aim: `${aim.x},${aim.z}`, ok: r.ok, moved: r.moved, down: r.down, mouths: r.mouths, corridor: r.corridor, gold: st.gold.size, chests: st.chestSeen.size, pred: st.pred.size, why: r.why, at: r.at })
-    // W34 (w33-l25-ne-run slot-4: (4,66,25) в 39 бл. от бастиона (43,69,26), closedBore встал на шаге 0 «на открытом: ни вниз
-    // (сторона закрыта), ни в стену» → moved:0 → «бастион не узнан»): в золотой броне без видимого брута/хоглина подойти
-    // открыто до ~12 бл. к стене бастиона (walkUnlessBrute рвётся при появлении брута), после чего closedBore войдёт в стену.
+    // W203 (w202-l25 s2@9..36м: 3× по 450–695с на одной клетке (10,62,61) с moved=0, down=0 → сжёг 30 мин и все кирки!):
+    // считаем подряд нулевые зонды (0 сдвига, 0 спуска, 0 целей); после 3 нулевых подряд (сохраняя пробу 3-го угла W160/W170)
+    // выходим сразу вместо ещё 3 пустых зондов × 115с!
+    const probeProgressed = (r?.moved || 0) > 0 || (r?.down || 0) > 0 || targets() > 0 || st.pred.size > 0
+    st.zeroProbes = probeProgressed ? 0 : (st.zeroProbes || 0) + 1
+    // W34 + W158 + W196: открытый подход к стене ТОЛЬКО в золотой броне и без видимого брута/хоглина (внутри <= 42 бл.).
     if (!r.moved && !r.down && !r.danger && !ctl.aborted && !targets() && !st.pred.size &&
         /на открытом: ни вниз/.test(String(r.why || '')) && center && centerDist > 16 && !st.openApproachTried &&
-        goldWorn(bot) && !mobs(bot, 'piglin_brute', 20).some(e => seesMob(bot, e)) &&
+        centerDist <= 42 && goldWorn(bot) && !mobs(bot, 'piglin_brute', 20).some(e => seesMob(bot, e)) &&
         !mobs(bot, 'hoglin', 16).some(e => seesMob(bot, e)) && gameClock.now() < deadline - 25000) {
       st.openApproachTried = true
       const beforeOpen = bot.entity.position.clone()
@@ -476,18 +616,24 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
       let wOpen: any = null
       try {
         wOpen = await walkUnlessBrute(session, ctl, new goals.GoalNear(center.x, center.y, center.z, 12),
-          Math.min(20000, deadline - gameClock.now() - 20000), { dig: false })
+          Math.min(25000, deadline - gameClock.now() - 20000), { dig: false })
       } finally { bot._ndLavaStrict = strict }
       if (!ctl.aborted && session.bot === bot) survey(bot, st, 56)
       const movedOpen = beforeOpen.distanceTo(bot.entity.position)
       log('бастион: открытый подход к стене (штрек на открытом не пошёл)', { ok: !!(wOpen && wOpen.ok), moved: Math.round(movedOpen * 10) / 10, gold: st.gold.size, chests: st.chestSeen.size })
       if (movedOpen >= 4 || targets() || st.pred.size) {
+        st.zeroProbes = 0
         st.probes = Math.max(0, (st.probes || 1) - 1)
         return 'next'
       }
     }
-    // W47 (w46-l2-bastion s2@1..16м: на уступе (12,80,96) в 5 бл. от бастиона closedBore не пошёл «на открытом: ни вниз»,
-    // а W34 требовал centerDist > 16 → 15 мин стоял на одном месте с целыми кирками!): сдвигаемся пешком вдоль стены в золотой броне.
+    if ((st.zeroProbes || 0) >= 3 && !targets() && !st.pred.size) {
+      log('бастион: 3 зонда подряд без сдвига и целей — завершаю слепой обзор раньше, чтобы не сжигать кирки на одной клетке', { probes: st.probes, zeroProbes: st.zeroProbes, centerDist: Math.round(centerDist) })
+      st.sealedDone = true
+      st.notRecognized = true
+      return 'stop'
+    }
+    // W47 + W158: сдвиг с уступа крыши вдоль стены — ТОЛЬКО в золотой броне и без видимого брута/хоглина.
     if (!r.moved && !r.down && !r.danger && !ctl.aborted && !targets() && !st.pred.size &&
         /на открытом: ни вниз/.test(String(r.why || '')) && center && centerDist <= 16 && !st.ledgeShiftTried &&
         goldWorn(bot) && !mobs(bot, 'piglin_brute', 20).some(e => seesMob(bot, e)) &&
@@ -509,6 +655,13 @@ async function sealedSurvey (bx: BastionRun): Promise<Turn> {
       }
     }
     if (r.moved || r.down || targets() || st.pred.size) return 'next'
+    // W160 + W170 (w159-l25 s4@7м, w169-l25 s4@26..27м 4× «бастион не узнан» за 2с в 17 бл. от видимых кирпичей):
+    // когда кирпичи бастиона уже видны (st.bricks.size > 0), не обрываться после 1-го зонда даже на «на открытом: ни вниз»,
+    // пока не опробованы минимум 3 угла зонда (±55° в соседнюю стену); на голом открытом без кирпичей (W158-5) — стоп сразу.
+    const openLedgeExhausted = /на открытом: ни вниз/.test(String(r.why || '')) &&
+      (st.bricks.size === 0 || (st.probes || 0) >= 3)
+    if ((st.probes || 0) < maxProbes && !ctl.aborted && !st.supplyNeeded && !r.danger &&
+        !openLedgeExhausted && gameClock.now() < deadline - 30000) return 'next'
     // W18-2: в открытый двор (yardFallback) переходить ТОЛЬКО при реально видимых золотых блоках/сундуках (targets() > 0),
     // НИКОГДА по одному лишь st.bricks.size > 0 — иначе stepVantage уводит тело на 11 бл. вниз к бруту (w17c-l2-bastion s3).
     const brutesNear = mobs(bot, 'piglin_brute', 16).some(e => seesMob(bot, e))
@@ -608,6 +761,17 @@ async function stepVantage (bx: BastionRun): Promise<Turn> {
   const { session, ctl, bot, st, mode, points } = bx
   // W18-2: yardFallback вслепую — только уже видимое золото/сундуки, не слепой спуск по кирпичам в глубь бастиона с брутами.
   if (st.yardFallback) { bx.goldPhaseEnd = gameClock.now(); return 'stop' }
+  // W149-P5: не открывать открытый обзор при видимом бруте <= 14 бл. (r3/s1 погиб Piglin Brute при открытом
+  // обзоре) и при видимом гасте (r2/s3 погиб от огненного шара при блукании). Брут/гаст — отход/hunker/щит
+  // (bruteDefense в stepSafe), а не открытый обход; ждём оборот, пока они не видны.
+  const bruteOpen = mobs(bot, 'piglin_brute', 14).some(e => seesMob(bot, e))
+  const ghastOpen = mobs(bot, 'ghast', 24).some(e => seesMob(bot, e))
+  if (bruteOpen || ghastOpen) {
+    bx.idle = (bx.idle || 0) + 1
+    if (bx.idle >= 3) { bx.goldPhaseEnd = gameClock.now(); return 'stop' }
+    await sleep(1000)
+    return 'next'
+  }
   const me = bot.entity.position
   // Граница обхода: видимый кирпич бастиона вдали от того, где уже стоял
   st.been.push(me.clone())

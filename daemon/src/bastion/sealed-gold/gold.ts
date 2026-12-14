@@ -195,6 +195,17 @@ export async function sgWindow (sg: SealedRun, tk: SealTick): Promise<Turn> {
   // не ломать новый золотой блок (злит пиглинов в ±16 бл.), если хп < 12 или злой пиглин уже вплотную (<=6 бл.) при свежей злости.
   const recentGoldAngerAny = !!(st.lastBreak && gameClock.now() - st.lastBreak < 31000)
   const closeAngryPiglins = recentGoldAngerAny ? mobs(bot, 'piglin', 6).filter(e => !isBaby(bot, e) && !admiring(e)) : []
+  // W176 (w175-l2-bastion s1@12.5м): если уже >=72 слитков (8+ блоков) в сумке и вскрытие окна (tk.opens)
+  // выходит на пиглинов в 16 бл. при активной злости — НЕ ломаем рискованный 9–11-й блок, запечатываемся и идём в бартер!
+  const baggedWindowGold = bot?.inventory && typeof countOf === 'function' ? countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block') : 0
+  if (tk.opens && baggedWindowGold >= 72 && recentGoldAngerAny && mobs(bot, 'piglin', 16).filter(e => !isBaby(bot, e) && !admiring(e)).length > 0) {
+    if (S.exposed && typeof sealBody === 'function' && !sg.ctl.aborted) {
+      await sealBody(bot, S).catch(() => null)
+      S.exposed = SL.exposure(bot, S.own).length > 0
+    }
+    log('штрек: >=72 сл. уже в сумке — не вскрываю новое окно к злым пиглинам, ухожу в бартер', { baggedWindowGold, hp: Math.round(bot.health ?? 0) })
+    return 'stop'
+  }
   if ((bot.health ?? 20) < 12 || closeAngryPiglins.length > 0) {
     st.skip.set(tk.t.k, gameClock.now() + 31000)
     log('штрек: мало хп или злой пиглин вплотную — золото отложил', { at: tk.t.k, hp: Math.round(bot.health ?? 0), closePiglins: closeAngryPiglins.length })
@@ -325,6 +336,12 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
         S.exposed = SL.exposure(bot, S.own).length > 0
       } else if (SL.exposure(bot, S.own).length) {
         await hunker(session, ctl, st, 'золото: заплатка не встала')
+        // W176 (w175-l2-bastion s1@12.5м): и при !fastSafe дозакрываем тело sealBody до выхода, чтобы не отдавать
+        // открытый пролом 3 злым пиглинам в refuge!
+        if (typeof sealBody === 'function' && !ctl.aborted && SL.exposure(bot, S.own).length) {
+          await sealBody(bot, S).catch(() => null)
+          S.exposed = SL.exposure(bot, S.own).length > 0
+        }
         S.fails.push('золото: заплатка не встала'); return 'stop'
       }
       for (let i = 0; i < 8 && countOf(bot, 'gold_block') <= had; i++) await sleep(100)

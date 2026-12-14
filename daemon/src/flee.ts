@@ -761,10 +761,26 @@ async function smartFlee (session, ctl, { timeoutMs = 12000, safeDist = 14, reas
 async function pearlOut (bot, hs, arena = null, cheaperThan = Infinity, goals = []) {
   const pearl = bot.inventory.items().find(i => i.name === 'ender_pearl')
   if (!pearl || !throwMod.canSurvivePearl(bot)) return null
+  // W132/8: жемчуг нужен на очки Энда; при keepInv=false смерть обнуляет забег. Бросаем только при целом
+  // резерве или прямой угрозе жизни (лава/огонь без FR/низкое хп) — с явным логом съёма резерва.
+  const hop: typeof import('./pearl-hop') = require('./pearl-hop')
+  const resv = hop.pearlReserve(bot)
+  const frEffect = bot.registry?.effectsByName?.FireResistance || bot.registry?.effectsByName?.fire_resistance
+  const burning = !!(bot.entity?.isOnFire || (bot as any).isOnFire) && !(frEffect && bot.entity?.effects?.[frEffect.id])
+  const lifeThreat = !!bot.entity?.isInLava || burning || (bot.health ?? 20) <= 6
+  if (resv.afterThrow < 0 && !lifeThreat) {
+    console.log(`[pearl-reserve] flee.pearlOut: не бросаем — жемчуг ${resv.pearls}, очки ${resv.eyes} (нужно ещё ${resv.need}), остаток после броска ${resv.afterThrow}`)
+    return null
+  }
+  if (resv.afterThrow < 0) console.log(`[pearl-reserve] flee.pearlOut: аварийный съём резерва — жемчуг ${resv.pearls}, остаток после броска ${resv.afterThrow} (резерв на очки ${resv.need}), угроза жизни`)
   const price = (tp, land) => {
     if (!insideArena(tp, arena)) return -Infinity
-    const cost = descentCost(bot, hs, tp, goals, (require('./pearl-hop') as typeof import('./pearl-hop')).pearlDamage(bot), land?.ticks ?? 0)
+    // W132/8: враг в клетке посадки — перенос в него урон/смерть; другое направление, штраф за близость.
+    const mob = hop.mobAtLand(bot, tp, 1.5)
+    if (mob && mob.cell.equals(tp.floored())) return -Infinity
+    const cost = descentCost(bot, hs, tp, goals, hop.pearlDamage(bot), land?.ticks ?? 0)
       + edgeRisk(bot, tp) * 3 + enclosure(bot, tp) * 2
+      + (mob && mob.d <= 2.5 ? (2.5 - mob.d) * 4 : 0)
     return cost < cheaperThan ? -cost : -Infinity
   }
   const pick = throwMod.escapePick(bot, price)
@@ -779,6 +795,7 @@ async function pearlOut (bot, hs, arena = null, cheaperThan = Infinity, goals = 
     await bot.equip(pearl, 'hand')
     const r = await throwMod.throwAt(bot, null, {
       item: bot.heldItem,
+      who: 'flee.pearlOut', skill: 'flee',
       // В прыжке на месте, если так перенесёт в более тихое место (06.10: +0.42 к вертикали — на 30 % дальше).
       jump: 'auto',
       pick: ctx => { const q = pick(ctx); return q && Number.isFinite(q.sc) ? q : null }
@@ -831,4 +848,4 @@ function mobAvoidance (bot) {
 }
 const MOB_AVOID_CAP = 60
 
-export { smartFlee, hostilesAround, shaken, pickDirection, escapeRoute, edgeRisk, enclosure, runLength, insideArena, mobAvoidance, DOCTRINE, creeperSwelling }
+export { smartFlee, hostilesAround, shaken, pickDirection, escapeRoute, edgeRisk, enclosure, runLength, insideArena, mobAvoidance, DOCTRINE, creeperSwelling, pearlOut }

@@ -179,15 +179,19 @@ export async function stepAwayFromPortal (session, ctl, bot, deadline) {
   return { moved: bot.entity.position.distanceTo(start) >= 1.0, portals: portals.length, distAfter }
 }
 
-// Страж измерения и клетки портала для штрека (tunnelTo): 4 с в nether_portal телепортируют в Обычный мир;
-// проверяем каждые 200 мс, чтобы прервать ход до телепорта и сразу выйти, если мир сменился.
-async function portalWatch (bot, ctl, run) {
+// Страж измерения, клетки портала и критического урона без золотой брони для штрека (tunnelTo):
+// 4 с в nether_portal телепортируют в Обычный мир; без брони (W178 w177-l3 s4@38.2м: hp 20→4 от пиглина)
+// немедленно рвём ход при hp<=12 или потере >=4 хп за отрезок, чтобы не дотерпеть до hp=4!
+async function portalWatch (bot, ctl, run, opts: { unarmored?: boolean } = {}) {
+  const hp0 = bot.health ?? 20
   let alarm = ''
   let timer = null
   const sub = Object.create(ctl, { aborted: { get: () => ctl.aborted || !!alarm } })
   const watch = () => {
+    const hpNow = bot.health ?? 20
     if (!inNether(bot)) alarm = 'покинул Ад'
     else if (inPortalCell(bot)) alarm = 'в клетке портала'
+    else if (opts.unarmored && (hpNow <= 12 || hpNow <= hp0 - 4)) alarm = `удар без брони (хп ${Math.round(hpNow)})`
     if (alarm) { try { bot.pathfinder?.setGoal?.(null) } catch {} ; return }
     timer = gameClock.setTimeout(watch, 200)
   }
@@ -208,6 +212,17 @@ export async function goldFirst (session, ctl, p: any = {}) {
   const craftReserveMs = Math.min(25000, Math.floor(totalMs * 0.3))
   const nuggets = () => countOf(bot, 'gold_nugget') + 9 * countOf(bot, 'gold_ingot') + 81 * countOf(bot, 'gold_block')
   const out: any = { ores: 0, legs: 0, nuggets0: nuggets(), worn: T.goldWorn(bot), tried: [] }
+  // W147-fix2 (пробел в логинге): маркеры навыка ([gold-first]/разведка руды) шли через console.log и в
+  // campaign.log не попадали вовсе — демон и кампания разные процессы, campaign.log видит лишь итог RPC
+  // (строки act: stopped/note). Решения проб/разведки веду через journal демона (session.journal) и итоговый
+  // note, который act печатает в campaign.log, — срабатывание разведки становится видно в логах прогона.
+  const probeLog: string[] = []
+  const decide = (what, o) => {
+    log(what, o)
+    const line = `${what} ${JSON.stringify(o)}`
+    probeLog.push(line)
+    try { session.journal?.append('разведка', line, bot.entity && bot.entity.position) } catch {}
+  }
   // W13-2a: в Обычном мире (или Энде) ne_gold_first не ищет nether_gold_ore — немедленный выход.
   if (!inNether(bot)) {
     out.leftNether = true
@@ -237,11 +252,16 @@ export async function goldFirst (session, ctl, p: any = {}) {
     if (seenFoes.length > 200) seenFoes.splice(0, seenFoes.length - 200)
   }
   // look: только оглядеться (до укрытия прибытия: из кармана в толще руды не видно — n82: «руды не видно» ×4); найденное — в память глаз.
-  if (p.look) { const e = bot._ndEyes; for (let i = 0; i < 6 && e; i++) e.sweep({ rays: 1500, maxMs: 40 }); notice(); return { looked: true, ores: E.nearest(bot, 'nether_gold_ore', { max: 12, maxDist: 40 }).length } }
-  // W13-2a: перед началом добычи отойти от своего портала Ада (4-5 бл.), чтобы не шагнуть обратно в Обычный мир.
+  if (p.look) { const e = bot._ndEyes; for (let i = 0; i < 6 && e; i++) e.sweep({ rays: 1500, maxMs: 40 }); notice(); return { looked: true, ores: E.nearest(bot, 'nether_gold_ore', { max: 12, maxDist: 40 }).length, foes: seenFoes.length } }
+  // W13-2a + W159: отход от портала — только если не замурован в ne_burrow рядом со стражей (иначе шаг 5 бл.
+  // выводит голого бота из укрытия прямо на пиглинов, w158 s3@109м). Внутри клетки портала — короткий nudge.
   const knownPortals = portalCellsNear(bot, 4)
-  const portalClear = await stepAwayFromPortal(session, ctl, bot, deadline)
-  if (portalClear.moved) out.portalCleared = portalClear
+  if (inPortalCell(bot)) {
+    await nudgeOutOfPortal(bot, ctl, knownPortals)
+  } else if (T.goldWorn(bot) || (openSafe(bot) && !bruteNear(seenFoes, bot.entity.position, 24))) {
+    const portalClear = await stepAwayFromPortal(session, ctl, bot, deadline)
+    if (portalClear.moved) out.portalCleared = portalClear
+  }
   // 25 с (или 30% короткого бюджета) в конце — на слитки и ботинки (верстак): n84-int7 — 36/36 к сроку, ботинок нет.
   while (!T.goldWorn(bot) && !ctl.aborted && gameClock.now() < deadline - craftReserveMs) {
     if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
@@ -269,26 +289,50 @@ export async function goldFirst (session, ctl, p: any = {}) {
     // копятся за вызов; руда — не дальше 40 бл. от места прибытия (дальше — дело поиска бастиона, а не ботинок).
     notice()
     const nearPortals = [...knownPortals, ...portalCellsNear(bot, 6)]
-    const cand = [...sight.visibleOf(bot, [oreId], 32, { max: 12 }).map(b => b.position),
-      ...E.nearest(bot, 'nether_gold_ore', { max: 16, maxDist: 40 }).map(r => new Vec3(r.x, r.y, r.z))]
+    // W148-P1: руда, найденная пробой разведки (ex.at), — увидена глазами бота, а не «память прибытия». Отходная
+    // проба уходит от руды, и найденная руда >40 бл. от home0 раньше молча пропадала по bound прибытия (:286).
+    // Теперь она в cand и копка идёт закрытым штреком (:354-376), а не стоп «золотой руды не видно и в памяти нет».
+    const exFound = !!(out.explored && out.explored.found && out.explored.oreAt)
+    const probeOre = exFound ? new Vec3(out.explored.oreAt.x, out.explored.oreAt.y, out.explored.oreAt.z) : null
+    const visibleNowList = sight.visibleOf(bot, [oreId], 32, { max: 12 }).map(b => b.position)
+    const visibleNowKeys = new Set(visibleNowList.map(q => `${q.x},${q.y},${q.z}`))
+    const biomeHere = (() => {
+      try {
+        const b = bot.blockAt?.(bot.entity.position.floored())
+        return String(b?.biome?.name || '')
+      } catch { return '' }
+    })()
+    const avoidDeepMemDrop = !T.goldWorn(bot) && (/crimson_forest/.test(biomeHere) || bruteNear(seenFoes, bot.entity.position, 24))
+    const cand = [...visibleNowList,
+      ...E.nearest(bot, 'nether_gold_ore', { max: 16, maxDist: 40 }).map(r => new Vec3(r.x, r.y, r.z)),
+      ...(probeOre ? [probeOre] : [])]
       .filter(q => !tried.has(q.x + ',' + q.y + ',' + q.z) && bot.blockAt(q)?.name === 'nether_gold_ore' && !bruteNear(BM.spots(bot), q, 12) && !bruteNear(posts, q, 10) &&
-        !bruteNear(seenFoes, q, 10) && !bastionSeen.some(b => b.distanceTo(q) < 6) && !nearPortals.some(pc => pc.distanceTo(q) < 3) && q.distanceTo(home0) <= (openAllowed ? 64 : 40))
+        !bruteNear(seenFoes, q, 10) && !bastionSeen.some(b => b.distanceTo(q) < 6) && !nearPortals.some(pc => pc.distanceTo(q) < 3) &&
+        !(avoidDeepMemDrop && !visibleNowKeys.has(`${q.x},${q.y},${q.z}`) && Math.floor(bot.entity.position.y) - q.y > 8) &&
+        (q.distanceTo(home0) <= (openAllowed ? 64 : 40) || (probeOre && q.equals(probeOre))))
       .sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position))
-    // ND_BAST2_OPEN_GOLD или nearBoots (>=18 самородков): руды не видно — до 1–2 коротких разведок ногами за рудой, пока стражи не видно.
+    // ND_BAST2_OPEN_GOLD или nearBoots (>=18 самородков): руды не видно — до 1–2 коротких разведок ногами за рудой,
+    // только пока стражи не видно/не слышно И не помним врагов прибытия в 24 бл. (W159: не вылазить из ne_burrow
+    // голым на 0 самородках в crimson_forest к 4 пиглинам — w158 s3@110.5м!).
     const maxExplores = openGold ? 2 : 1
     const minExploreMs = openGold ? 60000 : 25000
-    if (!cand.length && openAllowed && (out.explores || 0) < maxExplores && openSafe(bot) && deadline - gameClock.now() > minExploreMs) {
+    const arrivalFoesNear = bruteNear(seenFoes, bot.entity.position, 24)
+    if (!cand.length && openAllowed && (out.explores || 0) < maxExplores && openSafe(bot) && !arrivalFoesNear && deadline - gameClock.now() > minExploreMs) {
       out.explores = (out.explores || 0) + 1
       const expSec = Math.min(60, Math.max(20, Math.round((deadline - gameClock.now() - craftReserveMs) / 1000)))
       const w = await watched(bot, ctl, sub => (require('./actions') as typeof import('./actions')).explore(session, sub, { block: 'nether_gold_ore', radius: 32, stepDistance: 24, timeoutSeconds: expSec }))
       const ex: any = w.result || {}
-      out.explored = { found: !!ex.found, note: w.alarm || w.err || ex.note, at: ex.now }
+      out.explored = { found: !!ex.found, note: w.alarm || w.err || ex.note, at: ex.now, oreAt: ex.found ? (ex.at || null) : null }
       if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
       if (w.alarm === 'в клетке портала') { await nudgeOutOfPortal(bot, ctl); continue }
       if (w.alarm) break
       continue
     }
-    if (!cand.length) { out.stopped = 'золотой руды не видно и в памяти нет'; break }
+    if (!cand.length) {
+      if (arrivalFoesNear) decide('разведка руды отложена', { safe: false, arrivalFoes: seenFoes.length })
+      out.stopped = arrivalFoesNear ? 'стража рядом на прибытии — открытый поиск руды без брони отменён' : 'золотой руды не видно и в памяти нет'
+      break
+    }
     const ore = cand[0]
     tried.add(`${ore.x},${ore.y},${ore.z}`)
     const before = nuggets()
@@ -304,21 +348,34 @@ export async function goldFirst (session, ctl, p: any = {}) {
     if (safe) {
       const op = await openOre(session, ctl, bot, ore, deadline)
       const got = nuggets() - before
-      if (got > 0) out.ores += op.dug || 1
+      if (got > 0) {
+        out.ores += op.dug || 1
+        // W188 (w187-l3 s2@57.6м): ломка nether_gold_ore злит всех пиглинов в ±16 на 600 тиков (30с)
+        // независимо от golden_boots — запоминаем окно агра на теле бота.
+        bot._ndGoldAngerUntil = gameClock.now() + 32000
+      }
       out.open = (out.open || 0) + 1
       out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, open: true, ok: op.ok, why: op.why, dug: op.dug, got })
       if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
+      if (!T.goldWorn(bot) && (bot.health ?? 20) <= 12) { out.stopped = `хп ${Math.round(bot.health ?? 0)} — сперва лечение`; break }
       if (op.why === 'в клетке портала') { await nudgeOutOfPortal(bot, ctl); continue }
       if (op.ok || got > 0 || ctl.aborted) continue
     }
     // Штрек по Аду целится в круг 3 бл. (последний кусок: допуск ≥ 3) — к руде вплотную добирает короткий закрытый план.
-    const tw = await portalWatch(bot, ctl, sub => tunnel.tunnelTo(session, sub, ore, { radius: 3, bonus: true, deadline: Math.min(deadline, gameClock.now() + 90000) }).catch(e => ({ ok: false, why: e.message })))
+    // W167 (w166-l3-fullrun s3@35..37м): без золотой брони строго noBreach:true (не проламывать стену норы вниз в открытый crimson_forest к хоглинам!).
+    const unarmoredNow = !T.goldWorn(bot)
+    const tw = await portalWatch(bot, ctl, sub => tunnel.tunnelTo(session, sub, ore, { radius: 3, bonus: true, noBreach: unarmoredNow, avoidPiglins: unarmoredNow, deadline: Math.min(deadline, gameClock.now() + 90000) }).catch(e => ({ ok: false, why: e.message })), { unarmored: unarmoredNow })
     const tr: any = tw.result || { ok: false, why: tw.alarm || tw.err }
     out.legs++
     if (!inNether(bot) || tw.alarm === 'покинул Ад') {
       out.leftNether = true
       out.stopped = 'покинул Ад'
       out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: false, why: 'покинул Ад', got: nuggets() - before })
+      break
+    }
+    if (unarmoredNow && (tw.alarm?.startsWith('удар без брони') || (bot.health ?? 20) <= 12)) {
+      out.stopped = `хп ${Math.round(bot.health ?? 0)} — сперва лечение`
+      out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: false, why: tw.alarm || out.stopped, got: nuggets() - before })
       break
     }
     if (tw.alarm === 'в клетке портала') {
@@ -329,17 +386,27 @@ export async function goldFirst (session, ctl, p: any = {}) {
     }
     if (tr.ok) tr.dig = await digOre(session, ctl, bot, ore, tr.own, deadline)
     const got = nuggets() - before
-    if (got > 0) out.ores += tr.ores || 1
+    if (got > 0) {
+      out.ores += tr.ores || 1
+      bot._ndGoldAngerUntil = gameClock.now() + 32000
+    }
     out.tried.push({ ore: { x: ore.x, y: ore.y, z: ore.z }, ok: tr.ok, why: tr.why, ores: tr.ores, dig: tr.dig, got })
     if (!inNether(bot)) { out.leftNether = true; out.stopped = 'покинул Ад'; break }
     if (out.legs >= 30) { out.stopped = 'много заходов'; break }
   }
   if (!out.leftNether && inNether(bot) && !T.goldWorn(bot) && nuggets() >= 36) out.armed = await T.armGold(session, ctl).catch(() => false)
+  if (out.ores > 0) bot._ndGoldAngerUntil = Math.max(bot._ndGoldAngerUntil || 0, gameClock.now() + 32000)
   out.worn = T.goldWorn(bot)
   out.nuggets = nuggets()
   out.tried = out.tried.slice(-6)
   log('итог', out)
-  return { ...out, note: out.worn ? `Золото на теле (${out.ores} руд, самородков ${out.nuggets})` : `Золотой брони нет: самородков ${out.nuggets}/36; ${out.stopped || 'время'}` }
+  // W147-fix2: маркер разведки в итоговом note — act печатает note в campaign.log (канал демона→кампания),
+  // чтобы срабатывание/итог разведки был виден в логах прогона, а не только в console.log демона.
+  const stoppedHasProbe = /^разведка руды/.test(String(out.stopped || ''))
+  const probeNote = out.probes && !stoppedHasProbe
+    ? `разведка руды: ${out.probes} проб${out.explored ? ` (${out.explored.found ? 'руда найдена' : 'не найдена'})` : ''}`
+    : ''
+  return { ...out, probeLog, note: out.worn ? `Золото на теле (${out.ores} руд, самородков ${out.nuggets})` : `Золотой брони нет: самородков ${out.nuggets}/36; ${[probeNote, out.stopped || 'время'].filter(Boolean).join('; ')}` }
 }
 
 // ND_BAST2_OPEN_GOLD: стражи золота на виду (пиглин, хоглин в 20; брут в 24 — сенсор пиглина 16 бл. + запас) или слышны ближе 8 за
@@ -362,10 +429,11 @@ async function watched (bot, ctl, run) {
   let timer = null
   const sub = Object.create(ctl, { aborted: { get: () => ctl.aborted || !!alarm } })
   const watch = () => {
+    const hpNow = bot.health ?? 20
     if (!inNether(bot)) alarm = 'покинул Ад'
     else if (inPortalCell(bot)) alarm = 'в клетке портала'
     else if (!openSafe(bot)) alarm = 'стража на виду'
-    else if ((bot.health ?? 20) < hp0 - 1) alarm = 'удар на открытом'
+    else if (hpNow <= 12 || hpNow < hp0 - 1) alarm = 'удар на открытом'
     if (alarm) { try { bot.pathfinder.setGoal(null) } catch {} ; return }
     timer = gameClock.setTimeout(watch, 200)
   }
@@ -385,8 +453,11 @@ async function openOre (session, ctl, bot, ore, deadline) {
   if (w.alarm || w.err) return { ok: false, why: w.alarm || w.err }
   if (ctl.aborted || gameClock.now() > deadline) return { ok: false, why: 'прервано' }
   if (!openSafe(bot)) return { ok: false, why: 'стража на виду' }
-  const r: any = await A.mine(session, ctl, { block: 'nether_gold_ore', count: 6, radius: 6, avoidPiglinAggro: true }).catch(e => ({ error: e.message }))
-  return { ok: !!r.dug, dug: r.dug || 0, why: r.error || r.stopped }
+  // W178 (w177-l3 s4@38.2м): A.mine раньше шла без watched() и могла добывать до 6 руд на открытом
+  // пока пиглин бил голого бота до hp=4! Оборачиваем A.mine в watched() — обрываем мгновенно при пиглине или ударе.
+  const wm = await watched(bot, ctl, sub => A.mine(session, sub, { block: 'nether_gold_ore', count: 6, radius: 6, avoidPiglinAggro: true }).catch(e => ({ error: e.message })))
+  const r: any = wm.result || {}
+  return { ok: !!r.dug, dug: r.dug || 0, why: wm.alarm || wm.err || r.error || r.stopped }
 }
 
 // Вплотную к руде (sealed.plan к соседней клетке, свои клетки штрека), сломать её через видимую грань: видимая руда — в стене у открытого,

@@ -3,7 +3,7 @@
 // вход со вскрытием, закапывание, путь ко входу ногами, исполнение плана. Порядок — SG_STEPS в bastion/sealed-gold.ts.
 import { log, sleep, xyz, mobs, seesMob, goals, gameClock, angerSet, Vec3 } from '../take-gold-block'
 import { walkUnlessBrute } from '../booth-trade'
-import { burrow, sealBody, hunker } from '../defense'
+import { burrow, sealBody, hunker, bruteDefense } from '../defense'
 import { type SealedRun, type SealTick, type Turn, routeRetryAt } from './state'
 
 // План штрека: вслепую — мир по шаблону гипотез (видимое — как есть, скрытое — символ куска), иначе — живой мир.
@@ -62,9 +62,15 @@ export function noteRouteStop (sg: SealedRun, tk: SealTick, r: any, ex: any, fro
   log('штрек: повтор стопа — цель отложена', { count, why: ex.why, targets: reached, seconds: 600 })
 }
 
-// ND_BASTION_HYP_FOCUS: ноги штрека не ниже y33 — пол бастиона y32, под ним море лавы y31 (nbf53-5408: штрек к гнезду стены ушёл на y30,
-// торг из него вскрыл лаву — смерть с 108 слитками). Цели и старт ниже 33 — прежний нижний край.
-const lowY = ys => process.env.ND_BASTION_HYP_FOCUS !== '0' && Math.min(...ys) >= 33 ? 33 : 5
+// ND_BASTION_HYP_FOCUS + W191 (w190-l25 s4@33.3м: в Treasure-бастионе на y=33 штрек вскрыл ров лавы у (55,33,31)):
+// держим нижний край штрека на y>=35 (над лавовым рвом y=31..33), опускаясь ниже только если сами цели/старт уже ниже!
+const lowY = ys => {
+  if (process.env.ND_BASTION_HYP_FOCUS === '0') return 5
+  const mn = Math.min(...ys)
+  if (mn >= 35) return 35
+  if (mn >= 34) return 34
+  return mn >= 33 ? 33 : 5
+}
 
 export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, session, ctl, st, S, SL } = sg
@@ -77,9 +83,18 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
   tk.feet = feet
   const me = feet()
   let starts
-  // W17-1b + W21: если пеший подход ко входу провалился хоть раз (walkFails >= 1, w20-l2-bastion s1:
-  // «ко входу: No path to the goal!» после шага ne_recover вне S.own) — планируем штрек напрямую из me.
-  const inTunnel = (S.own.has(SL.keyV(me)) && !S.exposed) || (S.walkFails || 0) >= 1
+  // W17-1b + W21 + W175 + W192 (w174-l3 s4@70м; w191-l25 s1@21.5м: вслепую бот пошёл 20 бл. по открытому двору
+  // (-93,40,16 → -104,56,3) и погиб от Piglin Brute!): при st.goldless или при бруте рядом/в памяти планируем
+  // закрытый штрек СТРОГО от текущей клетки me (без открытого подхода), а иначе вслепую ограничиваем открытый
+  // подход <=10 бл. по XZ и <=4 бл. по Y!
+  const bruteMemoryNear = (() => {
+    try {
+      const bm: typeof import('../../brute-memory') = require('../../brute-memory')
+      return bm.riskNear(bot, me).count > 0
+    } catch { return false }
+  })()
+  const bruteNearEntrance = mobs(bot, 'piglin_brute', 24).length > 0 || bruteMemoryNear
+  const inTunnel = (S.own.has(SL.keyV(me)) && !S.exposed) || (S.walkFails || 0) >= 1 || !!st.goldless || (S.honest && !!st.sealed && bruteNearEntrance)
   if (inTunnel) starts = [{ x: me.x, y: me.y, z: me.z, g: 0 }]
   else {
     // Из открытого: клетки заливки; у брута и хоглина (10 блоков) — дороже.
@@ -98,7 +113,12 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         return known.get(k)!
       } }
     }
-    for (const n of SL.reachCells(startView, process.env.ND_SOUL_FEET === '0' ? bot.entity.position : me, { radius: 28, maxNodes: 5000 })) {
+    // W196 (w195-l25 s1: 2 сундука, 0 золотых блоков после сужения W192 до радиуса 10 / |dy|<=4):
+    // защита от брута (<=24 бл.) остаётся жёсткой (inTunnel = true выше), а без брута расширяем радиус входа
+    // до 18 бл. и коридор высоты до |dy|<=8, чтобы sealedGold дотягивался до стен золотой комнаты!
+    const openEntryRadius = S.honest && st.sealed ? 18 : 28
+    for (const n of SL.reachCells(startView, process.env.ND_SOUL_FEET === '0' ? bot.entity.position : me, { radius: openEntryRadius, maxNodes: 5000 })) {
+      if (S.honest && st.sealed && Math.abs(n.y - me.y) > 8) continue
       if (S.badStarts && S.badStarts.has(SL.key(n.x, n.y, n.z))) continue
       let g = n.d * 4
       for (const d of danger) { const dd = d.distanceTo(new Vec3(n.x, n.y, n.z)); if (dd < 10) g += (10 - dd) * 4 }
@@ -216,13 +236,28 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
       if (rUp0.ok) { r = rUp0; S.forceBreach = false }
     }
   }
-  if (!r.ok && st.breach && (starts.length || tk.tg.length)) {
+  // W161 (w160-l3 s2@38м: бот увидел сундук chests:1 в 1 ходе от себя, но st.breach=false заблокировал даже безопасное
+  // 1-блочное окно к сундуку -> foreign:156, 0 лута): при st.goldless БЕЗ видимых пиглинов (12 бл.) и брутов (14 бл.)
+  // разрешаем ТОЛЬКО локальное окно ±1 вокруг видимого сундука/золота (без вскрытия входа и без глобального r3 breachOk!).
+  const safeGoldlessTargetBreach = !st.breach && !!st.goldless &&
+    mobs(bot, 'piglin_brute', 14).length === 0 &&
+    !mobs(bot, 'piglin', 12).some(e => seesMob(bot, e)) &&
+    (tk.tg as any).some((t: any) => t.chest || st.gold.has(t.k))
+  const safeGoldlessMid = () =>
+    !!st.goldless &&
+    mobs(bot, 'piglin_brute', 16).length === 0 &&
+    mobs(bot, 'hoglin', 12).length === 0 &&
+    !mobs(bot, 'piglin', 12).some(e => seesMob(bot, e)) &&
+    (bot.health ?? 20) >= 14 &&
+    !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 18).length > 0)
+  if (!r.ok && (st.breach || safeGoldlessTargetBreach || (S.allowMidBreach && safeGoldlessMid())) && (starts.length || tk.tg.length)) {
     const near = new Set()
     const around = (p, dyLo, dyHi) => { for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) if (Math.abs(dx) + Math.abs(dz) <= 2) for (let dy = dyLo; dy <= dyHi; dy++) near.add(SL.key(p.x + dx, p.y + dy, p.z + dz)) }
+    const aroundTight = (p) => { for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) if (Math.abs(dx) + Math.abs(dz) <= 1) for (let dy = -1; dy <= 1; dy++) near.add(SL.key(p.x + dx, p.y + dy, p.z + dz)) }
     // W15-1a: если тело стоит на краю пещеры/алькова/столба (wave14-goal слот 2: nodes=1, why={foreign:13}
     // по всем 57 целям), локальный воздух у тела разрешаем как openOk, чтобы сделать 1–3 шага в твёрдую стену бастиона.
     let localOpen: Set<any> = new Set()
-    if (!inTunnel || (r.nodes <= 4 && (r.why?.foreign || 0) > 0)) {
+    if (st.breach && (!inTunnel || (r.nodes <= 4 && (r.why?.foreign || 0) > 0))) {
       const pocket = SL.localAir(bot, 4, 96)
       if (pocket && pocket.size) {
         localOpen = pocket
@@ -240,19 +275,41 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         }
       }
     }
-    if (!inTunnel || (r.why?.foreign || 0) > 0) for (const st0 of starts.slice().sort((a, b) => a.g - b.g).slice(0, 300)) around(st0, -1, 3)
+    if (st.breach && (!inTunnel || (r.why?.foreign || 0) > 0)) for (const st0 of starts.slice().sort((a, b) => a.g - b.g).slice(0, 300)) around(st0, -1, 3)
     // W73 (w72-l3 s1@35м, s2@70м): сундуки бастиона всегда стоят у воздуха комнаты/коридора — в chestsOnly при отсутствии
     // брута в 14 бл. (и без видимого пиглина в 12 бл. при goldless) разрешаем локальный пробой around(t.pos, -2, 2) у сундука.
     const safeChestBreach = mobs(bot, 'piglin_brute', 14).length === 0 &&
       (!st.goldless || !mobs(bot, 'piglin', 12).some(e => seesMob(bot, e)))
-    for (const t of (tk.tg as any)) if (!t.chest || (st.chestsOnly && safeChestBreach)) around(t.pos, -2, 2)
+    if (st.breach) {
+      for (const t of (tk.tg as any)) if (!t.chest || (st.chestsOnly && safeChestBreach)) around(t.pos, -2, 2)
+    } else {
+      for (const t of (tk.tg as any)) if (t.chest || st.gold.has(t.k)) aroundTight(t.pos)
+    }
     entryBreach = (ck, nk) => near.has(ck) || localOpen.has(nk)
     entryOpen = localOpen.size ? localOpen : null
-    let r2 = await SL.plan({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: 8 })
+    // W163 (w162-l2 s2/s4/s1: 24× «новый проём после вскрытия» жгли 240+ взмахов кирки вдоль тонкой стены бастиона):
+    // когда S.allowMidBreach поднят после >=3 проёмов в безопасной зоне (золотая броня, нет брута/хоглина, хп>=14, нет злости),
+    // передаём живую проверку безопасности midBreachSafe — вскрывает воздух стены, но мгновенно закрывается при появлении угрозы (лава всегда запрещена в sealed.ts).
+    const midBreachSafe = () =>
+      !st.goldless &&
+      (bot.entity?.position?.y ?? 64) > 36 &&
+      mobs(bot, 'piglin_brute', 14).length === 0 &&
+      mobs(bot, 'hoglin', 10).length === 0 &&
+      (bot.health ?? 20) >= 14 &&
+      !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 16).length > 0)
+    const useMidBreach = !!(S.allowMidBreach && ((st.breach && midBreachSafe()) || safeGoldlessMid()))
+    S.allowMidBreach = false
+    if (useMidBreach) entryBreach = () => (st.breach ? midBreachSafe() : safeGoldlessMid())
+    let r2: any = await SL.plan({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: useMidBreach ? 24 : 8 })
+    if (!r2.ok && r2.timedOut && tk.tgGoals.length > 8) {
+      const nearBreachGoals = tk.tgGoals.slice().sort((a, b) => a.h(me.x, me.y, me.z) - b.h(me.x, me.y, me.z)).slice(0, 6)
+      const r2Near = await SL.plan({ ...planO, goal: makeGoalFn(nearBreachGoals), h: makeHFn(nearBreachGoals), ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: useMidBreach ? 24 : 8, maxMs: 250 })
+      if (r2Near.ok) r2 = r2Near
+    }
     // W15-1a + W68: если между входом и золотом тонкая 1-блочная стена бастиона касается внутренней пустоты (foreign > 0),
     // разрешаем пробой вдоль маршрута с высокой ценой (24) — но БЕЗ золотой брони (st.goldless) при пиглинах в 16 бл. не вскрываемся наружу!
     const goldlessPiglinGuard = st.goldless && mobs(bot, 'piglin', 16).length > 0
-    if (!r2.ok && (r2.why?.foreign || 0) > 0 && !goldlessPiglinGuard) {
+    if (st.breach && !r2.ok && (r2.why?.foreign || 0) > 0 && !goldlessPiglinGuard) {
       entryBreach = () => true
       const r3 = await SL.plan({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: () => true, breachCost: 24 })
       if (r3.ok) r2 = r3
@@ -353,14 +410,25 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
   }
   log('штрек: план', { from: r.start, moves: r.path.length, dig: r.path.reduce((n, m) => n + m.clear.length, 0), cost: Math.round(r.cost), nodes: r.nodes, ms: gameClock.wall.now() - t0 })
   // Без золотой брони ко входу по открытому не идти (пиглины видят — бьют): закопаться здесь и планировать из своего кармана.
-  if (!inTunnel && st.goldless && !(me.x === r.start.x && me.y === r.start.y && me.z === r.start.z) && (st.burrowsSG || 0) < 2 && process.env.ND_BURROW !== '0') {
-    st.burrowsSG = (st.burrowsSG || 0) + 1
-    const bw = await burrow(session, ctl, st, 'без золотой брони ко входу штрека по открытому не иду')
-    if (bw.ok) { S.exposed = SL.exposure(bot, S.own).length > 0; return 'next' }
-    log('закопаться не вышло', { why: bw.why })
+  if (!inTunnel && st.goldless && !(me.x === r.start.x && me.y === r.start.y && me.z === r.start.z)) {
+    if ((st.burrowsSG || 0) < 2 && process.env.ND_BURROW !== '0') {
+      st.burrowsSG = (st.burrowsSG || 0) + 1
+      const bw = await burrow(session, ctl, st, 'без золотой брони ко входу штрека по открытому не иду')
+      if (bw.ok) { S.exposed = SL.exposure(bot, S.own).length > 0; return 'next' }
+      log('закопаться не вышло', { why: bw.why })
+    }
+    // W160: никогда не проваливаться в пеший открытый walkUnlessBrute внутри бастиона без золотой брони!
+    S.fails.push('без золотой брони ко входу по открытому не иду')
+    return 'stop'
   }
   // Вход из открытого — сперва дойти ногами (без копки) до клетки входа.
   if (!inTunnel && !(me.x === r.start.x && me.y === r.start.y && me.z === r.start.z)) {
+    // W192 + W196 + W201: согласуем порог открытого входа с openEntryRadius (<=18 бл., |ΔY|<=8 без брута), иначе валидный вход 11..18 бл. отклонялся в walkFails!
+    if (S.honest && st.sealed && (Math.hypot(r.start.x - me.x, r.start.z - me.z) > 18 || Math.abs(r.start.y - me.y) > 8 || mobs(bot, 'piglin_brute', 24).length > 0)) {
+      for (const v of [me, me.offset(0, 1, 0)]) S.own.add(SL.keyV(v))
+      S.walkFails = (S.walkFails || 0) + 1
+      return 'next'
+    }
     S.walks++
     // Пол Ада для pathfinder (worlds: не ниже min(40, где стоишь)) — опустить до входа, иначе «пустой путь».
     const floor0 = bot._ndNetherFloor
@@ -425,6 +493,20 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
       }
     }
     entryBreach = (ck: string, nk: string) => topWallNear.has(ck) || topWallNear.has(nk)
+  } else if (!entryBreach && mobs(bot, 'piglin_brute', 14).length === 0 && (!st.goldless || !mobs(bot, 'piglin', 12).some(e => seesMob(bot, e)))) {
+    // W161 (w160-l3 s2@38м: план в 1 ход к видимому сундуку рвался «новый проём после вскрытия» без entryBreach):
+    // допускаем 1-блочное окно непосредственно у видимого сундука, когда нет брутов/видимых пиглинов.
+    const visibleChests = (tk.tg as any).filter((t: any) => t.chest)
+    if (visibleChests.length > 0) {
+      const chestNear = new Set<string>()
+      for (const t of visibleChests) {
+        for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+          if (Math.abs(dx) + Math.abs(dz) > 1) continue
+          for (let dy = -1; dy <= 1; dy++) chestNear.add(SL.key(t.pos.x + dx, t.pos.y + dy, t.pos.z + dz))
+        }
+      }
+      entryBreach = (ck: string, nk: string) => chestNear.has(ck) || chestNear.has(nk)
+    }
   }
   const prevBreach = S.breachOk
   const prevOpenOk = S.openOk
@@ -441,6 +523,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     if (entryOpen) S.openOk = prevOpenOk
   }
   if (ex.ok || (ex.done || 0) > 0) S.walkFails = 0
+  if (ex.ok) { S.openBreachStops = 0; S.openBreachBestDist = Infinity }
   if (before) noteRouteStop(sg, tk, r, ex, before, { ...feet(), dug: S.dug }, openingTargets)
   if (!ex.ok) {
     // ND_BASTION_HYP_FOCUS: стоп о впервые увиденный воздух (пещера Ада у стены, ход бастиона) — новое знание для следующего плана,
@@ -463,6 +546,16 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
       }
     } else {
       S.fails.push(ex.why)
+      // W182 (w181-l25 s4@20.2м: копка 48,36,29: left:server interrupted → брут в упор): при обрыве копки
+      // сразу проверяем видимого брута (<=8 бл.) или падение хп (<16) и мгновенно ставим bruteDefense/hunker!
+      if (!ctl.aborted && /server interrupted|прервано/i.test(String(ex.why || ''))) {
+        S.exposed = SL.exposure(bot, S.own).length > 0
+        if (mobs(bot, 'piglin_brute', 8).some(e => seesMob(bot, e))) {
+          await bruteDefense(session, ctl, st).catch(() => false)
+        } else if ((bot.health ?? 20) < 16 || S.exposed) {
+          await hunker(session, ctl, st, 'обрыв копки под угрозой — закрываюсь').catch(() => false)
+        }
+      }
       // W31 + W37 (w36-l25-ne-run s4@53..60m: 3× «золото по шаблону осталось (32/89)» с 0 золота из-за повтора одной и той же
       // клетки «жидкость после вскрытия» / «новый проём после вскрытия» / «пол хода X ненадёжен» → 15× S.fails / бан всех 89 целей!):
       // сразу заносим заблокированную клетку в S.badDigs / S.badFloors и сбрасываем кэш view, чтобы A* обошёл её к остальному золоту.
@@ -512,7 +605,40 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         ;(S.badFloors ||= new Set()).add(badFloorCell[1])
         S.badDigs?.delete(badFloorCell[1])
         S.view?.forget?.()
-        log('штрек: ненадёжный пол исключён из плана', { cell: badFloorCell[1] })
+        S.badFloorStops = (S.badFloorStops || 0) + 1
+        log('штрек: ненадёжный пол исключён из плана', { cell: badFloorCell[1], stops: S.badFloorStops })
+        // W168 (w167-l3 s1@34..37м, hoglin_stable 56 золота): стоя на тонком мосту y=65 над горизонтом золота (y=34..55),
+        // повторные «пол хода ненадёжен» сжигали все 14 попыток без спуска. После 2 стопов спускаемся в толщу к золоту,
+        // а на горизонте золота после 3 стопов в золотой броне без угрозы — разрешаем безопасный обход со вскрытием.
+        if (S.badFloorStops >= 2 && atNow.y > minTargetY + 8 && await tryDescendToGold('ненадёжный пол на верхнем горизонте')) {
+          S.badFloorStops = 0
+          return 'next'
+        }
+        const safeGoldlessFloor = !!st.goldless && !ctl.aborted &&
+          (S.openBreachPromos || 0) < 4 &&
+          mobs(bot, 'piglin_brute', 16).length === 0 &&
+          mobs(bot, 'hoglin', 12).length === 0 &&
+          !mobs(bot, 'piglin', 12).some(e => seesMob(bot, e)) &&
+          (bot.health ?? 20) >= 14 &&
+          !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 18).length > 0)
+        const safeFloorBreach = (st.breach && !st.goldless && !ctl.aborted &&
+          (S.openBreachPromos || 0) < 12 &&
+          mobs(bot, 'piglin_brute', 16).length === 0 &&
+          mobs(bot, 'hoglin', 12).length === 0 &&
+          (bot.health ?? 20) >= 14 &&
+          !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 18).length > 0)) || safeGoldlessFloor
+        // W174 + W197 (w196-l2 s2 treasure 0/26 & l25 s1): пороги 3/2 (совместимость W163-2/W169-3), лимит промоций 12,
+        // без засорения S.fails промотированными стопами!
+        const floorNeed = (S.openBreachPromos || 0) > 0 ? 2 : 3
+        if (S.badFloorStops >= floorNeed && safeFloorBreach) {
+          S.openBreachPromos = (S.openBreachPromos || 0) + 1
+          S.badFloorStops = 0
+          S.forceBreach = true
+          S.allowMidBreach = true
+          if (S.fails.length > 0) S.fails.pop()
+          log('штрек: серия ненадёжных полов — переключаюсь на безопасный обход со вскрытием', { promos: S.openBreachPromos, at: xyz(atNow) })
+          return 'next'
+        }
       }
     }
     // W38 + W39 + W40 + W41 (w38/w39/w40 s1/s2/s4):
@@ -580,14 +706,79 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         log('штрек: сундук за чужим воздухом — переключаюсь на проход со вскрытием', { foreignAirStops: S.foreignAirStops, at: xyz(atNow) })
         return 'next'
       }
+      // W169 (w168-l25 s1): после первого bubbleBreachUsed повторные «вскрою чужой воздух» в тонкой стене
+      // также продвигаем в безопасный проход со вскрытием (золото на теле, без брута/хоглина, хп>=14).
+      const safeForForeignMid = st.breach && !st.goldless && !ctl.aborted &&
+        atNow.y > 36 &&
+        (S.openBreachPromos || 0) < 12 &&
+        mobs(bot, 'piglin_brute', 16).length === 0 &&
+        mobs(bot, 'hoglin', 12).length === 0 &&
+        (bot.health ?? 20) >= 14 &&
+        !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 18).length > 0)
+      if (S.foreignAirStops >= 3 && S.bubbleBreachUsed && safeForForeignMid) {
+        S.openBreachPromos = (S.openBreachPromos || 0) + 1
+        S.foreignAirStops = 0
+        S.forceBreach = true
+        S.allowMidBreach = true
+        if (S.fails.length > 0) S.fails.pop()
+        log('штрек: повторный чужой воздух в тонкой стене — безопасный проход со вскрытием', { promos: S.openBreachPromos, at: xyz(atNow) })
+        return 'next'
+      }
     }
-    const openCell = /новый проём после вскрытия у (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
+    const openCell = /новый проём после вскрытия у (-?\d+),(-?\d+),(-?\d+)/.exec(ex.why || '')
     if (openCell) {
       // Это открытая соседняя клетка. Закладка ставилась в забой перед ней.
-      ;(S.badFloors ||= new Set()).add(openCell[1])
-      S.badDigs?.delete(openCell[1])
-      S.own.delete(openCell[1])
+      const ox = Number(openCell[1]), oy = Number(openCell[2]), oz = Number(openCell[3])
+      const cellKey = `${ox},${oy},${oz}`
+      ;(S.badFloors ||= new Set()).add(cellKey)
+      S.badDigs?.delete(cellKey)
+      S.own.delete(cellKey)
+      // W205 (w204-l25 s4 seq=14/45: 6× «новый проём после вскрытия» по одной вертикальной колонне тонкой стены
+      // 78,70,24→78,69,24→78,68,24 и 45,74,33→45,73,34→45,72,33 сжигали 17 мин и 400+ взмахов кирки!):
+      // на повторном вскрытии в той же 2×2-колонне баним вертикальную полосу y-1..y+1, чтобы A* сразу обошёл тонкую стену.
+      const colKey = `${Math.floor(ox / 2)},${Math.floor(oz / 2)}`
+      const colCounts: Map<string, number> = S.openColCounts || (S.openColCounts = new Map())
+      const colHits = (colCounts.get(colKey) || 0) + 1
+      colCounts.set(colKey, colHits)
+      if (colHits >= 2) {
+        for (const dy of [-1, 1]) {
+          const bandKey = `${ox},${oy + dy},${oz}`
+          if (S.own.has(bandKey)) continue
+          S.badFloors.add(bandKey)
+          S.badDigs?.delete(bandKey)
+        }
+      }
       S.view?.forget?.()
+      // W163 (w162-l2 s2/s4/s1): в тонкой стене бастиона templateView считает окружение сплошным, поэтому строгий
+      // штрек рвётся на «новый проём» 10–24× подряд, сжигая 240+ взмахов кирки без золота. После 3 проёмов без
+      // сближения >=6 бл. к цели (в золотой броне, без брута/хоглина/злости и при хп>=14) включаем безопасный
+      // проход со вскрытием (до 4 раз за заход).
+      const dOpen = distanceToGold(atNow)
+      if (S.openBreachBestDist == null || dOpen <= S.openBreachBestDist - 6) {
+        S.openBreachBestDist = dOpen
+        S.openBreachStops = 1
+      } else {
+        S.openBreachStops = (S.openBreachStops || 0) + 1
+      }
+      const safeForMidBreach = st.breach && !st.goldless && !ctl.aborted &&
+        atNow.y > 36 &&
+        (S.openBreachPromos || 0) < 12 &&
+        mobs(bot, 'piglin_brute', 16).length === 0 &&
+        mobs(bot, 'hoglin', 12).length === 0 &&
+        (bot.health ?? 20) >= 14 &&
+        !(st.lastBreak && gameClock.now() - st.lastBreak < 31000 && mobs(bot, 'piglin', 18).length > 0)
+      // W169 + W197 (w196-l2 s2 treasure 0/26 & l25 s1): пороги 3/2 (W163-2/W169-3), лимит промоций 12,
+      // и не засоряем S.fails промотированными проёмами!
+      const openNeed = (S.openBreachPromos || 0) > 0 ? 2 : 3
+      if (S.openBreachStops >= openNeed && safeForMidBreach) {
+        S.openBreachPromos = (S.openBreachPromos || 0) + 1
+        S.openBreachStops = 0
+        S.forceBreach = true
+        S.allowMidBreach = true
+        if (S.fails.length > 0) S.fails.pop()
+        log('штрек: серия «новый проём» в тонкой стене — безопасный проход со вскрытием', { promos: S.openBreachPromos, dist: Math.round(dOpen), at: xyz(atNow) })
+        return 'next'
+      }
     }
     log('штрек: стоп', { why: ex.why, done: ex.done, of: r.path.length, at: xyz(atNow), ...(fresh ? { info: S.infoStops } : {}), ...(bubbleStalled ? { stalled: true } : {}) })
     if (bubbleStalled || (S.infoStops || 0) >= 24) {
@@ -627,7 +818,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
         log('штрек: проём у брута — заложился', { hunkered: h, brute: xyz(seen ? seen.position.floored() : near), hp: Math.round(bot.health ?? 0) })
       }
     }
-    if (S.fails.length > 14) return 'stop'
+    if (S.fails.length > ((S.openBreachPromos || 0) > 0 ? 20 : 14)) return 'stop'
     return 'next'
   }
 }

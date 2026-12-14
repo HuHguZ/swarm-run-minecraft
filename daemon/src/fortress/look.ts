@@ -256,19 +256,39 @@ function rememberSpawner (session, sp) {
 // 02.10 разведка 5 мин «кирпича не видно» в 4 мирах из 6 (крепость в 250–415 бл.). Только где над головой открыто ≥ 8.
 async function highLook (session, ctl, glance, { up = 14, walkBlocks = null }: any = {}): Promise<{ skipped?: string; price?: any; up?: number; placed?: number; seen?: number; bastion?: boolean; v?: any; shot?: boolean }> {
   const bot = session.bot
+  try {
+    const { needsBurnBail }: typeof import('./legs') = require('./legs')
+    if (typeof needsBurnBail === 'function' && needsBurnBail(bot)) return { skipped: `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)})` }
+  } catch {}
   const { towerUp }: typeof import('../build') = require('../build')
   const base = bot.entity.position.floored()
   const priced = process.env.ND_BLZ_PRICED_LOOK === '1' && Number.isFinite(walkBlocks)
   if (priced) up = Math.min(up, 12)
   // На столбе тело не уходит и не прячется: стрелки рядом (пиглины без нашего золота — арбалеты, скелеты, ифриты, гаст) — не
   // строить (b5-5-1 14.10: столб 12 бл. у пиглинов, хп 20 → 0 за 2 с, «slain by Piglin»).
-  const goldWorn = [5, 6, 7, 8].some(s => /^golden_/.test(bot.inventory.slots[s]?.name || ''))
+  const goldWornRaw = [5, 6, 7, 8].some(s => /^golden_/.test(bot.inventory.slots[s]?.name || ''))
+  // W188 (w187-l3 s2@57.6м): сразу после добычи nether_gold_ore (32с окно агра пиглинов _ndGoldAngerUntil)
+  // golden_boots НЕ защищает от уже сагренных пиглинов — не строить открытую 1×1 вышку highLook!
+  const goldAnger = typeof bot._ndGoldAngerUntil === 'number' && gameClock.now() < bot._ndGoldAngerUntil
+  const goldWorn = goldWornRaw && !goldAnger
   // Без золотой вещи открытый столб — цена выше пользы (c19-5-1, d4-5-1: вышка у портала, арбалеты, смерть на 1-й мин): обзор —
   // из устьев закрытого штрека и «пирогом» (Codex q5/q9).
   // ND_GRAPH2_OPEN_WALK=1: поиск идёт ногами (устьев штрека нет) — вышка и без золота, если пиглинов не видно (стрелки ниже) и не слышно ближе 16.
   // Без золотой вещи открытый столб — смерть от пиглинов/арбалетов (в т.ч. live Slot 4): проверяем и при ND_NE_COVER=0.
+  // W140 (fortress-search.md §6): поиск крепости/бастиона идёт ногами полосами региона — с земли крепость (202–226 бл.)
+  // и бастион (108–148 бл.) не видны (чанки не грузятся, view-distance=8), вышка — главный средств обзора. Без золота
+  // разрешаю вышку, когда над головой открыто (>=2 лучей чище 8) и тихо (пиглины/ифриты/гасты не слышны ближе 48):
+  // стрелки и гаст проверяются ниже как доп. страховка. Пиглины без золота враждебны (арбалеты) — их шум закрывает вышку.
   const piglinsHeard = (require('../perception/senses') as typeof import('../perception/senses')).heard(bot, { sinceMs: 10000 }).some(h => /^piglin/.test(h.who || '') && h.band !== 'далеко')
-  if (!goldWorn && (piglinsHeard || (process.env.ND_NE_COVER !== '0' && process.env.ND_GRAPH2_OPEN_WALK !== '1'))) return { skipped: 'без золота вышку не строю — обзор из устьев штрека' }
+  if (!goldWorn) {
+    const flagOpenWalk = process.env.ND_NE_COVER === '0' || process.env.ND_GRAPH2_OPEN_WALK === '1'
+    if (piglinsHeard) return { skipped: 'без золота вышку не строю — пиглины слышны' }
+    if (!flagOpenWalk) {
+      const openCount = openDirections(bot).filter(o => o.clear >= 8).length
+      const noisy = (require('../perception/senses') as typeof import('../perception/senses')).heard(bot, { sinceMs: 15000, match: /^(piglin|blaze|ghast)/ }).some(h => h.band !== 'далеко')
+      if (!(openCount >= 2 && !noisy)) return { skipped: 'без золота вышку не строю — нет открытости/тишины' }
+    }
+  }
   const shootersNow = () => (require('../perception/eyes') as typeof import('../perception/eyes')).entities(bot, { radius: 48 }).filter(e => e.seen && e.dist != null && (
     (e.name === 'piglin' && !goldWorn && e.dist <= 24) || (/^(skeleton|blaze|piglin_brute)$/.test(e.name) && e.dist <= 24) || (e.name === 'ghast' && e.dist <= 48)))
   const shooters = shootersNow()
@@ -339,7 +359,7 @@ async function highLook (session, ctl, glance, { up = 14, walkBlocks = null }: a
 }
 
 function placeOf (session, key) {
-  const places = (session.journal.state && session.journal.state.places) || {}
+  const places = (session?.journal?.state && session.journal.state.places) || {}
   return places[key] || null
 }
 

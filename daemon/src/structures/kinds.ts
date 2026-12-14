@@ -16,6 +16,19 @@ const DOOR_NAMES = ['oak_door', 'spruce_door', 'birch_door', 'jungle_door', 'aca
 // structure_set/*.json (paper-1.21.11): регион spacing×spacing чанков, в нём
 // одна попытка; старт — в первых (spacing - separation) чанках региона от
 // северо-западного угла. triangular — ближе к середине этого окна.
+// W143 (данные 1.21.11, сверено с jar server-1.21.11 + cubiomes nd-1.21.11):
+// nether_complexes — random_spread, salt 30084232, spacing 27, separation 4;
+// fortress weight 2 / bastion_remnant weight 3 — одна постройка на регион;
+// старт в окне (spacing - separation) = 23×23 чанков от СЗ угла региона,
+// постройка тянется до 112 бл. от старта (NetherBridgePiece; бастион —
+// jigsaw-центр 80). Регион может остаться пустым (попытка не удалась; биом не
+// подходит — бастион не генерируется в basalt_deltas, крепость — в любом
+// биоме Ада #is_nether).
+// W156 #4 (вход к бастиону по сетке, diag W155): бастион r=32 (ниже) — горизонтальный
+// радиус тела вокруг увиденного узла для ДОСТУПНОЙ ГРАНИ входа (fortress/grid.ts:
+// BASTION_BODY_R = KINDS.bastion.r). Узел записи — вершина (y до 73+); тело стоит в массе
+// региона (якорное окно 368 у СЗ угла + вытянутость 112) и тянется вниз до начала шаблона
+// t.y=32 (jar 1.21.11). Штрек идёт к грани тела на уровне бота, а не к вершине.
 const SETS = {
   villages: { spacing: 34, separation: 8, members: ['village'] },
   desert_pyramids: { spacing: 32, separation: 8, members: ['desert_pyramid'] },
@@ -31,7 +44,7 @@ const SETS = {
   trial_chambers: { spacing: 34, separation: 12, members: ['trial_chambers'] },
   trail_ruins: { spacing: 34, separation: 8, members: ['trail_ruins'] },
   ancient_cities: { spacing: 24, separation: 8, members: ['ancient_city'] },
-  nether_complexes: { spacing: 27, separation: 4, members: ['fortress', 'bastion'], share: 'крепость 2/5, бастион 3/5 — в регионе одна из двух' },
+  nether_complexes: { spacing: 27, separation: 4, salt: 30084232, mass: 112, members: ['fortress', 'bastion'], share: 'крепость 2/5, бастион 3/5 — в регионе одна из двух' },
   end_cities: { spacing: 20, separation: 11, triangular: true, members: ['end_city'] },
   mineshafts: { perChunk: 0.004, members: ['mineshaft'] },
   buried_treasures: { perChunk: 0.01, members: ['buried_treasure'], at: 'блок 9,9 внутри чанка (locate_offset [9,0,9])' },

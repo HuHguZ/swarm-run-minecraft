@@ -19,25 +19,74 @@ function sleep (ms, ctl?: any) {
 async function walkNear (session, ctl, target, range = 1, budgetMs?: number) {
   const bot = session.bot
   if (bot.entity.position.distanceTo(target.offset(0.5, 0, 0.5)) <= range + 0.5) return { ok: true, walked: false }
-  const guard = stuckGuard(bot, ctl)
-  const path = gotoPath(bot, new goals.GoalNear(target.x, target.y, target.z, range))
+  // W182 + W184 (w181-l3 s1@39.4м, w183-l25 s1@1.8м y=69→45→24 lava):
+  // в Аду зажимаем maxDropDown<=2, выключаем паркур/спринт/столбы 1x1, ставим Y-floor guard и НЕ зовём unstick() на обрыве!
+  const mov = bot.pathfinder?.movements
+  const worldName = (() => {
+    try { return (require('../worlds') as typeof import('../worlds')).worldOf(bot) } catch {}
+    const d = String(bot?.game?.dimension || '')
+    return d.includes('nether') ? 'the_nether' : d
+  })()
+  const inNether = worldName === 'the_nether'
+  const clampNether = !!mov && inNether
+  let movClamped = false
+  const prevDrop = clampNether ? mov.maxDropDown : undefined
+  const prevParkour = clampNether ? mov.allowParkour : undefined
+  const prevSprint = clampNether ? mov.allowSprinting : undefined
+  const prevTowers = clampNether ? mov.allow1by1towers : undefined
+  let guard: any = null
+  let path: any = null
+  let floorTickAttached = false
+  const minFloorY = inNether ? Math.min(Math.floor(bot.entity.position.y), Math.floor(target.y)) - 6 : -Infinity
+  let dropAborted = false
+  let rejectFloor: ((e: Error) => void) | null = null
+  const onFloorTick = () => {
+    if (!dropAborted && bot.entity?.position && bot.entity.position.y < minFloorY) {
+      dropAborted = true
+      try { bot.pathfinder?.setGoal?.(null) } catch {}
+      path?.cancel?.()
+      rejectFloor?.(new Error(`подход к порталу ушёл ниже порога (y=${Math.floor(bot.entity.position.y)} < ${minFloorY})`))
+    }
+  }
   try {
+    if (clampNether) {
+      if (typeof mov.maxDropDown === 'number') mov.maxDropDown = Math.min(mov.maxDropDown, 2)
+      else mov.maxDropDown = 2
+      mov.allowParkour = false
+      mov.allowSprinting = false
+      mov.allow1by1towers = false
+      movClamped = true
+    }
+    guard = stuckGuard(bot, ctl)
+    path = gotoPath(bot, new goals.GoalNear(target.x, target.y, target.z, range))
+    const floorWatch = inNether && typeof bot.on === 'function'
+      ? new Promise<never>((_res, rej) => { rejectFloor = rej })
+      : null
+    if (floorWatch) { bot.on('physicsTick', onFloorTick); floorTickAttached = true }
     const walking = Promise.race([
       path,
-      guard.promise
+      guard.promise,
+      ...(floorWatch ? [floorWatch] : [])
     ])
     if (budgetMs === undefined) await walking
     else await withTimeout(walking, Math.max(1, budgetMs), 'исчерпан бюджет подхода к порогу')
     if (bot.entity.position.distanceTo(target.offset(0.5, 0, 0.5)) > range + 0.5) return { ok: false, walked: true, error: 'pathfinder не дошёл к цели' }
     return { ok: true, walked: true }
   } catch (e) {
-    path.cancel?.()
+    path?.cancel?.()
     try { bot.pathfinder.setGoal(null) } catch {}
-    if (!ctl.aborted && e.message !== 'исчерпан бюджет подхода к порогу') await unstick(bot)
+    if (!inNether && !ctl.aborted && e.message !== 'исчерпан бюджет подхода к порогу') await unstick(bot)
     return { ok: false, walked: true, error: e.message }
   } finally {
-    path.cancel?.()
-    guard.stop()
+    if (floorTickAttached && typeof bot.removeListener === 'function') bot.removeListener('physicsTick', onFloorTick)
+    path?.cancel?.()
+    guard?.stop?.()
+    if (movClamped && mov) {
+      if (prevDrop !== undefined) mov.maxDropDown = prevDrop; else delete mov.maxDropDown
+      if (prevParkour !== undefined) mov.allowParkour = prevParkour; else delete mov.allowParkour
+      if (prevSprint !== undefined) mov.allowSprinting = prevSprint; else delete mov.allowSprinting
+      if (prevTowers !== undefined) mov.allow1by1towers = prevTowers; else delete mov.allow1by1towers
+    }
   }
 }
 

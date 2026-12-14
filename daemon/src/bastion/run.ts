@@ -2,7 +2,7 @@
 // (BastionRun), прежние внутренние стрелки — функции с bx первым аргументом. Фазы вызова — run-setup (отладка, броня и
 // кирка, память, бартер по памяти), run-approach (подход), run-trade (торговое место из штрека), run-loop (цикл добычи);
 // оркестр — bastion/bastion.ts.
-import { log, mobs, seesMob, gameClock, countOf, Vec3, isBaby, BF, clamp, fireRes, worlds, unpackGold, armGold } from './take-gold-block'
+import { log, mobs, seesMob, gameClock, countOf, Vec3, isBaby, BF, clamp, fireRes, worlds, unpackGold, armGold, aggressive, meltNuggets } from './take-gold-block'
 import { MEMO, exitReserveReady, barterRound, DAMAGE_TYPES } from './booth-trade'
 import { goldMode } from './gold-mode'
 import * as HF from './hyp-focus'
@@ -31,6 +31,8 @@ export interface BastionRun {
   onHp?: () => void
   toolFilter0?: any
   rawDig0?: any
+  digWrap?: any
+  digActive?: boolean
   reserve0?: any
   center?: any
   points?: any[]
@@ -77,8 +79,8 @@ export function openRun (session, ctl, p: any): BastionRun {
     // sealed — золото закрытым штреком (sealedGold), без обхода двора.
     sealed: p.sealed !== false,
     fastSafe: goldMode.fastSafe,
-    // breach — второй план закрытого штрека со вскрытием у входа и у целей (ND_SEALED_BREACH=1 у кампании; 02.10, мерка идёт)
-    breach: !!p.breach || process.env.ND_SEALED_BREACH === '1',
+    // breach — второй план закрытого штрека со вскрытием у входа и у целей (ND_SEALED_BREACH=1 у кампании; явный breach:false уважаем).
+    breach: p.breach !== undefined ? !!p.breach : process.env.ND_SEALED_BREACH === '1',
     lootChests: p.chests !== false,
     hitBrutes: !!p.hitBrutes
   }
@@ -150,6 +152,13 @@ export function memoSave (bx: BastionRun) {
 }
 
 export function spare (bx: BastionRun) { return countOf(bx.bot, 'gold_ingot') + 9 * countOf(bx.bot, 'gold_block') - bx.keep }
+// W152-P1: сколько зол.ячеек шаблона ещё не добыто (не «память»/«видно» и не в своих клетках штрека) —
+// для стопа finalReport («заход кончился» при 0 добытого) и продления фазы золота (stepGoldOver):
+// остаток шаблона — не «золото кончилось»; бот должен добрать золото до стопа, а не кончать шагом/бюджетом на 0.
+export function tplGoldLeft (bx: BastionRun) {
+  const st = bx.st
+  return [...st.pred.entries()].filter(([k, v]) => v.piece !== 'память' && v.piece !== 'видно' && !(st.sealedState && st.sealedState.own && st.sealedState.own.has(k))).length
+}
 // Огнестойкость — плюс, не цель копки (решение пользователя 06.10 22:33): за неё отдаётся уже добытое золото (оно оплачено),
 // но ни копки, ни ожидания ради неё (барьер-модель: слиток стоит 2.4 с торга + 2.5 с копки, FR даёт 0.034 на слиток).
 export function done (bx: BastionRun) {
@@ -234,12 +243,19 @@ export async function tryBarter (bx: BastionRun, force = false) {
   const { session, ctl, bot, st, mode, keep, deadline } = bx
   if (mode === 'gold' || done(bx) || gameClock.now() < bx.barterNext) return false
   if (!(await goldReady(bx))) return false
+  // W154-P1: переплавить самородки (≥9 → слиток) до оценки запаса золота на торг.
+  await meltNuggets(session, ctl)
+  const traders = piglinsAround(bx).filter(t => !aggressive(bot, t))
+  if (!traders.length) return false
+  // W158: единый порог бартера ≥8 слитков (согласован с speedrun.ts и strategy-bridge.ts);
+  // между копкой (!force) ждём ≥24 (или ≥8 при живых пиглинах, если золота в стенах не осталось).
   if (!force && spare(bx) < 24) return false
+  if (!st.traded && spare(bx) < 8) return false
   if (countOf(bot, 'gold_ingot') - keep < 8 && countOf(bot, 'gold_block')) await unpackGold(session, ctl, keep + 27)
   const can = countOf(bot, 'gold_ingot') - keep
-  if (can <= 0 || !piglinsAround(bx).length) return false
+  if (can <= 0) return false
   const r = await barterRound(session, ctl, st, Math.min(can, 24), deadline)
-  log('бартер', { spent: r.spent, handed: r.handed, thrown: r.thrown, stopped: r.stopped, gained: r.gained, s: r.seconds })
+  log('бартер', { spent: r.spent, handed: r.handed, thrown: r.thrown, stopped: r.stopped, gained: r.gained, s: r.seconds, traders: traders.length, can })
   bx.barterNext = gameClock.now() + (r.spent > 0 ? 1500 : 20000)
   if (!(r.spent > 0)) st.lastBarter = r.stopped || 'пиглины не берут'
   return r.spent > 0
@@ -289,7 +305,11 @@ export function watchDamage (bx: BastionRun) {
   bot._ndToolFilter = effectiveToolFilter
   if (bx.rawDig0) {
     const rawDig = bx.rawDig0
-    bot.dig = async function (block: any, ...rest: any[]) {
+    bx.digActive = true
+    const digWrap = async function (this: any, block: any, ...rest: any[]) {
+      // W191 (w190-l3 s1@69..128м): если bastion уже завершён или прерван TACTICAL,
+      // обёртка никогда не должна перехватывать dig чужого навыка (ReturnHomeForSupply nether_tunnel)!
+      if (!bx.digActive || bx.ctl?.aborted) return rawDig.call(this, block, ...rest)
       const held = bot.heldItem
       const nonPick = tunnelMod.isNonPickaxeBlock(block, bx.session?.mcData)
       if (!nonPick && held && /^(iron|diamond|netherite)_pickaxe$/.test(held.name) && !toolFilter(held, block)) {
@@ -337,6 +357,16 @@ export function watchDamage (bx: BastionRun) {
         bot._ndBastionSearchReserve = prevRes
       }
     }
+    bx.digWrap = digWrap
+    bot.dig = digWrap
+    bx.ctl?.onAbort?.push(() => {
+      bx.digActive = false
+      if (bot.dig === digWrap) bot.dig = rawDig
+      if (bot._ndToolFilter === effectiveToolFilter) {
+        bot._ndToolFilter = bx.toolFilter0
+        bot._ndBastionSearchReserve = bx.reserve0
+      }
+    })
   }
   bot.on('health', bx.onHp)
 }
@@ -344,10 +374,11 @@ export function watchDamage (bx: BastionRun) {
 // Конец вызова (прежний finally): слушатели, фильтр инструмента, строгий обход лавы, свои клетки и память.
 export function closeRun (bx: BastionRun) {
   const { session, bot, st } = bx
+  bx.digActive = false
   try { bot.setControlState('sneak', false) } catch {}
   bot._client.removeListener('damage_event', bx.onDmg)
   bot.removeListener('health', bx.onHp)
-  if (bx.rawDig0) bot.dig = bx.rawDig0
+  if (bx.rawDig0 && (!bx.digWrap || bot.dig === bx.digWrap)) bot.dig = bx.rawDig0
   bot._ndToolFilter = bx.toolFilter0
   bot._ndBastionSearchReserve = bx.reserve0
   if (st.lavaStrict0 !== undefined) bot._ndLavaStrict = st.lavaStrict0
@@ -368,7 +399,7 @@ export function finalReport (bx: BastionRun) {
   // Золото по памяти (карта копии мира), до которого не нашлось пути, — не «кончилось»: neF-Pa25-1 02.10 — 4 блока,
   // «штрек: пути нет» к 26 целям, и кампания пометила бастион выработанным при 24 известных.
   const memLeft = [...st.pred.values()].filter(v => v.piece === 'память').length
-  const tplLeft = [...st.pred.entries()].filter(([k, v]) => v.piece !== 'память' && v.piece !== 'видно' && !(st.sealedState && st.sealedState.own && st.sealedState.own.has(k))).length
+  const tplLeft = tplGoldLeft(bx)
   const noTradeGold = spare(bx) < 8 && !countOf(bx.bot, 'gold_block')
   const hasChestLoot = Array.isArray(st.chests) && st.chests.some((c: any) => c && Object.values(c.took || {}).some((n: any) => Number(n) > 0))
   let isBlind = false

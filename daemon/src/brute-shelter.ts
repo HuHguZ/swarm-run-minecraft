@@ -5,10 +5,44 @@ import * as memory from './brute-memory'
 type Point = { x: number; y: number; z: number }
 type ExitState = { key: string; since: number; failed: number }
 
+// W129/2 (w129-fresh slot-2@63м): stale memory alone understated the exit cost — a ~63-minute-old brute spot
+// at 14.8 blocks made 'open' cheap while ~20 live piglins (gold helmet only) held the exit and killed the bot.
+// Live visible threats near the exit must be priced, not just remembered brute spots.
+function liveThreatNear(bot: any, exit: Point, radius = 32) {
+  let piglins = 0, brute = 0, hoglin = 0, nearest: number | null = null
+  try {
+    const eyes: typeof import('./perception/eyes') = require('./perception/eyes')
+    if (typeof eyes.entities === 'function') {
+      for (const e of (eyes.entities(bot, { radius, rememberMs: 0, hearMs: 0 }) || [])) {
+        if (!e || !e.seen || !e.pos) continue
+        const d = Math.hypot(e.pos.x - exit.x, e.pos.z - exit.z)
+        if (/^piglin_brute$/.test(e.name)) { brute++; nearest = nearest == null ? d : Math.min(nearest, d) }
+        else if (/^piglin$/.test(e.name)) { piglins++; nearest = nearest == null ? d : Math.min(nearest, d) }
+        else if (/^hoglin$/.test(e.name)) { hoglin++; nearest = nearest == null ? d : Math.min(nearest, d) }
+      }
+    }
+  } catch {}
+  return { piglins, brute, hoglin, nearest }
+}
+// Gold armor worn (any piece) makes piglins/hoglins neutral (PiglinAi.isWearingSafeArmor, 1.21.11); a full set
+// is safer against an agitated gap group, and brutes hit regardless of armor.
+function goldArmorPieces(bot: any): number {
+  const slots = bot.inventory && bot.inventory.slots
+  if (!slots) return 0
+  let n = 0
+  for (const s of [5, 6, 7, 8]) { const it = slots[s]; if (it && /^golden_(helmet|chestplate|leggings|boots)$/.test(it.name)) n++ }
+  return n
+}
+
 export function assessExit(bot: any, exit: Point = { ...bot.entity.position, y: bot.entity.position.y + 3 }, { exposed = false }: any = {}) {
   memory.observe(bot)
   const risk = memory.riskNear(bot, exit)
-  if (!memory.enabled() || !risk.count) { bot._ndBruteExit = null; return { mode: 'open', openCost: 0, coveredCost: 0, holdCost: 0, ...risk } }
+  const live = liveThreatNear(bot, exit)
+  const gold = goldArmorPieces(bot)
+  const hp = bot.health ?? 20, food = bot.food ?? 20
+  // W129/2: a brute or a piglin gap group without (full) armor makes the open exit deadly even when memory is stale/empty.
+  const dangerous = live.brute > 0 || (live.piglins > 0 && gold === 0) || live.piglins >= 8
+  if ((!memory.enabled() || !risk.count) && !dangerous) { bot._ndBruteExit = null; return { mode: 'open', openCost: 0, coveredCost: 0, holdCost: 0, live, gold, ...risk } }
   const spots = memory.spots(bot).filter(s => Math.abs(s.y - exit.y) <= 8 && Math.hypot(s.x - exit.x, s.z - exit.z) < 16)
     .sort((a, b) => Math.hypot(a.x - exit.x, a.z - exit.z) - Math.hypot(b.x - exit.x, b.z - exit.z))
   const key = spots[0]?.id == null ? 'near' : String(spots[0].id)
@@ -19,12 +53,27 @@ export function assessExit(bot: any, exit: Point = { ...bot.entity.position, y: 
   const blocks = items.filter(i => /^(cobblestone|cobbled_deepslate|netherrack|blackstone|basalt|stone|dirt|andesite|diorite|granite|tuff)$/.test(i.name)).reduce((n, i) => n + i.count, 0)
   // Nominal 6 cells cost 12 pick swings; depletion and failed mouths have a finite price.
   const coveredCost = 6 + 24 / Math.max(1, uses) + 12 / Math.max(1, blocks) + state.failed * 16 + (uses < 2 || blocks < 2 ? 200 : 0) + (bot.entity.isInLava ? 1000 : 0)
-  const hp = bot.health ?? 20, food = bot.food ?? 20
-  const openCost = 1 + memory.penalty(bot, exit) * (hp <= 13 ? 12 : 4)
+  // W129/2: live visible threats price the open exit — brutes always hit; piglins/hoglins with armor are neutral
+  // but a gap group (~20) with only partial armor still hurt; low HP multiplies everything.
+  let threatCost = 0
+  if (live.brute > 0) threatCost = 60
+  if (live.piglins > 0 || live.hoglin > 0) {
+    const base = gold > 0 ? 10 : 40
+    threatCost = Math.max(threatCost, live.piglins >= 8 ? base + (gold >= 4 ? 0 : 15) : base)
+  }
+  const hpMul = hp <= 13 ? 3 : hp <= 16 ? 2 : 1
+  const openCost = 1 + memory.penalty(bot, exit) * (hp <= 13 ? 12 : 4) + threatCost * hpMul
   // Elapsed waiting is a cost, never proof that the brute vanished. Lava/starvation change the comparison.
-  const holdCost = 8 + Math.max(0, clock.now() - state.since) / 5000 + (food <= 0 ? 200 : food < 6 ? 30 : 0) + (bot.entity.isInLava || exposed ? 1000 : 0)
+  // W167 (w166-l25-ne-run s4@40..44м): без кирок (uses < 2) закрытый выход невозможен (+200), и при 0 видимых брутов/врагов
+  // бесконечное ожидание на одном месте запирало ReturnHomeForSupply на 4+ мин в BRUTE_MEMORY_REPLAN. После 2 спокойных
+  // циклов наблюдения (>=16с тишины без живых брутов при полном хп >=16) цена дальнейшего простоя растёт и открывает осторожный выход.
+  const elapsedHold = Math.max(0, clock.now() - state.since)
+  const quietNoPickStall = uses < 2 && live.brute === 0 && (live.piglins === 0 || (gold > 0 && live.piglins < 8)) && hp >= 16 && elapsedHold >= 16000
+    ? Math.floor((elapsedHold - 12000) / 2000) * 12
+    : 0
+  const holdCost = 8 + elapsedHold / 5000 + quietNoPickStall + (food <= 0 ? 200 : food < 6 ? 30 : 0) + (bot.entity.isInLava || exposed ? 1000 : 0)
   const mode = openCost <= Math.min(coveredCost, holdCost) ? 'risk' : coveredCost <= holdCost ? 'covered' : 'hold'
-  return { mode, openCost, coveredCost, holdCost, ...risk,
+  return { mode, openCost, coveredCost, holdCost, live, gold, ...risk,
     seen: spots.map(s => ({ id: s.id, x: s.x, y: s.y, z: s.z, seenAt: s.seenAt, firstSeenAt: s.firstSeenAt })) }
 }
 

@@ -142,7 +142,8 @@ function memory (bot) {
 }
 function * observeSteps (bot) {
   const {visibleOf}: typeof import('../sight')=require('../sight'),eyes: typeof import('../perception/eyes')=require('../perception/eyes'),Vec3: typeof import('vec3').Vec3=require('vec3')
-  const groups=[[/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/,128],
+  // W161: включены polished_blackstone и chiseled_polished_blackstone (основные блоки фасадов бастиона в 1.21.11, symOf→'B').
+  const groups=[[/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|polished_blackstone|chiseled_polished_blackstone|gilded_blackstone)$/,128],
     [/^(basalt|polished_basalt)$/,64],[/blackstone.*(stairs|slab|wall)$|^(chain|lantern|iron_bars)$/,48],
     [/^gold_block$/,24],[/^(chest|trapped_chest|barrel)$/,16]]
   const cells=new Map()
@@ -151,11 +152,18 @@ function * observeSteps (bot) {
     for(const b of visibleOf(bot,ids,36,{max:limit,rays:1800})) cells.set(key(b.position),b)
     yield
   }
+  // W161 (w160-l3 s4: выкопанный ботом штрек в стене бастиона давал 30–100 ложных «воздух там, где в шаблоне кирпич» → miss++ → all:[]):
+  // исключаем из воздушных промахов клетки, выкопанные самим ботом (честная память своих копок) и 2 клетки собственного тела.
+  const dugOwn: Set<string> | null = bot._ndDugCells && bot._ndDugCellsWorld === bot.world ? bot._ndDugCells : null
+  const meF = bot.entity?.position?.floored?.() || null
+  const body0 = meF ? `${meF.x},${meF.y},${meF.z}` : ''
+  const body1 = meF ? `${meF.x},${meF.y + 1},${meF.z}` : ''
   for(const b of [...cells.values()]) for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]) {
     const p=new Vec3(b.position.x+dx,b.position.y+dy,b.position.z+dz)
-    if(cells.has(key(p)) || p.distanceTo(bot.entity.position)>37 || !eyes.seesNow(bot,p)) continue
+    const pk=key(p)
+    if(cells.has(pk) || pk===body0 || pk===body1 || (dugOwn && dugOwn.has(pk)) || p.distanceTo(bot.entity.position)>37 || !eyes.seesNow(bot,p)) continue
     const air=bot.blockAt(p)
-    if(air && /^(air|cave_air|void_air)$/.test(air.name)) cells.set(key(p),air)
+    if(air && /^(air|cave_air|void_air)$/.test(air.name)) cells.set(pk,air)
   }
   const m=memory(bot),last=m.frames[m.frames.length-1],p=bot.entity.position
   const frame={at:{x:p.x,y:p.y,z:p.z},blocks:[...cells.values()].map(b=>({name:b.name,position:{x:b.position.x,y:b.position.y,z:b.position.z}}))}

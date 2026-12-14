@@ -46,6 +46,13 @@ function stateTod(s: WorldState): number | null {
   const f = s.facts.tod
   return f?.status === 'known' && Number.isFinite(Number(f.value)) ? Number(f.value) : null
 }
+/** Ночь по увиденному факту или по времени суток (ночь = 11840..23459, как duskExposureRisk). */
+function isNightState(s: WorldState): boolean {
+  const nf = s.facts.night
+  if (nf?.status === 'known' && nf.value === true) return true
+  const tod = stateTod(s)
+  return tod !== null && tod >= 11840 && tod <= 23459
+}
 function targetPos(s: WorldState, id: string): { x: number; y: number; z: number } | null {
   const target = TARGETS[id]
   const at = target && s.facts[`${target[0]}_position`]
@@ -181,8 +188,17 @@ function speedrunContext(options: SpeedrunOptions) {
   const swings = (s: WorldState) => numberFact(s, 'nether_pick_swings', 0)
   // blaze_allowed is the campaign's order «pearls of the active bastion first», not a fire-resistance permit: fire resistance
   // prices the fight (blazeRisk), it does not gate it (user decision 06.10 22:33, AGENTS.md «Гибкость вместо жёстких правил»).
-  const blazeAllowed = (s: WorldState) => (toolsPrice || !toolsUnavailable(s)) && (s.facts.blaze_allowed?.status === 'known'
-    ? s.facts.blaze_allowed.value === true : !(pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted')))
+  const frWorkedBastion = (s: WorldState) => fireResHeld(s) && amount(s, 'gold') < 8 &&
+    (knows(s, 'fortress') || amount(s, 'pearls') + amount(s, 'eyes') >= 6 ||
+      numberFact(s, 'bastion_traded', 0) > 0 || numberFact(s, 'bastion_gold_dug', 0) > 0)
+  const closeKnownSpawner = (s: WorldState) => knows(s, 'spawner') &&
+    numberFact(s, 'spawner_distance', Infinity) <= 24 && s.health >= 12
+  const hotBlazePermit = (s: WorldState) => (knows(s, 'blaze_farm_hot') || closeKnownSpawner(s) || (knows(s, 'fortress') && amount(s, 'rods') >= 2 && s.health >= 14)) &&
+    amount(s, 'gold') < 8 && s.health >= 12
+  // W193 (w192-l25 s2@25м: до спавнера 9 бл., Δy=1, hp=20, меч+еда+блоки, но кирка сломалась → toolsUnavailable запретил GetBlazeRods!):
+  // у уже найденного спавнера (<=24 бл.) стержни добываются мечом, кирка не физический запрет (AGENTS.md гибкость 06.10).
+  const blazeAllowed = (s: WorldState) => (toolsPrice || !toolsUnavailable(s) || closeKnownSpawner(s)) && (s.facts.blaze_allowed?.status === 'known'
+    ? s.facts.blaze_allowed.value === true : !(pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') && !frWorkedBastion(s) && !hotBlazePermit(s)))
   const fireResHeld = (s: WorldState) => knows(s, 'fire_resistance_active') || Number(s.facts.fire_resistance_count?.value ?? 0) >= 1
   /** Death risk of the spawner fight from the state. Fireballs and burning are #is_fire: under fire resistance only the touch
    *  attack hurts. Calibrated on the s1c farm series (06.10, 40 runs that reached the spawner, lockstep/750): death in the blaze
@@ -413,7 +429,17 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
     if (!enterHungry && !directPortalAccess(s)) return 0
     const food = amount(s, 'food')
     if (knows(s, 'nether_ready') && !foodReturnNeeded(food, s.health, s.hunger)) return 0
-    return 0.03 * Math.max(0, 4 - food) + (s.hunger < 10 ? 0.03 : 0)
+    const base = 0.03 * Math.max(0, 4 - food) + (s.hunger < 10 ? 0.03 : 0)
+    // W140 (старт 3: портал зажжён на ~24-й мин, hp 20, food 0 — граф всё равно выбирал FindFood, вход в Ад
+    // отложили «ради еды» и бот сгорел): когда портал известен, бот безопасен (hp ≥ 12) и не ночь — голод в Аду
+    // цена, а не ворота (AGENTS 06.10 «гибкость»): охота поверху (подъём + exposure) дороже входа с голодом.
+    // Уменьшить цену голода, чтобы EnterNether обошёл FindFood по цене. Ночь (W123/W129) — полная цена (риск).
+    // W140 (старт 3): «голод в Аду — цена, а не ворота» (принцип AGENTS 06.10) — при готовом портале,
+  // безопасном боте и НЕ ночью (ночь оставляет полную цену — W123/W129 не трогаем) голод — лишь small surcharge,
+  // а не 0.12, иначе граф шлёт за едой вместо входа. Только для дефолтного режима (enterHungry unset):
+  // явный ND_GRAPH_ENTER_HUNGRY='1' — тестовый режим градиента цены еды (graph-prices-sr27), его не трогаем.
+  if (!enterHungry && knows(s, 'portal') && !isNightState(s) && s.health >= 12) return Math.min(0.03, base)
+    return base
   }
   add('PrepareNether', 'prep', s => ow(s) && knows(s, 'portal') && !knows(s, 'nether_ready'), { facts: { nether_ready: true }, atLeast: { food: 6, food_points: 12 } },
     90, achieved('nether_ready'), 0.01,
@@ -432,7 +458,7 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
 }
 /** Pearls in the Nether: bastions, barter (with the gold economy when enabled) and the endermen hunt. */
 function addPearlStrategies(ctx: SpeedrunContext): void {
-  const { options, eyes, nether, pearlsNeeded, toolsUnavailable, toolsPrice, swings, fireResHeld, add } = ctx
+  const { options, eyes, nether, pearlsNeeded, rodsNeeded, blazeAllowed, toolsUnavailable, toolsPrice, swings, fireResHeld, add } = ctx
   const economy = options.economy === true
   const barter = (s: WorldState) => cachedBarterPlan(barterSituation(s, eyes))
   const goldLeft = (s: WorldState) => barterSituation(s, eyes).here?.gold ?? 0
@@ -478,12 +504,22 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       facts: { ...(mine ? { bastions_exhausted: true } : {}), blaze_allowed: true, ...(fr && !fireResHeld(s) ? { fire_resistance_count: 1 } : {}) } }
   }
   add('FindBastions', 'findBastions', s => nether(s) && pearlsNeeded(s) && unknown(s, 'bastion'), { facts: { bastion: true } }, 90, (_b, a) => !unknown(a, 'bastion'), 0.035)
+  // W201 (w200-l25 s3@1.2..20м: крепость в 53 бл. известна, но 3 прохода FindBastions увели на 145 бл. прочь):
+  // после 1 сухого поиска бастиона при известной крепости дальнейший слепой поиск дороже забора стержней в крепости!
+  if (!economy) {
+    const dryBastionSearchWithFortress = (s: WorldState) =>
+      knows(s, 'fortress') && rodsNeeded(s) && unknown(s, 'bastion') && numberFact(s, 'bastion_searches', 0) >= 1
+    surcharge(ctx.registry, 'FindBastions',
+      s => dryBastionSearchWithFortress(s) ? 240 * 20 : 0,
+      s => dryBastionSearchWithFortress(s) ? 0.04 : 0)
+  }
   // Economy decomposes the monolithic bastion skill into AcquireGold + PiglinBarter (+ MoveToNextBastion/SearchNextBastion).
   if (!economy) add('BastionBarter', 'bastion', s => nether(s) && pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
     // Золотой блок ломается только железной киркой — это физика; запас взмахов — цена (как этап при ND_BASTION_TOOLS_PRICE: ≥ 40).
     (amount(s, 'gold') >= 8 || !toolsUnavailable(s) || knows(s, 'bastion_chest_tools_ready') || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
     s => projectTrade(s, amount(s, 'gold') < 8), 180, pearlsDone, 0.08,
     { retryCondition: bastionSiteChanged, sampleEffects: (s, random) => sampleTrade(s, random, amount(s, 'gold') < 8) })
+  // W158: единый порог PiglinBarter >= 8 (согласован с strategy-bridge.ts и run-trade.ts).
   add('PiglinBarter', 'piglinBarter', s => nether(s) && pearlsNeeded(s) && amount(s, 'gold') >= 8 && (knows(s, 'bastion') || knows(s, 'bastions_exhausted')),
     economy ? (s: WorldState) => {
       const used = tradeUse(s)
@@ -495,11 +531,65 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
     { retryCondition: (failed, current) => ['gold', 'pearls', 'eyes'].some(key => amount(failed, key) !== amount(current, key)) || bastionSiteChanged(failed, current),
       sampleEffects: sampleTrade,
       ...(economy ? { estimateCost: (s: WorldState) => tradeUse(s) * barterSituation(s, eyes).timing.tradeSecondsPerIngot * 20, modelCost: true, timeRetry: true } : {}) })
+  // W189 (w188-l25 s1@15..67м: после 1 золотого блока = 9 слитков граф бросил раскопку бастиона и 49м крутил PiglinBarter):
+  // при <=12 слитках, большом дефиците жемчуга (>=4), невыкопанном известном бастионе и доступных инструментах
+  // срываться в отдельный цикл бартера ради 1 блока дороже, чем докопать золото бастиона (гибкая цена, не жёсткий запрет).
+  const smallGoldPrematureBarter = (s: WorldState) =>
+    !economy &&
+    amount(s, 'gold') >= 8 && amount(s, 'gold') <= 12 &&
+    (eyes - pearlsHeld(s)) >= 4 &&
+    knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
+    !toolsUnavailable(s) &&
+    amount(s, 'iron_pick') >= 1 &&
+    goldLeft(s) >= 18
+  if (!economy) {
+    surcharge(ctx.registry, 'PiglinBarter',
+      s => smallGoldPrematureBarter(s) ? 240 * 20 : 0,
+      s => smallGoldPrematureBarter(s) ? 0.08 : 0)
+  }
+  // W170 + W177 + W190:
+  // 1) когда огнестойкость уже в рюкзаке, стержни нужны, а свободного золота на торг нет (<8 сл.) -> сначала стержни;
+  // 2) W190 (w189-l25 s1@54м: 3/6 стержней на живом спавнере, hp=20, gold=1, бастион в 210 бл.):
+  //    когда бот уже в процессе фарма стержней в известной крепости (rods>=1, rodsNeeded, hp>=14, gold<8),
+  //    бросать живой спавнер ради 200-бл. рейса в бастион или охоты на эндерменов дороже, чем добить оставшиеся стержни на месте!
+  const midBlazeFarmAtFortress = (s: WorldState) =>
+    knows(s, 'fortress') && amount(s, 'rods') >= 1 && rodsNeeded(s) && blazeAllowed(s) &&
+    amount(s, 'gold') < 8 && s.health >= 14
+  const frRodsBeforeExtraPearls = (s: WorldState) =>
+    fireResHeld(s) && rodsNeeded(s) && blazeAllowed(s) && amount(s, 'gold') < 8 &&
+    (knows(s, 'fortress') || pearlsHeld(s) >= 6 || numberFact(s, 'bastion_traded', 0) > 0 || numberFact(s, 'bastion_gold_dug', 0) > 0)
+  // W198 (w197-l25 s1@12..19м: с 7 жемчуга + 2× FR + 35 проторгованных слитков граф откатил в тот же бастион на брута!):
+  // когда бастион уже отработан (FR>=1 и pearls>=6 или traded>=20), возврат в него за остатками дороже поиска крепости.
+  const frBastionWorkedBeforeFortress = (s: WorldState) =>
+    fireResHeld(s) && rodsNeeded(s) && blazeAllowed(s) && amount(s, 'gold') < 8 &&
+    (pearlsHeld(s) >= 6 || numberFact(s, 'bastion_traded', 0) >= 20)
+  // W203 (w202-l25 s3@7..61м: при известной крепости и на паузе/без бастиона граф 28 мин гонял слепой HuntEndermen
+  // при endermenPrice=900с/жемч. вместо GetBlazeRods в 53 бл.!): без увиденного искажённого леса (endermenPrice > 300)
+  // слепая охота на эндерменов дороже и рискованнее забора стержней у уже найденной крепости (гибкая цена, не запрет).
+  const blindEndermenOverKnownFortress = (s: WorldState) =>
+    knows(s, 'fortress') && rodsNeeded(s) && blazeAllowed(s) &&
+    (!knows(s, 'bastion') || knows(s, 'bastions_exhausted')) &&
+    amount(s, 'gold') < 8 && s.health >= 14 && endermenPrice(s) > 300
+  const frBeforeRodsPenalty = (s: WorldState) =>
+    (frRodsBeforeExtraPearls(s) || midBlazeFarmAtFortress(s) || (fireResHeld(s) && knows(s, 'fortress') && rodsNeeded(s) && blazeAllowed(s)))
+      ? 1200
+      : (blindEndermenOverKnownFortress(s) ? 240 * 20 : 0)
+  if (!economy) {
+    surcharge(ctx.registry, 'BastionBarter',
+      s => frBastionWorkedBeforeFortress(s) ? 480 * 20 : ((frRodsBeforeExtraPearls(s) || midBlazeFarmAtFortress(s)) ? 240 * 20 : 0),
+      s => frBastionWorkedBeforeFortress(s) ? 0.15 : ((frRodsBeforeExtraPearls(s) || midBlazeFarmAtFortress(s)) ? 0.08 : 0))
+  }
   add('HuntEndermen', 'pearls', s => nether(s) && pearlsNeeded(s),
     s => ({ atLeast: { pearls: eyes - amount(s, 'eyes') } }), 600, pearlsDone, 0.07,
     // S1f: цена охоты — и в графе по умолчанию — недостача × факт кампании endermen_seconds_per_pearl (лес увиден 240 с, не видел 900,
     // два пустых захода 3600, дальше — по своим заходам), а не постоянные 600 с. ND_EM_PRICE=0 — прежние 600 с вне экономики.
-    economy || process.env.ND_EM_PRICE !== '0' ? { estimateCost: s => Math.max(0, eyes - pearlsHeld(s)) * endermenPrice(s) * 20, modelCost: true } : {})
+    economy || process.env.ND_EM_PRICE !== '0'
+      ? { estimateCost: s => Math.max(0, eyes - pearlsHeld(s)) * endermenPrice(s) * 20 + frBeforeRodsPenalty(s), modelCost: true,
+          extraRisk: s => blindEndermenOverKnownFortress(s) ? 0.08 : 0,
+          estimateRisk: s => Math.min(1, 0.07 * ctx.healthExposure(s) + (blindEndermenOverKnownFortress(s) ? 0.08 : 0)) }
+      : { estimateCost: s => 600 * 20 + frBeforeRodsPenalty(s),
+          extraRisk: s => blindEndermenOverKnownFortress(s) ? 0.08 : 0,
+          estimateRisk: s => Math.min(1, 0.07 * ctx.healthExposure(s) + (blindEndermenOverKnownFortress(s) ? 0.08 : 0)) })
   if (economy) {
     // Gold is a resource: mine the batch the barter model asks for, then trade it (PiglinBarter); stop and move by the same model.
     const batch = (s: WorldState) => Math.min(goldLeft(s), barter({ ...s, resources: { ...s.resources, gold: 0 } }).options.find(o => o.action === 'mine')?.batch || 27)
@@ -508,7 +598,8 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       s => ({ resources: { gold: batch(s) }, facts: { bastion_gold_left: goldLeft(s) - batch(s) } }), 0,
       // Risk: the bastion skill that mines this gold died 0 times in 165 graph attempts (graph-ne-*, 05–06.10); 0.01 until AcquireGold has its own.
       (b, a) => amount(a, 'gold') > amount(b, 'gold'), 0.01,
-      { estimateCost: s => (batch(s) * barterSituation(s, eyes).timing.mineSecondsPerIngot + DEFAULT_TIMING.switchSeconds) * 20 + travelTicks(s, 'AcquireGold'),
+      { estimateCost: s => (batch(s) * barterSituation(s, eyes).timing.mineSecondsPerIngot + DEFAULT_TIMING.switchSeconds) * 20 + travelTicks(s, 'AcquireGold') + (frRodsBeforeExtraPearls(s) ? 240 * 20 : 0),
+        estimateRisk: s => 0.01 + (frRodsBeforeExtraPearls(s) ? 0.08 : 0),
         modelCost: true, timeoutMs: 900000, command: s => ({ skill: 'bastionGold', strategy: 'AcquireGold', params: { ingots: batch(s) } }) })
     // Carried gold does not block a move: when trading here keeps failing, the next site's piglins re-admit PiglinBarter.
     const site = (s: WorldState) => numberFact(s, 'bastion_site', 0) + 1
@@ -527,14 +618,25 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       !knows(s, 'bastions_exhausted') && ingotsMissing(s) > 0
     // shortcut: считаем долю от комплекта (ведро, огниво, кирка), пока нет отдельной статистики добора.
     const share = (s: WorldState) => ingotsMissing(s) / (3 * ctx.buckets + 1 + 3)
+    // W160 (w159-l3-fullrun s4@65→127м: 57 мин в MineBastionIron на y=-54 после cast 10/10 при planks=2):
+    // В 1.21.11 ore_iron_middle кончается на y=-24 (глубокий сланец y<-20 — редкий ore_iron_small + в 2× медленнее копка +
+    // подъём на y=16 и возврат к порталу на y=-54). Учитываем реальную цену сланца и нехватки дерева, не отменяя дешёвый добор наверху (W121).
+    const deepIronPenaltySec = (s: WorldState) => {
+      if (!s.position || s.position.y >= -20) return 0
+      const climbAndDeepslate = Math.round((16 - s.position.y) * 14 * (ingotsMissing(s) / 3))
+      const lowWood = woodPlanks(s) < 12 ? 360 : 0
+      return climbAndDeepslate + lowWood
+    }
+    const deepIronRisk = (s: WorldState) =>
+      s.position && s.position.y < -20 ? (woodPlanks(s) < 12 ? 0.12 : 0.04) : 0
     surcharge(ctx.registry, economy ? 'AcquireGold' : 'BastionBarter', s => needsPick(s) ? 888 * 20 : 0)
     add('MineBastionIron', 'iron', s => ctx.ow(s) && knows(s, 'portal') && needsPick(s) && s.inventory.stone_pickaxe > 0 &&
       woodPlanks(s) >= (s.inventory.crafting_table ? 0 : 4) + (s.inventory.stick >= 2 ? 0 : 2),
       s => ({ resources: { iron: -amount(s, 'iron'), raw_iron: -amount(s, 'raw_iron') }, atLeast: { iron_pick: 1 } }),
       180, (_b, s) => amount(s, 'iron_pick') > 0 || ingotsMissing(s) <= 0, 0.04, {
-        estimateCost: s => ctx.registry.get('MineIron')!.estimateCost(s) * share(s) + travelTicks(s, 'EnterNether'),
+        estimateCost: s => ctx.registry.get('MineIron')!.estimateCost(s) * share(s) + travelTicks(s, 'EnterNether') + deepIronPenaltySec(s) * 20,
         estimateRisk: s => Math.min(1, ctx.registry.get('MineIron')!.estimateRisk(s) * share(s) +
-          deepSurfaceAscentRisk(s) * foodReturnMissing(amount(s, 'food'))), modelCost: true,
+          deepSurfaceAscentRisk(s) * foodReturnMissing(amount(s, 'food')) + deepIronRisk(s)), modelCost: true,
         progressCondition: (a, b) => ingotsMissing(b) < ingotsMissing(a)
       })
   }
@@ -542,10 +644,16 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
 /** Blaze rods and eyes: Nether tools, fire resistance, the fortress, crafting the eyes and leaving. */
 function addBlazeStrategies(ctx: SpeedrunContext): void {
   const { eyes, nether, pearlsNeeded, rodsNeeded, toolsUnavailable, hpPrice, blazeAllowed, fireResHeld, blazeRisk, add, has, achieved } = ctx
+  // W201 (w200-l25 s1@23..75м: 0 кирок, iron_ingot×7 + blackstone×303 + gold_ingot×10 → гейт gold>=8
+  // заблокировал AcquireNetherTools на 52 мин!): если явно зафиксированы 0 взмахов кирки И есть материал головки (железо/камень >= 3),
+  // разрешаем AcquireNetherTools даже при gold >= 8 (сохраняет intelligence-strategy.test.ts:24, где pick_swings не задан и нет головки).
+  const zeroPickObservedWithHead = (s: WorldState) =>
+    s.facts.nether_pick_swings?.status === 'known' && Number(s.facts.nether_pick_swings.value) === 0 &&
+    (amount(s, 'iron') >= 3 || ((s.inventory?.cobblestone || 0) + (s.inventory?.blackstone || 0) + (s.inventory?.cobbled_deepslate || 0)) >= 3)
   add('AcquireNetherTools', 'netherTools', s => nether(s) &&
     (rodsNeeded(s) || pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted')) && toolsUnavailable(s) && (hpPrice || s.health >= 12) &&
     !(knows(s, 'nether_portal') && s.health <= 4 && s.hunger <= 2 && amount(s, 'food') <= 0) &&
-    !(pearlsNeeded(s) && amount(s, 'gold') >= 8),
+    (!(pearlsNeeded(s) && amount(s, 'gold') >= 8) || zeroPickObservedWithHead(s)),
     { facts: { nether_tools_ready: true, nether_pick_swings: 260 }, atLeast: { stone_tool: 1 } }, 180, achieved('nether_tools_ready'), 0.03,
     { timeoutMs: 300000, retryCondition: netherSupplyImproved })
   // Fire resistance is an option, not a gate: the planner buys it only when its trip (travel + 180 s + risk) costs less than the
@@ -558,19 +666,62 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
     0.04, { timeoutMs: 900000 })
   add('FindFortress', 'findFortress', s => nether(s) && blazeAllowed(s) && unknown(s, 'fortress') && rodsNeeded(s),
     { facts: { fortress: true } }, 90, (_b, a) => !unknown(a, 'fortress'), 0.04)
+  const rodsTarget = Math.max(1, Math.ceil(eyes / 2))
+  const rodsLeftShare = (s: WorldState) => {
+    const haveRods = amount(s, 'rods') + Math.floor(amount(s, 'powder') / 2)
+    return Math.max(0.15, Math.min(1, (rodsTarget - haveRods) / rodsTarget))
+  }
+  // W190 (w189-l25 s1@54м: 3/6 стержней на живом спавнере, hp=20, gold=1, бастион в 210 бл.):
+  // при активном фарме у живого спавнера (факт blaze_farm_hot или уже >=2 стержней в крепости при hp>=14)
+  // масштабируем риск на оставшуюся долю стержней и снимаем +240с штраф раннего боя, чтобы добить 3 -> 6 стержней на месте!
+  const closeSpawnerLive = (s: WorldState) => knows(s, 'spawner') &&
+    numberFact(s, 'spawner_distance', Infinity) <= 24 && s.health >= 12
+  const hotBlazeFarm = (s: WorldState) =>
+    (knows(s, 'blaze_farm_hot') || (closeSpawnerLive(s) && toolsUnavailable(s)) || (knows(s, 'fortress') && amount(s, 'rods') >= 2 && s.health >= 14)) &&
+    rodsNeeded(s) && blazeAllowed(s) && amount(s, 'gold') < 8 && s.health >= 12
   add('GetBlazeRods', 'nether', s => nether(s) && blazeAllowed(s) && knows(s, 'fortress') && rodsNeeded(s),
     { atLeast: { rods: Math.ceil(eyes / 2) } }, 240, (_b, a) => amount(a, 'rods') * 2 + amount(a, 'powder') + amount(a, 'eyes') >= eyes, 0.06,
-    { estimateRisk: blazeRisk, extraRisk: s => blazeRisk(s) - blazeRisk(s, 1) })
+    { estimateRisk: s => hotBlazeFarm(s) ? Math.min(blazeRisk(s), Math.max(0.06, blazeRisk(s) * rodsLeftShare(s) * 0.4)) : blazeRisk(s),
+      extraRisk: s => (hotBlazeFarm(s) ? Math.min(blazeRisk(s), Math.max(0.06, blazeRisk(s) * rodsLeftShare(s) * 0.4)) : blazeRisk(s)) - blazeRisk(s, 1),
+      // W179 (w178-l25 s1): если GetBlazeRods без FR вышел сухим, получение FR или жемчуга в бастионе сразу открывает повтор!
+      retryCondition: (failed, current) => (!fireResHeld(failed) && fireResHeld(current)) || amount(current, 'pearls') > amount(failed, 'pearls'),
+      timeRetry: true })
+  // W179 (w178-l25 s1@9..75м): когда крепость уже известна, но FR=0 и жемчуг ещё нужен (и бастионы не исчерпаны),
+  // ценовая надбавка на ранний бой без FR направляет граф сначала в FindBastions → BastionBarter (жемчуг + FR),
+  // а уже с FR или при горячем спавнере с прогрессом (hotBlazeFarm) — в GetBlazeRods без потери калибровки blazeRisk.
+  surcharge(ctx.registry, 'GetBlazeRods',
+    s => !fireResHeld(s) && !hotBlazeFarm(s) && pearlsNeeded(s) && !knows(s, 'bastions_exhausted') ? 240 * 20 : 0)
   add('CraftEyes', 'eyes', s => amount(s, 'eyes') < eyes && amount(s, 'pearls') >= eyes - amount(s, 'eyes') && amount(s, 'rods') * 2 + amount(s, 'powder') >= eyes - amount(s, 'eyes'),
     s => ({ resources: { pearls: -(eyes - amount(s, 'eyes')), rods: -Math.ceil(Math.max(0, eyes - amount(s, 'eyes') - amount(s, 'powder')) / 2) }, atLeast: { eyes } }), 10, has('eyes', eyes), 0)
   add('LeaveNether', 'leaveNether', s => nether(s) && amount(s, 'eyes') >= eyes, { dimension: 'overworld' }, 60, (_b, a) => a.dimension === 'overworld', 0.015)
   // Priced retreat home when stuck/low in Nether (W16-2 + W37: don't yank a healthy hp>=16, hunger>=14 bot home
   // solely for food=1, and price ReturnHomeForSupply with realistic round-trip overhead when healthy & non-starving).
+  // W147/3 (r1/s4: кирки потеряны (0 взмахов) при blackstone×13 + палках + верстаке в рюкзаке → toolsUnavailable →
+  // ReturnHomeForSupply → retrace через лаву → DIED при известном бастионе): потеря кирки — не «низкий запас», если
+  // кирку крафтится из принесённого материала (blackstone/камень + палки/доски + верстак; blackstone = stone_tool_material
+  // в 1.21.11). Пополнение на месте дешевле отступления домой к известному бастиону.
+  const craftPickHere = (s: WorldState): boolean =>
+    pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: ctx.swings(s) })
   const lowSupplyHome = (s: WorldState) =>
     foodReturnNeeded(amount(s, 'food'), s.health, s.hunger) ||
-    toolsUnavailable(s) ||
-    (ctx.swings(s) <= 60 && !pickCraftable({ dimension: s.dimension, health: s.health, inventory: s.inventory, pickSwings: ctx.swings(s) })) ||
+    (toolsUnavailable(s) && !craftPickHere(s)) ||
+    (ctx.swings(s) <= 60 && !craftPickHere(s)) ||
     s.health < 12
+  // P3 (W150 r1/s3): повторные провалы goto домой (No path/ROUTE_BLOCKED, «из ямы вылез на 0») — граф не должен
+  // повторять тот же отказ: тот же goto к тому же порталу при том же состоянии (livelock ходов 113–125 → смерть
+  // Piglin у открытого тела). Повтор только при перемене состояния — сдвиг тела ≥8 бл., обновлённая память портала
+  // или изменённый рюкзак (собранное снаряжение/еда/обсидиан): тогда фолбэк выполнения (локальный портал при
+  // обсидиане / копка netherrack-штрека / укрытие — travel.ts returnFromNether + idle.ts) осмыслен, а не тот же пеший ход.
+  const homeRetryChanged = (failed: WorldState, current: WorldState): boolean => {
+    if (current.dimension !== failed.dimension) return true
+    const fp = failed.position, cp = current.position
+    if (!fp || !cp) return true
+    if (Math.hypot(cp.x - fp.x, cp.y - fp.y, cp.z - fp.z) >= 8) return true
+    // W191 (w190-l3 s1@69..128м): Fact.at меняется на каждом observe() — сравниваем только .value,
+    // иначе ReturnHomeForSupply мгновенно снимает карантин и крутит 41k строк на одной клетке!
+    if (JSON.stringify(failed.facts.portal_position?.value ?? null) !== JSON.stringify(current.facts.portal_position?.value ?? null)) return true
+    return JSON.stringify(failed.inventory) !== JSON.stringify(current.inventory)
+  }
   add('ReturnHomeForSupply', 'leaveNether', s => nether(s) && knows(s, 'nether_portal') &&
     lowSupplyHome(s) && (pearlsNeeded(s) || rodsNeeded(s)),
     s => {
@@ -579,7 +730,7 @@ function addBlazeStrategies(ctx: SpeedrunContext): void {
         facts: { portal: true, food_return_seconds: foodReturnNeeded(amount(s, 'food'), s.health, s.hunger)
           ? 2 * (90 + travelTicks(s, 'ReturnHomeForSupply') / 20) : 0 } }
     }, 90, (_b, a) => a.dimension === 'overworld', 0.03,
-    { progressCondition: netherHomeProgress, timeoutApproachFact: 'nether_portal_position',
+    { progressCondition: netherHomeProgress, timeoutApproachFact: 'nether_portal_position', retryCondition: homeRetryChanged,
       estimateCost: s => (90 + (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 180 : 0)) * 20 + travelTicks(s, 'ReturnHomeForSupply') + doubtTicks(s, 'ReturnHomeForSupply'),
       extraRisk: s => (s.health >= 14 && (amount(s, 'food') > 0 || s.hunger >= 12) ? 0.04 : 0) })
 }
@@ -646,6 +797,8 @@ function surcharge(registry: StrategyRegistry, id: string, ticks: (s: WorldState
 /** Graph prices instead of gates (stream graph, sr27); every part is behind its ND_GRAPH_* flag. */
 function addGraphPrices(ctx: SpeedrunContext): void {
   const { registry, toolsPrice, toolsUnavailable, swings, pearlsNeeded, rodsNeeded } = ctx
+  const closeKnownSpawner = (s: WorldState) => knows(s, 'spawner') &&
+    numberFact(s, 'spawner_distance', Infinity) <= 24 && s.health >= 12
   const chestRoute = (s: WorldState) => pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
     knows(s, 'bastion_chest_tools_ready')
   // Поиск материала уводит от уже замеченных сундуков. Обратный путь входит в цену этого порядка действий.
@@ -658,7 +811,9 @@ function addGraphPrices(ctx: SpeedrunContext): void {
     const short = (s: WorldState) => toolsUnavailable(s) ? Math.max(0, Math.min(1, (260 - swings(s)) / 260)) : 0
     const debt = (s: WorldState) => short(s) * 180 * 20
     const debtRisk = (s: WorldState) => short(s) * 0.04
-    for (const id of ['FindFortress', 'GetBlazeRods', 'FindBastions']) surcharge(registry, id, debt, debtRisk)
+    for (const id of ['FindFortress', 'FindBastions']) surcharge(registry, id, debt, debtRisk)
+    // W193 (w192-l25 s2@25м): в <=24 бл. от живого спавнера стержни добываются мечом — штраф «нет кирки» не применяется.
+    surcharge(registry, 'GetBlazeRods', s => closeKnownSpawner(s) ? 0 : debt(s), s => closeKnownSpawner(s) ? 0 : debtRisk(s))
     surcharge(registry, 'BastionBarter', s => chestRoute(s) ? 0 : debt(s), s => chestRoute(s) ? 0 : debtRisk(s))
     // The resupply itself costs what it must fetch (sr27-graph-B slot 22: 190/260, one stick, no stems in sight — five blind stem
     // hunts in a second; AcquireNetherTools telemetry 2 of 31 succeeded, its 6 s median is fast failures): a carried recipe —
@@ -676,6 +831,10 @@ function addGraphPrices(ctx: SpeedrunContext): void {
       }
     }
   }
+  // W193 (w192-l25 s2@25м): после tools.estimateCost — стоя в <=24 бл. от живого спавнера без кирки с едой и хп>=12,
+  // выгоднее сначала добить стержни мечом, чем уходить от спавнера за стеблями на каменную кирку.
+  surcharge(registry, 'AcquireNetherTools',
+    s => closeKnownSpawner(s) && rodsNeeded(s) && amount(s, 'food') >= 2 ? 240 * 20 : 0)
   // W28 + W30 (w27-l3-fullrun slot-1@16m, w29-l25-ne-run slot-1,2,4): realistic OW round-trip surcharge on
   // ReturnHomeForSupply when healthy & fed (hp>=12 && food>=2), plus a no-pickaxe Nether trek surcharge when
   // 0 pickaxes and >40 bl. from the portal (bare-hand trek through basalt/blackstone hits NO_PATH), so local
@@ -695,6 +854,8 @@ function addGraphPrices(ctx: SpeedrunContext): void {
     s.dimension === 'the_nether' && s.health >= 16 && s.hunger >= 14 && amount(s, 'food') < 2 &&
     (swings(s) > 60 || amount(s, 'iron_pick') > 0 || amount(s, 'diamond_pick') > 0) &&
     ((knows(s, 'bastion') && !knows(s, 'bastions_exhausted')) || amount(s, 'gold') >= 8 || (knows(s, 'fortress') && ctx.fireResHeld(s)))
+  // W158: один чистый ценовой штраф на ReturnHomeForSupply без наслоения abandonKnownBastion/extractionPending,
+  // чтобы не запирать бота без еды или кирки в Аду.
   surcharge(registry, 'ReturnHomeForSupply',
     s => (s.health >= 12 && amount(s, 'food') >= 2 ? (knows(s, 'bastion') && !knows(s, 'bastions_exhausted') ? 480 : 360) * 20 : 0) +
       (healthyActiveNether(s) ? 360 * 20 : 0) +
@@ -704,8 +865,12 @@ function addGraphPrices(ctx: SpeedrunContext): void {
   // (e.g. a visible Bastion) must pay both return-walk ticks and detour exposure risk so the planner works the found site first.
   if (process.env.ND_GRAPH_SEARCH_RETURN !== '0') {
     // A search walks away from a seen, still-needed site: the way back is part of its price (half the search, radial wander).
+    const frSkipPendingBastion = (s: WorldState) => ctx.fireResHeld(s) && amount(s, 'gold') < 8 &&
+      (knows(s, 'fortress') || amount(s, 'pearls') + amount(s, 'eyes') >= 6 ||
+        numberFact(s, 'bastion_traded', 0) > 0 || numberFact(s, 'bastion_gold_dug', 0) > 0)
     const pending = (s: WorldState, kind: 'bastion' | 'fortress') => kind === 'bastion'
-      ? pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') : rodsNeeded(s) && knows(s, 'fortress')
+      ? pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') && !frSkipPendingBastion(s)
+      : rodsNeeded(s) && knows(s, 'fortress') && (ctx.fireResHeld(s) || !pearlsNeeded(s))
     surcharge(registry, 'FindFortress', s => pending(s, 'bastion') ? 45 * 20 : 0, s => pending(s, 'bastion') ? 0.04 : 0)
     surcharge(registry, 'FindBastions', s => pending(s, 'fortress') ? 45 * 20 : 0)
   }

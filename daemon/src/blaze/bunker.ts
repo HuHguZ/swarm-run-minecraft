@@ -28,10 +28,10 @@ function canBoxAt (bot, pos) {
   return true
 }
 
-function boxSpot (bot, not) {
-  const nodes = walkable(bot, bot.entity.position, { radius: 10, maxNodes: 1500 })
+function boxSpot (bot, not, maxDist = 10) {
+  const nodes = walkable(bot, bot.entity.position, { radius: maxDist, maxNodes: maxDist <= 4 ? 250 : 1500 })
   for (const { pos, d } of nodes) {
-    if (d < 1 || (not && pos.equals(not))) continue
+    if (d < 1 || d > maxDist || (not && pos.equals(not))) continue
     if (!canBoxAt(bot, pos)) continue
     if (lavaNear(bot, pos, 1)) continue
     return pos
@@ -39,7 +39,7 @@ function boxSpot (bot, not) {
   return null
 }
 
-async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardMs = maxMs, onPhase = () => {}, threat = null, minimumBlocks = REST_BLOCKS }: any = {}) {
+async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardMs = maxMs, onPhase = () => {}, threat = null, minimumBlocks = REST_BLOCKS, maxAttempts = 3 }: any = {}) {
   const bot = session.bot
   const fortify: typeof import('../fortify') = require('../fortify')
   const actions: typeof import('../actions') = require('../actions')
@@ -58,18 +58,19 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
   // 13:55 основной бот строил её рядом с ифритом, клетки заняты, «другое
   // место» — и три удара 10.7 → 0. Решает вызвавший (бегство, не стройка).
   const underAttack = () => (threat && threat()) || (bot.health ?? 0) <= hp0 - 4
-  // W34 (w33-l2-blaze s1..s4: 7/7 отказов «коробка не закрылась» на краю/ступенях помоста):
-  // если на текущей клетке стены не на что опереть — сразу перейти на ближайшую подходящую клетку (boxSpot)
-  // или вернуть отказ мгновенно (не стоять 1–4с под шарами, пытаясь поставить блоки в пустоту).
+  // W34 + W202 (w201-l25 s3@21.1м: на ступеньке/ограде крепости (83,77,12) при maxAttempts=1 мгновенно отказывался от
+  // коробки и уходил в DIED): даже при maxAttempts===1, если хп > 5 и нет прямой атаки, делаем быстрый шаг на 1..3 бл.
+  // к ровной кирпичной клетке (boxSpot radius 3) и сразу закрываемся коробкой!
   const curCell = bot.entity?.position?.floored?.()
   if (curCell && !canBoxAt(bot, curCell)) {
-    const preSpot = boxSpot(bot, curCell)
+    if (underAttack() || (maxAttempts <= 1 && (bot.health ?? 0) <= 5)) return { rested: false, why: 'коробка не закрылась', tries }
+    const preSpot = boxSpot(bot, curCell, maxAttempts <= 1 ? 3 : 10)
     if (!preSpot) return { rested: false, why: 'коробка не закрылась', tries }
     onPhase('коробка: другое место')
-    await walkNear(bot, ctl, preSpot, 0, 6000)
+    await walkNear(bot, ctl, preSpot, 0, maxAttempts <= 1 ? 1800 : 6000, { stopIf: underAttack })
     if (!bot.entity.position.floored().equals(preSpot)) return { rested: false, why: 'коробка не закрылась', tries }
   }
-  for (let attempt = 0; attempt < 3 && !ctl.aborted; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts && !ctl.aborted; attempt++) {
     if (underAttack()) return { rested: false, threat: true, why: 'враг вплотную — коробку не строю', tries }
     box = await fortify.boxIn(bot, { toward, roof: true, ctl, timeoutMs: 800, hard: false })
     if (!box.sealed) {
@@ -80,6 +81,7 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
     tries.push({ at: xyz(box.cell), placed: box.placed, walls: enc.walls, roof: enc.roof, failed: box.failed ? box.failed.slice(0, 2) : undefined })
     if (enc.sealed) break
     if (underAttack()) return { rested: false, threat: true, why: 'враг вплотную — коробку не достроить', tries }
+    if (attempt + 1 >= maxAttempts) break
     // Не закрылось (проём в стене крепости, край помоста): сидеть в полукоробке
     // под шарами — смерть (замер 3: «placed 1», 26 с на огне и в лаве). Клетка,
     // где у всех четырёх сторон есть пол, без лавы в 3 блоках — и снова.
@@ -98,13 +100,24 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
   // 12:27 закрытая коробка за 60 с вылечила дольками арбуза 11 → 18, отдых
   // объявлен незавершённым на 18 из 19, и бой у спавнера брошен целиком.
   // 20 с без прибавки — лечение встало (еда кончилась, сытость < 18).
+  // W196 (w195-l25 s3@31..34.4м: blaze() 3× выходил с bail на hp=11 из-за срыва лечения в закрытой коробке):
+  // после того как коробка УЖЕ закрыта (enc.sealed === true), штатное догорание огня (-2 HP за 2с) или ифрит
+  // снаружи стены (<3.5 бл.) НЕ должны срывать лечение через threat(). Внутри закрытой коробки рвём лечение
+  // только при реальном проломе стен/крыши или критическом провале хп (<= min(hp0 - 5, 6)), давая до 24с на прогорание + реген.
+  const sealedHardMs = Math.max(hardMs, 24000)
   let bestHp = bot.health ?? 0
+  let lastHp = bestHp
   let riseAt = t0
   onPhase('отдых в коробке')
   while (!ctl.aborted && (bot.health ?? 0) < until) {
+    const curHp = bot.health ?? 0
+    const wallBreach = !!(box?.cell && typeof fortify.enclosure === 'function' && !fortify.enclosure(bot, box.cell).sealed)
+    if (wallBreach || curHp <= Math.min(hp0 - 5, 6)) break
     const now = gameClock.now()
-    if ((bot.health ?? 0) > bestHp) { bestHp = bot.health ?? 0; riseAt = now }
-    if (now - t0 >= maxMs && (now - t0 >= hardMs || now - riseAt > 20000)) break
+    if (curHp > lastHp || curHp > bestHp) riseAt = now
+    if (curHp > bestHp) bestHp = curHp
+    lastHp = curHp
+    if (now - t0 >= maxMs && (now - t0 >= sealedHardMs || now - riseAt > 20000)) break
     if ((bot.food ?? 20) < 20) {
       try { const r = await actions.eat(session, {}); if (r && r.ate) ate++ } catch {}
     }

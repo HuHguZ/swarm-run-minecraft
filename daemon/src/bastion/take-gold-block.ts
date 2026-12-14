@@ -85,7 +85,8 @@ function nearestTrader (bot, r = 48) {
 }
 
 function goldWorn (bot) {
-  return [5, 6, 7, 8].some(s => bot.inventory.slots[s] && /^golden_(helmet|chestplate|leggings|boots)$/.test(bot.inventory.slots[s].name))
+  const slots = bot?.inventory?.slots
+  return !!slots && [5, 6, 7, 8].some(s => slots[s] && /^golden_(helmet|chestplate|leggings|boots)$/.test(slots[s].name))
 }
 
 async function wearGold (bot) {
@@ -96,20 +97,69 @@ async function wearGold (bot) {
   return goldWorn(bot)
 }
 
-// Броня из своего золота (хватит одной вещи — PiglinAi.isWearingSafeArmor): шлем — 5 слитков, ботинки — 4; блок и самородки —
-// сперва в слитки. Без неё пиглины враждебны сами, а бартер невозможен: первое золото бастиона (сундук, блок) — сюда (b0 14.10).
-async function armGold (session, ctl) {
+// W154: самородки → слитки (recipe 9 gold_nugget → 1 gold_ingot, jar 1.21.11 gold_ingot_from_nuggets —
+// crafting_shaped 3×3, сверено conversions-1.21.11.json / server-1.21.11.jar sha256). Плавим полные группы
+// по 9 (избыток самородков): слитки нужны бартеру (can = ingots − keep), а не только зол.броне. При броне
+// или без неё — звено «самородки→слитки» для бартера (W153 diag: самородки 4–14, слитки 0–1 → can=0 → 0 сделок).
+async function meltNuggets (session, ctl) {
   const bot = session.bot
-  if (await wearGold(bot)) return true
-  const has = n => countOf(bot, n)
-  if (has('gold_ingot') + 9 * has('gold_block') + Math.floor(has('gold_nugget') / 9) < 4) return false
+  const n = countOf(bot, 'gold_nugget')
+  if (n < 9) return 0
+  const A: typeof import('.././actions') = require('.././actions')
+  const before = countOf(bot, 'gold_ingot')
+  try {
+    await A.craft(session, ctl, { item: 'gold_ingot', count: Math.floor(n / 9) })
+  } catch (e) { log('самородки→слитки: не вышло', { error: e.message }) }
+  return countOf(bot, 'gold_ingot') - before
+}
+
+// W165 (w164-l3-fullrun s4@36..61m): ensure a crafting_table is crafted from carried logs/stems/planks before
+// crafting golden_boots or melting gold_nuggets, and prioritize golden_boots BEFORE excess meltNuggets when
+// >=4 gold_ingot are already in the bag (so a lost table reclaim on meltNuggets cannot block golden_boots!).
+async function ensureGoldTable (session, ctl) {
+  const bot = session.bot
+  if (countOf(bot, 'crafting_table') > 0) return true
+  const items = bot.inventory.items()
+  const planksNow = () => bot.inventory.items().filter(i => /_planks$/.test(i.name)).reduce((s, i) => s + i.count, 0)
+  const wood = items.find(i => /_(log|stem|wood|hyphae)$/.test(i.name))
+  if (planksNow() < 4 && !wood) return false
   const A: typeof import('.././actions') = require('.././actions')
   try {
+    if (planksNow() < 4 && wood) {
+      const targetPlanks = wood.name.replace(/^stripped_/, '').replace(/_(log|stem|wood|hyphae)$/, '_planks')
+      await A.craft(session, ctl, { item: targetPlanks, count: 4 })
+    }
+    if (planksNow() >= 4) await A.craft(session, ctl, { item: 'crafting_table', count: 1 })
+  } catch {}
+  return countOf(bot, 'crafting_table') > 0
+}
+
+// Броня из своего золота (хватит одной вещи — PiglinAi.isWearingSafeArmor): шлем — 5 слитков, ботинки — 4; блок и самородки —
+// сперва в слитки. Без неё пиглины враждебны сами, а бартер невозможен: первое золото бастиона (сундук, блок) — сюда (b0 14.10).
+// W154-P2: плавка самородков (≥9 → слитки) доступна и при уже надетой броне — бартеру нужны слитки, а не только броня;
+// раньше armGold плавила самородки только БЕЗ брони при <4 слитков.
+async function armGold (session, ctl) {
+  const bot = session.bot
+  if (await wearGold(bot)) {
+    await meltNuggets(session, ctl)
+    return true
+  }
+  const has = n => countOf(bot, n)
+  const totalGold = has('gold_ingot') + 9 * has('gold_block') + Math.floor(has('gold_nugget') / 9)
+  if (totalGold < 4) {
+    await meltNuggets(session, ctl)
+    return false
+  }
+  const A: typeof import('.././actions') = require('.././actions')
+  try {
+    await ensureGoldTable(session, ctl)
     if (has('gold_ingot') < 4 && has('gold_block')) await A.craft(session, ctl, { item: 'gold_ingot', count: 9 })
     if (has('gold_ingot') < 4 && has('gold_nugget') >= 9) await A.craft(session, ctl, { item: 'gold_ingot', count: Math.floor(has('gold_nugget') / 9) })
     if (has('gold_ingot') >= 4) await A.craft(session, ctl, { item: 'golden_boots', count: 1 })
   } catch (e) { log('золотая броня: не вышло', { error: e.message }) }
-  return wearGold(bot)
+  const worn = await wearGold(bot)
+  if (has('gold_nugget') >= 9) await meltNuggets(session, ctl)
+  return worn
 }
 
 function canReach (bot, pos, reach = 4.4) {
@@ -458,6 +508,14 @@ async function lootChest (session, ctl, pos, st) {
   try {
     const r = await S.takeWorth(session, ctl, pos, { kind: 'bastion' })
     st.chests.push({ at: key, took: r.took || {}, stopped: r.stopped })
+    // W149-P1: сундуки бастиона (jar 1.21.11 loot_table/chests/bastion_other/bridge: gold_block + gold_ingot +
+    // зол.броню; treasure/hoglin_stable: gold_block/ingot) дают и золото, и броню — decide берёт зол.броню,
+    // пока своей нет (worth.ts:176). Надеть сразу, чтобы пиглины стали пассивными и торг состоялся. Снимает
+    // разрыв «броня↔золото»: без брони бот не идёт к торговцам (run-loop.ts:109), а брони нет, потому что
+    // золото не извлечено — броня из тех же сундуков разрывает круг.
+    if (!goldWorn(bot) && GOLD_ARMOR.some(n => countOf(bot, n) > 0)) {
+      if (await wearGold(bot)) log('зол.броня из сундука бастиона — пиглины пассивны, торг возможен', { at: key, worn: goldWorn(bot), took: r.took })
+    }
     if (r.stopped && /видят/.test(r.stopped)) { st.skip.set(key, gameClock.now() + 25000); return 'watched' }
     if ((require('./mining-cycle') as typeof import('./mining-cycle')).confirmedChestLoot(r, pos, ctl.aborted)) {
       st.looted.add(key)
@@ -634,11 +692,11 @@ async function centerIn (bot, c, ms = 2500) {
   return f.x === c.x && f.y === c.y && f.z === c.z
 }
 
-module.exports = { gameClock, goals, Vec3, sleep, xyz, visibleOf, seesBlock, raySees, eyePos, worlds, BF, PLACE, ADMIRE_MS, LOVED, GOLD_ARMOR, ARMOR_DEST, GOLD_PICK, JUNK_KEEP, log, clamp, keyOf, countOf, itemNamed, metaOf, isBaby, aggressive, offhand, admiring, mobs, seesMob, angerSet, nearestTrader, goldWorn, wearGold, armGold,canReach, walkGoal, inLava, lavaFreeCell, effectOn, drinkFireRes, lavaEscapeDeep, makeIronPick, waitWatched, fireStep, lavaEscape, pickUp, handIngot, takeGoldBlock, lootChest, unpackGold, fireRes, reserveKeeper, dropJunk, vantagePoints, centerGuess, survey, nextTarget, inOwnTunnel, fullCover, reachSet, threatens, SIDES4, centerIn }
+module.exports = { gameClock, goals, Vec3, sleep, xyz, visibleOf, seesBlock, raySees, eyePos, worlds, BF, PLACE, ADMIRE_MS, LOVED, GOLD_ARMOR, ARMOR_DEST, GOLD_PICK, JUNK_KEEP, log, clamp, keyOf, countOf, itemNamed, metaOf, isBaby, aggressive, offhand, admiring, mobs, seesMob, angerSet, nearestTrader, goldWorn, wearGold, armGold, meltNuggets, canReach, walkGoal, inLava, lavaFreeCell, effectOn, drinkFireRes, lavaEscapeDeep, makeIronPick, waitWatched, fireStep, lavaEscape, pickUp, handIngot, takeGoldBlock, lootChest, unpackGold, fireRes, reserveKeeper, dropJunk, vantagePoints, centerGuess, survey, nextTarget, inOwnTunnel, fullCover, reachSet, threatens, SIDES4, centerIn }
 export {
   gameClock, goals, Vec3, sleep, xyz, visibleOf, seesBlock, raySees, eyePos, worlds, BF, PLACE, ADMIRE_MS, LOVED,
   GOLD_ARMOR, ARMOR_DEST, GOLD_PICK, JUNK_KEEP, log, clamp, keyOf, countOf, itemNamed, metaOf, isBaby, aggressive,
-  offhand, admiring, mobs, seesMob, angerSet, nearestTrader, goldWorn, wearGold, armGold, canReach, walkGoal,
+  offhand, admiring, mobs, seesMob, angerSet, nearestTrader, goldWorn, wearGold, armGold, meltNuggets, canReach, walkGoal,
   inLava, lavaFreeCell, effectOn, drinkFireRes, lavaEscapeDeep, makeIronPick, waitWatched, fireStep, lavaEscape,
   pickUp, handIngot, takeGoldBlock, lootChest, unpackGold, fireRes, reserveKeeper, dropJunk, vantagePoints,
   centerGuess, survey, nextTarget, inOwnTunnel, fullCover, reachSet, threatens, SIDES4, centerIn

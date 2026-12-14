@@ -506,6 +506,32 @@ const xyz = (p) => p ? `${r1(p.x)},${r1(p.y)},${r1(p.z)}` : '?'
 const countPearls = (bot) => bot.inventory.items().filter(i => i.name === 'ender_pearl').reduce((n, i) => n + i.count, 0)
 const sleep = (ms) => new Promise<any>(resolve => gameClock.setTimeout(resolve, ms))
 
+// Резерв жемчуга на очки (W132/8): жемчуг — сырьё очей Энда (EYES_TARGET на забег); при keepInv=false
+// смерть обнуляет забег, поэтому бросок жемчуга ниже резерва — осознанная трата, а не фон.
+// pearlReserve — запас, очки, недобор до EYES_TARGET и остаток после броска (afterThrow < 0 — съём резерва).
+const EYES_TARGET = () => Math.max(1, Math.min(12, Number(process.env.ND_EYES_NEED) || 12))
+function pearlReserve (bot) {
+  const pearls = countPearls(bot)
+  const eyes = (require('./items') as typeof import('./items')).countOf(bot, 'ender_eye')
+  const need = Math.max(0, EYES_TARGET() - eyes)
+  return { pearls, eyes, need, afterThrow: pearls - 1 - need }
+}
+
+// Видимый враг у точки посадки (мобы по имени, игроки — любые): перенос в клетку с врагом = урон/смерть
+// (W132/8: бросок без проверки; телеметрия и решения flee/emergency/hop должны видеть, кто при landing).
+const HOSTILE_NAMES = /^(zombie|skeleton|stray|bogged|creeper|piglin|piglin_brute|blaze|wither_skeleton|hoglin|ghast|drowned|elder_guardian|warden|vindicator|pillager|evoker|ravager|phantom|silverfish|enderman)$/
+function mobAtLand (bot, tp, radius = 1.5) {
+  if (!tp || !bot?.entities) return null
+  let best = null
+  for (const e of Object.values(bot.entities) as any[]) {
+    if (!e || !e.position || e === bot.entity) continue
+    if (e.type !== 'player' && !HOSTILE_NAMES.test(e.name || '')) continue
+    const d = e.position.distanceTo(tp)
+    if (d <= radius && (!best || d < best.d)) best = { name: e.username || e.name || 'mob', d, cell: e.position.floored() }
+  }
+  return best
+}
+
 async function waitTeleport (bot, from, ms, abortIf = null) {
   const t0 = gameClock.now()
   let forced = false
@@ -620,6 +646,13 @@ async function hopTo (bot, goal, opts: any = {}) {
     log(`бросок ${k + 1}: до цели ${Math.round(rem)} бл., пешком ~${walk.sec} с (пустоты ${walk.voids}); жемчугом ${r1(hopSeconds(pl.ticks))} с + остаток ${rest.sec} с + хп ${dmg}×${hpSec}; ` +
       `выигрыш ${w.gain ?? '-'} с; посадка ${xyz(pl.feet)} (${pl.arc}, ${pl.ticks} т, край ${pl.edge}${pl.jump ? ', прыжок ' + pl.jump : ''}), план ${planMs} мс, проб ${ph.tries}${w.go ? '' : ' — НЕТ: ' + w.why}`)
     if (!w.go) { out.stop = w.why; break }
+    // W132/8: видимый враг в клетке посадки — перенос в него урон/смерть; не бросаем (иное решение — остановиться).
+    const mob = mobAtLand(bot, pl.feet, 1.5)
+    if (mob && mob.cell.equals(pl.feet.floored())) {
+      log(`враг в клетке посадки (${mob.name}, ${r1(mob.d)} бл.) — бросок к ${xyz(pl.feet)} отменён`)
+      out.stop = 'враг в посадке'
+      break
+    }
     // Бросок: прицел пересчитывается на тике броска (своё движение) и проверяется по блокам.
     try { for (const c of ['forward', 'back', 'left', 'right', 'sprint', 'jump', 'sneak']) bot.setControlState(c, false) } catch {}
     for (let i = 0; i < 10 && !opts.abortIf?.() && !(bot.entity.onGround && Math.hypot(bot.entity.velocity.x, bot.entity.velocity.z) < 0.01); i++) await sleep(50)
@@ -648,6 +681,7 @@ async function hopTo (bot, goal, opts: any = {}) {
     }
     const r = await throwMod.throwAt(bot, null, {
       item: pearl,
+      who: 'pearl-hop/hopTo', skill: 'pearl-hop',
       onAim: () => {
         if (opts.abortIf?.()) return false
         if (!opts.observed) return true
@@ -709,4 +743,4 @@ async function hopTo (bot, goal, opts: any = {}) {
   return out
 }
 
-export { recover, hopWorth, worldOf, reach, simulate, settle, surfaceAt, groundBelow, pitchesFor, planHop, planAscentHop, planRoute, worth, walkEstimate, hopSeconds, pearlDamage, obstaclesOf, hopTo, stepFromEdge, waitTeleport, velOf, PEARL_DMG, SPREAD, EYE }
+export { recover, hopWorth, worldOf, reach, simulate, settle, surfaceAt, groundBelow, pitchesFor, planHop, planAscentHop, planRoute, worth, walkEstimate, hopSeconds, pearlDamage, obstaclesOf, hopTo, stepFromEdge, waitTeleport, velOf, PEARL_DMG, SPREAD, EYE, pearlReserve, mobAtLand, EYES_TARGET }

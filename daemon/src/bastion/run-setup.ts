@@ -77,7 +77,11 @@ export async function checkGear (bx: BastionRun) {
       return { ...report(bx, 'без золотой брони пиглины нападают сами (PiglinAi.isWearingSafeArmor: хватит одной вещи) — золотой шлем: 5 слитков'), need: { what: 'golden_helmet', count: 1, have: 0 } }
     }
     st.goldless = true
-    log('бастион без золотой брони — только закрытым штреком до первого золота', { ingots: countOf(bot, 'gold_ingot'), nuggets: countOf(bot, 'gold_nugget') })
+    // W160 (w159-l3-fullrun s4@146.7м: breach:true без золотой брони вскрыл стену прямо в пиглинов -> DIED):
+    // до получения и надевания первой золотой брони запрещаем breach (строго закрытый штрек); после armGold в sgVitals восстановим.
+    st.breachWanted = !!st.breach
+    st.breach = false
+    log('бастион без золотой брони — только закрытым штреком до первого золота (breach отключён до брони)', { ingots: countOf(bot, 'gold_ingot'), nuggets: countOf(bot, 'gold_nugget') })
   }
   const needPick = mode !== 'barter' && !bot.inventory.items().some(i => GOLD_PICK.test(i.name))
   // Кирка сломалась, а золото в рюкзаке есть (≥ 18 слитков с блоками) — не выходить с ним: торговать
@@ -194,8 +198,21 @@ export async function barterOnly (bx: BastionRun) {
     const carried = countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block') - keep
     const seenBruteOpen = mobs(bot, 'piglin_brute', 18).some(e => (require('./take-gold-block') as typeof import('./take-gold-block')).seesMob(bot, e))
     const memBruteOpen = (() => { try { return (require('../brute-memory') as typeof import('../brute-memory')).riskNear(bot, bot.entity.position).count > 0 } catch { return false } })()
+    // W141 fix 3 + W152-P3 (правило 06.10, гибкость): «бартер встал: брут рядом» — отойти на дистанцию
+    // и торговать, а не отказ. Отход — вариант для худших условий: уйти ≥20 от брута безопаснее, чем
+    // стоять вплотную; огнестойкость лишь снижает урон при контакте, поэтому отход пробуем и без неё.
+    // Не отшло (брут всё ещё рядом) — прежний отказ.
+    let bruteOpen = seenBruteOpen || memBruteOpen
+    if (bruteOpen && process.env.ND_OPEN_BARTER !== '0') {
+      const TGB: typeof import('./take-gold-block') = require('./take-gold-block')
+      const frReady = TGB.fireRes(bot) >= 1 || TGB.effectOn(bot, 'fire_resistance')
+      const BS: typeof import('./barter-site') = require('./barter-site')
+      const ok = await BS.retreatFromBrute(session, ctl, bot).catch(() => false)
+      if (ok) { bruteOpen = false; log('бартер: отойти от брута — торгую на дистанции', { frReady }) }
+      else log('бартер: от брута отойти не удалось — прежний отказ', { frReady, retreated: false })
+    }
     if (process.env.ND_OPEN_BARTER !== '0' && near && carried >= 8 && goldWorn(bot) && (bot.health ?? 0) >= 14 &&
-      mobs(bot, 'piglin', 24).some(e => !isBaby(bot, e)) && !seenBruteOpen && !memBruteOpen && !ctl.aborted && gameClock.now() < deadline - 60000) {
+      mobs(bot, 'piglin', 24).some(e => !isBaby(bot, e)) && !bruteOpen && !ctl.aborted && gameClock.now() < deadline - 60000) {
       if (countOf(bot, 'gold_ingot') - keep < carried) await unpackGold(session, ctl, carried)
       const n = countOf(bot, 'gold_ingot') - keep
       const ob: any = await barterRound(session, ctl, st, n, deadline - 30000).catch(e => ({ error: e.message }))
@@ -222,8 +239,9 @@ export async function barterOnly (bx: BastionRun) {
         return { ...report(bx, sk.stopped ? 'бартер на открытом: ' + sk.stopped : null), openBarter: { spent: sk.spent, pearls: sk.pearls || 0 } }
       }
     }
+    if (!hasAnyPick) st.supplyNeeded = true
     return { ...report(bx, 'защищённое укрытие для бартера не подтверждено; выход к торговцам без укрытия запрещён'),
-      barterRetry: refused?.why || 'далеко от известного бастиона', barterCover: refused?.diagnostic }
+      barterRetry: refused?.why || (!hasAnyPick ? 'нет кирки для укрытия бартера' : 'далеко от известного бастиона'), barterCover: refused?.diagnostic }
   }
   memoSave(bx)
 }

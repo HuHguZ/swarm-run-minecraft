@@ -61,6 +61,47 @@ export const conversionRecipes: ConversionRecipe[] = Object.entries(data.recipes
 export const unsupportedRecipeMechanisms = [...new Set(Object.values(data.recipes).map(recipe => name(String(object(recipe).type))))]
   .filter(type => !['crafting_shaped', 'crafting_shapeless', 'smelting'].includes(type))
 
+/** W152-P2: сырая форма рецептов серверного jar — активный набор рецептов сервера. minecraft-data
+ *  (community, отстаёт от ванилы) может предмет не знать: зол.броня (golden_boots/helmet/chestplate/
+ *  leggings) есть только в jar-рецептах 1.21.11 (сверено: data/minecraft/recipe/golden_*.json в
+ *  server-1.21.11.jar, sha256 = jarSha256 этого файла), а bot.recipesFor на них даёт []. Для крафта
+ *  через conversion-шаг нужен рецепт из jar-набора — вот его поcells-форма. */
+export interface JarCraftShape {
+  id: string
+  mechanism: 'crafting_shaped' | 'crafting_shapeless'
+  /** shaped: строки сетки; каждая ячейка — список кандидатов-предметов (пустой массив = пробел/пусто). */
+  rows: string[][][]
+  /** shapeless: слоты ингредиентов, каждый — список кандидатов-предметов. */
+  slots: string[][]
+  /** реальная потребность в верстаке: shaped шире/выше 2×2, либо shapeless со слотами > 4. */
+  table: boolean
+  result: { item: string; count: number }
+}
+export function jarCraftShapes(item: string): JarCraftShape[] {
+  const out: JarCraftShape[] = []
+  for (const [rid, value] of Object.entries(data.recipes)) {
+    const recipe = object(value)
+    const mechanism = typeof recipe.type === 'string' ? name(recipe.type) : 'unknown'
+    const result = object(recipe.result)
+    const output = typeof result.id === 'string' ? name(result.id) : null
+    if (output !== item) continue
+    const count = typeof result.count === 'number' ? result.count : 1
+    if (mechanism === 'crafting_shaped') {
+      const pattern = list(recipe.pattern).filter((row): row is string => typeof row === 'string')
+      if (!pattern.length) continue
+      const key = object(recipe.key)
+      const rows = pattern.map(row => [...row].map(ch => (ch === ' ' ? [] : ingredientItems(key[ch]))))
+      const width = pattern.reduce((w, row) => Math.max(w, row.length), 0)
+      out.push({ id: rid, mechanism, rows, slots: [], table: pattern.length > 2 || width > 2, result: { item: output, count } })
+    } else if (mechanism === 'crafting_shapeless') {
+      const slots = list(recipe.ingredients).map(v => ingredientItems(v))
+      if (!slots.length) continue
+      out.push({ id: rid, mechanism, rows: [], slots, table: slots.length > 4, result: { item: output, count } })
+    }
+  }
+  return out
+}
+
 export function smeltOutputs(): Record<string, string> {
   const outputs: Record<string, string> = {}
   for (const recipe of conversionRecipes) if (recipe.mechanism === 'smelting') for (const item of recipe.ingredients[0]) outputs[item] = recipe.result.item

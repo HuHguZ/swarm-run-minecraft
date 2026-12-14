@@ -462,11 +462,11 @@ function tradeBreach (S: any, extra: any = () => false) {
   return (ck, nk) => !!(S.filled && S.filled.has(ck)) || extra(ck, nk)
 }
 
-async function tradeExecute (session, ctl, path, S, local = null) {
+async function tradeExecute (session, ctl, path, S, local = null, extraBreach = null) {
   const SL: typeof import('.././sealed') = require('.././sealed')
   const prevOpen = S.openOk; const prevBreach = S.breachOk
   S.openOk = local
-  S.breachOk = tradeBreach(S, (ck, nk) => !!(local && local.has(nk)))
+  S.breachOk = tradeBreach(S, (ck, nk) => !!(local && local.has(nk)) || !!(extraBreach && extraBreach(ck, nk)))
   S.exposed = SL.exposure(session.bot, S.own).length > 0
   try { return await SL.execute(session, ctl, path, S) } finally { S.openOk = prevOpen; S.breachOk = prevBreach }
 }

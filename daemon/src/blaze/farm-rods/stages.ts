@@ -108,11 +108,14 @@ export async function rodsApproach (fr: RodsFarm) {
   }
   // W37 (w36-l25-ne-run s3@16m): если видимый ифрит уже в 16 бл. — не запускать незащищённый walkNear до
   // установки session._blazeCombatCtl (иначе тактика рвёт навык до входа в meleeCamp!), сразу входить в бой.
+  // W167 (w166-l25-ne-run s3@12.8m): на дистанции >32 бл. без FR walkToward ОБЯЗАН иметь тот же stopIf,
+  // чтобы при первом огне/ифрите на линии огня немедленно передать управление в rodsPrepare → meleeCamp (щит/заслон/уклонение).
   const blazeWatchingApproach = liveBlazes(bot, fr.dead, 16).some(e => seesMe(bot, e))
   if (fr.spawner && !blazeWatchingApproach && canApproachSpawner(bot, fr.dead) && bot.entity.position.distanceTo(fr.spawner.offset(0.5, 0.5, 0.5)) > SPAWNER_RANGE - 4) {
+    const approachStopIf = () => !canApproachSpawner(bot, fr.dead)
     fr.walked = bot.entity.position.distanceTo(fr.spawner) > 32
-      ? await (require('../../nether') as typeof import('../../nether')).walkToward(session, ctl, fr.spawner, Math.min(fr.deadline, gameClock.now() + 150000), { range: 7 })
-      : await walkNear(bot, ctl, fr.spawner, 7, Math.max(5000, Math.min(60000, fr.deadline - gameClock.now())), { stopIf: () => !canApproachSpawner(bot, fr.dead) })
+      ? await (require('../../nether') as typeof import('../../nether')).walkToward(session, ctl, fr.spawner, Math.min(fr.deadline, gameClock.now() + 150000), { range: 7, stopIf: approachStopIf })
+      : await walkNear(bot, ctl, fr.spawner, 7, Math.max(5000, Math.min(60000, fr.deadline - gameClock.now())), { stopIf: approachStopIf })
   }
 }
 
@@ -264,6 +267,41 @@ export async function rodsLeave (fr: RodsFarm) {
     fr.dugIn = await digInNear(bot, ctl, 4, { skipScreen: true }).catch(e => ({ ok: false, why: e.message }))
     if (!fr.dugIn?.ok && !hasEffect(bot, 'fire_resistance')) fr.bail = true
     log('в толщу на месте', fr.dugIn)
+  }
+  // W199 (w198-l25 s3@24.1м: blaze_rod×4 без FR вышел на hp=7 на кирпичной палубе, яма digInNear не встала → открытый flee сгорел):
+  // при выходе на низком хп (<=11) без FR до открытого бегства под шарами пробуем мгновенную коробку fortify.boxIn!
+  if (fr.bail && !(fr.dugIn && fr.dugIn.ok) && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
+      (bot.health ?? 20) <= 11 && !hasEffect(bot, 'fire_resistance')) {
+    try {
+      const fortify: typeof import('../../fortify') = require('../../fortify')
+      if (typeof fortify?.boxIn === 'function') {
+        fr.phase = 'коробка на выходе'
+        let bx = await fortify.boxIn(bot, { toward: fr.spawner, roof: true, ctl, timeoutMs: 800, hard: false })
+        // W202 (w201-l25 s3@21.1м: на ступеньке/ограде (83,77,12) boxIn вернул unclosable → DIED):
+        // при unclosable на неполном блоке делаем 1..3-бл. шаг на ровный кирпич (boxSpot) и сразу закрываемся!
+        if (bx.unclosable && !ctl.aborted && (bot.health ?? 0) > 4) {
+          try {
+            const bunker: typeof import('../bunker') = require('../bunker')
+            const curF = bot.entity?.position?.floored?.()
+            const flatSpot = curF && typeof bunker?.boxSpot === 'function' ? bunker.boxSpot(bot, curF, 3) : null
+            if (flatSpot) {
+              await walkNear(bot, ctl, flatSpot, 0, 1600)
+              if (!ctl.aborted && (bot.health ?? 0) > 0) {
+                bx = await fortify.boxIn(bot, { toward: fr.spawner, roof: true, ctl, timeoutMs: 800, hard: false })
+              }
+            }
+          } catch {}
+        }
+        if (!bx.sealed && !bx.unclosable && bx.plan?.length && typeof fortify.patch === 'function') {
+          await fortify.patch(bot, bx.plan, { timeoutMs: 500 }).catch(() => 0)
+        }
+        const enc = bx.cell && typeof fortify.enclosure === 'function' ? fortify.enclosure(bot, bx.cell) : { sealed: !!bx.sealed }
+        if (enc.sealed) {
+          fr.dugIn = { ok: true, sealed: true, at: xyz(bot.entity.position), how: 'коробка (boxIn) на выходе' }
+          log('выход: закрылся коробкой (boxIn)', { hp: Math.round(bot.health ?? 0), placed: bx.placed })
+        }
+      }
+    } catch {}
   }
   if (fr.bail && !(fr.dugIn && fr.dugIn.ok) && !ctl.aborted && (watchers(bot, fr.dead) > 0 || !survival.safeGround(bot))) {
     try {

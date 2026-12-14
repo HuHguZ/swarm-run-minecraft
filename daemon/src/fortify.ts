@@ -204,7 +204,10 @@ function shelterOccupant (bot, e, cell, spaces) {
 
 function boxCheck (bot, { cell = feetCell(bot), toward = null, roof = true, material = null }: any = {}) {
   const need = refugeNeed(bot, cell), plan = boxPlan(cell, toward, roof)
-  if (!need) return { ok: false, why: 'клетка не закрывается целыми стенами', plan, blocks: Infinity, ms: Infinity }
+  // W146 (R2/s4: box ×4 «клетка не закрывается целыми стенами» — геометрия, а не материал; повтор коробки
+  // на той же клетке бессмысленен). unclosable — клетку нельзя закрыть целыми стенами (нет опоры стен/пола):
+  // повтор не поможет, нужно уйти вниз (dig_down/boxAndDown), а не повторять box.
+  if (!need) return { ok: false, why: 'клетка не закрывается целыми стенами', unclosable: true, plan, blocks: Infinity, ms: Infinity }
   const pick: typeof import('./pick') = require('./pick'), predicted = new Map(), center = cell.offset(.5, 0, .5)
   const spaces = [cell, cell.offset(0, 1, 0), ...plan.filter((p, i) => !fullCube(bot.blockAt(p)) && !(roof && i === plan.length - 2 && need.roofSolid))]
   const { seesPlayer }: typeof import('./pvp/last-seen') = require('./pvp/last-seen')
@@ -302,15 +305,24 @@ async function boxIn (bot, { toward = null, roof = true, ctl = null, timeoutMs =
     }
   }
   const hardN = mats.filter(Boolean).length
-  return { placed, cell, plan, mats, hard: hardN ? mats.find(Boolean) : null, hardN, aborted: !!why || !!ctl?.aborted, why, failed: failed.length ? failed : undefined, ...enclosure(bot, cell) }
+  // unclosable проходит из проверки: клетка не закрывается целыми стенами — это геометрия, повтор не поможет (W146).
+  return { placed, cell, plan, mats, hard: hardN ? mats.find(Boolean) : null, hardN, aborted: !!why || !!ctl?.aborted, why, unclosable: !check.ok && !!check.unclosable, failed: failed.length ? failed : undefined, ...enclosure(bot, cell) }
 }
 
 // Залатать то, что выломали: пройти по плану коробки и поставить недостающее.
 // В клетке стоит он — туда не ставим (сервер откажет), это дыра для удара.
 async function patch (bot, plan, { timeoutMs = 600, mats = null, ctl = null }: any = {}) {
   let placed = 0
+  // W183 (w182-l3 s1@94м: shelter(box) на y=49 сжёг hp 13→0 внутри patch после обрыва boxIn!):
+  // немедленно выходим из patch при любом падении ХП или горении без FR при хп <= 13.
+  const hp0 = bot.health ?? 20
+  const fireResId = bot.registry?.effectsByName?.fire_resistance?.id
+  const hasFireRes = () => !!(fireResId != null && bot.entity?.effects && bot.entity.effects[fireResId])
+  const burningNow = () => !!(bot.entity && (bot.entity.isOnFire || ((bot.entity.metadata?.[0] ?? 0) & 1) !== 0))
   for (let i = 0; i < plan.length; i++) {
     if (ctl?.aborted) break
+    const hpNow = bot.health ?? 20
+    if (hpNow < hp0 || (burningNow() && !hasFireRes() && hpNow <= 13)) break
     const p = plan[i]
     if (solidAt(bot, p)) continue
     try {

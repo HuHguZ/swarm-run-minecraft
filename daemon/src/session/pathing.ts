@@ -31,7 +31,11 @@ function updateMovements (this: Session, force = false): void {
 
     const mlg = edges.mlgDrop(this)
     const free = freeDrop(bot)
-    const dropDown = mlg.ok ? Math.max(mlg.drop, free) : (bot.health ?? 20) <= 6 ? edges.SAFE_FALL + 1 : free
+    // W160 (w159-l3-fullrun s2@60.6m: hp=2 died to fall during food goto surface:strict):
+    // at critical hp <= 3 (1-1.5 hearts), clamp maxDropDown to SAFE_FALL (3 => max 2-block step-down, 0 fall damage
+    // even on jump) and disable sprint + parkour gap jumps! (hp 4..6 keeps SAFE_FALL + 1 for session-low-health-drop.)
+    const critHp = (bot.health ?? 20) <= 3
+    const dropDown = critHp ? edges.SAFE_FALL : (mlg.ok ? Math.max(mlg.drop, free) : (bot.health ?? 20) <= 6 ? edges.SAFE_FALL + 1 : free)
     if (mlg.toBar && !bot.currentWindow && bot._ndFallGuard && bot._ndFallGuard.toHotbar) bot._ndFallGuard.toHotbar().catch(() => {})
     if (bot.pathfinder.movements) bot.pathfinder.movements.maxDropDown = dropDown
     if (this.dropSet !== dropDown || mlg.why !== this.dropWhy) console.log('[mlg] cap', JSON.stringify({ at: 'update', drop: dropDown, was: this.dropSet, why: mlg.why || null }))
@@ -42,8 +46,8 @@ function updateMovements (this: Session, force = false): void {
     const fed = (bot.food ?? 20) >= 14 || items.some(i => foods[i.name] && !/^(rotten_flesh|spider_eye|poisonous_potato|pufferfish|suspicious_stew|chorus_fruit)$/.test(i.name))
     const swampy = (p) => { if (!p) return false; try { return /swamp|mangrove/.test(biomeName(bot, p) || '') } catch { return false } }
     const marsh = this.sprintWanted === undefined && (swampy(bot.entity && bot.entity.position) || swampy(this.gotoTarget))
-    const sprint = !!(this.sprintWanted ?? sprintOn(worlds.worldOf(bot))) && (bot.food ?? 20) > 6 && fed && !marsh
-    const signature = `${canDig}:${towers}:${worlds.worldOf(bot)}:${mlg.ok}:${bridge ? 1 : 0}:${sprint ? 1 : 0}:${this.surfaceStrict ? 1 : 0}:${JSON.stringify(this.gotoArena ?? null)}:${arenaScaffold ? [...new Set(items.filter(i => (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)).map(i => i.name))].sort().join() : ''}:${bot._ndLavaWork ? 1 : 0}`
+    const sprint = !critHp && !!(this.sprintWanted ?? sprintOn(worlds.worldOf(bot))) && (bot.food ?? 20) > 6 && fed && !marsh
+    const signature = `${canDig}:${towers}:${worlds.worldOf(bot)}:${mlg.ok}:${critHp ? 1 : 0}:${bridge ? 1 : 0}:${sprint ? 1 : 0}:${this.surfaceStrict ? 1 : 0}:${JSON.stringify(this.gotoArena ?? null)}:${arenaScaffold ? [...new Set(items.filter(i => (require('../build') as typeof import('../build')).ARENA_FILLER.test(i.name)).map(i => i.name))].sort().join() : ''}:${bot._ndLavaWork ? 1 : 0}`
     if (!force && signature === this.movementsSignature) return
     this.movementsSignature = signature
 
@@ -62,6 +66,15 @@ function updateMovements (this: Session, force = false): void {
     }
     movements.canDig = canDig && !this.surfaceStrict
     movements.allow1by1towers = towers && !this.surfaceStrict
+    // W161 (w160-l3-fullrun s1@35m: carrying diamond_pickaxe during portal mode=enter, pathfinder mined 2 obsidian
+    // blocks straight out of our freshly cast portal frame -> gained obsidian:+2 -> destroyed portal -> 30m deadlock!):
+    // never let pathfinder break obsidian / portal frames / blaze spawners as a walking shortcut.
+    if (movements.blocksCantBreak) {
+      for (const keepBlock of ['obsidian', 'crying_obsidian', 'nether_portal', 'end_portal_frame', 'end_portal', 'spawner']) {
+        const bid = bot.registry?.blocksByName?.[keepBlock]?.id
+        if (bid !== undefined) movements.blocksCantBreak.add(bid)
+      }
+    }
     const extraSteadyIds = ['sandstone', 'smooth_sandstone', 'cut_sandstone', 'stone_bricks', 'smooth_stone', 'polished_blackstone', 'nether_bricks', 'end_stone']
       .map(n => bot.registry?.blocksByName?.[n]?.id).filter(id => id !== undefined)
     const steadyTypes = [
@@ -71,6 +84,7 @@ function updateMovements (this: Session, force = false): void {
     if (steadyTypes.length) movements.scafoldingBlocks = [...new Set([...(movements.scafoldingBlocks || []), ...steadyTypes])]
     movements.maxDropDown = dropDown
     movements.allowSprinting = sprint
+    if (critHp) movements.allowParkour = false
     // Арена: воду — мостом, а не вплавь (пользователь 21.10: «плывут по воде вместо прыжков по блокам»): в воде бот медленный
     // и открыт для ударов, а клетка моста — доли секунды. Есть блоки на мост — клетка в воде дороже клетки моста вчетверо.
     if (arenaScaffold && towers) movements.liquidCost = 4
@@ -123,10 +137,11 @@ function updateMovements (this: Session, force = false): void {
       ;(require('../pvp/movement') as typeof import('../pvp/movement')).priceBurnSteps(bot, movements)
     }
     const inNether = worlds.worldOf(bot) === 'the_nether'
+    const owCliffBase = !inNether && worlds.worldOf(bot) === 'overworld' && !mlg.ok
     if (Array.isArray(movements.exclusionAreasStep)) {
       const fbm = bot._ndFastBlocks
-      // На Block из кеша — память цены лавы (версия кеша fastblocks, флаг строгости, цена).
-      movements.exclusionAreasStep.push((block: import('mineflayer-pathfinder').SafeBlock & { _ndLavaVer?: number; _ndLavaK?: boolean; _ndLavaV?: number }) => {
+      // На Block из кеша — память цены лавы (версия кеша fastblocks, флаг строгости/обрыва, цена).
+      movements.exclusionAreasStep.push((block: import('mineflayer-pathfinder').SafeBlock & { _ndLavaVer?: number; _ndLavaK?: number; _ndLavaV?: number }) => {
         const p = block && block.position
         if (!p) return 0
         // Цена зависит только от блоков вокруг и флага строгости — по памяти на Block из кеша, пока мир не менялся
@@ -134,9 +149,11 @@ function updateMovements (this: Session, force = false): void {
         // (fastblocks.defReader): 5 клеток на кандидата — 21 % CPU маршрута.
         // В Аду строгая цена лавы и обрывов над лавой включена по умолчанию (P0-S8; ND_NETHER_LAVA_STRICT=0 — выкл.).
         const strict = !!bot._ndLavaStrict || (inNether && !bot._ndLavaWork && process.env.ND_NETHER_LAVA_STRICT !== '0')
-        if (fbm && fbm.live && block._ndLavaVer === fbm.ver && block._ndLavaK === strict) return block._ndLavaV
-        const v = lavaStepCost(p, strict)
-        if (fbm && fbm.live) { block._ndLavaVer = fbm.ver; block._ndLavaK = strict; block._ndLavaV = v }
+        const owCliff = owCliffBase && !!this.surfaceWalk && !this.gotoArena
+        const cacheK = (strict ? 1 : 0) | (owCliff ? 2 : 0)
+        if (fbm && fbm.live && block._ndLavaVer === fbm.ver && block._ndLavaK === cacheK) return block._ndLavaV
+        const v = lavaStepCost(p, strict, owCliff)
+        if (fbm && fbm.live) { block._ndLavaVer = fbm.ver; block._ndLavaK = cacheK; block._ndLavaV = v }
         return v
       })
     }
@@ -144,7 +161,7 @@ function updateMovements (this: Session, force = false): void {
     // ND_OW_LAVA_EDGE=1: в верхнем мире край лавы — почти запрет (200, как strict), угол лавы по диагонали — 40. Шаг вдоль озера
     // стоил 8: explore за деревом со спавна шёл кромкой озера, срывался в лаву — 15 с горения без воды (int8-s22-1, owE2-02: хп 16→7).
     const owEdge = process.env.ND_OW_LAVA_EDGE === '1' && worlds.worldOf(bot) === 'overworld' && !bot._ndLavaWork
-    function lavaStepCost (p, strict) {
+    function lavaStepCost (p, strict, cliffGuard = false) {
       for (const [dx, dy, dz] of LAVA_AROUND) {
         const b = defAt(p.x + dx, p.y + dy, p.z + dz)
         // _ndLavaStrict (бастион над лавовым морем: две смерти «tried to swim
@@ -180,6 +197,20 @@ function updateMovements (this: Session, force = false): void {
             if (b.name === 'lava') return 300
           }
           return 30
+        }
+      } else if (cliffGuard && p.y >= 95) {
+        // W170 (w169-l3-fullrun s2@26.6m at y=111 without water_bucket -> fell from high place):
+        // on high Overworld mountains (y>=95) without MLG water, walking right on top of a sheer cliff edge
+        // (adjacent empty column with no floor and no water for >=10 blocks down) is costly — prefer 1+ bl. inland.
+        for (const [dx, dz] of CLIFF_SIDES) {
+          const n = defAt(p.x + dx, p.y, p.z + dz)
+          if (!n || n.boundingBox !== 'empty' || n.name === 'water') continue
+          let safeBelow = false
+          for (let d = 1; d <= 10 && !safeBelow; d++) {
+            const b = defAt(p.x + dx, p.y - d, p.z + dz)
+            safeBelow = !b || b.boundingBox === 'block' || b.name === 'water'
+          }
+          if (!safeBelow) return 40
         }
       }
       return 0
@@ -283,7 +314,9 @@ function refreshDrop (this: Session): void {
     // разобрали) — вернуть, а готовность проверит следующее событие слота.
     if (mlg.toBar && !bot.currentWindow && bot._ndFallGuard && bot._ndFallGuard.toHotbar) bot._ndFallGuard.toHotbar().catch(() => {})
     const free = freeDrop(bot)
-    const drop = mlg.ok ? Math.max(mlg.drop, free) : (bot.health ?? 20) <= 6 ? edges.SAFE_FALL + 1 : free
+    const critHp = (bot.health ?? 20) <= 3
+    const drop = critHp ? edges.SAFE_FALL : (mlg.ok ? Math.max(mlg.drop, free) : (bot.health ?? 20) <= 6 ? edges.SAFE_FALL + 1 : free)
+    if (critHp) { mv.allowSprinting = false; mv.allowParkour = false }
     const was = mv.maxDropDown
     if (drop === was && !this.dropRecheck) return
     const moving = bot.pathfinder.isMoving && bot.pathfinder.isMoving()

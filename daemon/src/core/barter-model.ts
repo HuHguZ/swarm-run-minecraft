@@ -17,6 +17,14 @@ export const BARTER_TABLE: readonly BarterEntry[] = [
   { item: 'blackstone', weight: 40, min: 8, max: 16 }
 ]
 export const BARTER_WEIGHT = BARTER_TABLE.reduce((sum, entry) => sum + entry.weight, 0)
+/** W149/3: ingots in one housing bastion (walls + chests, ~17 gold blocks × 9). The KNOWN-SITE expectation
+ *  for a found-but-unsurveyed bastion; a gold block is 9 ingots at once (no smelting), so it is priced with
+ *  the block mining rate, not the ore rate. Same number as core/speedrun.ts BASTION_GOLD (barter-piglins.md 4.2). */
+export const KNOWN_SITE_GOLD = 153
+/** W149/3: universal Nether gold ore is NOT a block — ore → raw_gold → 1 ingot per smelt. Furnace smelt time
+ *  is 10 s/item (containers/fuel.ts KINDS furnace ms=10000, jar 1.21.11); the ore price carries that smelt
+ *  cost, which is why ore honestly loses to the known site (blocks, no smelting). */
+export const ORE_SMELT_SECONDS_PER_INGOT = 10
 /** Goods the speedrun counts; fire_resistance joins the drinkable and splash potions. */
 export type Good = 'ender_pearl' | 'fire_resistance' | 'obsidian' | 'string' | 'crying_obsidian' | 'fire_charge'
 const entriesOf = (good: Good) => BARTER_TABLE.filter(entry => good === 'fire_resistance' ? /^fire_resistance_/.test(entry.item) : entry.item === good)
@@ -156,6 +164,12 @@ export interface BarterState {
   wants?: Partial<Record<Exclude<Good, 'ender_pearl'>, { have: number; want: number; valueSeconds: number }>>
   /** Cost of ending without enough pearls (run lost). */
   failSeconds?: number
+  /** W147/2: a bastion found by position but NOT yet surveyed (gold/chest unknown) the bot can go work —
+   *  approach + survey priced, not assumed empty. W149/3: `siteGold` is the KNOWN SITE's own gold (housing
+   *  bastion walls/chests, ingots; a gold block = 9 ingots at once, no smelting) and `reach` discounts P(reach)
+   *  by the honest survey. Without `siteGold` it prices as universal Nether gold ore (ore → raw_gold, smelted),
+   *  the slower, less visible fallback. */
+  unsurveyed?: { travelSeconds: number; surveySeconds: number; siteGold?: number; reach?: number }
 }
 export type BarterAction = 'trade' | 'mine' | 'move' | 'endermen' | 'stop'
 export interface BarterOption { action: BarterAction; eSeconds: number; pReach: number; batch: number; site?: number }
@@ -237,13 +251,41 @@ export function barterPlan(s: BarterState): BarterDecision {
       : siteOutcome(deficit, s.gold, { gold: 0, travelSeconds: 0 }, s, endermen)
     options.push({ action: 'endermen', eSeconds: hunt.seconds, pReach: hunt.p, batch: 0 })
   }
+  // W147/2 (r1/s4: бастион найден@107м, но «не узнан — целей нет», зол.блоков 0, сундук 0 → бартер не выбран,
+  // model видела лишь эндермен-фолбэк E 9853 с и отдала ReturnHome): найденный, но не разведанный бастион — не
+  // «целей нет», а цена «дойти/разведать/выторговать».
+  // W149/3: ценить бастион как ИЗВЕСТНЫЙ САЙТ, а не «руду всеобщу». Жилой бастион держит ~17 зол.блоков
+  // (KNOWN_SITE_GOLD=153 сл.): зол.блок = 9 слитков сразу, БЕЗ плавки, c_g блочный — это и есть быстрый путь.
+  // Dисконт P(reach) по факту обзора (reach ≤ 1): сколько золота бот честно добывает. 1 бастион (153 сл) даёт
+  // ≥10 жемчуга лишь ~41% → нужен 2-й источник; итог на 10–12 жемчуга ≈192–228 слитков (jar-таблица 1.21.11).
+  // Всеобщая зол. руда Ада — более медленный фолбэк: руда → raw_gold → 1 слиток/плавку (~10 с, не 9), плавка
+  // в цене, и она честно проигрывает сайту. Иначе бастион невидим для модели (here=null) и остаётся абсурдный
+  // эндермен-фолбэк, дороже отступления домой.
+  if (deficit > 0 && s.unsurveyed && !(s.here && s.here.gold > 0)) {
+    const u = s.unsurveyed
+    if (u.siteGold && u.siteGold > 0) {
+      const reach = Math.max(0, Math.min(1, u.reach ?? 1))
+      const there = siteOutcome(deficit, s.gold, { gold: u.siteGold, travelSeconds: u.travelSeconds }, s, endermen)
+      options.push({ action: 'mine', eSeconds: there.seconds + u.surveySeconds, pReach: there.p * reach, batch: there.batch })
+    } else {
+      const expected = Math.min(expectedIngots({ ender_pearl: deficit }, s.delivery, 600), 600)
+      const there = siteOutcome(deficit, s.gold, { gold: expected, travelSeconds: u.travelSeconds }, s, endermen)
+      options.push({ action: 'mine', eSeconds: there.seconds + u.surveySeconds + expected * ORE_SMELT_SECONDS_PER_INGOT, pReach: there.p, batch: there.batch })
+    }
+  }
   options.sort((a, b) => a.eSeconds - b.eSeconds)
-  if (s.gold > 0 && !(s.directHunt && options[0]?.action === 'endermen')) {
+  // W158: carried gold >= 8 is already paid for — trade it promptly unless directHunt prefers endermen.
+  // Small scraps (< 8 ingots, e.g. 1 stray ingot) fall through to expected-loss comparison so a found/known
+  // bastion (mine) still wins instead of stalling on a 1-ingot trade.
+  if (s.gold >= 8 && !(s.directHunt && options[0]?.action === 'endermen')) {
     const best = options[0]!
     return { action: 'trade', batch: s.gold, eSeconds: best.eSeconds, pReach: best.pReach, deficit, options,
-      why: `pearls short by ${deficit}: carried gold is already paid for; then ${options.find(o => o.action !== 'trade')?.action ?? 'nothing'}` }
+      why: `pearls short by ${deficit}: ${s.gold} carried ingots already paid for; then ${options.find(o => o.action !== 'trade')?.action ?? 'nothing'}` }
   }
-  const best = options[0]
+  const loss = (o: BarterOption) => o.eSeconds + (1 - o.pReach) * failSeconds
+  const best = options.slice().sort((a, b) => loss(a) - loss(b))[0]
   if (!best) return { action: 'stop', batch: 0, eSeconds: failSeconds, pReach: 0, deficit, options, why: `pearls short by ${deficit} and no gold, bastion or endermen left` }
-  return { ...best, deficit, options, why: `${best.action}: ${Math.round(best.eSeconds)} s expected, P(reach) ${best.pReach.toFixed(2)}` }
+  return { ...best, deficit, options,
+    why: `${best.action}: ${Math.round(best.eSeconds)} s expected, P(reach) ${best.pReach.toFixed(2)}, expected loss ${Math.round(loss(best))} s` +
+      (s.gold > 0 && best.action !== 'trade' ? `; trades the ${s.gold} carried ingots first` : '') }
 }

@@ -103,9 +103,105 @@ async function standAndSwing (session, ctl, mob, ms) {
 
 // До записанного портала своего мира, если он дальше, чем видно.
 const MAX_WALK_DEPTH = 2
-async function walkToward (session, ctl, target, deadline, { range = 3, xz = false, _depth = 0 }: any = {}) {
+async function walkToward (session, ctl, target, deadline, { range = 3, xz = false, _depth = 0, stopIf = null, maxFallHp = null }: any = {}) {
   const bot = session.bot
   const { travelXZ }: typeof import('../movement') = require('../movement')
+  if (stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии' }
+  // W167 (w166-l25-ne-run s3@12.8м): дальний подход к спавнеру (>32 бл.) без FR вызывал walkToward без stopIf,
+  // и бот сгорал на подходе до входа в meleeCamp. Подписываемся на stopIf для всего walkToward (отрезки + финал).
+  let stoppedByGuard = false
+  const outerCtl = ctl
+  const subCtl = stopIf ? {
+    aborted: !!outerCtl?.aborted,
+    onAbort: [] as Array<() => void>,
+    waitReflex: () => outerCtl?.waitReflex?.()
+  } : outerCtl
+  const abortSub = () => {
+    if (!stopIf || subCtl.aborted) return
+    subCtl.aborted = true
+    try { bot.pathfinder?.setGoal?.(null) } catch {}
+    for (const fn of subCtl.onAbort) { try { fn() } catch {} }
+  }
+  const checkStop = () => {
+    if (outerCtl?.aborted) { abortSub(); return }
+    if (stopIf?.()) { stoppedByGuard = true; abortSub() }
+  }
+  let stopTimer: any = null
+  let stopTickAttached = false
+  let floorTickAttached = false
+  const useCtl = subCtl
+  // W182 + W184 (w181-l3 s1, w183-l25 s1 y=69→45, w183-l3 s1 fall):
+  // в Аду запрещаем паркур, спринт, столбы 1x1 и спрыг >2 бл., а также ставим Y-floor guard (не сползать >6 бл. ниже цели).
+  const worldName = (() => {
+    try { if (typeof worlds !== 'undefined' && typeof worlds.worldOf === 'function') return worlds.worldOf(bot) } catch {}
+    try { return (require('../worlds') as typeof import('../worlds')).worldOf(bot) } catch {}
+    const d = String(bot?.game?.dimension || '')
+    return d.includes('nether') ? 'the_nether' : d
+  })()
+  const inNether = worldName === 'the_nether'
+  const mov = bot.pathfinder?.movements
+  const clampNether = !!mov && inNether
+  let movClamped = false
+  const prevDrop = clampNether ? mov.maxDropDown : undefined
+  const prevParkour = clampNether ? mov.allowParkour : undefined
+  const prevSprint = clampNether ? mov.allowSprinting : undefined
+  const prevTowers = clampNether ? mov.allow1by1towers : undefined
+  const prevCanDig = clampNether ? mov.canDig : undefined
+  const hasAnyPickWalk = typeof bot.inventory?.items !== 'function' || (bot.inventory.items() || []).some((i: any) => /_pickaxe$/.test(i?.name || ''))
+  const startY = bot.entity?.position?.y ?? 64
+  const targetY = Number.isFinite(target?.y) ? target.y : startY
+  const hpWalk0 = bot.health ?? 20
+  // W202 (w201-l3 s1@53.0м: на hp=11 упал с y=67 до y=44) + W206 (w205-l25 s1@35.7м: maxFallHp:0 упал y=57→31 в лаву):
+  // при maxFallHp===0 жёстко зажимаем maxDropDown<=2 (<=1 на y>=40 над лавой) и floorBand<=3, и переприменяем clamp
+  // перед каждым отрезком/фолбэком, чтобы сброс movements не возвращал maxDropDown=4!
+  const lowHpWalk = hpWalk0 <= 12
+  const noFallDamage = maxFallHp === 0
+  const floorBand = noFallDamage ? 3 : (lowHpWalk || (!hasAnyPickWalk && startY >= 65)) ? 4 : 6
+  const minFloorY = inNether ? Math.min(Math.floor(startY), Math.floor(targetY)) - floorBand : -Infinity
+  const applySafeMov = () => {
+    const curMov = bot.pathfinder?.movements
+    if (!curMov || (!inNether && !noFallDamage)) return
+    const curY = bot.entity?.position?.y ?? startY
+    const maxDrop = noFallDamage
+      ? (curY >= 40 ? 1 : 2)
+      : (lowHpWalk || (!hasAnyPickWalk && curY >= 65)) ? 1 : 2
+    if (typeof curMov.maxDropDown === 'number') curMov.maxDropDown = Math.min(curMov.maxDropDown, maxDrop)
+    else curMov.maxDropDown = maxDrop
+    curMov.allowParkour = false
+    curMov.allowSprinting = false
+    curMov.allow1by1towers = false
+    if (inNether && !hasAnyPickWalk) curMov.canDig = false
+    movClamped = true
+  }
+  let dropFloorHit = false
+  let hpDropHit = false
+  const origStopIf = stopIf
+  const floorStopIf = inNether
+    ? () => {
+        if (origStopIf?.()) return true
+        if (bot.entity?.position && bot.entity.position.y < minFloorY) { dropFloorHit = true; return true }
+        if ((bot.health ?? 20) <= hpWalk0 - 4) { hpDropHit = true; return true }
+        return false
+      }
+    : origStopIf
+  const stopGuard = floorStopIf
+  const checkFloorDrop = () => {
+    if (inNether && ((bot.entity?.position && bot.entity.position.y < minFloorY) || (bot.health ?? 20) <= hpWalk0 - 4)) {
+      if (bot.entity?.position && bot.entity.position.y < minFloorY) dropFloorHit = true
+      else hpDropHit = true
+      try { bot.pathfinder?.setGoal?.(null) } catch {}
+      if (stopIf) abortSub()
+    }
+  }
+  try {
+  if (stopIf) {
+    stopTimer = gameClock.setInterval(checkStop, 150)
+    if (typeof bot.on === 'function') { bot.on('physicsTick', checkStop); stopTickAttached = true }
+  }
+  if (clampNether || (!!mov && noFallDamage)) {
+    applySafeMov()
+  }
+  if (inNether && typeof bot.on === 'function') { bot.on('physicsTick', checkFloorDrop); floorTickAttached = true }
   // Издалека — отрезками по 24 блока по прямой, со сдвигом вбок, если прямо
   // не пройти: одним GoalNear на 290 блоков по Аду pathfinder отвечает «No
   // path to the goal!» за 5 с поиска (try-nether-trip, 2026-09-25), а
@@ -113,7 +209,8 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
   let side = 0
   let fails = 0
   let dug = 0
-  while (!ctl.aborted && gameClock.now() < deadline) {
+  while (!useCtl.aborted && gameClock.now() < deadline) {
+    if (stopIf?.()) { stoppedByGuard = true; break }
     const me = bot.entity.position
     const dx = target.x - me.x
     const dz = target.z - me.z
@@ -123,35 +220,43 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
     const uz = dz / dist
     const tx = Math.round(me.x + ux * 24 - uz * side)
     const tz = Math.round(me.z + uz * 24 + ux * side)
-    const w = await guarded(session, ctl, sub => travelXZ(bot, sub, tx, tz, { range: 3, retries: 1, deadline: Math.min(deadline, gameClock.now() + 40000) }))
+    applySafeMov()
+    const w = await guarded(session, useCtl, sub => travelXZ(bot, sub, tx, tz, { range: 3, retries: 1, deadline: Math.min(deadline, gameClock.now() + 40000) }))
+    if (stoppedByGuard || stopGuard?.() || dropFloorHit) { stoppedByGuard = true; break }
     if (w.fought && (bot.health ?? 0) < 8) return { ok: false, error: w.error, fought: w.fought }
     if (w.ok || w.fought) { side = 0; fails = 0; continue }
     // Два обхода не вышло — штрек прямо к порталу (на его высоту) на 16 шагов.
     if (fails >= 2) {
-      const b = await bore(session, ctl, { x: Math.round(target.x), z: Math.round(target.z) }, {
+      const b = await bore(session, useCtl, { x: Math.round(target.x), z: Math.round(target.z) }, {
         deadline: Math.min(deadline, gameClock.now() + 45000), maxSteps: 16, minY: target.y, maxY: target.y, throughBricks: true
       })
       dug += b.dug
+      if (stoppedByGuard || stopGuard?.() || dropFloorHit) { stoppedByGuard = true; break }
       if (b.moved >= 4) { side = 0; fails = 0; continue }
     }
     if (++fails > 6) return { ok: false, error: w.error, dug: dug || undefined }
     side = side <= 0 ? -side + 8 : -side
   }
+  if (stoppedByGuard || stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии', dug: dug || undefined }
   const last = async () => {
-    const guard = stuckGuard(bot, ctl)
+    const guard = stuckGuard(bot, useCtl)
     let timer = null
     const path = gotoPath(bot, xz ? new goals.GoalNearXZ(target.x, target.z, range) : new goals.GoalNear(target.x, target.y, target.z, range))
+    const onStopAbort = () => { try { bot.pathfinder?.setGoal?.(null) } catch {} ; path.cancel?.() }
+    if (stopIf && Array.isArray(useCtl.onAbort)) useCtl.onAbort.push(onStopAbort)
     try {
       await Promise.race([
         path,
         guard.promise,
         new Promise<any>((_resolve, reject) => { timer = gameClock.setTimeout(() => reject(new Error('время вышло')), Math.max(1000, Math.min(60000, deadline - gameClock.now()))) })
       ])
+      if (stoppedByGuard || stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии' }
       const p1 = bot.entity.position
       if ((xz ? Math.hypot(p1.x - target.x, p1.z - target.z) : p1.distanceTo(new Vec3(target.x, target.y, target.z))) > range + 3) return { ok: false, error: 'pathfinder не нашёл ни шага к цели' }
       return { ok: true }
     } catch (e) {
       try { bot.pathfinder.setGoal(null) } catch {}
+      if (stoppedByGuard || stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии' }
       return { ok: false, error: e.message }
     } finally {
       path.cancel?.()
@@ -159,13 +264,19 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
       if (timer) gameClock.clearTimeout(timer)
     }
   }
+  applySafeMov()
   const r = await last()
+  if (stoppedByGuard || stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии', dug: dug || undefined }
   // Цель высоко над нами (портал на 19 блоков выше, кампания 2026-09-28, 14:09):
   // pathfinder без столба 1x1 в Аду подъёма не находит («Took to long to decide
   // path», а goto отвечал «done» без шага). Подняться лестницей штрека (bore:
   // ступенька вверх на каждый шаг, пока ниже maxY) в ту сторону, где места
   // больше, — прочь от цели, чтобы хватило длины, — и снова к цели.
-  if (!r.ok && !xz && Number.isFinite(target.y) && target.y - bot.entity.position.y > 3 && !ctl.aborted && gameClock.now() < deadline - 15000) {
+  // W184 (w183-l3 s1@92м: 0 кирок и hp=6 на y=42 под порталом y=74 → bore() полез вверх и упал):
+  // без кирки в Аду (или при критическом hp<=6 и подъёме >10 бл.) не роем длинную лестницу bore вверх!
+  const hasAnyPick = typeof bot.inventory?.items !== 'function' || (bot.inventory.items() || []).some((i: any) => /_pickaxe$/.test(i?.name || ''))
+  const canClimbBore = !inNether || (hasAnyPick && !((bot.health ?? 20) <= 6 && target.y - bot.entity.position.y > 10))
+  if (!r.ok && !xz && !dropFloorHit && canClimbBore && Number.isFinite(target.y) && target.y - bot.entity.position.y > 3 && !useCtl.aborted && gameClock.now() < deadline - 15000) {
     const f = bot.entity.position.floored()
     const up = Math.ceil(target.y - f.y)
     const tries = []
@@ -180,21 +291,36 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
       directions.sort((a, b) => price(a) - price(b))
     }
     for (const [sx, sz] of directions) {
-      if (ctl.aborted || bot.entity.position.y >= target.y - 1) break
-      const b = await bore(session, ctl, { x: f.x + sx * (up + 12), z: f.z + sz * (up + 12) }, {
+      if (useCtl.aborted || stopIf?.() || bot.entity.position.y >= target.y - 1) break
+      const b = await bore(session, useCtl, { x: f.x + sx * (up + 12), z: f.z + sz * (up + 12) }, {
         deadline: Math.min(deadline - 5000, gameClock.now() + 60000), maxSteps: up + 4, maxY: Math.floor(target.y), throughBricks: true
       })
       tries.push({ dir: [sx, sz], moved: b.moved, y: Math.floor(bot.entity.position.y), why: b.why })
       if (bot.entity.position.y >= target.y - 1) break
     }
     console.log('[nether] подъём к цели', JSON.stringify({ target: xyz(target), tries }))
+    if (stoppedByGuard || stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии', climbed: tries }
     if (bot.entity.position.y >= target.y - 2 && _depth < MAX_WALK_DEPTH) {
-      const r2 = await walkToward(session, ctl, target, deadline, { range, xz, _depth: _depth + 1 })
+      const r2 = await walkToward(session, outerCtl, target, deadline, { range, xz, _depth: _depth + 1, stopIf, maxFallHp })
       return { ...r2, climbed: tries }
     }
     return { ...r, climbed: tries }
   }
   return r
+  } finally {
+    if (stopTimer) gameClock.clearInterval(stopTimer)
+    if (stopTickAttached && typeof bot.removeListener === 'function') bot.removeListener('physicsTick', checkStop)
+    if (floorTickAttached && typeof bot.removeListener === 'function') bot.removeListener('physicsTick', checkFloorDrop)
+    if (movClamped && mov) {
+      if (prevDrop !== undefined) mov.maxDropDown = prevDrop; else delete mov.maxDropDown
+      if (prevParkour !== undefined) mov.allowParkour = prevParkour; else delete mov.allowParkour
+      if (prevSprint !== undefined) mov.allowSprinting = prevSprint; else delete mov.allowSprinting
+      if (prevTowers !== undefined) mov.allow1by1towers = prevTowers; else delete mov.allow1by1towers
+      if (!hasAnyPickWalk) {
+        if (prevCanDig !== undefined) mov.canDig = prevCanDig; else delete mov.canDig
+      }
+    }
+  }
 }
 
 export { guarded, walkToward }

@@ -72,13 +72,36 @@ export async function stepTunnelBarter (bx: BastionRun): Promise<Turn> {
         return 'next'
       }
     }
+    // W163 (w162-l2 s1: с алмазной/свежей киркой (>180 взмахов) и <6 жемчуга добираем пакет до 81 слитка (9 блоков) за один заход,
+    // чтобы 1.21.11 бартер реально закрывал 12+ жемчуга без лишних многоминутных выходов-возвратов).
+    if (HF.on() && mode !== 'barter' && mode !== 'gold' && !done(bx) && !ctl.aborted &&
+        spare(bx) >= 63 && spare(bx) < 81 && countOf(bot, 'ender_pearl') < Math.min(6, bx.wantPearls) &&
+        (bot.health ?? 20) >= 16 && (st.pred.size + st.gold.size) >= 3 && !st.noPick && bx.minedSinceRetry &&
+        (st.round || 0) < 6 && gameClock.now() < deadline - 150000) {
+      let pickSwings3 = 0
+      try {
+        const TN3: typeof import('../tunnel') = require('../tunnel')
+        pickSwings3 = (typeof TN3.lowUses === 'function' ? TN3.lowUses(bot) : 0) + (typeof TN3.highPickUses === 'function' ? TN3.highPickUses(bot) : 0)
+      } catch {}
+      if (pickSwings3 > 180) {
+        bx.minedSinceRetry = false
+        st.sealedDone = false
+        st.minBatchGold = Math.max(Number(st.minBatchGold) || 0, 81)
+        if (st.sealedState) st.sealedState.fails = []
+        if (process.env.ND_BATCH_PHASE !== '0') bx.goldPhaseEnd = gameClock.now() + (deadline - gameClock.now()) * 0.6
+        st.round = (st.round || 0) + 1
+        log('штрек: добираю усиленный пакет золота до >=81 слитков (свежая кирка, мало жемчуга)', { spare: spare(bx), left: st.pred.size + st.gold.size, swings: pickSwings3, round: st.round })
+        return 'next'
+      }
+    }
     st.pitDone = true
     // В режиме mode='barter' не отсылаем обратно в seek (иначе бесконечный цикл seek ↔ bastion mode=barter с 0 сделок и паузой 2700 с).
-    // W44 (w43-l25-ne-run s4@37..60м): остаточные 1–7 слитков от ботинок при 0 добытых блоков не маскируют добычу под «бартер встал».
+    // W44 + W158: единый порог бартера ≥8 слитков — остаточные 1–7 слитков от ботинок при 0 добытых блоков
+    // не маскируют добычу под «бартер встал» и не запускают пустой выход в торг.
     if (HF.on() && mode !== 'gold' && !done(bx) && spare(bx) > 0 && spare(bx) < 8 && !countOf(bot, 'gold_block')) {
       if (mode === 'barter' || st.blocks > 0) st.lastBarter = `золота на торг мало (${spare(bx)} сл.)`
     }
-    else if (HF.on() && mode !== 'gold' && mode !== 'barter' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block'))) {
+    else if (HF.on() && mode !== 'gold' && mode !== 'barter' && !done(bx) && (spare(bx) >= 8 || countOf(bot, 'gold_block'))) {
       const armed = await goldReady(bx)
       let exited = false
       if (armed && process.env.ND_SEEK_OWN_EXIT !== '0' && (bot.health ?? 20) >= 12 && !ctl.aborted) {
@@ -105,7 +128,7 @@ export async function stepTunnelBarter (bx: BastionRun): Promise<Turn> {
         await barterAtSite(bx)
       }
     }
-    else if (mode !== 'gold' && !done(bx) && (spare(bx) > 0 || countOf(bot, 'gold_block')) && await goldReady(bx)) await barterAtSite(bx)
+    else if (mode !== 'gold' && !done(bx) && (spare(bx) >= 8 || countOf(bot, 'gold_block')) && await goldReady(bx)) await barterAtSite(bx)
     if (stoppedReturn(bx)) return 'stop'
     // Лечиться — здесь, в замкнутой яме/штреке, а не снаружи: кампания после захода с хп 6 искала
     // нору в Аду, нора не закрылась — «БЛОКЕР», тело отключено (ферма 30.09, camp-10).
@@ -282,8 +305,19 @@ async function noSite (bx: BastionRun) {
   if (BF.enabled()) st.barterRetry = 'нет защищённого места у торговцев'
   // ND_OPEN_BARTER=1: ни ямы, ни окна, а золото есть — бартер на открытом, как у спидраннеров (золотая броня, брутов и
   // хоглинов в 24 нет): D7b-32 03.10 — 15 золотых блоков, 0 сделок, бастион «выработан».
+  // W141 fix 3: брут/хоглин рядом — раньше отказ; при огнестойкости отойти на дистанцию и торговать, а не отказ.
+  let foesOpen: any[] = [...mobs(bot, 'piglin_brute', 24), ...mobs(bot, 'hoglin', 24)]
+  if (foesOpen.length && process.env.ND_OPEN_BARTER === '1') {
+    const TGB: typeof import('./take-gold-block') = require('./take-gold-block')
+    const frReady = TGB.fireRes(bot) >= 1 || TGB.effectOn(bot, 'fire_resistance')
+    if (frReady) {
+      const BS: typeof import('./barter-site') = require('./barter-site')
+      const ok = await BS.retreatFromBrute(session, ctl, bot).catch(() => false)
+      if (ok) foesOpen = []
+    }
+  }
   if (!OpenSite.enabled() && !BF.enabled() && process.env.ND_OPEN_BARTER === '1' && !ctl.aborted && goldWorn(bot) && countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block') >= 9 &&
-    ![...mobs(bot, 'piglin_brute', 24), ...mobs(bot, 'hoglin', 24)].length && gameClock.now() < deadline - 60000) {
+    !foesOpen.length && gameClock.now() < deadline - 60000) {
     await unpackGold(session, ctl, 9 * countOf(bot, 'gold_block') + countOf(bot, 'gold_ingot'))
     const n = countOf(bot, 'gold_ingot')
     const ob = await barterRound(session, ctl, st, n, deadline - 40000).catch(e => ({ error: e.message }))

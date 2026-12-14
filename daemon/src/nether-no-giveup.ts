@@ -413,22 +413,38 @@ export async function recoverNether(session, ctl, p: any = {}) {
     const di = digInfo(cb)
     if (Number.isFinite(di.rawMs)) rawDigTargets.push({ q: ceiling, b: cb, di, isCeiling: true })
   }
-  const hasSoftDig = rawDigTargets.some(t => !t.di.slowHand && t.di.rawMs < 5000)
-  const hasBetterExit = steps.length > 0 || hasSoftDig
   const nowTs = clock.now()
-  for (const { q, b, di, isCeiling } of rawDigTargets) {
+  const repeatCountOf = (q: Cell) => {
     const prevDig = m.recentDigs.get(key(q))
-    const recentRepeat = prevDig && (nowTs - prevDig.at < 120000) ? prevDig.count : 0
-    const hardPenalty = di.obsidianHand ? 1200 : di.slowHand ? (hasBetterExit ? 240 : 60) : 0
-    const repeatPenalty = recentRepeat > 0 ? recentRepeat * 60 : 0
+    return prevDig && (nowTs - prevDig.at < 120000) ? prevDig.count : 0
+  }
+  // W193 (w192-l3 s4@113.6м на (-2,102,-36) в булыжной коробке без кирки):
+  // верхний/потолочный netherrack (y=103..104) нельзя считать «мягким выходом», если блок ног под ним — булыжник,
+  // иначе ne_recover 8× подряд копает потолок/верх (cost 219) вместо одного блока ног (cost 467) и падает в БЛОКЕР!
+  const hasSoftExitDig = rawDigTargets.some(t => !t.isCeiling && !t.di.slowHand && t.di.rawMs < 5000 && repeatCountOf(t.q) === 0 && (
+    (t.q.y === me.y && (empty(read(at(t.q, 0, 1, 0))) || !digInfo(read(at(t.q, 0, 1, 0))).slowHand)) ||
+    (t.q.y === me.y + 1 && (empty(read(at(t.q, 0, -1, 0))) || !digInfo(read(at(t.q, 0, -1, 0))).slowHand))
+  ))
+  const hasBetterExit = steps.length > 0 || hasSoftExitDig
+  const hasSideDig = rawDigTargets.some(t => !t.isCeiling)
+  for (const { q, b, di, isCeiling } of rawDigTargets) {
+    const recentRepeat = repeatCountOf(q)
+    const completesDoorway = !isCeiling && q.y === me.y && empty(read(at(q, 0, 1, 0)))
+    const hardPenalty = di.obsidianHand
+      ? 1200
+      : di.slowHand
+        ? (steps.length === 0 && completesDoorway ? 15 : hasBetterExit ? 240 : 60)
+        : 0
+    const repeatPenalty = recentRepeat > 0 ? recentRepeat * (steps.length === 0 ? 180 : 60) : 0
+    const ceilingBias = isCeiling && hasSideDig && steps.length === 0 ? 35 : 0
     const pBias = portalTarget && portalDistXZ <= 24 && portalAbsDy <= 24 ? Math.max(-2, Math.min(3, portalBiasSeconds(q))) : 0
-    const digSec = Math.max(0.5, di.rawMs / 1000 + 1 + hardPenalty + repeatPenalty + pBias)
+    const digSec = Math.max(0.5, di.rawMs / 1000 + 1 + hardPenalty + repeatPenalty + ceilingBias + pBias)
     const ev = isCeiling
       ? 'видимый потолок над телом'
       : di.slowHand
         ? 'видимое твёрдое препятствие без кирки (штраф ручной копки)'
         : 'видимое препятствие; время из tools.bestFor/digTime, инструмент для выпадения предмета не требуется'
-    add('dig', q, digSec, lowHpRisk(.003), ev, { block: b.name, slowHandDig: di.slowHand, byHand: di.byHand, rawDigMs: di.rawMs, recentRepeat })
+    add('dig', q, digSec, lowHpRisk(.003), ev, { block: b.name, slowHandDig: di.slowHand, completesDoorway, byHand: di.byHand, rawDigMs: di.rawMs, recentRepeat })
   }
   const shelterThreatHold = inSealedShelter && ((bot.health ?? 20) < 14 || bruteExit?.mode === 'hold') && (bruteSpots.length > 0 || heardHostiles.length > 0)
   if (shelterThreatHold) {
@@ -457,8 +473,12 @@ export async function recoverNether(session, ctl, p: any = {}) {
   }
   if (candidates.length === 1 || candidates.filter(c => c.kind !== 'explore').every(c => c.failures > 0)) {
     const failures = m.failures.get(signature + '|observe') || 0
-    add('observe', null, 1 + failures * 15, 0, 'конкретный осмотр следующего сектора и один физический тик для новых чанков', { sector: m.views % 4 })
-    candidates[candidates.length - 1].cost = 1 + failures * 15
+    // W196 (w195-l3 s3@119.1м: 12× ne_recover выбирал observe 1..151 < portal 274 → БЛОКЕР):
+    // после первого неудачного осмотра цена observe растёт экспоненциально (1, 106, 226, 466...),
+    // чтобы не душить повторные попытки portal / explore в одной клетке.
+    const obsCost = failures === 0 ? 1 : Math.min(3600, 1 + 15 * (2 ** Math.min(9, failures + 2) - 1))
+    add('observe', null, obsCost, 0, 'конкретный осмотр следующего сектора и один физический тик для новых чанков', { sector: m.views % 4 })
+    candidates[candidates.length - 1].cost = obsCost
   }
   candidates.sort((a, b) => a.cost - b.cost || a.key.localeCompare(b.key))
   const chosen = candidates[0]
@@ -602,7 +622,7 @@ export async function recoverNether(session, ctl, p: any = {}) {
       progressed = false
       out.stalled = 'same-block-dig'
       out.why = `повторная копка той же клетки ${dk} без сдвига тела — не прогресс`
-    } else if (chosen.slowHandDig && !movedBody && !usefulGainNow) {
+    } else if (chosen.slowHandDig && !movedBody && !usefulGainNow && !(chosen.completesDoorway && !HARD_HAND_STONE.test(chosen.block || ''))) {
       progressed = false
       out.stalled = 'slow-hand-dig-no-move'
       out.why = `ручная копка твёрдого блока ${chosen.block || ''} без сдвига тела — не прогресс`

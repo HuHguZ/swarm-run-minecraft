@@ -167,11 +167,15 @@ function doorways (portal) {
 // (worlds.js tuneMovements), и так и должно быть для всех остальных дорог.
 // Идём к центру клетки и отпускаем клавишу в 0.15 от него — инерция доносит
 // ещё на десятую, а портал внутри клетки тоньше её.
-async function stepTo (bot, ctl, target, { ms = 3000 }: any = {}) {
+async function stepTo (bot, ctl, target, { ms = 3000, sneak = false, stopOnDrop = false }: any = {}) {
   const t0 = gameClock.now()
+  const y0 = bot.entity?.position?.y ?? 64
   try {
+    if (sneak) try { bot.setControlState('sneak', true) } catch {}
     while (!ctl.aborted && gameClock.now() - t0 < ms) {
       const pos = bot.entity.position
+      if (pos.y < y0 - 2.5) return false
+      if (stopOnDrop && pos.y < y0 - 0.5) return true
       const dx = target.x - pos.x
       const dz = target.z - pos.z
       if (Math.hypot(dx, dz) < 0.15) return true
@@ -183,6 +187,7 @@ async function stepTo (bot, ctl, target, { ms = 3000 }: any = {}) {
     return false
   } finally {
     try { bot.setControlState('forward', false) } catch {}
+    if (sneak) try { bot.setControlState('sneak', false) } catch {}
   }
 }
 
@@ -429,16 +434,18 @@ async function enThreshold (en: EnterRun) {
           (!hasWorld || canSeePoint(bot, e.position.offset(0, (e.height || 1) * 0.6, 0))))
       } catch { return false }
     }
+    // W182 (w181-l3 s1@39.4м: падение y=70→46 у порога портала): в Аду допускаем шаг вниз не глубже 2 бл. (никогда в обрыв!).
+    const maxDrop = en.from === 'the_nether' ? 2 : 3
     const visibleSafeDrop = (startAir: any) => {
-      for (let fall = 0; fall <= 3; fall++) {
+      for (let fall = 0; fall <= maxDrop; fall++) {
         const c = startAir.offset(0, -fall, 0)
         const b = readVisible(c)
         if (!b || isHazard(b)) return null
         if (b.boundingBox === 'block') return isSolidSafe(b) ? { landY: c.y + 1, fall } : null
         if (!isEmpty(b)) return null
       }
-      const under = readVisible(startAir.offset(0, -4, 0))
-      return isSolidSafe(under) ? { landY: startAir.y - 3, fall: 3 } : null
+      const under = readVisible(startAir.offset(0, -(maxDrop + 1), 0))
+      return isSolidSafe(under) ? { landY: startAir.y - maxDrop, fall: maxDrop } : null
     }
     const pickSoftBlock = () => {
       const items = (bot.inventory?.items?.() || []) as any[]
@@ -538,7 +545,7 @@ async function enThreshold (en: EnterRun) {
             const bridgeCell = next.offset(0, -1, 0)
             if (sdy <= 0 && dy < 0) {
               const drop = visibleSafeDrop(bridgeCell)
-              if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= 3) {
+              if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= maxDrop) {
                 landY = drop.landY
                 fall = drop.fall + 1
               } else if (pickSoftBlock() && hasSolidSupport(bridgeCell)) {
@@ -594,6 +601,12 @@ async function enThreshold (en: EnterRun) {
         for (let t = 0; t < 12 && !ctl.aborted && !bot.entity.onGround; t++) await sleep(50, ctl)
         const fUp = floorVec(bot.entity.position)
         if (!put.ok || fUp.y <= f.y) { failedCells.add(pickOpt.nk); continue }
+        // W182 + W197: перед самим шагом перепроверяем опору (или безопасный спуск <=maxDrop) под целевой клеткой
+        // во ВСЕХ измерениях (включая Верхний мир — w196-l3 s2@48.2м упал на 52 бл. в portal(enter)!).
+        const stepFloorUp = en.read(pickOpt.next.offset(0, -1, 0))
+        const safeUp = isSolidSafe(stepFloorUp) ||
+          (isEmpty(stepFloorUp) && pickOpt.sdy <= 0 && dy < 0 && !!visibleSafeDrop(pickOpt.next.offset(0, -1, 0)))
+        if (!safeUp) { failedCells.add(pickOpt.nk); continue }
         visited.add(`${f.x},${f.y},${f.z}`)
         const hitUp = matchedSpot()
         if (hitUp) return hitUp
@@ -606,7 +619,7 @@ async function enThreshold (en: EnterRun) {
           needBridgeNow = false
         } else if (isEmpty(floorAfter)) {
           const drop = pickOpt.sdy <= 0 && dy < 0 ? visibleSafeDrop(pickOpt.next.offset(0, -1, 0)) : null
-          if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= 3) needBridgeNow = false
+          if (drop && drop.landY >= goalPos.y - 1 && drop.fall <= maxDrop) needBridgeNow = false
           else if (pickSoftBlock()) needBridgeNow = true
           else { failedCells.add(pickOpt.nk); continue }
         } else {
@@ -617,13 +630,62 @@ async function enThreshold (en: EnterRun) {
       if (needBridgeNow) {
         const filler = pickSoftBlock()
         if (!filler) { failedCells.add(pickOpt.nk); continue }
-        const put = await placeBlockAt(bot, pickOpt.next.offset(0, -1, 0), { item: filler.name, steady: true, honest: true, timeoutMs: 1500, ctl }).catch(() => ({ ok: false }))
+        const bridgePos = pickOpt.next.offset(0, -1, 0)
+        let put = await placeBlockAt(bot, bridgePos, { item: filler.name, steady: true, honest: true, timeoutMs: 1500, ctl }).catch(() => ({ ok: false }))
+        // W169 (w168-l3 s2@80..150м): стоя в центре клетки f, игрок не видит боковую грань блока под ногами;
+        // честный шаг вприсядку к кромке (sneak + forward 220мс) открывает боковую грань f.offset(0,-1,0) для мостика!
+        if (!put.ok && !ctl.aborted && typeof bot.setControlState === 'function' && typeof bot.look === 'function') {
+          const edgeDx = (pickOpt.next.x + 0.5) - bot.entity.position.x
+          const edgeDz = (pickOpt.next.z + 0.5) - bot.entity.position.z
+          try {
+            bot.setControlState('sneak', true)
+            await bot.look(Math.atan2(-edgeDx, -edgeDz), 0.75, true)
+            bot.setControlState('forward', true)
+            await sleep(220, ctl)
+          } catch {} finally {
+            try { bot.setControlState('forward', false) } catch {}
+          }
+          try {
+            if (!ctl.aborted) {
+              put = await placeBlockAt(bot, bridgePos, { item: filler.name, steady: true, honest: true, timeoutMs: 1500, ctl }).catch(() => ({ ok: false }))
+            }
+            // W184: если блок мостика не встал — отступаем на шаг назад вприсядку ДО снятия sneak, не зависая на кромке обрыва!
+            if (!put.ok && !ctl.aborted) {
+              try { bot.setControlState('back', true); await sleep(180, ctl) } finally { try { bot.setControlState('back', false) } catch {} }
+            }
+          } finally {
+            try { bot.setControlState('sneak', false) } catch {}
+          }
+        }
         if (!put.ok) { failedCells.add(pickOpt.nk); continue }
+      }
+      // W182 + W192 + W197 (w191-l3 s1@59.7м в Аду; w196-l3 s2@48.2м падение на 52 бл. y=-2→-54 в Верхнем мире):
+      // во ВСЕХ измерениях (и в Аду, и в Верхнем мире) перед шагом проверяем опору и отсутствие резкого обрыва
+      // за целевой ступенькой, а при сходе вниз (sdy<0) отпускаем forward мгновенно по stopOnDrop!
+      const stepFloor = en.read(pickOpt.next.offset(0, -1, 0))
+      const safeNow = isSolidSafe(stepFloor) ||
+        (isEmpty(stepFloor) && pickOpt.sdy <= 0 && dy < 0 && !!visibleSafeDrop(pickOpt.next.offset(0, -1, 0)))
+      if (!safeNow) { failedCells.add(pickOpt.nk); continue }
+      if (pickOpt.sdy < 0) {
+        const sxStep = Math.sign(pickOpt.next.x - f.x), szStep = Math.sign(pickOpt.next.z - f.z)
+        const pastWall = readVisible(pickOpt.next.offset(sxStep, 0, szStep))
+        const pastAir = !pastWall || isEmpty(pastWall)
+        if (pastAir) {
+          const pastDrop = visibleSafeDrop(pickOpt.next.offset(sxStep, -1, szStep))
+          if (!pastDrop && !isSolidSafe(readVisible(pickOpt.next.offset(sxStep, -1, szStep)))) {
+            failedCells.add(pickOpt.nk)
+            continue
+          }
+        }
       }
       visited.add(`${f.x},${f.y},${f.z}`)
       if (pickOpt.sdy > 0) try { bot.setControlState('jump', true) } catch {}
       try {
-        await stepTo(bot, ctl, pickOpt.next.offset(0.5, 0, 0.5), { ms: 2200 })
+        await stepTo(bot, ctl, pickOpt.next.offset(0.5, 0, 0.5), {
+          ms: pickOpt.sdy < 0 ? 900 : 2200,
+          sneak: pickOpt.sdy === 0,
+          stopOnDrop: pickOpt.sdy < 0
+        })
       } finally {
         if (pickOpt.sdy > 0) try { bot.setControlState('jump', false) } catch {}
       }
@@ -643,6 +705,17 @@ async function enThreshold (en: EnterRun) {
   }
 
   const me = bot.entity.position
+  // W168 (w167-l3 s2@51..55м): если тело УЖЕ стоит внутри горящего портала (dist === 0, висящий/закрытый портал),
+  // не отказывать 17× с «К порталу не подойти» — пробуем расчистить порог best-effort и сразу передаём в enHold!
+  if (insidePortal(bot, en.door)) {
+    const meCell = me.floored()
+    const doorCell = en.door.bottom.slice().sort((a, b) => a.distanceTo(meCell) - b.distanceTo(meCell))[0] || meCell
+    if (!doorways(en.door).some(d => clearStand(en.read, d.pos))) {
+      en.base.access = await prepareDoorway(session, ctl, en.door, Math.min(en.deadline, gameClock.now() + 12000)).catch(() => null)
+    }
+    en.spot = { pos: meCell, cell: doorCell, side: 0 }
+    return
+  }
   let spots = doorways(en.door).filter(d => clearStand(en.read, d.pos))
     .sort((a, b) => a.pos.distanceTo(me) - b.pos.distanceTo(me))
   if (!spots.length) {
@@ -693,18 +766,98 @@ async function enThreshold (en: EnterRun) {
   en.spot = Math.abs(first.y - feet.y) >= 2 && Math.hypot(first.x + 0.5 - feet.x, first.z + 0.5 - feet.z) <= 6
     ? await closeApproach(first, spots, first.y < feet.y ? { until: gameClock.now() + 45000 } : {}) : null
   let climbTried = false
-  for (const s of spots.slice(0, 4)) {
-    if (en.spot || ctl.aborted || gameClock.now() > en.deadline) break
-    const approach = await walkNear(session, ctl, s.pos, 0, Math.min(20000, en.deadline - gameClock.now()))
+  // W190 (w189-l3 s2@52.4м: ReturnHome portal(enter) в 4 бл. от рамки без золотой брони потерял hp 20->3 от Piglin):
+  // 1) при видимом враге у портала в Аду предпочитаем сторону порога дальше от него;
+  // 2) при получении удара у портала в Аду (hp <= hp0 - 4 или hp <= 12 с угрозой) сразу обрываем подход и возвращаем управление на защиту!
+  const hpAtPortalApproach = bot.health ?? 20
+  let portalHitBail = false
+  const portalThreats0 = en.from === 'the_nether' && typeof portalThreatList === 'function' ? portalThreatList(bot, 10) : []
+  const orderedSpots = portalThreats0.length
+    ? [...spots.slice(0, 4)].sort((a, b) => b.pos.distanceTo(portalThreats0[0].pos) - a.pos.distanceTo(portalThreats0[0].pos))
+    : spots.slice(0, 4)
+  for (const s of orderedSpots) {
+    if (en.spot || ctl.aborted || portalHitBail || gameClock.now() > en.deadline) break
+    let approach: any = { ok: false }
+    if (en.from === 'the_nether' && typeof gameClock?.setInterval === 'function' && typeof gameClock?.clearInterval === 'function') {
+      const sub: any = { aborted: false, onAbort: [] as any[] }
+      const watch = gameClock.setInterval(() => {
+        if (ctl.aborted || sub.aborted) return
+        const hpNow = bot.health ?? 20
+        const hasThreatNow = typeof portalThreatList === 'function' && portalThreatList(bot, 10).length > 0
+        if (hpNow <= hpAtPortalApproach - 4 || (hpNow <= 12 && hasThreatNow)) {
+          portalHitBail = true
+          sub.aborted = true
+          for (const fn of sub.onAbort) { try { fn() } catch {} }
+          try { bot.pathfinder?.setGoal?.(null) } catch {}
+        }
+      }, 150)
+      try {
+        const proxyCtl = Object.create(ctl, {
+          aborted: { get: () => !!(ctl.aborted || sub.aborted) },
+          onAbort: { value: sub.onAbort }
+        })
+        approach = await walkNear(session, proxyCtl, s.pos, 0, Math.min(20000, en.deadline - gameClock.now()))
+      } finally {
+        gameClock.clearInterval(watch)
+      }
+    } else {
+      approach = await walkNear(session, ctl, s.pos, 0, Math.min(20000, en.deadline - gameClock.now()))
+    }
+    if (portalHitBail) break
     if (!approach.ok && !climbTried && s.pos.y - bot.entity.position.y > 3 && !ctl.aborted) {
       climbTried = true
       en.base.approach = await walkToward(session, ctl, s.pos, en.deadline, { range: 0 })
     }
     if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
   }
+  if (portalHitBail && !en.spot) {
+    return {
+      ...en.base,
+      went: false,
+      awayBlocks: Math.round(bot.entity.position.distanceTo(spots[0].pos)),
+      stopped: 'удар у портала — ухожу в защиту'
+    }
+  }
   if (!en.spot && !ctl.aborted && gameClock.now() < en.deadline) {
-    const descended = await closeApproach(spots[0].pos, spots)
-    if (descended) en.spot = descended
+    // W169 (w168-l3 s2@80..150м): пробуем closeApproach не только к spots[0], но и к противоположной стороне рамы.
+    const altSide = spots.find(s => s.side !== spots[0].side)
+    const trySpots = altSide ? [spots[0], altSide] : [spots[0]]
+    for (const ts of trySpots) {
+      if (en.spot || ctl.aborted || gameClock.now() >= en.deadline) break
+      const descended = await closeApproach(ts.pos, spots)
+      if (descended) en.spot = descended
+    }
+    // Если в Аду с киркой всё ещё не дошли последние <=24 бл. — закрытый штрек прямо к порогу рамы!
+    const hasPickNow = ((bot.inventory?.items?.() || []) as any[]).some(i => /_pickaxe$/.test(i.name))
+    if (!en.spot && !ctl.aborted && en.from === 'the_nether' && hasPickNow &&
+        bot.entity.position.distanceTo(spots[0].pos) <= 24 && gameClock.now() < en.deadline - 10000) {
+      try {
+        const NC: typeof import('../nether-cover') = require('../nether-cover')
+        await NC.coveredTo(session, ctl, spots[0].pos, { radius: 2, matchY: true, minY: Math.max(40, Math.floor(spots[0].pos.y) - 4), deadline: Math.min(en.deadline - 5000, gameClock.now() + 45000) })
+      } catch {}
+      for (const s of spots.slice(0, 4)) {
+        if (en.spot || ctl.aborted || gameClock.now() >= en.deadline) break
+        if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
+        await walkNear(session, ctl, s.pos, 0, Math.min(10000, en.deadline - gameClock.now()))
+        if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
+      }
+    }
+    // W174 (w173-l3 s1@78..96м): на одном горизонте (|dy|<=3) в 3..24 бл. от рамы walkToward раньше вообще не вызывался!
+    // Если closeApproach и coveredTo не вывели на порог — даём 1 короткий walkToward(range:0) до ближайшего порога.
+    const distToSpot0 = bot.entity.position.distanceTo(spots[0].pos)
+    if (!en.spot && !ctl.aborted && !climbTried && distToSpot0 >= 3 && distToSpot0 <= 24 &&
+        gameClock.now() < en.deadline - 8000) {
+      climbTried = true
+      try {
+        en.base.approach = await walkToward(session, ctl, spots[0].pos, Math.min(en.deadline - 4000, gameClock.now() + 25000), { range: 0 })
+      } catch {}
+      for (const s of spots.slice(0, 4)) {
+        if (en.spot || ctl.aborted || gameClock.now() >= en.deadline) break
+        if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
+        await walkNear(session, ctl, s.pos, 0, Math.min(8000, en.deadline - gameClock.now()))
+        if (sameCell(bot.entity.position, s.pos)) { en.spot = s; break }
+      }
+    }
   }
   if (!en.spot) {
     return {
@@ -908,6 +1061,36 @@ async function enExit (en: EnterRun) {
       if (pd.ok && pd.at) {
         await stepTo(bot, ctl, new Vec3(pd.at.x + 0.5, pd.at.y, pd.at.z + 0.5), { ms: 2500 })
         if (!insidePortal(bot, en.arrival)) en.out = bot.entity.position.floored()
+      }
+      // W168 (w167-l3 s2@51м, висящий портал прибытия без площадки): если prepareDoorway не смог поставить порог
+      // (например, под ногами воздух и только нижняя балка обсидиана рядом) — ставим 1 блок мостка прямо к обсидиану
+      // или прокапываем 1×2 выхода с доступной стороны рамки и шагаем наружу.
+      if (!ctl.aborted && !en.out && insidePortal(bot, en.arrival)) {
+        const readNow = reader(bot)
+        for (const d of doorways(en.arrival)) {
+          if (ctl.aborted || !insidePortal(bot, en.arrival)) break
+          const floorPos = d.pos.offset(0, -1, 0)
+          const g = readNow(floorPos)
+          const f = readNow(d.pos)
+          const h = readNow(d.pos.offset(0, 1, 0))
+          if ([g, f, h].some(b => b && /lava|fire/.test(b.name))) continue
+          if (g && /^(air|cave_air|void_air)$/.test(g.name) && pickFiller(bot, { steady: true })) {
+            await placeBlockAt(bot, floorPos, { steady: true, honest: true, timeoutMs: 2000, ctl }).catch(() => null)
+          }
+          const toDig: any[] = []
+          for (const c of [d.pos, d.pos.offset(0, 1, 0)]) {
+            const b = readNow(c)
+            if (b && b.boundingBox !== 'empty' && b.diggable !== false && !PROTECTED.test(b.name) && b.name !== FRAME_BLOCK &&
+                !neighbours(c).some(n => isFluid(readNow(n)))) {
+              toDig.push(c)
+            }
+          }
+          if (toDig.length) await clearCells(session, ctl, toDig).catch(() => null)
+          if (clearStand(readNow, d.pos)) {
+            await stepTo(bot, ctl, new Vec3(d.pos.x + 0.5, d.pos.y, d.pos.z + 0.5), { ms: 2500 })
+            if (!insidePortal(bot, en.arrival)) { en.out = bot.entity.position.floored(); break }
+          }
+        }
       }
     }
   } else {

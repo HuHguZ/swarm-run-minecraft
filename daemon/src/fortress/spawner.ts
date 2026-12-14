@@ -17,6 +17,29 @@ import { tour } from './tour'
 // Над залом спавнера (штрек вывел на крышу крепости — neF-Q26-1 02.10: 18 бл. над спавнером в 4 бл. по горизонтали,
 // 14 вызовов climbTo «на мост не вышел», потом иссушитель): копать вниз под собой, пока ноги выше уровня спавнера.
 // Не копать: над лавой (без огнестойкости), у лавы сбоку от клетки (затечёт в шахту), если падение > 6, сам спавнер.
+// W204 (w203-l25 s3@32.8м: падение 34 бл. y=113→79 в fortress(spawner)!):
+// зажимаем maxDropDown<=2 (на крыше y>=80 — <=1), allowParkour=false, allowSprinting=false на всех gotoPath в spawner.ts.
+async function withSafeSpawnerMoves<T> (bot: any, fn: () => Promise<T>): Promise<T> {
+  const mv = bot?.pathfinder?.movements
+  const y = bot?.entity?.position?.y ?? 64
+  const maxDrop = y >= 80 ? 1 : 2
+  const saved = mv ? { maxDropDown: mv.maxDropDown, allowParkour: mv.allowParkour, allowSprinting: mv.allowSprinting } : null
+  if (mv) {
+    mv.maxDropDown = Math.min(typeof mv.maxDropDown === 'number' ? mv.maxDropDown : maxDrop, maxDrop)
+    mv.allowParkour = false
+    mv.allowSprinting = false
+  }
+  try {
+    return await fn()
+  } finally {
+    if (mv && saved) {
+      mv.maxDropDown = saved.maxDropDown
+      mv.allowParkour = saved.allowParkour
+      mv.allowSprinting = saved.allowSprinting
+    }
+  }
+}
+
 async function digDownTo (session, ctl, sp, deadline) {
   const bot = session.bot
   const SL: typeof import('../sealed') = require('../sealed')
@@ -48,9 +71,10 @@ async function digDownTo (session, ctl, sp, deadline) {
       return { ok: false, dug, why: 'лава у ступени' }
     }
     if (step.moved) { kDir = step.k; continue }
-    // Если ступень не вышла, копать под собой можно лишь при подтверждённом видимом дне не глубже 5 бл. (без 11-бл. прыжка в зал).
+    // W204 (w203-l25 s3@32.8м: падение 34 бл. y=113→79 в fortress(spawner)!):
+    // копать под собой можно только при подтверждённом видимом дне не глубже 2 бл. (без урона от падения и обрывов!).
     const drop = D.visibleDrop(bot, c)
-    const maxDepth = 5
+    const maxDepth = 2
     if (!drop.bottom || drop.fall == null || drop.fall > maxDepth) return { ok: false, dug, why: step.why || `неизвестное дно или падение > ${maxDepth}` }
     if (/lava/.test(drop.bottom.name) && !fireproof()) return { ok: false, dug, why: 'под колонной лава' }
     const r = await SL.digCell(bot, c, { allowGuard: false })
@@ -259,18 +283,48 @@ async function swLegs (sb: SpawnerWalk) {
   // каждого — искать спавнер. goto «по прямой» отрезками в 64 от портала
   // кончился огнём и лавой на y=41-58 (2026-09-27, 08:49).
   sb.fort = placeOf(session, PLACE)
-  // W50: if a previous tour already penetrated deeper along the fortress deck before a TACTICAL interrupt,
-  // resume from that deepest deck coordinate instead of marching 60 bl. back to the entrance edge!
-  const deepest = session._ndFortressDeepest?.world === 'the_nether' ? session._ndFortressDeepest.pos : null
-  const approachTarget = sb.fort && deepest && Math.hypot(deepest.x - bot.entity.position.x, deepest.z - bot.entity.position.z) < Math.hypot(sb.fort.x - bot.entity.position.x, sb.fort.z - bot.entity.position.z) + 24
-    ? { x: Math.round(deepest.x), y: Math.round(deepest.y), z: Math.round(deepest.z), dimension: 'the_nether' }
-    : sb.fort
+  // W188 (w187-l25 s1@34..37м: после прохода вглубь крепости до (0,57,140) в 38 бл. от truth (32,160)
+  // swLegs увидел flat=76 > 24 до старого края sb.fort (-19,49,64) и утащил бота на 60 бл. НАЗАД в (-23,53,90)!):
+  // если тело уже стоит на палубе крепости или видит >=4 кирпича крепости в 28 бл. — мы УЖЕ В КРЕПОСТИ,
+  // фиксируем глубину и сразу переходим в swTour без отката к старому краю!
+  const flatToFort0 = sb.fort && bot.entity?.position ? Math.hypot(sb.fort.x - bot.entity.position.x, sb.fort.z - bot.entity.position.z) : Infinity
+  const onDeckNow = (() => {
+    try {
+      const f = bot.entity?.position?.floored?.()
+      const under = f && typeof bot.blockAt === 'function' ? bot.blockAt(f.offset(0, -1, 0)) : null
+      return !!(under && /^nether_brick/.test(under.name))
+    } catch { return false }
+  })()
+  const closeFortSeen = (() => {
+    if (onDeckNow && flatToFort0 <= 160) return true
+    if (!sb.fort || flatToFort0 > 96 || typeof bot.findBlocks !== 'function') return false
+    try {
+      const lk = require('./look') as typeof import('./look')
+      return typeof lk?.look === 'function' && (lk.look(bot, session.mcData, { radius: 28 }).seen || 0) >= 4
+    } catch { return false }
+  })()
   sb.spawnerNear = () => {
     const me = bot.entity.position
     const got = (require('../perception/eyes') as typeof import('../perception/eyes')).locate(bot, ['spawner'], { radius: 160, max: 6, filter: p => p.y >= 40 })
     got.sort((a, b) => a.distanceTo(me) - b.distanceTo(me))
     return got[0] || null
   }
+  if (!sb.sp && sb.fort && closeFortSeen) {
+    sb.sp = sb.spawnerNear()
+    if (!sb.sp && bot.entity?.position) {
+      const p = bot.entity.position
+      if (p.y >= 46 && p.y <= 78) session._ndFortressDeepest = { world: 'the_nether', pos: p.clone() }
+    }
+    return
+  }
+  // W50: if a previous tour already penetrated deeper along the fortress deck before a TACTICAL interrupt,
+  // resume from that deepest deck coordinate instead of marching 60 bl. back to the entrance edge!
+  const deepest = session._ndFortressDeepest?.world === 'the_nether' ? session._ndFortressDeepest.pos : null
+  // W180 (w179-l25 s1@42..44м): deepest от старой брошенной крепости не должен перехватывать подход к новой!
+  const deepestMatchesFort = !!(sb.fort && deepest && Math.hypot(deepest.x - sb.fort.x, deepest.z - sb.fort.z) <= 96)
+  const approachTarget = sb.fort && deepestMatchesFort && Math.hypot(deepest.x - bot.entity.position.x, deepest.z - bot.entity.position.z) < Math.hypot(sb.fort.x - bot.entity.position.x, sb.fort.z - bot.entity.position.z) + 24
+    ? { x: Math.round(deepest.x), y: Math.round(deepest.y), z: Math.round(deepest.z), dimension: 'the_nether' }
+    : sb.fort
   let legStalls = 0
   // W123/s9: при прерывании до конца отрезка следующий вызов снова вскрывал тот же выход к хоглину.
   const resume = session._ndFortressApproach
@@ -288,7 +342,18 @@ async function swLegs (sb: SpawnerWalk) {
     const me = bot.entity.position
     const before = me.clone()
     const flat = Math.hypot(approachTarget.x - me.x, approachTarget.z - me.z)
-    if (flat <= 24) break
+    const onDeckNow = (() => {
+      try {
+        const f = me.floored?.()
+        const under = f && typeof bot.blockAt === 'function' ? bot.blockAt(f.offset(0, -1, 0)) : null
+        return !!(under && /^nether_brick/.test(under.name))
+      } catch { return false }
+    })()
+    // W205 (w204-l25 s1@11..18м: крепость видна на (-15,52,60), но swLegs вставал на (-17,63,40) при flat=20<=24
+    // в 11 бл. ВЫШЕ крепости в незераке → 18 остановок впустую без выхода на палубу!):
+    // если не на кирпиче и мы >=8 бл. выше цели крепости — подходим ближе (до <=12 бл.), не бросая подход за 20 бл.
+    const highAboveFort = !onDeckNow && Number.isFinite(approachTarget.y) && (me.y - approachTarget.y) >= 8
+    if (flat <= (highAboveFort ? 12 : 24)) break
     if (tourReserveMs > 0 && flat <= 80 && gameClock.now() >= deadline - tourReserveMs) break
     const k = Math.min(1, 24 / flat)
     let tx = Math.round(me.x + (approachTarget.x - me.x) * k)
@@ -305,7 +370,11 @@ async function swLegs (sb: SpawnerWalk) {
     if (flat > 80 && process.env.ND_FORTRESS_FRONTIER !== '0') {
       session._ndFortressApproach = { x: approachTarget.x, z: approachTarget.z, from: before, next: (legStalls + 1) % 3 }
     }
-    let w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false })
+    // W164 (w163-l3 s3@94..150м): когда stages/nether передал tunnel:true (без золотой брони / после TACTICAL),
+    // swLegs обязан передавать cover:true в legTo сразу, а не пытаться 6× идти открыто мимо пиглинов в 120 бл. от крепости!
+    let w = sb.tunnel
+      ? await legTo(session, ctl, tx, tz, deadline, { preserveIron: false, cover: true })
+      : await legTo(session, ctl, tx, tz, deadline, { preserveIron: false })
     if (flat > 80 && legStalls === 0 && !w.ok && !w.fought && !w.covered && bot.entity.position.distanceTo(before) < 0.8 && !ctl.aborted && gameClock.now() < deadline) {
       bot._ndCoverStall = null
       w = await legTo(session, ctl, tx, tz, deadline, { preserveIron: false, cover: true })
@@ -338,6 +407,26 @@ async function swTour (sb: SpawnerWalk) {
   if (!sb.sp && sb.fort && !fortVisibleHere) {
     return { found: false, reached: false, stopped: `до крепости не дошёл (${Math.round(fortFlat)} бл., кирпича не видно)`, legs: sb.legs }
   }
+  // W171 + W188: при tunnel:true вдали от самой крепости (>36 бл., не на кирпиче и кирпича в 32 бл. нет)
+  // сначала пробиваем закрытый штрек к крепости (coveredTo), чтобы открытый tour не рвался в 1-ю секунду по TACTICAL!
+  const onDeckForTour = (() => {
+    try {
+      const f = bot.entity?.position?.floored?.()
+      const under = f && typeof bot.blockAt === 'function' ? bot.blockAt(f.offset(0, -1, 0)) : null
+      return !!(under && /^nether_brick/.test(under.name))
+    } catch { return false }
+  })()
+  if (!sb.sp && sb.fort && sb.tunnel && !onDeckForTour && fortFlat > 36 && !ctl.aborted && gameClock.now() < deadline - 35000 &&
+      (require('./look') as typeof import('./look')).look(bot, session.mcData, { radius: 32 }).seen === 0) {
+    try {
+      const NC: typeof import('../nether-cover') = require('../nether-cover')
+      await NC.coveredTo(session, ctl, new Vec3(sb.fort.x, sb.fort.y ?? Math.round(bot.entity.position.y), sb.fort.z), {
+        radius: 16,
+        deadline: Math.min(deadline - 25000, gameClock.now() + 90000)
+      })
+      sb.sp = sb.spawnerNear()
+    } catch {}
+  }
   if (!sb.sp && sb.fort && worlds.worldOfRecord(sb.fort) === 'the_nether' && process.env.ND_TOUR_PIE !== '0' && !ctl.aborted && gameClock.now() < deadline - 20000) {
     sb.toured = await tour(session, ctl, { deadline: Math.min(deadline - 10000, gameClock.now() + 300000), hops: 28, pie: true })
     if (sb.toured.spawners && sb.toured.spawners.length) sb.sp = new Vec3(sb.toured.spawners[0].x, sb.toured.spawners[0].y, sb.toured.spawners[0].z)
@@ -356,15 +445,58 @@ async function swTour (sb: SpawnerWalk) {
     const { regionOf }: typeof import('./sweep') = require('./sweep')
     const reg = regionOf(sb.fort.x, sb.fort.z), key = reg.join(',')
     const acc = ((session._ndThroneTours ||= {})[key] ||= { tours: 0, hops: 0, hints: 0, blazes: 0 })
-    acc.tours++
-    acc.hops = (acc.hops || 0) + touredHops
+    // W171 + W188 (w170-l3 s3@78..121м; w187-l25 s1@27..41м с 5× FR):
+    // 1) короткие TACTICAL-обрывы (<=3 остановок) до выхода на палубу не засчитываются;
+    // 2) при TACTICAL-обрыве (ctl.aborted) ограничиваем вклад хопов в одном обрыве до <=8 (чтобы 2 обрыва TACTICAL
+    //    не пробивали порог 40 хопов и не удаляли настоящую крепость с ифритами/иссушителями!);
+    // 3) учитываем пик увиденных/слышимых ифритов за весь обход (peakBlazes / heardBlazes / hops[].blaze), не только последний кадр.
+    const tacticalStub = !!(ctl.aborted && touredHops <= 3 && !(sb.toured?.deckSteps > 0))
+    const hopCredit = ctl.aborted ? Math.min(touredHops, 8) : touredHops
+    if (!tacticalStub) {
+      acc.tours++
+      acc.hops = (acc.hops || 0) + hopCredit
+    }
     acc.hints += (sb.toured.hops || []).filter(h => h.hint || h.blaze || (h.by && h.by !== 'кирпич')).length
-    acc.blazes += sb.toured.blazes?.seen || 0
-    log('крепость: обход без трона', { region: reg, ...acc })
+    const blazeHits = Math.max(
+      sb.toured.blazes?.seen || 0,
+      sb.toured.peakBlazes || 0,
+      sb.toured.heardBlazes || 0,
+      (sb.toured.hops || []).filter(h => h.blaze || (h.blazes && h.blazes.seen > 0)).length
+    )
+    acc.blazes += blazeHits
+    log('крепость: обход без трона', { region: reg, ...acc, ...(tacticalStub ? { stubIgnored: true } : {}) })
     if (acc.hops >= 40 && acc.tours < 3) acc.tours = 3
+    if (acc.tours >= 3 && acc.hops >= 8 && !(sb.toured?.deckSteps > 0)) acc.hops = 12
     if (acc.tours >= 3 && acc.hops >= 12 && !acc.hints && !acc.blazes) {
-      session.journal.patch(st => { if (st.places) delete st.places[PLACE]; (st.thronelessRegions ||= []).push(reg) })
+      session.journal.patch(st => {
+        if (st.places) delete st.places[PLACE]
+        const list = (st.thronelessRegions ||= [])
+        if (!list.some((r: any) => Array.isArray(r) && r[0] === reg[0] && r[1] === reg[1])) list.push(reg)
+        // W164 (w163-l3 s4@81..150м): фиксируем регион без трона сразу в fortressSearch.done и сбрасываем
+        // текущий plan.region (если он тот же), чтобы следующий поиск немедленно перескочил в свежий регион сетки!
+        const fs = st.fortressSearch
+        if (fs && fs.world === 'the_nether') {
+          fs.done = Array.isArray(fs.done) ? fs.done : []
+          if (!fs.done.some((r: any) => Array.isArray(r) && r[0] === reg[0] && r[1] === reg[1])) fs.done.push(reg)
+          if (Array.isArray(fs.region) && fs.region[0] === reg[0] && fs.region[1] === reg[1]) {
+            delete fs.region
+            delete fs.walk
+            fs.wps = []
+            fs.i = 0
+          }
+        }
+      })
       bot._ndSkipFortRegions = [...(bot._ndSkipFortRegions || []), reg]
+      // W180 (w179-l25 s1@42..44м: после «крепость без трона — нашёл другую» 4× подряд spawner(0..5 остановок) крутился
+      // по старым кэшам брошенной крепости!): полностью сбрасываем кэши обхода/подхода старой крепости!
+      session._ndFortressDeepest = null
+      session._ndFortressApproach = null
+      session._ndTourVisited = null
+      session._ndTourProbed = null
+      session._ndDeckTour = null
+      session._ndFortressFrontier = null
+      session._ndFortressContinue = null
+      session._ndFortressBadPicks = null
       log('крепость без трона — ищу другую', { region: reg, fort: { x: sb.fort.x, z: sb.fort.z } })
       const canScoutNow = !ctl.aborted && gameClock.now() < deadline - 25000
       const r: any = canScoutNow
@@ -508,9 +640,11 @@ async function swMove (sb: SpawnerWalk, tk: SpawnerTick) {
     await swWalkFr(sb, tk)
   } else if (tk.flat > 24 && tunnel && sb.tunnelTries < 2) {
     await swTunnel(sb, tk)
-  } else if (tk.flat > 24 && tunnel && !(require('../blaze') as typeof import('../blaze')).hasEffect(bot, 'fire_resistance') && sb.frCount() === 0) {
-    // Штрек не довёл, а огнестойкости нет — ногами по Аду не идти (neF-Sc26-1 02.10: без зелья к спавнеру в 230 бл. по
-    // уровню лавового моря — гаст, «tried to swim in lava»). Этап кончится неудачей, а не смертью.
+  } else if (tk.flat > 24 && tunnel && !(require('../blaze') as typeof import('../blaze')).hasEffect(bot, 'fire_resistance') && sb.frCount() === 0 &&
+      (tk.flat > 80 || (bot.health ?? 20) < 14 || tk.me.y < 42)) {
+    // W195 (w194-l25 s3@17..60м: 15× отказ «ногами по Аду не иду (50 бл.)» при hp=20, y=77 → 0 стержней за 43 мин!):
+    // запрет пешего подхода без FR остаётся только для дальних (>80 бл.), раненых (hp<14) или низких над лавой (y<42);
+    // в <=80 бл. на безопасной высоте при hp>=14 переходим на осторожный swWalkFar (legTo с укрытием/щитом, AGENTS.md 06.10).
     return { found: true, reached: false, spawner: xyz(sb.sp), legs: sb.legs, stopped: `штрек к спавнеру не довёл, огнестойкости нет — ногами по Аду не иду (${Math.round(tk.flat)} бл.)` }
   } else if (tk.flat > 24) {
     await swWalkFar(sb, tk)
@@ -534,7 +668,8 @@ async function swDigDown (sb: SpawnerWalk, tk: SpawnerTick) {
       // Сколько падать в этой колонне: твёрдое под ногами копаем, потом воздух до пола; лава — не годится.
       let y = fy - 1; while (y > sb.sp.y - 3) { const b = bot.blockAt(new Vec3(c.x, y, c.z)); if (!b || b.boundingBox === 'empty' || /lava/.test(b.name)) break; y-- }
       let air = 0; let lava = false; while (y > sb.sp.y - 4) { const b = bot.blockAt(new Vec3(c.x, y, c.z)); if (!b) break; if (/lava/.test(b.name)) { lava = true; break } if (b.boundingBox !== 'empty') break; air++; y-- }
-      if (lava) continue
+      // W204 (w203-l25 s3@32.8м: падение 34 бл. y=113→79): запрещаем колонны со свободным падением > 2 бл.!
+      if (lava || air > 2) continue
       const cost = air * 4 + c.distanceTo(tk.me)
       if (!col || cost < col.cost) col = Object.assign(c, { cost, air })
     }
@@ -542,8 +677,10 @@ async function swDigDown (sb: SpawnerWalk, tk: SpawnerTick) {
   if (col && col.distanceTo(tk.me.floored()) > 0.5) {
     const { goals }: typeof import('mineflayer-pathfinder') = require('mineflayer-pathfinder')
     let t = null
-    const path = gotoPath(bot, new goals.GoalBlock(col.x, col.y, col.z))
-    try { await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 10000) })]) } catch { try { bot.pathfinder.setGoal(null) } catch {} } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+    await withSafeSpawnerMoves(bot, async () => {
+      const path = gotoPath(bot, new goals.GoalBlock(col.x, col.y, col.z))
+      try { await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 10000) })]) } catch { try { bot.pathfinder.setGoal(null) } catch {} } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+    })
   }
   const dh = Math.hypot(bot.entity.position.x - sb.sp.x - 0.5, bot.entity.position.z - sb.sp.z - 0.5)
   if (dh >= 1.6) {
@@ -569,10 +706,12 @@ async function swTower (sb: SpawnerWalk, tk: SpawnerTick) {
       const u0 = bot.blockAt(c.offset(0, -1, 0))
       if (!a0 || !b0 || !u0 || a0.boundingBox !== 'empty' || b0.boundingBox !== 'empty' || u0.boundingBox !== 'block') continue
       let t = null
-      const path = gotoPath(bot, new goals.GoalBlock(c.x, c.y, c.z))
-      try {
-        await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 8000) })])
-      } catch { try { bot.pathfinder.setGoal(null) } catch {} } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+      await withSafeSpawnerMoves(bot, async () => {
+        const path = gotoPath(bot, new goals.GoalBlock(c.x, c.y, c.z))
+        try {
+          await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 8000) })])
+        } catch { try { bot.pathfinder.setGoal(null) } catch {} } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+      })
       break
     }
   }
@@ -659,14 +798,16 @@ async function swFloor (sb: SpawnerWalk, tk: SpawnerTick) {
     const c = cells[0]
     const { goals }: typeof import('mineflayer-pathfinder') = require('mineflayer-pathfinder')
     let t = null
-    const path = gotoPath(bot, new goals.GoalBlock(c.x, c.y, c.z))
-    try {
-      await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 40000) })])
-      // goto «дошёл», а тело на месте (neF-map21-1 02.10: 4 шага «ok» у 554,27,105 при поле зала на y 67–69) — провал.
-      const f = bot.entity.position
-      if (Math.hypot(f.x - c.x - 0.5, f.z - c.z - 0.5) > 1.6 || Math.abs(Math.floor(f.y) - c.y) > 1) throw new Error(`goto кончился в ${Math.round(f.x)},${Math.floor(f.y)},${Math.round(f.z)}`)
-      tk.w = { ok: true }
-    } catch (e) { try { bot.pathfinder.setGoal(null) } catch {} sb.floorFails++; sb.badFloor.add(`${c.x},${c.y},${c.z}`); tk.w = { ok: false, error: `к полу зала ${c.x},${c.y},${c.z}: ${e.message}` } } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+    await withSafeSpawnerMoves(bot, async () => {
+      const path = gotoPath(bot, new goals.GoalBlock(c.x, c.y, c.z))
+      try {
+        await Promise.race([path, new Promise<any>((_r, rej) => { t = gameClock.setTimeout(() => rej(new Error('время')), 40000) })])
+        // goto «дошёл», а тело на месте (neF-map21-1 02.10: 4 шага «ok» у 554,27,105 при поле зала на y 67–69) — провал.
+        const f = bot.entity.position
+        if (Math.hypot(f.x - c.x - 0.5, f.z - c.z - 0.5) > 1.6 || Math.abs(Math.floor(f.y) - c.y) > 1) throw new Error(`goto кончился в ${Math.round(f.x)},${Math.floor(f.y)},${Math.round(f.z)}`)
+        tk.w = { ok: true }
+      } catch (e) { try { bot.pathfinder.setGoal(null) } catch {} sb.floorFails++; sb.badFloor.add(`${c.x},${c.y},${c.z}`); tk.w = { ok: false, error: `к полу зала ${c.x},${c.y},${c.z}: ${e.message}` } } finally { path.cancel?.(); if (t) gameClock.clearTimeout(t) }
+    })
   } else {
     // Ногами к полу не выйти — подъём ступеньками штрека (climbTo → nether.bore) не к самому спавнеру (штрек
     // встал бы вплотную к нему, а «дошёл» — это 2..6 сбоку), а к точке в 3.5 блока от него со своей стороны.

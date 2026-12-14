@@ -43,8 +43,34 @@ export async function freeBastionBag (bot: any, minFree = 3): Promise<number> {
 
 export async function sgVitals (sg: SealedRun): Promise<Turn> {
   const { bot, session, ctl, st, S, dimension } = sg
+  if (!S.startedAt) S.startedAt = gameClock.now()
   if (session.bot !== bot || !bot.entity || (bot.health ?? 0) <= 0 || bot.game?.dimension !== dimension || bot._ndGuard?.ended) return 'stop'
-  if (st.fastSafe && st.stopMining && st.stopMining()) return 'stop'
+  // W176 (w175-l2-bastion s1@12.5м: добыл 11 зол.бл. = 99 сл., но полез за 11-м блоком т.к. fastSafe=false
+  // пропускал stopMining → открытый пролом под 3 злыми пиглинами → hp5 → DIED): проверяем stopMining безусловно,
+  // а при >=81 слитков (9+ блоков) в рюкзаке и свежей злости пиглинов рядом — запечатываемся и выходим на бартер!
+  if (st.stopMining && st.stopMining()) return 'stop'
+  const baggedGoldNow = bot?.inventory && typeof countOf === 'function' ? countOf(bot, 'gold_ingot') + 9 * countOf(bot, 'gold_block') : 0
+  if (baggedGoldNow >= 81 && st.lastBreak && gameClock.now() - st.lastBreak < 35000 && mobs(bot, 'piglin', 16).length > 0) {
+    if (S.exposed) {
+      await hunker(session, ctl, st, 'набрал >=81 сл. золота при злых пиглинах — закрываюсь и ухожу в бартер').catch(() => false)
+      if (typeof sealBody === 'function' && !ctl.aborted && sg.SL.exposure(bot, S.own).length) {
+        await sealBody(bot, S).catch(() => null)
+        S.exposed = sg.SL.exposure(bot, S.own).length > 0
+      }
+    }
+    log('штрек: золото собрано (>=81 сл.) при злых пиглинах рядом — выхожу в бартер', { baggedGoldNow, hp: Math.round(bot.health ?? 0) })
+    return 'stop'
+  }
+  // W175 (w174-l25 s4@20м: 463с и 169 блоков кирпича впустую на неподтверждённой гипотезе при 0 золота и 0 зондов!):
+  // вслепую, если >180с и >=120 копок не дали ни 1 видимого/добытого золотого блока и ни 1 сундука,
+  // выходим из слепого бурения, пока ещё есть >=90с на sealedSurvey и повторный заход по реальным кускам!
+  const anyChestLooted = Array.isArray(st.chests) && st.chests.some((c: any) => c && !c.error && !c.stopped)
+  if (S.honest && (st.blocks || 0) === 0 && (st.gold?.size || 0) === 0 && !anyChestLooted &&
+      (S.dug || 0) >= 120 && (st.probes || 0) < 2 &&
+      gameClock.now() - S.startedAt >= 180000 && (S.deadline || 0) - gameClock.now() >= 90000) {
+    log('штрек: 120+ копок и 180с без единого видимого золота/сундука — передаю в зонд обзора бастиона', { dug: S.dug, elapsedS: Math.round((gameClock.now() - S.startedAt) / 1000), pred: st.pred?.size || 0 })
+    return 'stop'
+  }
   if (inLava(bot)) { if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); return 'next' }
   // Злые пиглины у вскрытого хода (золото касалось двора): сперва ответить — neF-map23-3 02.10: 4 удара и стрела
   // за 5 с, тело планировало следующий ход, 20 → 0 хп («slain by Piglin»). Брут — bruteDefense (столб).
@@ -60,9 +86,9 @@ export async function sgVitals (sg: SealedRun): Promise<Turn> {
   if (S.exposed && (bot.health ?? 20) < 14 && await hunker(session, ctl, st, 'урон в открытом штреке — закрываюсь')) return 'next'
   // ND_BASTION_HYP_FOCUS: на открытом (план и подход к входу штрека) брут идёт к нам — столб/коробка сейчас, а не после удара:
   // nbf52-5974 — брут виден 10 с, шёл с 12 бл., тело планировало штреки с поверхности конюшен; 12.9 + 9.1, смерть на 2.4 мин.
-  // W120/s24: геометрически закрытый ход может делить карман с брутом.
-  // Вблизи проверяем луч даже внутри своего хода (та же граница, что в bruteDefense).
-  const bruteRange = HF.on() && (!inOwnTunnel(bot, S) || S.exposed) ? 16 : 3.5
+  // W120/s24 + W182 (w181-l25 s4@20.2м: брут в своём штреке убил на копке 48,36,29 до порога 3.5 бл.):
+  // вблизи проверяем честный луч видимости (seesMob) до 6 бл. даже внутри своего хода — до замаха топора брута!
+  const bruteRange = HF.on() && (!inOwnTunnel(bot, S) || S.exposed) ? 16 : 6
   if (mobs(bot, 'piglin_brute', bruteRange).some(e => seesMob(bot, e)) && await bruteDefense(session, ctl, st)) return 'next'
   // W64 (w63-l25-ne-run s1@31.5м (-106,35,45): добыл 5 gold_block, но продолжил копать 6-й до hp4 → TACTICAL → 6 тиков смерть от пиглина в ne_burrow!):
   // при hp<13 во время копки золота/злости пиглинов сразу укрываемся и отхиливаемся; если hp<11 — закрываемся и выходим до нового вскрытия.
@@ -104,7 +130,11 @@ export async function sgVitals (sg: SealedRun): Promise<Turn> {
     S.exposed = sg.SL.exposure(bot, S.own).length > 0
   }
   if (st.goldless && !S.exposed && hasGoldForBootsNow && (inOwnTunnel(bot, S) || foesNear(bot, 10).length === 0)) {
-    if (await armGold(session, ctl)) { st.goldless = false; log('штрек: золотая броня из первого золота', { ingots: countOf(bot, 'gold_ingot'), blocks: countOf(bot, 'gold_block') }) }
+    if (await armGold(session, ctl)) {
+      st.goldless = false
+      if (st.breachWanted) st.breach = true
+      log('штрек: золотая броня из первого золота', { ingots: countOf(bot, 'gold_ingot'), blocks: countOf(bot, 'gold_block'), breach: !!st.breach })
+    }
   }
 }
 
@@ -131,18 +161,20 @@ export async function sgGuard (sg: SealedRun): Promise<Turn> {
         onCraftError: (item, why) => log('штрек: не пополнил кирки', { item, why })
       }).catch(e => { log('штрек: не пополнил кирки', { why: e.message }); return 0 })
       log('штрек: каменные кирки', { made })
-      // W31 (w30-l25-ne-run s1@21m: внутри бастиона с oak_planks×8 + crafting_table×1 и 0 булыжника сломалась последняя
-      // stone_pickaxe → выход из бастиона без золота!): если камня в рюкзаке нет, но есть доски/палки, крафтим
-      // 1 аварийную wooden_pickaxe — она добудет 3 blackstone прямо из стен бастиона под 3 каменные кирки!
-      if (TN.lowPicks(bot) === 0 && !ctl.aborted) {
+      // W31 + W202 (w201-l25 s1@7..10м: 2 аварийные wooden_pickaxe сожгли ВСЕ oak_planks×8 → 0 досок для AcquireNetherTools!):
+      // если камня нет, крафтим не более 1 аварийной wooden_pickaxe за заход, ТОЛЬКО если после крафта останется >= 4 досок
+      // (резерв под AcquireNetherTools / верстак + палки; или уже есть >= 1 золотой блок в добыче).
+      if (TN.lowPicks(bot) === 0 && !st.emergWoodPickCrafted && !ctl.aborted) {
         try {
           const actions: typeof import('../../actions') = require('../../actions')
           const planks = bot.inventory.items().filter((i: any) => /_planks$/.test(i.name)).reduce((n: number, i: any) => n + i.count, 0)
           const sticks = countOf(bot, 'stick')
           const needStickPlanks = sticks >= 2 ? 0 : 2
-          if (planks >= 3 + needStickPlanks) {
+          const keepPlanks = (st.blocks || 0) > 0 ? 0 : 4
+          if (planks >= keepPlanks + 3 + needStickPlanks) {
             if (sticks < 2) await actions.craft(session, ctl, { item: 'stick', count: 4 }).catch(() => null)
             const wRes: any = await actions.craft(session, ctl, { item: 'wooden_pickaxe', count: 1 }).catch(() => null)
+            if (wRes && !wRes.error && TN.lowPicks(bot) > 0) st.emergWoodPickCrafted = true
             log('штрек: аварийная деревянная кирка', { ok: !!(wRes && !wRes.error && TN.lowPicks(bot) > 0), planks, sticks })
           }
         } catch {}
@@ -164,6 +196,13 @@ export async function sgGuard (sg: SealedRun): Promise<Turn> {
     const totalPickSwings = (typeof TN.lowUses === 'function' ? TN.lowUses(bot) : 0) + (typeof TN.highPickUses === 'function' ? TN.highPickUses(bot) : 0)
     if (bagGoldTotal >= 36 && totalPickSwings <= 28) {
       log('штрек: золота достаточно, берегу последние взмахи кирки на выход и бартер', { gold: bagGoldTotal, swings: totalPickSwings })
+      st.sealedDone = true
+      return 'stop'
+    }
+    // W162 (w161-l2-bastion s1@12м: 45 слитков, сломал последнюю кирку внутри плана и застрял с tool:hand в чернокамне):
+    // держим запас >=48 взмахов при >=36 сл. (>=32 при >=27 сл.), чтобы всегда оставалась живая кирка на выход и будку торга.
+    if ((bagGoldTotal >= 36 && totalPickSwings <= 48) || (bagGoldTotal >= 27 && totalPickSwings <= 32)) {
+      log('штрек: золота достаточно, сохраняю кирку (<=48 взмахов) для выхода из чернита и укрытия бартера', { gold: bagGoldTotal, swings: totalPickSwings })
       st.sealedDone = true
       return 'stop'
     }

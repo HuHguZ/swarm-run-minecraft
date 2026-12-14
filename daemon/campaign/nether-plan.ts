@@ -3,7 +3,7 @@
 import { only, EYES_NEED } from './flags'
 import { state, sit, memorySnapshot, known, netherExplored, netherViewRevision, lavaSourceKnown, exitFrameTarget,
   bastionDry, barterZero, bastionSearchRuns, bastionSearchSeconds, bastionPausedUntil, lastBastionGoldLeft, ironChestTried,
-  supplyBlockedAt, supplyBlockedState, setBastionDry } from './state'
+  supplyBlockedAt, supplyBlockedState, setBastionDry, died } from './state'
 import { log } from './log'
 import { have, dim, foodUnits, PICK_DIAMOND, lighter, fireResReady, fireResNow, pearlsNow } from './queries'
 import { bState } from './observe'
@@ -180,12 +180,18 @@ function endermenSecondsPerPearl () {
   return (pearlTrips.seconds + prior * 2) / (pearlTrips.pearls + 2)
 }
 // Reuse the loot model; unseen gold remains unknown, so blind discovery keeps its own budget.
+// W147/2: бастион известен (позиция есть), но золото не разведано (siteIngots null) — это цель «дойти/разведать/
+// копать золотую руду Ада и выторговать», а не «целей нет». Раньше здесь returns null / here=null и бартер не
+// тарифицировался (r1/s4: E 9853 с эндерменов → ReturnHome вместо работы найденного бастиона).
 function bastionPriceChoice (b = nextBastion()) {
   if (process.env.ND_BASTION_PRICE !== '1') return null
   const gold = barterFlow.stock(state.inventory || {})
   const siteIngots = Array.isArray(b?.gold) && b.gold.length > 0 ? b.gold.length * 9 : null
-  if (gold <= 0 && siteIngots === null) return null
+  const known = !!b && Number.isFinite(b.x) && Number.isFinite(b.z) && !!state.pos
+  const travel = known && state.pos ? Math.hypot(b.x - state.pos.x, (b.y ?? 64) - state.pos.y, b.z - state.pos.z) / 2.5 : 0
+  if (gold <= 0 && siteIngots === null && !known) return null
   return barterFlow.plan({ pearls: pearlsNow(), required: eyesWant(), gold, siteIngots,
+    bastionKnown: known, siteTravelSeconds: travel,
     endermenSecondsPerPearl: endermenSecondsPerPearl() })
 }
 import * as netherSupply from '../src/campaign/nether-supply'

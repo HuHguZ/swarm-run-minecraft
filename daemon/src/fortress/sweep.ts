@@ -3,7 +3,7 @@ import * as gameClock from '../game-clock'
 import { xyz } from '../movement'
 import * as worlds from '../worlds'
 import { PLACE, DIRS, WORDS, log, BASTION_KEYS_ALL, bastionSpentNear, highLook, placeOf, openDirections, rayClear } from './look'
-import { legTo, keepBlocks, goldOnTheWay, woodOnTheWay, stoneOnTheWay, climbWalk } from './legs'
+import { legTo, keepBlocks, goldOnTheWay, woodOnTheWay, stoneOnTheWay, climbWalk, needsBurnBail } from './legs'
 
 // ND_BLZ_OPEN_LEGS=1 (blz 21.10): отрезок луча — по открытому, а не прямо сквозь толщу. Поиск крепости съедал 600–900 взмахов за 10–25
 // мин (pathfinder в сплошном незераке — 2.5 копки на блок хода: 580 сбросов пути «block_updated» в bzP2-s18-1), а спидраннер идёт пещерами
@@ -40,6 +40,10 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
   let blocked = false
   let blindLegs = resume?.blind ?? 0
   while (!ctl.aborted && gameClock.now() < deadline && along < maxWalk) {
+    if ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot)) {
+      stopped = `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
+      break
+    }
     const step = 16
     const me = bot.entity.position
     // Цель — впереди по направлению, со сдвигом вбок, если прямо не пройти.
@@ -53,6 +57,10 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
     const inDelta0 = bot._ndAvoidDeltas ? /basalt_deltas/.test(biomeHere()) : false
     const w = await legTo(session, ctl, tx, tz, deadline, { onOpen: glance, stop: stopWhen || (x => !!(x && (x.seen || x.bastion))) })
     legs.push({ to: { x: tx, z: tz }, ...(open ? { open: { clear: open.clear, off: open.off, pitch: open.pitch } } : {}), ok: w.ok, down: w.down, bored: w.bored, covered: w.covered, fought: w.fought, error: w.ok ? undefined : w.error, from: xyz(me) })
+    if (w.burnAbort || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
+      stopped = w.error || `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
+      break
+    }
     if (ctl.aborted) {
       // Прерывание могло прийти уже на подходе к цели. Сохраняем реальное
       // продвижение вдоль прямой, не засчитывая попытку обхода как неудачную.
@@ -137,6 +145,7 @@ async function pieLead (session, ctl, { type, deadline, glance, legs, hit }) {
   // своей нет) — 64, а не 128 (дальность прогрузки чанков фермы): дальше пирог спавнера не показывает.
   const range = 64
   for (let k = 0; k < 5 && !ctl.aborted && gameClock.now() < deadline; k++) {
+    if ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot)) break
     const p = S.pie(bot, { range })
     const n = (p && p.byType && p.byType[type]) || 0
     if (n < (type === 'chest' ? 2 : 1)) break
@@ -151,6 +160,9 @@ async function pieLead (session, ctl, { type, deadline, glance, legs, hit }) {
       // legTo can report partial progress; take short legs until the actual baseline/approach is reached.
       const move = async (x, z, until) => {
         while (!ctl.aborted && gameClock.now() < until && !hit(v)) {
+          if ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot)) {
+            return { ok: false, error: `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю пирог` }
+          }
           const p = bot.entity.position
           const d = Math.hypot(x - p.x, z - p.z)
           if (d <= 3) return { ok: true }
@@ -234,6 +246,13 @@ function stripesOf (rx, rz, me) {
   }
   return wps
 }
+// W140: пройденные точки обхода — для skipSites/reset (пишутся в план, а не позиция сбоя). Дедуп ~8 бл., предел 96.
+function notePassed (plan, p) {
+  if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.z)) return
+  if (!Array.isArray(plan.passed)) plan.passed = []
+  if (!plan.passed.some(q => Math.hypot(q.x - p.x, q.z - p.z) < 8)) plan.passed.push({ x: Math.round(p.x), z: Math.round(p.z) })
+  if (plan.passed.length > 96) plan.passed.splice(0, plan.passed.length - 96)
+}
 // Соседи по кольцам вокруг региона портала, ближние первыми (W30: до maxRing, 3 → расширение до 4 при исчерпании).
 function nextRegion (plan) {
   const [ox, oz] = regionOf(plan.origin.x, plan.origin.z)
@@ -256,6 +275,44 @@ function nextRegion (plan) {
     }
   }
   return null
+}
+
+// W143 grid-reasoning (AGENTS.md, правило 12.12.2026): следующий регион — не ближайшее
+// кольцо вокруг портала (старый nextRegion sorts по центру региона), а регион, чья масса
+// постройки ближе к телу. Сетка всеобщая (nether_complexes: spacing 27 / separation 4,
+// jar 1.21.11 — salt 30084232, крепость 2/5, бастион 3/5 — одна постройка на регион);
+// якорь лежит в окне 23×23 чанков у СЗ угла региона и постройка тянется до 112 бл. к ЮВ.
+// Все непройденные регионы равновероятны, поэтому порядок = близость массы (цена ходьбы).
+// exclude — регионы, где нужной постройки больше нет (увиденный бастион ⇒ нет крепости,
+// увиденная крепость ⇒ нет бастиона; уже пройденные). Кольцы — вокруг региона портала
+// (стабильное покрытие), центр масс — от позиции тела. ND_GRID_REASONING=0 — старые кольца.
+function gridNextRegion (plan, want, session) {
+  if (process.env.ND_GRID_REASONING === '0') return null
+  // Сетка-модуль грузится лениво: в тестовых загрузчиках (require .ts-исходника Node не
+  // разрешает) он может быть недоступен — тогда честный фолбэк на прежнее перечисление
+  // колец (nextRegion). В проде (dist) require('./grid') разрешается всегда (grid.js).
+  let grid: typeof import('./grid')
+  try { grid = require('./grid') as typeof import('./grid') } catch { return null }
+  const { likelyRegions, expectedRegions } = grid
+  const places = (session.journal.state && session.journal.state.places) || {}
+  const exclude = [...(plan.done || [])]
+  const addEx = (r) => { if (!exclude.some(q => same(q, r))) exclude.push(r) }
+  if (want === 'fortress') {
+    for (const r of bastionRegions(places)) addEx(r)
+    const tl = session.journal.state && session.journal.state.thronelessRegions
+    if (Array.isArray(tl)) for (const r of tl) if (Array.isArray(r) && r.length >= 2) addEx(r)
+  } else {
+    const fort = placeOf(session, PLACE)
+    if (fort && worlds.worldOfRecord(fort) === 'the_nether') addEx(regionOf(fort.x, fort.z))
+    const fs0 = session.journal.state && session.journal.state.fortressSearch
+    if (fs0 && fs0.world === 'the_nether' && Array.isArray(fs0.done)) for (const r of fs0.done) addEx(r)
+  }
+  const me = session.bot && session.bot.entity && session.bot.entity.position
+  const ref = me && Number.isFinite(me.x) ? { x: me.x, z: me.z } : plan.origin
+  const cand = likelyRegions(ref, { want, exclude, center: regionOf(plan.origin.x, plan.origin.z) as [number, number], maxRing: Number(plan.maxRing) || 3 })
+  if (!cand.length) return null
+  log('grid: следующий регион по массе постройки', { want, region: cand[0].region, dist: Math.round(cand[0].dist), ring: cand[0].ring, of: cand.length, expected: expectedRegions(want) })
+  return cand[0].region
 }
 
 // ND_BLZ_AXES: регионов у луча оси (по обе стороны его середины, ±64), где крепость ещё возможна (не регион увиденного бастиона).
@@ -314,6 +371,10 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
     v = r.v
     if (stopWhen ? stopWhen(v) : (v.seen || v.bastion)) { stopped = null; break }
     stopped = r.stopped
+    if (/огонь без огнестойкости \/ низкое хп/.test(String(stopped || '')) || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
+      onProgress?.()
+      break
+    }
     if (r.blocked) {
       closed.add(ax)
       delete resume.line
@@ -334,11 +395,15 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
 // want='bastion' — тот же обход регионов, но цель — бастион (fortress mode=bastion): свой план в памяти (bastionSearch),
 // регион известной крепости и регионы, пройденные обходом крепости, пропускаются (в регионе одна постройка), стоп —
 // когда взгляд увидел бастион; кирпич крепости обход не останавливает.
-async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortress', high = false, rings = [128, 256] }: any) {
+async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortress', high = false, rings = [128, 256], skipSites = [] }: any) {
   const bot = session.bot
   const forBastion = want === 'bastion'
   const KEY = forBastion ? 'bastionSearch' : 'fortressSearch'
   const hit = forBastion ? (x => !!(x && x.bastion)) : (x => !!(x && x.seen))
+  // W139/6: already-searched empty sites (skipSites) — skip their points instead of blindly re-walking them
+  // (skipSites for the fortress, not only bastions). Region-level emptiness is remembered in plan.done.
+  const skipList = (Array.isArray(skipSites) ? skipSites : []).filter((s: any) => s && Number.isFinite(s.x) && Number.isFinite(s.z))
+  const siteSkipped = (p: any) => !!p && skipList.some((s: any) => Math.hypot(s.x - p.x, s.z - p.z) <= 24)
   // A1: consult an available F3 cue before paying for the first regional leg.
   if (!forBastion && process.env.ND_BLZ_PIE_FIRST === '1' && !hit(v)) {
     v = await pieLead(session, ctl, { type: 'spawner', deadline, glance, legs, hit }) || v
@@ -352,7 +417,10 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     }
   }
   let plan = session.journal.state && session.journal.state[KEY]
-  if (!plan || plan.world !== 'the_nether' || !plan.origin || !plan.region) {
+  const thronelessList = !forBastion && Array.isArray(session.journal.state?.thronelessRegions)
+    ? session.journal.state.thronelessRegions.filter((r: any) => Array.isArray(r) && r.length >= 2)
+    : []
+  if (!plan || plan.world !== 'the_nether' || !plan.origin) {
     const portal = placeOf(session, worlds.portalKey('the_nether'))
     const o = portal && worlds.worldOfRecord(portal) === 'the_nether' ? portal : xyz(bot.entity.position)
     const region = regionOf(o.x, o.z)
@@ -361,8 +429,15 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     // bastion_remnant 3 — одна постройка на регион): регион увиденного бастиона крепости не содержит — обход крепости его пропускает.
     if (!forBastion && process.env.ND_REGION_SKIP !== '0' && process.env.ND_BLZ_REGION_HINTS !== '1') {
       plan.done = bastionRegions((session.journal.state && session.journal.state.places) || {})
+      for (const r of thronelessList) if (!plan.done.some(q => same(q, r))) plan.done.push(r)
       if (plan.done.some(r => r[0] === region[0] && r[1] === region[1])) {
-        const next = nextRegion(plan)
+        const next = gridNextRegion(plan, 'fortress', session) || nextRegion(plan)
+        if (next) { plan.region = next; plan.wps = stripesOf(next[0], next[1], bot.entity.position) }
+      }
+    } else if (!forBastion && thronelessList.length) {
+      for (const r of thronelessList) if (!plan.done.some(q => same(q, r))) plan.done.push(r)
+      if (plan.done.some(r => same(r, region))) {
+        const next = gridNextRegion(plan, 'fortress', session) || nextRegion(plan)
         if (next) { plan.region = next; plan.wps = stripesOf(next[0], next[1], bot.entity.position) }
       }
     }
@@ -373,13 +448,44 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       const fs0 = session.journal.state && session.journal.state.fortressSearch
       if (fs0 && fs0.world === 'the_nether' && Array.isArray(fs0.done)) skip.push(...fs0.done)
       plan.done = skip.filter((r, k) => skip.findIndex(q => q[0] === r[0] && q[1] === r[1]) === k)
-      if (plan.done.some(r => r[0] === region[0] && r[1] === region[1])) {
-        const next = nextRegion(plan)
+      // W147/1 (r1/s1: слепой обход 5× — кольцо 3/16, рег. -1,-1 — ничего не нашёл): целиться по всеобщей сетке
+      // nether-complex с самого начала, а не слепо в регион портала. Сетка (jar 1.21.11 structure_set/nether_complexes:
+      // spacing 27 / separation 4, крепость 2/5, бастион 3/5 — одна постройка на регион) — знание blind-спидраннера
+      // (AGENTS.md 12.12.2026): оценочные регионы бастиона по своим координатам, идти туда по полосам. Все
+      // непройденные регионы равновероятны, поэтому порядок = близость массы постройки к телу (цена ходьбы),
+      // а не ближайшее кольцо вокруг портала. gridNextRegion сам логирует «grid: следующий регион по массе».
+      const aimed = gridNextRegion(plan, 'bastion', session)
+      if (aimed && !same(aimed, region)) {
+        plan.region = aimed
+        plan.wps = stripesOf(aimed[0], aimed[1], bot.entity.position)
+      } else if (plan.done.some(r => r[0] === region[0] && r[1] === region[1])) {
+        const next = gridNextRegion(plan, 'bastion', session) || nextRegion(plan)
         if (next) { plan.region = next; plan.wps = stripesOf(next[0], next[1], bot.entity.position) }
       }
     }
   } else {
     plan = { ...plan, done: [...(plan.done || [])], wps: [...(plan.wps || [])] }
+    // W164 (w163-l3 s4@81..150м): при продолжении плана крепости обязательно подтягиваем thronelessRegions
+    // в plan.done и перескакиваем plan.region на следующий непройденный регион сетки, вместо 70 мин в пустом (0,-1)!
+    if (!forBastion) {
+      for (const r of thronelessList) if (!plan.done.some(q => same(q, r))) plan.done.push(r)
+      if (!plan.region || plan.done.some(r => same(r, plan.region))) {
+        const next = gridNextRegion(plan, 'fortress', session) || nextRegion(plan)
+        if (next) {
+          plan.region = next
+          plan.wps = stripesOf(next[0], next[1], bot.entity.position)
+          plan.i = 0
+          delete plan.walk
+        }
+      }
+    } else if (!plan.region) {
+      const region = regionOf(plan.origin.x, plan.origin.z)
+      const next = gridNextRegion(plan, 'bastion', session) || nextRegion(plan) || region
+      plan.region = next
+      plan.wps = stripesOf(next[0], next[1], bot.entity.position)
+      plan.i = 0
+      delete plan.walk
+    }
   }
   const save = () => session.journal.patch(s => { s[KEY] = { ...plan } })
   // high: сначала кольца точек обзора вокруг портала (128 и 256 бл., 8 направлений, ближняя первой), на каждой —
@@ -390,6 +496,9 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
   // любого из них; диагональ — одного. Порядок — по числу регионов у луча, где крепость ещё возможна (регион увиденного бастиона —
   // нет), при равенстве — по видимому просвету. Пересчёт перед каждой точкой: бастион, увиденный по пути, снимает свои лучи
   // (5730: бастион 39,38 на юго-востоке, крепость на западе — обход шёл на восток ×3; 5955: бастион 14,31, крепость на северо-востоке).
+  // W140 (fortress-search.md): крепость 200+ бл. от портала не видна с осей вокруг портала (чанки не грузятся,
+  // view-distance=8) — осевые точки-обзора для крепости отключены (оси были только для крепости), крепость идёт
+  // полосами ближайшего непройденного региона; точки-обзора вокруг портала остаются только для бастиона.
   const axes = !forBastion && high && process.env.ND_BLZ_AXES === '1'
   if (axes && !plan.rings) {
     let open = openDirections(bot)
@@ -417,28 +526,87 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
   }
   const axisScore = p => axisScoreOf(p, plan.origin, [...bastionRegions((session.journal.state && session.journal.state.places) || {}),
     ...((session.journal.state && session.journal.state.thronelessRegions) || [])])
-  if (high && !plan.rings) {
+  // W140 + W159 + W166: кольца точек-обзора вокруг портала — только для бастиона.
+  // При высокой прорисовке (loadedRadius >= 160, FARM_VIEW_DISTANCE >= 10) 16 плотных точек на R=56/112
+  // избыточны и жгут кирки в толще (w158 s4, w165 s1@18..39м: при входе чанки ещё не прогрузились →
+  // 16 точек зафиксировались и кружили в <=35 бл. от портала 1036с!).
+  // W166: 1) если plan.rings был создан с >8 точками до прогрузки чанков, а теперь loadedRadius >= 160,
+  // обновляем его на 8 дальних точек [88, 160]; 2) сортируем ПАРАМИ наружу (R=88 → R=160 в сторону
+  // ближнего региона сетки nether_complexes), чтобы бот реально уходил на 120–176 бл., а не кружил вокруг портала!
+  const buildBastionRings = (wideView: boolean) => {
+    const useRadii = wideView ? [88, 160] : rings
+    const dirsPerRing = wideView ? 4 : 8
     const directed = !forBastion && process.env.ND_BLZ_OPEN_RING === '1'
     const open = directed ? openDirections(bot) : null
-    const groups = directed ? [...rings].sort((a, b) => a - b).map(r => [r]) : [rings]
+    const topGrid = (() => {
+      try {
+        const g = require('./grid') as typeof import('./grid')
+        const reg = g.likelyRegions(plan.origin, { want: 'bastion', exclude: plan.done, center: g.gridRegionOf(plan.origin.x, plan.origin.z), maxRing: 3, limit: 1 })[0]
+        return reg ? g.massRect(reg.region[0], reg.region[1]) : null
+      } catch { return null }
+    })()
+    const gridDist = (p: { x: number; z: number }) => {
+      if (!topGrid) return 0
+      const dx = Math.max(topGrid.x0 - p.x, 0, p.x - topGrid.x1)
+      const dz = Math.max(topGrid.z0 - p.z, 0, p.z - topGrid.z1)
+      return Math.hypot(dx, dz)
+    }
+    if (wideView && useRadii.length === 2) {
+      // Outward sector pairs: for each quadrant (ordered by closeness to likely bastion grid mass),
+      // visit inner R=88 then immediately push outward to R=160 in the same sector instead of orbiting R=88.
+      const [rIn, rOut] = useRadii
+      const sectors = Array.from({ length: dirsPerRing }, (_, k) => {
+        const aIn = k * (2 * Math.PI / dirsPerRing)
+        const aOut = aIn + Math.PI / dirsPerRing
+        const pIn = { x: Math.round(plan.origin.x + rIn * Math.cos(aIn)), z: Math.round(plan.origin.z + rIn * Math.sin(aIn)) }
+        const pOut = { x: Math.round(plan.origin.x + rOut * Math.cos(aOut)), z: Math.round(plan.origin.z + rOut * Math.sin(aOut)) }
+        const score = gridDist(pOut) * 1.2 + Math.hypot(pIn.x - bot.entity.position.x, pIn.z - bot.entity.position.z) * 0.35
+        return { pIn, pOut, score }
+      }).sort((a, b) => a.score - b.score)
+      const order: Array<{ x: number; z: number }> = []
+      for (const s of sectors) { order.push(s.pIn, s.pOut) }
+      return order
+    }
+    const groups = directed ? [...useRadii].sort((a, b) => a - b).map(r => [r]) : [useRadii]
     const order = []
     let cur = { x: bot.entity.position.x, z: bot.entity.position.z }
     const horizon = p => open?.[(Math.round(Math.atan2(p.z - cur.z, p.x - cur.x) * 4 / Math.PI) + 8) % 8]?.clear || 0
     for (const radii of groups) {
       const pts = []
-      for (const R of radii) for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4; pts.push({ x: Math.round(plan.origin.x + R * Math.cos(a)), z: Math.round(plan.origin.z + R * Math.sin(a)) }) }
+      for (const R of radii) {
+        const offset = wideView && R > 120 ? Math.PI / 4 : 0
+        for (let k = 0; k < dirsPerRing; k++) {
+          const a = offset + k * (2 * Math.PI / dirsPerRing)
+          pts.push({ x: Math.round(plan.origin.x + R * Math.cos(a)), z: Math.round(plan.origin.z + R * Math.sin(a)) })
+        }
+      }
       while (pts.length) {
         let bi = 0
         for (let i = 1; i < pts.length; i++) {
           const more = open && !order.length ? horizon(pts[i]) - horizon(pts[bi]) : 0
-          if (more > 1e-6 || (Math.abs(more) <= 1e-6 && Math.hypot(pts[i].x - cur.x, pts[i].z - cur.z) < Math.hypot(pts[bi].x - cur.x, pts[bi].z - cur.z))) bi = i
+          const scoreA = Math.hypot(pts[i].x - cur.x, pts[i].z - cur.z) + (!order.length ? gridDist(pts[i]) * 0.5 : 0)
+          const scoreB = Math.hypot(pts[bi].x - cur.x, pts[bi].z - cur.z) + (!order.length ? gridDist(pts[bi]) * 0.5 : 0)
+          if (more > 1e-6 || (Math.abs(more) <= 1e-6 && scoreA < scoreB)) bi = i
         }
         cur = pts.splice(bi, 1)[0]
         order.push(cur)
       }
     }
     if (open) log('кольца: начало по видимому просвету', { open, first: order[0] })
-    plan.rings = { wps: order, i: 0 }
+    return order
+  }
+  if (forBastion && high && !plan.rings) {
+    let viewR = 0
+    try { viewR = (require('../perception/chunks') as typeof import('../perception/chunks')).loadedRadius(bot) } catch {}
+    plan.rings = { wps: buildBastionRings(viewR >= 160), i: 0 }
+  } else if (forBastion && high && plan.rings && !plan.rings.axes && Array.isArray(plan.rings.wps) && plan.rings.wps.length > 8 && plan.rings.i <= 2) {
+    let viewR = 0
+    try { viewR = (require('../perception/chunks') as typeof import('../perception/chunks')).loadedRadius(bot) } catch {}
+    if (viewR >= 160) {
+      log('бастион: чанки прогрузились — переключаю 16 ближних колец на 8 дальних [88,160] к сетке', { prev: plan.rings.wps.length, viewR })
+      plan.rings = { wps: buildBastionRings(true), i: 0 }
+      delete plan.walk
+    }
   }
   save()
   let stopped = null
@@ -526,6 +694,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     let boreFn: any = null
     try { boreFn = (require('../nether') as typeof import('../nether')).bore } catch { boreFn = null }
     for (let attempt = 0; attempt < 2 && !ctl.aborted && gameClock.now() < deadline; attempt++) {
+      if ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot)) break
       const turn = typeof bot._ndBreakoutTurn === 'number' ? bot._ndBreakoutTurn : breakoutTurn
       bot._ndBreakoutTurn = (turn + 1) % axes.length
       breakoutTurn = bot._ndBreakoutTurn
@@ -536,7 +705,9 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       log('толща: запасной пробой по кардинальной оси', { attempt: attempt + 1, from: xyz(curPos), to: { x: bx, z: bz } })
       let brRes: any = null
       if (typeof boreFn === 'function') {
-        const minY = curPos.y > 68 ? 58 : curPos.y > 62 ? 52 : 44
+        // W179 (w178-l3 s4@89..100м: на y=40 minY=44 запрещал bore() копать горизонтально, 5× подряд «в толще» на (121,40,30)):
+        // на низком ярусе (y<=62) допускаем пробой на текущем уровне (до y>=34, безопасно выше лавового моря y=31).
+        const minY = curPos.y > 68 ? 58 : curPos.y > 62 ? 52 : Math.max(34, Math.floor(curPos.y) - 2)
         brRes = await boreFn(session, ctl, { x: bx, z: bz }, { deadline: Math.min(deadline, gameClock.now() + 35000), maxSteps: 28, minY }).catch(e => ({ ok: false, why: e.message }))
         legs.push({ to: { x: bx, z: bz }, breakout: true, bore: true, ok: !!(brRes && (brRes.ok || (brRes.moved || 0) >= 6)), moved: brRes?.moved, error: brRes?.why, from: xyz(curPos) })
       } else {
@@ -550,7 +721,8 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     }
     // W47 (w46-l25-ne-run s3@54..60м: застрял в (-10,44,45) с 9 кирками — «2 раз без шага с этой клетки — не копаю» по всем 4 осям!):
     // если оба пробоя в стороны не сдвинули тело и мы низко (y < 58, карман у лавового моря), пробиваемся ВВЕРХ на 10 блоков (digUp).
-    if (!hit(view) && moved < 6 && !openNow && bot.entity.position.y < 58 && !ctl.aborted && gameClock.now() < deadline - 15000) {
+    if (!hit(view) && moved < 6 && !openNow && bot.entity.position.y < 58 && !ctl.aborted && gameClock.now() < deadline - 15000 &&
+        !((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
       let digUpFn: any = null
       try { digUpFn = (require('../build') as typeof import('../build')).digUp } catch { digUpFn = null }
       if (typeof digUpFn === 'function') {
@@ -575,6 +747,8 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       log('оси: следующая', { to: rest[0], score: axisScore(rest[0]), rest: rest.length })
     }
     const to = plan.rings.wps[plan.rings.i]
+    // W139/6: ring point near an already-searched empty site — skip, not blindly re-walk.
+    if (siteSkipped(to)) { plan.rings.i++; delete plan.walk; save(); continue }
     // Точка кольца в 48 бл. от увиденных дельт — бастиона там нет: следующая.
     if (forBastion && (bot._ndDeltaSeen || []).some(d => Math.hypot(d.x - to.x, d.z - to.z) < (process.env.ND_NE_DELTA_PASS === '1' ? 24 : 48))) { plan.rings.i++; delete plan.walk; save(); continue }
     const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
@@ -583,15 +757,28 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     // чтобы одна заблокированная ось/обход бастиона не съедала 66 мин подряд на «точке 1».
     const hasMoreRings = plan.rings.i + 1 < plan.rings.wps.length
     const wpDeadline = hasMoreRings && (deadline - tStart) > 180000 ? Math.min(deadline, tStart + 180000) : deadline
+    const goldWornNow = (() => {
+      try {
+        const tg = require('../bastion/take-gold-block') as typeof import('../bastion/take-gold-block')
+        return typeof tg?.goldWorn === 'function' ? !!tg.goldWorn(bot) : false
+      } catch { return false }
+    })()
     const r = await walkTo(session, ctl, to, { deadline: wpDeadline, glance, legs, stopWhen: hit, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner',
-      // ND_BLZ_AXES: луч выбран нарочно — в сплошной толще (5955: «два отрезка в толще» на каждой оси за 1–6 бл.) до 4 отрезков штрека, не 2.
-      blindMax: plan.rings.axes ? 4 : 2,
+      // ND_BLZ_AXES + W166: в золотой броне на поиске бастиона даём 3 отрезка в толще (не обрывать за 16 бл. до пещеры) и открытый ход по пещерам (openLegs).
+      blindMax: plan.rings.axes ? 4 : (forBastion && goldWornNow ? 3 : 2),
       // ND_BLZ_AXES: дельты на луче — цена (магмовые кубы, колонны над лавой), не запрет, если есть зелье FR: 5730 — крепость за дельтами
       // на западе, лучи З/Ю «базальтовые дельты — не иду» с 16–38 бл. (bzP2-s18-1, 34 мин, БЛОКЕР без кирок).
       deltasOk: !!plan.rings.axes && !!(require('../blaze/potions') as typeof import('../blaze/potions')).drinkable(bot),
-      openLegs: !!plan.rings.axes && process.env.ND_BLZ_OPEN_LEGS === '1' })
+      // W205 (w204-l3 s4@136..148м: после бартера с golden_boots + 2× FR FindFortress полз закрытым штреком по 1 оси за 6 мин):
+      // в золотой броне на поиске крепости по осям также включаем открытый ход по пещерам (как у бастиона).
+      openLegs: (!!plan.rings.axes && (process.env.ND_BLZ_OPEN_LEGS === '1' || (goldWornNow && process.env.ND_BLZ_OPEN_LEGS !== '0'))) || (forBastion && goldWornNow && process.env.ND_BLZ_OPEN_LEGS !== '0') })
     v = r.v
     if (hit(v)) { stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
+    if (/огонь без огнестойкости \/ низкое хп/.test(String(r.stopped || '')) || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
+      stopped = r.stopped || `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
+      save()
+      break
+    }
     const elapsed = Math.max(0, gameClock.now() - tStart)
     const dist1 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
     const gained = dist0 - dist1
@@ -641,13 +828,15 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       if (ctl.aborted || callTimedOut) break
       continue
     }
-    // W16-2: если отрезок кольца упёрся в «2/4 отрезка в толще», пробиваемся в открытую пещеру Ада (breakoutFromEnclosed),
-    // а не бросаем поиск в сплошном незераке.
-    if (/отрезка в толще/.test(String(r.stopped || ''))) {
+    // W16-2 + W159 (w158 s4@137м: 300 взмахов на 31 бл. из-за вечного повтора breakoutFromEnclosed на той же точке):
+    // не более 1 прорыва на точку кольца; повторять ту же точку только если реально вышли в открытое пространство (br.openNow),
+    // иначе переходим к следующей точке, не сжигая кирки в сплошной породе.
+    if (/отрезка в толще/.test(String(r.stopped || '')) && (to.breakouts || 0) < 1) {
+      to.breakouts = (to.breakouts || 0) + 1
       const br = await breakoutFromEnclosed()
       if (br.v && hit(br.v)) { v = br.v; stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
       if (ctl.aborted || gameClock.now() >= deadline) break
-      if (br.moved >= 6 || br.openNow) {
+      if (br.openNow) {
         delete plan.walk
         save()
         continue
@@ -671,9 +860,32 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
         continue
       }
     }
+    if ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot)) {
+      stopped = `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
+      save()
+      break
+    }
     const nextLook = plan.rings.wps[plan.rings.i + 1] || plan.wps[plan.i]
     const h = await highLook(session, ctl, glance, { walkBlocks: !forBastion && nextLook ? Math.hypot(nextLook.x - bot.entity.position.x, nextLook.z - bot.entity.position.z) : null })
     log(forBastion ? 'бастион: точка обзора' : 'точка обзора', { i: plan.rings.i, to, at: xyz(bot.entity.position), up: h.up, skipped: h.skipped, seen: h.seen, bastion: h.bastion })
+    // W166 (w165-l3 s1@23..39м): если 3 точки кольца подряд сорвались рядом с порталом (<48 бл. от origin, не дойдя
+    // ближе 48 бл. до цели), не прокручивать ещё 10 колец на месте — сразу перейти к полосам сетки nether_complexes!
+    if (forBastion && !plan.rings.axes) {
+      const fromOrigin = Math.hypot(bot.entity.position.x - plan.origin.x, bot.entity.position.z - plan.origin.z)
+      if (fromOrigin < 48 && dist1 > 48) {
+        plan.rings.nearOriginStalls = (plan.rings.nearOriginStalls || 0) + 1
+      } else {
+        plan.rings.nearOriginStalls = 0
+      }
+      if (plan.rings.nearOriginStalls >= 3) {
+        log('бастион: 3 кольца подряд застряли у портала — перехожу сразу к полосам региона сетки', { fromOrigin: Math.round(fromOrigin), region: plan.region })
+        plan.rings.i = plan.rings.wps.length
+        delete plan.walk
+        save()
+        if (h.v && hit(h.v)) { v = h.v; return { v, stopped: null, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
+        break
+      }
+    }
     plan.rings.i++
     delete plan.walk
     save()
@@ -688,10 +900,10 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     if (plan.i >= plan.wps.length || (!forBastion && bastionHere(v))) {
       // Регион пройден, или в нём бастион (одна постройка на регион) — дальше.
       if (!plan.done.some(r => same(r, plan.region))) plan.done.push(plan.region)
-      let next = nextRegion(plan)
+      let next = gridNextRegion(plan, want, session) || nextRegion(plan)
       if (!next && (Number(plan.maxRing) || 3) < 4) {
         plan.maxRing = 4
-        next = nextRegion(plan)
+        next = gridNextRegion(plan, want, session) || nextRegion(plan)
         if (next) log('обход: расширяю поиск на 4-е кольцо регионов', { next, done: plan.done.length })
       }
       if (!next) {
@@ -708,37 +920,48 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       if (high) { const to = plan.wps[plan.i]; const h = await highLook(session, ctl, glance, { walkBlocks: !forBastion && to ? Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z) : null }); if (h.v && hit(h.v)) { v = h.v; stopped = null; break } }
     }
     const to = plan.wps[plan.i]
+    // W139/6: stripe point near an already-searched empty site — skip, not blindly re-walk.
+    if (siteSkipped(to)) { plan.i++; delete plan.walk; save(); continue }
     const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
     const tStart = gameClock.now()
     const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: forBastion ? hit : x => hit(x) || bastionHere(x), resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
     v = r.v
     stopped = r.stopped
     if (hit(v)) { stopped = null; break }
+    if (/огонь без огнестойкости \/ низкое хп/.test(String(stopped || '')) || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
+      save()
+      break
+    }
     const elapsed = Math.max(0, gameClock.now() - tStart)
     const dist1 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
     const gained = dist0 - dist1
+    if (ctl.aborted) {
+      // W140: тактический срыв между отрезками — не продвижение и не тайм-аут: не копим spentMs (время боя ≠ поиск),
+      // курсор и resume сохраняются — следующий вызов повторяет ту же точку, а не дрейфует и не skips.
+      log('обход: тактический срыв — повторяю ту же точку', { region: plan.region, point: plan.i, to })
+      break
+    }
     to.spentMs = (to.spentMs || 0) + elapsed
-    if (ctl.aborted || gameClock.now() >= deadline) {
-      if (!ctl.aborted) {
-        to.timeouts = (to.timeouts || 0) + 1
-        // W13-1b: сохраняем до 3 полных заходов на боковые обходы полосы (fortress-search-resume),
-        // но после 3+ подряд тайм-аутов без продвижения (>=24 бл.) на одной точке — сдвигаем курсор.
-        if (to.timeouts >= 3 && gained < 24) {
-          log('обход: точка региона пропущена после повторных тайм-аутов', { region: plan.region, point: plan.i, to, gained: Math.round(gained), timeouts: to.timeouts })
-          plan.i++
-          delete plan.walk
-          if (plan.i >= plan.wps.length) {
-            plan.done.push(plan.region)
-            const next = nextRegion(plan)
-            if (next) {
-              plan.region = next
-              plan.wps = stripesOf(next[0], next[1], bot.entity.position)
-              plan.i = 0
-            }
+    if (gameClock.now() >= deadline) {
+      to.timeouts = (to.timeouts || 0) + 1
+      // W13-1b: сохраняем до 3 полных заходов на боковые обходы полосы (fortress-search-resume),
+      // но после 3+ подряд тайм-аутов без продвижения (>=24 бл.) на одной точке — сдвигаем курсор.
+      if (to.timeouts >= 3 && gained < 24) {
+        log('обход: точка региона пропущена после повторных тайм-аутов', { region: plan.region, point: plan.i, to, gained: Math.round(gained), timeouts: to.timeouts })
+        notePassed(plan, to)
+        plan.i++
+        delete plan.walk
+        if (plan.i >= plan.wps.length) {
+          plan.done.push(plan.region)
+          const next = gridNextRegion(plan, want, session) || nextRegion(plan)
+          if (next) {
+            plan.region = next
+            plan.wps = stripesOf(next[0], next[1], bot.entity.position)
+            plan.i = 0
           }
         }
-        save()
       }
+      save()
       break
     }
     if (/отрезка в толще/.test(String(r.stopped || ''))) {
@@ -757,6 +980,12 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
           save()
           continue
         }
+        // W162 (w161-l25 s4@15м: 2× подряд «в толще: прорыв к открытому пространству не прошёл» на одной точке полосы):
+        // сдвигаем курсор на следующую точку полосы, чтобы следующий вызов не бился в ту же глухую стену.
+        notePassed(plan, to)
+        plan.i++
+        delete plan.walk
+        save()
         stopped = 'в толще: прорыв к открытому пространству не прошёл'
         break
       }
@@ -766,6 +995,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     }
     if (r.stopped) blocked++
     else blocked = 0
+    notePassed(plan, to)
     plan.i++
     delete plan.walk
     save()
@@ -781,6 +1011,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       regionsDone: plan.done.length,
       point: plan.i,
       of: plan.wps.length,
+      ...(plan.passed && plan.passed.length ? { passed: plan.passed } : {}),
       ...(inRings ? { rings: plan.rings.i, ringsOf: plan.rings.wps.length } : {}),
       ...(exhausted ? { exhausted: true } : {}),
       next: inRings ? (plan.rings.wps[plan.rings.i] || null) : (plan.wps[plan.i] || null)
@@ -788,4 +1019,4 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
   }
 }
 
-export { walkLine, regionOf, bastionRegions, sweep, axisScoreOf, openLeg }
+export { walkLine, regionOf, bastionRegions, sweep, axisScoreOf, openLeg, stripesOf }

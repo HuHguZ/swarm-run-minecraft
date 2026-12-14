@@ -136,11 +136,27 @@ class Heap {
 }
 
 async function plan (o) {
-  const { cls, dig, own = new Set(), starts, goal, h, box, maxNodes = 60000, maxMs = 250, targets = new Set(), breachOk = () => false, digW = 4, openOk = new Set(), breachCost = 0 } = o
+  const { cls: rawCls, dig: rawDig, own = new Set(), starts, goal, h, box, maxNodes = 60000, maxMs = 250, targets = new Set(), breachOk = () => false, digW = 4, openOk = new Set(), breachCost = 0 } = o
+  // W163 (w162-l3 s1@40..48м: hoglin_stable узнан в chestsOnly, но SL.plan 100% рвался по timedOut за 250мс!):
+  // 1) кэшируем cls/dig на время одного вызова plan(), убирая сотни повторных сканов 14 кусков templateView на клетку;
+  // 2) реальная цена шага копки 4.2..10.3 (netherrack..blackstone), поэтому W=3 вырождался в 3D-Дейкстру на дистанции >18 бл.;
+  //    W=6 (ND_BAST2_PLAN_W перекрывает) ведёт A* прямо к цели за 10–25 мс вместо 250 мс таймаута!
+  const clsCache = new Map<string, number>()
+  const cls = (x: number, y: number, z: number) => {
+    const k = key(x, y, z)
+    let v = clsCache.get(k)
+    if (v === undefined) { v = rawCls(x, y, z); clsCache.set(k, v) }
+    return v
+  }
+  const digCache = new Map<string, number>()
+  const dig = (x: number, y: number, z: number) => {
+    const k = key(x, y, z)
+    let v = digCache.get(k)
+    if (v === undefined) { v = rawDig(x, y, z); digCache.set(k, v) }
+    return v
+  }
   const inBox = (x, y, z) => x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1 && z >= box.z0 && z <= box.z1
-  // Взвешенный A* (f = g + w·h, default w=3): цена шага с копкой ~3–5 на клетку против манхэттена h=1;
-  // при w=1 поиск раскрывал 19k–76k узлов за 2–21 с на каждый переплан (wave7-ab слот 1: 142× по 2.17 с → 13.9 TPS).
-  const W = Math.max(1, Number(process.env.ND_BAST2_PLAN_W) || 3)
+  const W = Math.max(1, Number(process.env.ND_BAST2_PLAN_W) || 6)
   const tStart = Date.now()
   const open = new Heap()
   const best = new Map()
@@ -366,6 +382,16 @@ async function equipFor (bot, b) {
 // face (Vec3 нормали) — копать через эту грань: mineflayer смотрит в её центр и шлёт её в block_dig; aim — точка на
 // этой грани, в которую смотреть вместо центра (центр может быть закрыт соседним блоком, pick.faceAim). Без face —
 // прежнее 'auto' (взгляд в центр блока, в пакете грань «верх»), даже если блок виден только сбоку.
+// W161: честная память блоков, выкопанных самим ботом (чтобы entry-route не принимал свой штрек за «воздух шаблона» бастиона).
+function recordDugCell (bot: any, v: { x: number; y: number; z: number } | null | undefined): void {
+  if (!bot || !v || !Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)) return
+  if (!bot._ndDugCells || bot._ndDugCellsWorld !== bot.world) {
+    bot._ndDugCells = new Set<string>()
+    bot._ndDugCellsWorld = bot.world
+  }
+  if (bot._ndDugCells.size > 4000) bot._ndDugCells.clear()
+  bot._ndDugCells.add(`${Math.floor(v.x)},${Math.floor(v.y)},${Math.floor(v.z)}`)
+}
 async function digCell (bot, v, { allowGuard = false, interrupted = () => false, onReceipt, face = null, aim = null }: any = {}) {
   const b = bot.blockAt(v)
   if (!b) return 'unloaded'
@@ -441,26 +467,29 @@ async function digCell (bot, v, { allowGuard = false, interrupted = () => false,
           try {
             await Promise.race([bot.dig(still0, true, hitFace), sleep(Math.min(ms, 6000)).then(() => { throw new Error('долго') })])
             const afterRetry = bot.blockAt(v)
-            if (!afterRetry || classOf(afterRetry) === AIR) return 'ok'
+            if (!afterRetry || classOf(afterRetry) === AIR) { recordDugCell(bot, v); return 'ok' }
           } catch {} finally { bot.lookAt = raw2; try { bot.stopDigging() } catch {} }
         }
       } catch {}
     }
     if (receipt) {
       const confirmed = await confirm()
-      return confirmed === 'confirmed' ? 'ok' : 'failed:server ' + confirmed
+      if (confirmed === 'confirmed') { recordDugCell(bot, v); return 'ok' }
+      return 'failed:server ' + confirmed
     }
     const now0 = bot.blockAt(v)
-    if (now0 && classOf(now0) === AIR) return 'ok'
+    if (now0 && classOf(now0) === AIR) { recordDugCell(bot, v); return 'ok' }
     return 'failed:' + e.message
   }
   diagnostic.finishedClock = gameClock.snapshot()
   if (receipt) {
     const confirmed = await confirm()
-    return confirmed === 'confirmed' ? 'ok' : 'left:server ' + confirmed
+    if (confirmed === 'confirmed') { recordDugCell(bot, v); return 'ok' }
+    return 'left:server ' + confirmed
   }
   const now = bot.blockAt(v)
-  return now && classOf(now) === AIR ? 'ok' : 'left:' + (now ? now.name : '?')
+  if (now && classOf(now) === AIR) { recordDugCell(bot, v); return 'ok' }
+  return 'left:' + (now ? now.name : '?')
   } finally { receipt?.close() }
 }
 
@@ -691,7 +720,18 @@ async function execute (session, ctl, path, S) {
       const fk = keyV(mv.floor)
       let fc = live(fv)
       if (S.honest && fc === AIR && !S.own.has(fk) && fillerCount(bot) >= 2 && !ctl.aborted) {
-        const placedPre = await fillCell(bot, fv)
+        let placedPre = await fillCell(bot, fv)
+        // W168 (w167-l3 s1@34..37м): если клетка пола висит над 1-блочным карманом (нет опоры снизу),
+        // пробуем поставить 1 подпорку под fv и повторить укладку пола.
+        if (!placedPre && fillerCount(bot) >= 3 && !ctl.aborted) {
+          const under = fv.offset(0, -1, 0)
+          if (live(under) === AIR && await fillCell(bot, under)) {
+            S.fills = (S.fills || 0) + 1
+            ;(S.filled || (S.filled = new Set())).add(keyV(under))
+            S.view?.forget?.()
+            placedPre = await fillCell(bot, fv)
+          }
+        }
         if (placedPre) {
           S.fills = (S.fills || 0) + 1
           ;(S.filled || (S.filled = new Set())).add(fk)
@@ -731,7 +771,16 @@ async function execute (session, ctl, path, S) {
       // W17-1b: если после копки в S.honest под шагом открылся воздух (карман/разрушенный кирпич бастиона) —
       // укладываем опорный блок пола на месте, а не бросаем весь штрек (wave15-goal с2: 4× «пол хода ненадёжен», 0 золота).
       if (fc === AIR && fillerCount(bot) >= 2 && !ctl.aborted) {
-        const placedFloor = await fillCell(bot, fv)
+        let placedFloor = await fillCell(bot, fv)
+        if (!placedFloor && fillerCount(bot) >= 3 && !ctl.aborted) {
+          const under = fv.offset(0, -1, 0)
+          if (live(under) === AIR && await fillCell(bot, under)) {
+            S.fills = (S.fills || 0) + 1
+            ;(S.filled || (S.filled = new Set())).add(keyV(under))
+            S.view?.forget?.()
+            placedFloor = await fillCell(bot, fv)
+          }
+        }
         if (placedFloor) {
           S.fills = (S.fills || 0) + 1
           S.own.delete(fk)

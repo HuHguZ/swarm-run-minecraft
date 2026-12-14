@@ -44,8 +44,14 @@ export function createEmergencyEscape(bot: any, { away = null }: { away?: (() =>
     const lava = bot.entity.isInLava || bot.blockAt(bot.entity.position)?.name === 'lava' || lavaFloor !== null
     const landing = sky.landingSpot(bot, world, { near: bot.entity.position, floorY: Math.min(bot.entity.position.y, lavaFloor ?? bot.entity.position.y), radius: 48, away: threat, minFromAway: threat && !lava ? 18 : 0 })
     const launchClear = bot.entity.isInLava ? sky.lavaLaunchClear(bot) : sky.headroom(world, bot.entity.position, 6) >= 4
+    // W132/8: pearl is needed for the eyes; the reserve is only drawn on a direct threat to life (lava/fire without FR/low HP).
+    const resv = pearls.pearlReserve(bot)
+    const frEffect = bot.registry?.effectsByName?.FireResistance || bot.registry?.effectsByName?.fire_resistance
+    const burning = !!(bot.entity.isOnFire || (bot as any).isOnFire) && !(frEffect && bot.entity.effects?.[frEffect.id])
+    const lifeThreat = lava || burning || (bot.health ?? 20) <= 6
     return { landing, flightReady: !!landing && launchClear && equipment.elytra && equipment.rockets > 0,
-      pearlReady: !!landing && pearl && (lavaRescue() ? projectiles.canSurvivePearl(bot) : bot.health > pearls.pearlDamage(bot) + 1) }
+      pearlReady: !!landing && pearl && (lavaRescue() ? projectiles.canSurvivePearl(bot)
+        : bot.health > pearls.pearlDamage(bot) + 1 && (resv.afterThrow >= 0 || lifeThreat)) }
   }
   const safe = (point: any) => {
     const settled = pearls.settle(pearls.worldOf(bot), point)
@@ -72,6 +78,9 @@ export function createEmergencyEscape(bot: any, { away = null }: { away?: (() =>
       return landed
     }
     const from = bot.entity.position.clone(), rescue = lavaRescue()
+    // W132/8: draw from the pearl reserve for the eyes — an explicit log, not the background.
+    const resv = pearls.pearlReserve(bot)
+    if (resv.afterThrow < 0) console.log(`[pearl-reserve] emergency-escape (${kind}): emergency reserve draw — pearls ${resv.pearls}, remainder after throw ${resv.afterThrow} (reserve toward eyes ${resv.need}), ${rescue ? 'lava rescue' : 'threat to life/retreat'}`)
     let forced = false
     const onMove = () => { forced ||= !bot.entity.position.equals(from) }
     if (rescue) bot.on?.('forcedMove', onMove)
@@ -79,7 +88,7 @@ export function createEmergencyEscape(bot: any, { away = null }: { away?: (() =>
     const item = bot.inventory.items().find((item: any) => item.name === 'ender_pearl')
     const rejected: Record<string, number> = {}
     const reject = (why: string) => { rejected[why] = (rejected[why] ?? 0) + 1 }
-    const result = await projectiles.throwAt(bot, null, { item, preferOffhand: true,
+    const result = await projectiles.throwAt(bot, null, { item, preferOffhand: true, who: 'combat/emergency-escape', skill: kind,
       pick: (ctx: any) => {
         if (rescue) return projectiles.escapePick(bot, p => inside(p) ? 0 : -Infinity, { rescue: true, maxDrop: 4 })(ctx)
         const yaw = Math.atan2(-(at.x - ctx.from.x), -(at.z - ctx.from.z))
@@ -97,6 +106,9 @@ export function createEmergencyEscape(bot: any, { away = null }: { away?: (() =>
           if (!land?.tp || land.void) { reject(land?.void ? 'void' : 'unloaded trajectory'); continue }
           const settled = pearls.settle(pearls.worldOf(bot), land.tp)
           if (!settled?.ok || settled.edge1) { reject(settled?.why ?? 'landing edge'); continue }
+          // W132/8: a visible enemy in the landing cell — teleporting into him is damage/death; not this cell.
+          const mob = pearls.mobAtLand(bot, land.tp, 1.5)
+          if (mob && mob.cell.equals(land.tp.floored())) { reject('enemy at landing'); continue }
           const distance = Math.hypot(land.tp.x - ctx.from.x, land.tp.z - ctx.from.z)
           const fromThreat = threat ? Math.hypot(land.tp.x - threat.x, land.tp.z - threat.z) : 18
           if (distance < (lava ? 2 : 6) || fromThreat < (lava ? 0 : 12)) { reject('too close'); continue }

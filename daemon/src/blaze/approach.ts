@@ -189,8 +189,15 @@ function makeTrack (e) {
   }
 }
 
+function isBotBurning (bot): boolean {
+  return !!(bot?.entity?.isOnFire || bot?.entity?.onFire || bot?.isOnFire || (((bot?.entity?.metadata?.[0] ?? 0) & 0x01) !== 0))
+}
+
 function canApproachSpawner (bot, dead) {
-  return hasEffect(bot, 'fire_resistance') || watchers(bot, dead) === 0
+  if (hasEffect(bot, 'fire_resistance')) return true
+  if (isBotBurning(bot)) return false
+  if ((bot.health ?? 20) <= 14) return false
+  return watchers(bot, dead) === 0
 }
 async function walkNear (bot, ctl, target, range, ms, { stopIf = null }: any = {}) {
   if (stopIf?.()) return { ok: false, error: 'на пути линия огня — сначала бой или укрытие' }
@@ -318,4 +325,4 @@ async function rest (session, ctl, dead, { until = 18, maxMs = 45000 }: any = {}
   return { rested, why: rested ? undefined : 'за укрытием не восстановился', at: xyz(at), seconds: Math.round((gameClock.now() - t0) / 1000), hp: `${hp0} -> ${Math.round(bot.health ?? 0)}`, ate: ate || undefined }
 }
 
-export { collectRods, snowballAt, makeTrack, canApproachSpawner, walkNear, takeCover, rest }
+export { collectRods, snowballAt, makeTrack, isBotBurning, canApproachSpawner, walkNear, takeCover, rest }

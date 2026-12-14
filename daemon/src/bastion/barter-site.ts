@@ -1,4 +1,4 @@
-const { log, sleep, xyz, mobs, goals, gameClock, angerSet, inOwnTunnel, countOf, Vec3, fullCover, BF, centerIn, waitWatched, worlds, SIDES4 }: typeof import('./take-gold-block') = require('./take-gold-block')
+const { log, sleep, xyz, mobs, goals, gameClock, angerSet, inOwnTunnel, countOf, Vec3, fullCover, BF, centerIn, waitWatched, worlds, SIDES4, pickUp }: typeof import('./take-gold-block') = require('./take-gold-block')
 const { walkUnlessBrute, pitCandidates, tradeBreach, tradeExecute, trapCandidates }: typeof import('./booth-trade') = require('./booth-trade')
 const { lastGoldBreak, baitAim }: typeof import('./predict-gold') = require('./predict-gold')
 const { pitsAwayFromBrutes, pitAngerWait }: typeof import('./brute-risk') = require('./brute-risk')
@@ -165,13 +165,31 @@ async function prepareBarterCover (session, ctl, st, until) {
   const protectedNow = () => current() && CM.protectedGeometry(bot.entity.position, own, SL.exposure(bot, own), air, firm)
   let n = 0
   if (!protectedNow()) {
-    if (SL.fillerCount(bot) < 1) return reject('нечем восстановить стены укрытия')
     st.doing = 'бартер: восстановить укрытие'
-    const closed = await sealBody(bot, S, [], [], null, current)
-    n += closed.n
-    if (!current()) return reject('восстановление укрытия прервано', n)
-    if (air(roof)) {
-      if (await SL.fillCell(bot, roof)) { S.filled.add(SL.keyV(roof)); own.delete(SL.keyV(roof)); n++ }
+    // W141 fix 2: устойчивое закрытое укрытие для бартера — ретраи sealBody, пока «стены/потолок физически не
+    // замкнуты» и «нечем восстановить стены» не закрыты; только потом открытый пункт. Если filler-блоков нет —
+    // сначала пополняю их из ломом боковых блоков-заполнителей (в пределах досягаемости), а не отказ сразу.
+    for (let attempt = 0; attempt < 3 && !protectedNow() && active(); attempt++) {
+      if (SL.fillerCount(bot) < 1) {
+        // Пополнение filler-блоков: ломаю боковые блоки из FILL (не пол под ногами) и подбираю дроп.
+        for (const f of [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]) {
+          const q = feet.offset(f[0], f[1], f[2])
+          const b = bot.blockAt(new Vec3(q.x, q.y, q.z))
+          if (!b || b.boundingBox !== 'block' || /lava|fire/.test(b.name)) continue
+          if (!SL.FILL_NAMES.includes(b.name)) continue
+          if (!fullCover(b) || [SL.HOT, SL.FLUID, SL.FALL].includes(SL.classOf(b))) continue
+          const dr = await SL.digCell(bot, new Vec3(q.x, q.y, q.z))
+          if (dr === 'ok' || dr === 'air') { n++; await pickUp(bot, ctl, 3, 4000).catch(() => null); break }
+        }
+      }
+      if (SL.fillerCount(bot) < 1) return reject('нечем восстановить стены укрытия')
+      const closed = await sealBody(bot, S, [], [], null, current)
+      n += closed.n
+      if (!current()) return reject('восстановление укрытия прервано', n)
+      if (air(roof)) {
+        if (await SL.fillCell(bot, roof)) { S.filled.add(SL.keyV(roof)); own.delete(SL.keyV(roof)); n++ }
+      }
+      if (!protectedNow()) log('бартер: укрытие не замкнулось — повторяю замкновение', { attempt: attempt + 1, breaches: SL.exposure(bot, own).length, filler: SL.fillerCount(bot) })
     }
     if (!protectedNow()) return reject('стены или потолок физически не замкнуты', n)
   }
@@ -187,6 +205,27 @@ async function prepareBarterCover (session, ctl, st, until) {
   ;(require('.././tunnel') as typeof import('.././tunnel')).rememberOwn(session, own)
   log('бартер: укрытие подтверждено', { at: xyz(feet), placed: n, own: own.size })
   return { ok: true as const, n }
+}
+
+// W141 fix 3: отойти на дистанцию от видимого брута/хоглина — для открытого бартера при огнестойкости
+// («бартер встал: брут рядом» — отойти и торговать, а не отказ). Возвращает true, если враг удалён ≥ minDist.
+async function retreatFromBrute (session, ctl, bot, minDist = 20) {
+  const TGB: typeof import('./take-gold-block') = require('./take-gold-block')
+  const me = bot.entity.position
+  const foes = [...TGB.mobs(bot, 'piglin_brute', 48), ...TGB.mobs(bot, 'hoglin', 48)].filter(e => TGB.seesMob(bot, e))
+  if (!foes.length) return true
+  let near: any = null
+  let nd = Infinity
+  for (const e of foes) { const d = e.position.distanceTo(me); if (d < nd) { nd = d; near = e } }
+  if (!near || nd >= minDist) return true
+  const dir = me.minus(near.position)
+  const len = Math.hypot(dir.x, dir.z) || 1
+  const tx = me.x + (dir.x / len) * (minDist + 3)
+  const tz = me.z + (dir.z / len) * (minDist + 3)
+  const w = await TGB.walkGoal(session, ctl, new TGB.goals.GoalNear(tx, me.y, tz, 2), 20000, { dig: false })
+  const after = bot.entity.position.distanceTo(near.position)
+  log('бартер: отход от брута', { dist: Math.round(nd), after: Math.round(after), ok: !!(w && w.ok) })
+  return after >= minDist
 }
 
 async function digPit (session, ctl, st, until) {
@@ -230,12 +269,30 @@ async function digPit (session, ctl, st, until) {
       log('яма: ко входу штрека', { entry: S.entry, ok: !!(w && w.ok), at: xyz(bot.entity.position.floored()) })
       S.exposed = true
     } }
+  let pitOpenFails = 0
+  const pitBreachSafe = () => {
+    const TGB: typeof import('./take-gold-block') = require('./take-gold-block')
+    if (!TGB.goldWorn(bot)) return false
+    if ((bot.health ?? 20) < 14) return false
+    if (mobs(bot, 'piglin_brute', 16).length > 0 || mobs(bot, 'hoglin', 12).length > 0) return false
+    if (gameClock.now() - lastGoldBreak(st) < 31000 && mobs(bot, 'piglin', 16).length > 0) return false
+    return true
+  }
   for (let tries = 0; tries < 3 && !ctl.aborted && gameClock.now() < until - 20000; tries++) {
     const view = planView(bot, st)
     S.honest = S.honest || (require('.././nether-cover') as typeof import('.././nether-cover')).blind()
     if (S.honest) S.view = view
-    // Яма — не у дома брута из копии (S1d s1d-AB-4 B: план ямы в 39 ходах к 92,59,−87, в 7 бл. от брута 85,58,−88 — два удара на пути, смерть).
-    const BH = (require('.././nether-route') as typeof import('.././nether-route')).bruteSpots(session)
+    // Яма — не у дома брута из копии (S1d s1d-AB-4 B) И не у живых/запомненных брутов в честном RSG (W164 w163-l3 s1@90м).
+    const BH: any[] = [...((require('.././nether-route') as typeof import('.././nether-route')).bruteSpots(session) || [])]
+    for (const b of mobs(bot, 'piglin_brute', 24)) if (b?.position) BH.push([b.position.x, b.position.y, b.position.z])
+    try {
+      const BM: typeof import('../brute-memory') = require('../brute-memory')
+      for (const s of (BM.spots(bot) || [])) {
+        if (s && gameClock.now() - s.seenAt < 900000 && s.assumedPatrolAnchor) {
+          BH.push([s.assumedPatrolAnchor.x, s.assumedPatrolAnchor.y, s.assumedPatrolAnchor.z])
+        }
+      }
+    } catch {}
     const cands = pitsAwayFromBrutes(pitCandidates(bot, view, S.own, BF.enabled() ? 64 : 40).filter(b => !(S.badPits && S.badPits.has(SL.key(b.M.x, b.M.y, b.M.z)))), BH).slice(0, 16)
     if (!cands.length) { log('яма: места у пиглинов нет', { pigs: mobs(bot, 'piglin', 40).length, ...(process.env.ND_BARTER_TRADER_MEMORY === '1' ? { traders:(require('./trader-memory') as typeof import('./trader-memory')).stats(bot) } : {}) }); return null }
     const me = bot.entity.position.floored()
@@ -243,8 +300,13 @@ async function digPit (session, ctl, st, until) {
     const xs = [me.x, ...cands.map(b => b.P.x)]; const ys = [me.y, ...cands.map(b => b.P.y)]; const zs = [me.z, ...cands.map(b => b.P.z)]
     const box = { x0: Math.min(...xs) - 10, x1: Math.max(...xs) + 10, y0: Math.max(5, Math.min(...ys) - 8), y1: Math.min(120, Math.max(...ys) + 8), z0: Math.min(...zs) - 10, z1: Math.max(...zs) + 10 }
     const hs = cands.map(b => b.P)
+    const usePitBreach = pitOpenFails >= 1 && pitBreachSafe()
+    const pitExtraBreach = usePitBreach ? () => pitBreachSafe() : null
+    const pitCls = (x, y, z) => S.badFloors?.has(SL.key(x, y, z)) ? SL.AIR : view.cls(x, y, z)
     const pitPlan = extra => SL.plan({
-      cls: view.cls, dig: view.dig, own: S.own, box, maxNodes: 80000, vup: SL.fillerCount(bot) >= 6, vdown: !S.honest, breachOk: tradeBreach(S),
+      cls: pitCls, dig: view.dig, own: S.own, box, maxNodes: 80000, vup: SL.fillerCount(bot) >= 6, vdown: !S.honest,
+      breachOk: tradeBreach(S, pitExtraBreach || (() => false)),
+      ...(usePitBreach ? { breachCost: 20 } : {}),
       starts: [{ x: me.x, y: me.y, z: me.z, g: 0 }],
       goal: (x, y, z) => goalMap.has(SL.key(x, y, z)),
       h: (x, y, z) => Math.min(...hs.map(t => Math.abs(x - t.x) + Math.abs(y - t.y) + Math.abs(z - t.z))),
@@ -257,7 +319,7 @@ async function digPit (session, ctl, st, until) {
     if (!r.ok && r.nodes <= 1) {
       local = SL.localAir(bot)
       if (local) {
-        r = await pitPlan({ openOk: local, breachOk: tradeBreach(S, (ck, nk) => local.has(nk)) })
+        r = await pitPlan({ openOk: local, breachOk: tradeBreach(S, (ck, nk) => local.has(nk) || !!(pitExtraBreach && pitExtraBreach())) })
         log('яма: старт из чужого кармана', { cells: local.size, ok: r.ok, nodes: r.nodes })
         if (!r.ok) local = null
       }
@@ -295,12 +357,19 @@ async function digPit (session, ctl, st, until) {
     if (!r.ok) { log('яма: пути нет', { cands: cands.length, nodes: r.nodes, why: r.why }); return null }
     const last = r.path.length ? r.path[r.path.length - 1].to : me
     const bo: any = goalMap.get(SL.key(last.x, last.y, last.z))
-    log('яма: план', { feet: bo.P, mouth: bo.M, dump: !!bo.dump, catch: bo.catch, pigs: bo.pigs, brutes: bo.brutes, moves: r.path.length })
+    log('яма: план', { feet: bo.P, mouth: bo.M, dump: !!bo.dump, catch: bo.catch, pigs: bo.pigs, brutes: bo.brutes, moves: r.path.length, breach: usePitBreach || undefined })
     st.doing = 'яма: путь'
     S.exposed = SL.exposure(bot, S.own).length > 0
-    const ex = await tradeExecute(session, ctl, r.path, S, local)
+    const ex = await tradeExecute(session, ctl, r.path, S, local, pitExtraBreach)
     if (!ex.ok) {
       S.fails.push('яма: ' + ex.why)
+      const openPitCell = /(?:новый проём после вскрытия у|вскрою чужой воздух|чужой воздух) (-?\d+,-?\d+,-?\d+)/.exec(ex.why || '')
+      if (openPitCell) {
+        ;(S.badFloors ||= new Set()).add(openPitCell[1])
+        S.own.delete(openPitCell[1])
+        S.view?.forget?.()
+        pitOpenFails++
+      }
       const position = bot.entity.position
       log('яма: путь не завершён', { why: ex.why, done: ex.done, of: r.path.length, target: bo.P,
         at: { x: position.x, y: position.y, z: position.z }, onGround: bot.entity.onGround })
@@ -381,4 +450,4 @@ async function moveBarterSite (session, ctl, st, p, until) {
   return false
 }
 
-export { digTrap, buildTrap, prepareBarterCover, digPit, moveBarterSite }
+export { digTrap, buildTrap, prepareBarterCover, retreatFromBrute, digPit, moveBarterSite }

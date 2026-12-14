@@ -322,7 +322,7 @@ export function pearlReleaseFrame(bot, aimed) {
   const moved = bot._ndLaunchMovement?.() ?? (from.distanceTo(aimed.from) < 1e-7 ? aimed.moved : null)
   return moved ? { from, moved, airborne: !bot.entity.onGround } : null
 }
-async function throwAt (bot, target, { item = null, mode = 'exact', onAim = null, pick = null, collideEntities = false, preferOffhand = false, jump = false, sprint = false, runYaw = null }: any = {}): Promise<ThrowResult> {
+async function throwAt (bot, target, { item = null, mode = 'exact', onAim = null, pick = null, collideEntities = false, preferOffhand = false, jump = false, sprint = false, runYaw = null, who = null, skill = null }: any = {}): Promise<ThrowResult> {
   const held = bot.heldItem
   const it = item || held
   if (!it) return { thrown: false, why: 'нечего бросать' }
@@ -400,6 +400,26 @@ async function throwAt (bot, target, { item = null, mode = 'exact', onAim = null
         if (it.name === 'ender_pearl' && !canSurvivePearl(bot)) { resolve({ ...shot, cancelled: true }); return }
         const currentHeld = hand === 'off-hand' ? bot.inventory?.slots?.[45] : bot.heldItem
         if (!currentHeld || currentHeld.name !== it.name) { resolve({ ...shot, cancelled: true }); return }
+        // W132/8: бросок жемчуга во время explore вообще не логировался — инициатора не восстановить
+        // (жемчуг 13→12, −5 хп, explore №1033). Перед activateItem — кто (skill/тактика), запас жемчуга,
+        // резерв на очки, прицел, прогноз посадки, опора и видимый враг в клетке посадки.
+        if (it.name === 'ender_pearl') {
+          const hop: typeof import('./pearl-hop') = require('./pearl-hop')
+          const resv = hop.pearlReserve(bot)
+          const mob = land?.tp ? hop.mobAtLand(bot, land.tp) : null
+          const ground = land?.tp && bot.blockAt ? bot.blockAt(land.tp.offset(0, -1, 0)) : null
+          console.log('[throw] ' + JSON.stringify({
+            who: who ?? null, skill: skill ?? null, item: it.name,
+            pearls: resv.pearls, eyes: resv.eyes, eyesNeed: resv.eyes + resv.need, reserve: resv.need,
+            reserveLeft: resv.afterThrow, reserveBreak: resv.afterThrow < 0,
+            hp: bot.health ?? null, pearlDamage: hop.pearlDamage(bot),
+            aim: sol ? { yawDeg: Math.round(sol.yaw / DEG * 10) / 10, pitchDeg: Math.round(sol.pitch / DEG * 10) / 10, airborne } : null,
+            land: land ? { tp: [+land.tp.x.toFixed(2), +land.tp.y.toFixed(2), +land.tp.z.toFixed(2)], ticks: land.ticks,
+              support: land.block ? (land.block.block?.name ?? land.block.name ?? null) : null,
+              groundBelow: ground?.name ?? null, void: !!land.void } : null,
+            mobAtLand: mob ? { name: mob.name, d: +mob.d.toFixed(2), sameCell: !!land?.tp && mob.cell.equals(land.tp.floored()) } : null
+          }))
+        }
         bot.look(sol.yaw, sol.pitch, true).catch(() => {})
         // 750 TPS (s5, 06.10, свидетель DragonLab): bot.look под замком рефлексов асинхронный — поворот доезжал после броска,
         // а use_item несёт поворот из bot.entity: жемчуг улетал со старым взглядом (yaw 0/pitch 0 после tp — в пустоту;
@@ -498,6 +518,7 @@ function safeLanding (bot, tp) {
 // блоков внизу — вылет с ринга (прогон 2026-09-26).
 function escapePick (bot, score, { rescue = false, minDist = rescue ? 0 : 8, maxDrop = Infinity }: any = {}) {
   const nearBurn = rescue ? (require('./pvp/movement') as typeof import('./pvp/movement')).burnStepCost(bot) : null
+  const hop: typeof import('./pearl-hop') = require('./pearl-hop')
   return (ctx) => {
     let exposure: { hp: number; pearl: number; lava: number; interval: number } | null = null
     if (rescue) {
@@ -517,6 +538,12 @@ function escapePick (bot, score, { rescue = false, minDist = rescue ? 0 : 8, max
         const land = ctx.landing(yaw, pitch, rescue)
         if (!land || land.void || !land.tp) continue
         const tp = land.tp
+        // W132/8: видимый враг в клетке посадки — перенос в него урон/смерть; не берём эту клетку
+        // (иное решение — другое направление; в лава-спасении лава важнее врага).
+        if (!rescue) {
+          const mob = hop.mobAtLand(bot, tp, 1.5)
+          if (mob && mob.cell.equals(tp.floored())) continue
+        }
         if (Math.hypot(tp.x - ctx.from.x, tp.z - ctx.from.z) < minDist) continue
         const ground = safeLanding(bot, tp)
         if (!ground) continue

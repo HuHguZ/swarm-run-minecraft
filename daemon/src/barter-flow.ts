@@ -41,19 +41,38 @@ function retry (detail, bag) {
     /^бартер встал: (?:пиглинов рядом нет|пиглины рядом есть, но ни до одного не дойти)/.test(detail.stopped || '')
   return stock(bag) >= 18 && !(detail.ingotsTraded > 0) && (!!detail.barterRetry || searchGap)
 }
+// W140 (barter-livelock графа PiglinBarter↔BastionBarter↔HuntEndermen, старт 6): K подряд пустых бартер-раундов —
+// золото в рюкзаке (stock>=18), но ingotsTraded==0 каждый раз. Крутить тот же бастион бесполезно: пора сменить
+// место/цену. emptyRounds = число подряд пустых раундов (семантика barterZero в strategy-bridge). Чистый примитив:
+// true → граф меняет площадь/цену (move/repiece), false → продолжить текущий бастион. ND_BARTER_STALL_K — порог.
+function stallGate (emptyRounds: number, bag, k?: number) {
+  const need = Number(k ?? process.env.ND_BARTER_STALL_K ?? 3)
+  return stock(bag) >= 18 && Number(emptyRounds) >= need
+}
 // Campaign adapter for core/barter-model (S3, 06.10): bastion.ts numbers in, one decision and its log line out.
 // action: trade (carried gold) | mine (next batch, ingots) | move (to next[site]) | endermen | stop; why/eSeconds/pReach go to the log.
-function plan (s: { pearls: number; required: number; gold: number; siteIngots: number | null; next?: Array<{ ingots: number; blocks: number }>;
+function plan (s: { pearls: number; required: number; gold: number; siteIngots: number | null;
+  bastionKnown?: boolean; siteTravelSeconds?: number; surveySeconds?: number; siteReach?: number; next?: Array<{ ingots: number; blocks: number }>;
   delivered?: number; thrown?: number; mined?: { ingots: number; seconds: number }; traded?: { ingots: number; seconds: number };
   endermen?: boolean; endermenSecondsPerPearl?: number; fireRes?: { have: number; want: number; valueSeconds?: number } }) {
   const BM: typeof import('./core/barter-model') = require('./core/barter-model')
   const timing = BM.learnTiming(BM.DEFAULT_TIMING, { minedIngots: s.mined?.ingots, mineSeconds: s.mined?.seconds, tradedIngots: s.traded?.ingots, tradeSeconds: s.traded?.seconds })
   const delivery = BM.deliveryEstimate(s.delivered ?? 0, s.thrown ?? 0)
   const fire = s.fireRes && s.fireRes.have < s.fireRes.want ? { fire_resistance: { have: s.fireRes.have, want: s.fireRes.want, valueSeconds: s.fireRes.valueSeconds ?? 300 } } : undefined
+  // W147/2: бастион найден (позиция известна), но золото/сундук не разведаны (siteIngots null) — не «целей нет».
+  // W149/3: ценить бастион как ИЗВЕСТНЫЙ САЙТ, а не «руду всеобщу». Жилой бастион держит ~17 зол.блоков
+  // (BM.KNOWN_SITE_GOLD=153 слитков: зол.блок = 9 слитков сразу, БЕЗ плавки, c_g блочный) — это быстрый путь.
+  // Дисконт P(reach) по факту обзора (siteReach ≤ 1): сколько золота бот честно добывает. 1 бастион (153 сл)
+  // даёт ≥10 жемчуга лишь ~41% → нужен 2-й источник; итог на 10–12 жемчуга ≈192–228 слитков (jar 1.21.11).
+  // Всеобщая зол. руда — медленный фолбэк (руда → raw_gold → 1 слиток/плавку ~10 с, не 9). Иначе here=null и
+  // абсурдный эндермен-фолбэк (r1/s4: E 9853 с), из-за которого бартер проигрывает отступлению домой.
+  const unsurveyed = s.siteIngots === null && s.bastionKnown
+    ? { travelSeconds: s.siteTravelSeconds ?? 0, surveySeconds: s.surveySeconds ?? 45,
+        siteGold: BM.KNOWN_SITE_GOLD, reach: s.siteReach ?? 1 } : undefined
   const d = BM.barterPlan({ pearls: s.pearls, required: s.required, gold: s.gold, here: s.siteIngots === null ? null : { gold: s.siteIngots, travelSeconds: 0 },
-    next: (s.next || []).map(b => ({ gold: b.ingots, travelSeconds: b.blocks / 2.5 })), delivery, timing,
+    next: (s.next || []).map(b => ({ gold: b.ingots, travelSeconds: b.blocks / 2.5 })), delivery, timing, unsurveyed,
     endermenSecondsPerPearl: s.endermenSecondsPerPearl ?? (s.endermen ? 240 : undefined),
     directHunt: process.env.ND_BASTION_PRICE === '1', wants: fire })
   return { ...d, delivery, timing, line: `бартер-модель: ${d.action}${d.batch ? ` ${d.batch} сл.` : ''}, E ${Math.round(d.eSeconds)} с, P(цель) ${d.pReach.toFixed(2)}, q̂ ${delivery.toFixed(2)} — ${d.why}` }
 }
-export { enabled, ADMIRE_MS, awaitingLure, pearlChance, pearlBudget, stock, ready, retry, plan }
+export { enabled, ADMIRE_MS, awaitingLure, pearlChance, pearlBudget, stock, ready, retry, stallGate, plan }

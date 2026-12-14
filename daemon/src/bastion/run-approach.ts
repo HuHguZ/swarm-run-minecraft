@@ -24,6 +24,7 @@ export interface Approach {
   far1: number
   strict0: any
   routed: boolean
+  foeAborted?: string | null
   NR: typeof import('.././nether-route')
   walkToward: typeof import('.././nether')['walkToward']
 }
@@ -45,9 +46,12 @@ export async function approachSite (bx: BastionRun) {
   // берёт закрытый штрек (sealedGold — бруты его не видят) или пропускает routeGold.
   const KGa = approachGold(KG0, (require('.././nether-route') as typeof import('.././nether-route')).bruteSpots(session))
   const nearG0 = KGa.length ? KGa.reduce((a, b) => (dens0(b) > dens0(a) || (dens0(b) === dens0(a) && Math.hypot(b.x - me00.x, b.z - me00.z) < Math.hypot(a.x - me00.x, a.z - me00.z))) ? b : a) : null
+  // W167 (w166-l25-ne-run s2 3×, s4 2× «бастион не узнан» на 37–39 бл.): sealedSurvey принимает только <=32 бл.,
+  // поэтому вслепую до узнавания бастиона (!memo) порог подхода — 28 бл. (как в stages/nether.ts), убирая мёртвую зону 32..40 бл.
+  const blindCloseLimit = !memo && (require('.././nether-cover') as typeof import('.././nether-cover')).blind() ? 28 : 40
   const needApproach = () => nearG0
     ? Math.hypot(nearG0.x - bot.entity.position.x, nearG0.z - bot.entity.position.z) > 12 || Math.abs(nearG0.y - bot.entity.position.y) > 8
-    : bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > 40
+    : bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > blindCloseLimit
   if (mode !== 'barter' && rec && needApproach() &&
     miningCycle.needsKnownGoldApproach(bot.entity.position, nearG0, inOwnTunnel, nearMemo)) {
     return approachFar(bx, KG0, nearG0)
@@ -155,10 +159,12 @@ async function walkLava (bx: BastionRun, a: Approach, ms, to = null) {
   try { await a.walkToward(session, sub, to || goal, Math.min(deadline, gameClock.now() + ms), walkOpts) } finally { gameClock.clearInterval(watch) }
   if (inLava(bot)) { try { bot.pathfinder.setGoal(null) } catch {} ; if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); st.lavaEscapes = (st.lavaEscapes || 0) + 1; return true }
   if (foeSpotted && !ctl.aborted) {
+    a.foeAborted = String(foeSpotted.name || 'foe')
     log('подход к бастиону: враг на пути — укрываюсь', { foe: foeSpotted.name })
     await burrow(session, ctl, st, `враг ${foeSpotted.name} на подходе к бастиону`)
     return false
   }
+  if ((bot.health ?? 20) < 12) a.foeAborted = a.foeAborted || 'low_hp'
   return false
 }
 
@@ -198,17 +204,27 @@ export async function routeToGold (bx: BastionRun, a: Approach) {
 async function tunnelToGold (bx: BastionRun, a: Approach) {
   const { session, ctl, p, bot, st, rec, deadline } = bx
   const { nearG, goal, me0, far1 } = a
-  if (!a.routed && (far1 > (st.goldless ? 12 : 40) || (nearG && (far1 > 12 || Math.abs(goal.y - me0.y) > 8))) && p.tunnel !== false) {
+  const NC: typeof import('.././nether-cover') = require('.././nether-cover')
+  // W167: закрываем мёртвую зону 29..40 бл. для неузнанного бастиона вслепую (!bx.memo), чтобы штрек доводил <=28 бл. до sealedSurvey.
+  const tunnelMinFar = st.goldless ? 12 : (NC.blind() && !bx.memo ? 28 : 40)
+  if (!a.routed && (far1 > tunnelMinFar || (nearG && (far1 > 12 || Math.abs(goal.y - me0.y) > 8))) && p.tunnel !== false) {
     // Вслепую — закрытым штреком по видимому (nether-cover.coveredTo): tunnelTo планирует по скрытому объёму (Codex q9).
-    const NC: typeof import('.././nether-cover') = require('.././nether-cover')
-    const tunnelTo = NC.blind() ? (s0, sub, g, o) => NC.coveredTo(s0, sub, g, { deadline: o.deadline, radius: o.radius }) : (require('.././tunnel') as typeof import('.././tunnel')).tunnelTo
-    // W132/s8: при исчерпанной кирке боковой сдвиг не откроет штрек. Вне радиуса
-    // подхода сразу вернём кампании пополнение на месте. Вблизи ещё можно дойти пешком.
+    // W162 (w161-l25 s2@28..31м): передаём matchY: true, чтобы coveredTo снижался с y=108..121 к высоте бастиона, а не шёл под потолком.
+    const tunnelTo = NC.blind() ? (s0, sub, g, o) => NC.coveredTo(s0, sub, g, { deadline: o.deadline, radius: o.radius, matchY: true }) : (require('.././tunnel') as typeof import('.././tunnel')).tunnelTo
+    // W132/s8 + W163 (w162-l3 s4@49..59м: 0 кирок после nether_tunnel → падение в лаву на открытом подходе в 31 бл. от бастиона):
+    // без единой кирки в рюкзаке или при исчерпанной кирке (BASTION_SEARCH_SUPPLY) вне радиуса подхода сразу возвращаем
+    // кампании пополнение инструментов, не выпуская бота на 89-блочный открытый марш над лавовым морем!
+    const hasAnyPickNow = () => typeof bot.inventory?.items !== 'function' || (bot.inventory.items() || []).some((i: any) => /_pickaxe$/.test(i.name))
     const needsPick = tr => !tr.ok && !tr.danger && !ctl.aborted && !nearG && NC.blind() &&
-      /BASTION_SEARCH_SUPPLY/.test(tr.why || '') && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > BASTION_REACH
+      (/BASTION_SEARCH_SUPPLY/.test(tr.why || '') || !hasAnyPickNow()) &&
+      bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > BASTION_REACH
     const requestPick = () => {
       st.supplyNeeded = true
       return report(bx, 'нужно пополнить каменные кирки для штрека к бастиону')
+    }
+    if (!hasAnyPickNow() && !nearG && NC.blind() && !ctl.aborted && bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) > BASTION_REACH) {
+      log('штрек к бастиону: кирок нет совсем — возвращаю пополнение вместо открытого марша', { far: Math.round(far1) })
+      return requestPick()
     }
     // Вход штрека подхода — клетка, откуда он начат: без него exitTunnel отвечал «входа нет», и после бастиона тело
     // оставалось в своём штреке под лавовым морем (neF-mB26-1 02.10: y 21, все шаги к спавнеру и порталу — на месте).
@@ -233,13 +249,15 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
         const me1 = bot.entity.position
         const d1 = Math.hypot(goal.x - me1.x, goal.z - me1.z)
         const d1Rec = bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z))
-        if (d1Rec <= 44 && !tr.stalled) break
+        const shiftDoneDist = !bx.memo ? 30 : 44
+        if (d1Rec <= shiftDoneDist && !tr.stalled) break
         // W28: без золотой брони ближе 56 бл. от бастиона не выходить на открытый пеший сдвиг (ловит пиглинов → срыв подхода).
         if (!goldWorn(bot) && d1Rec <= 56) break
         const stepDist = Math.min(28, Math.max(12, d1 - 24))
         const baseAngle = Math.atan2(goal.z - me1.z, goal.x - me1.x)
         const angle = baseAngle + shiftAngles[k]
-        const mid = { x: Math.round(me1.x + Math.cos(angle) * stepDist), y: Math.round(me1.y), z: Math.round(me1.z + Math.sin(angle) * stepDist) }
+        const midY = me1.y > (goal.y ?? 72) + 12 ? Math.max(44, Math.round(goal.y ?? 64)) : Math.round(me1.y)
+        const mid = { x: Math.round(me1.x + Math.cos(angle) * stepDist), y: midY, z: Math.round(me1.z + Math.sin(angle) * stepDist) }
         const sub = { aborted: false, onAbort: [] as Array<() => void>, waitReflex: () => ctl.waitReflex?.() }
         const cut = () => { if (sub.aborted) return; sub.aborted = true; for (const fn of sub.onAbort) { try { fn() } catch {} } }
         let foeSpotted: any = null
@@ -248,19 +266,21 @@ async function tunnelToGold (bx: BastionRun, a: Approach) {
           const f = approachFoeNear(bot, 14)
           if (f) { foeSpotted = f; cut() }
         }, 150)
-        try { await a.walkToward(session, sub, mid, Math.min(deadline - 120000, gameClock.now() + 45000), { range: 6, xz: true }) } finally { gameClock.clearInterval(watch) }
+        // W162: при уходе высоко над бастионом (y > goal.y + 12) не использовать xz: true (GoalNearXZ без Y уводил на y=121!).
+        const useXzOnly = me1.y <= (goal.y ?? 72) + 12
+        try { await a.walkToward(session, sub, mid, Math.min(deadline - 120000, gameClock.now() + 45000), { range: 6, xz: useXzOnly }) } finally { gameClock.clearInterval(watch) }
         if (inLava(bot)) { try { bot.pathfinder.setGoal(null) } catch {} ; if (!(await lavaEscape(bot))) await lavaEscapeDeep(bot); st.lavaEscapes = (st.lavaEscapes || 0) + 1 }
         if (foeSpotted && !ctl.aborted) await burrow(session, ctl, st, `${foeSpotted.name} на сдвиге к бастиону`)
         const d2 = Math.hypot(goal.x - bot.entity.position.x, goal.z - bot.entity.position.z)
         const d2Rec = bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z))
         log('вслепую: сдвиг к бастиону перед повторным штреком', { k, mid, was: Math.round(d1), left: Math.round(d2), dist3d: Math.round(d2Rec), foeSpotted: foeSpotted ? foeSpotted.name : false })
-        if (d2Rec <= 44) break
+        if (d2Rec <= shiftDoneDist) break
         const tr2 = await lavaWatched(bot, ctl, sSub => tunnelTo(session, sSub, goal, tOpts()))
         st.tunnel = { ok: tr2.ok, why: tr2.why, segs: (tr.segs || 0) + (tr2.segs || 0), dug: (tr.dug || 0) + (tr2.dug || 0), at: tr2.at, shifted: k + 1 }
         log('штрек к бастиону (после сдвига)', st.tunnel)
         if (needsPick(tr2)) return requestPick()
         tr = tr2
-        if (tr2.ok || tr2.danger || (k >= 1 && d2 > d1 - 4)) break
+        if (tr2.ok || tr2.danger || foeSpotted || (k >= 1 && d2 > d1 - 4)) break
       }
     }
     // Известное золото, а штрек встал далеко («пути нет»: лавовые озёра по дороге — neF-map26-1 02.10: 145 бл. до
@@ -302,11 +322,28 @@ async function walkToSite (bx: BastionRun, a: Approach) {
   try {
     const left = () => goal === rec ? bot.entity.position.distanceTo(new Vec3(rec.x, rec.y, rec.z)) : Math.hypot(goal.x - bot.entity.position.x, goal.z - bot.entity.position.z)
     // Вслепую без золотой вещи поверху не идём (d5-7-1 14.10: штрек «пути нет» → пешком над лавовым морем, падение с y 74).
-    const openOk = !((require('.././nether-cover') as typeof import('.././nether-cover')).blind() && !goldWorn(bot))
-    let again = openOk && !nearG && left() > (goal === rec ? 40 : 12) ? await walkLava(bx, a, 180000 + (p.tripSeconds || 0) * 1000) : false
+    // W163 (w162-l3 s4@49..59м: после спуска на y=43 в 89 бл. от бастиона открытый марш над морем лавы y=31 без огнестойкости → смерть в лаве):
+    // в нижней зоне моря лавы (y <= 46) на дальней дистанции (> 48 бл.) без огнестойкости открытый пеший переход не запускаем.
+    const blindWalk = (require('.././nether-cover') as typeof import('.././nether-cover')).blind()
+    const lowLavaSeaRisk = blindWalk && !nearG && bot.entity.position.y <= 46 && left() > 48 &&
+      !effectOn(bot, 'fire_resistance') && fireRes(bot) === 0
+    if (lowLavaSeaRisk) log('подход пешком: низкий горизонт над морем лавы (y<=46, >48 бл.) без огнестойкости — открыто не иду', { y: Math.round(bot.entity.position.y), left: Math.round(left()) })
+    // W165 (w164-l3-fullrun s1@55..56.2m): if a Hoglin/Brute/hostile Piglin is ALREADY spotted within 14 bl.
+    // before open walkToSite, burrow instead of marching 34 bl. open-air into Hoglins; and once walkLava aborts
+    // on foeSpotted + burrows (a.foeAborted), STOP retrying open-air walkLava 3x right back into the same Hoglins!
+    const preFoe = blindWalk && !nearG ? approachFoeNear(bot, 14) : null
+    if (preFoe && !ctl.aborted) {
+      a.foeAborted = String(preFoe.name || 'foe')
+      log('подход пешком: враг уже вплотную — укрываюсь, открыто не выхожу', { foe: preFoe.name })
+      await burrow(session, ctl, bx.st, `враг ${preFoe.name} перед пешим подходом к бастиону`)
+    }
+    const openOk = !((blindWalk && !goldWorn(bot)) || lowLavaSeaRisk || a.foeAborted)
+    const walkMinLeft = goal === rec ? (blindWalk && !bx.memo ? 28 : 40) : 12
+    let again = openOk && !nearG && left() > walkMinLeft ? await walkLava(bx, a, 180000 + (p.tripSeconds || 0) * 1000) : false
     // Второй заход (бой по дороге, обрыв: booth-2 — «не дошёл: 76 блоков» за 38 с; вынырнули из лавы).
-    for (let k = 0; k < 3 && openOk && !nearG && !ctl.aborted && (bot.health ?? 20) >= 12 && (again || left() > (goal === rec ? 48 : 20)) && gameClock.now() < deadline - 300000; k++) {
+    for (let k = 0; k < 3 && openOk && !a.foeAborted && !nearG && !ctl.aborted && (bot.health ?? 20) >= 12 && (again || left() > (goal === rec ? 48 : 20)) && gameClock.now() < deadline - 300000; k++) {
       if ((bot.health ?? 20) < 12) break
+      if (a.foeAborted) break
       again = await walkLava(bx, a, 150000)
     }
   } finally { bot._ndLavaStrict = a.strict0 }

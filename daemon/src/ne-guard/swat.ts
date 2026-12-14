@@ -64,6 +64,38 @@ function fbReturnAim (bot, s, g, velocity, lagTicks) {
   }
   return null
 }
+// W170 (w169-l25 s2@44.6м: «NeuroFarm2 was blown up by NeuroFarm2»): отражение шара гаста (AIM_DEFLECT)
+// в стену/потолок ближе ~3.2 бл. взрывает LargeFireball (radius 1 → урон в 2 бл.) прямо в лицо от имени самого бота.
+// Проверяем луч отбития на чистый пролёт >=3.2 бл.; при стене пробуем открытый отвод вверх/вбок, иначе не бьём.
+export function safeSwatAim (bot, origin, preferredAim, eye, fbBox, pick) {
+  const clearRay = (target) => {
+    const delta = target.minus(eye)
+    const dist = delta.norm()
+    if (dist < 1e-6) return false
+    const dir = delta.scaled(1 / dist)
+    const hitT = pick.rayBox(eye, dir, fbBox.min, fbBox.max, pick.RANGE)
+    if (hitT == null || pick.blockOnRay(bot, eye, dir, hitT)) return false
+    if (pick.blockOnRay(bot, origin, dir, 3.2)) return false
+    return true
+  }
+  if (preferredAim && clearRay(preferredAim)) return preferredAim
+  // Пробуем безопасные открытые лучи вверх и вбок, пока прицел всё ещё задевает хитбокс шара (pickRadius 1.0).
+  const baseDelta = origin.minus(eye)
+  const h = Math.hypot(baseDelta.x, baseDelta.z) || 1
+  const ux = baseDelta.x / h, uz = baseDelta.z / h
+  const cands = [
+    eye.offset(ux * 2, 2.2, uz * 2),
+    eye.offset(ux * 1.2, 3.2, uz * 1.2),
+    eye.offset(ux * 2 - uz * 1.2, 1.5, uz * 2 + ux * 1.2),
+    eye.offset(ux * 2 + uz * 1.2, 1.5, uz * 2 - ux * 1.2),
+    eye.offset(ux * 2, -0.4, uz * 2)
+  ]
+  for (const cand of cands) {
+    if (clearRay(cand)) return cand
+  }
+  return null
+}
+
 export function swatInstall (bot) {
   if (!bot || bot._ndSwat || typeof bot.on !== 'function') return bot && bot._ndSwat
   const st = { pend: null, n: 0, back: 0, fb: new Map(), rawVel: new Map(), ghasts: new Map(), type: null }
@@ -146,6 +178,25 @@ export function swatInstall (bot) {
         const s = st.fb.get(st.pend.id)
         const e = bot.entities[st.pend.id]
         if (!s || !e || fbReach(eye, s) > pick.RANGE) { st.pend = null; return }
+        // W170: к моменту удара на следующем тике шар мог подлететь вплотную (<2.2 бл.) или луч отбития уткнулся в стену —
+        // отменяем удар, чтобы не взорвать LargeFireball в собственное лицо («was blown up by <self>»).
+        const originNow = new Vec3(s.x, s.y + 0.5, s.z)
+        const cdNow = Math.hypot(s.x - me.x, s.y + 0.5 - (me.y + 0.9), s.z - me.z)
+        const pendDelta = st.pend.aim ? st.pend.aim.minus(eye) : originNow.minus(eye)
+        const pendNorm = pendDelta.norm()
+        const pendDir = pendNorm > 1e-6 ? pendDelta.scaled(1 / pendNorm) : null
+        if (pendDir && pick.blockOnRay(bot, originNow, pendDir, 2.8)) {
+          st.pend = null
+          s.hitAt = -5
+          log('шар гаста: стена на линии отбития — не бью, чтобы не взорваться', { cd: +cdNow.toFixed(2) })
+          return
+        }
+        if (cdNow < 2.2 && bot.usingHeldItem) {
+          st.pend = null
+          s.hitAt = -4
+          log('шар гаста: вплотную под щитом — не бью', { cd: +cdNow.toFixed(2) })
+          return
+        }
         // Взгляд ещё не ушёл пакетом или щит снова поднят (тактика Shield) — ударить следующим тиком, пока шар в досягаемости.
         if (!st.pend.looked || bot.usingHeldItem) { st.pend.looked = false; return }
         const { ghast, ghastId } = st.pend
@@ -204,11 +255,20 @@ export function swatInstall (bot) {
       // ND_SWAT_UP=1 (поток ne 21.10, выкл.).
       if (ghastId == null && process.env.ND_SWAT_UP === '1' && (Object.values(bot.entities || {}) as any[]).some((e: any) => e && e.position &&
           /^(zombified_piglin|piglin)$/.test(e.name || '') && e.position.distanceTo(me) <= 16)) {
-        const pick: typeof import('../pick') = require('../pick')
-        const eye = pick.eyeOf(bot), h = Math.hypot(c.x - eye.x, c.z - eye.z) || 1
+        const h = Math.hypot(c.x - eye.x, c.z - eye.z) || 1
         aimAt = eye.offset((c.x - eye.x) / h, 4, (c.z - eye.z) / h)
       }
-      st.pend = { id: best.s.id, ghast: ghastId != null, ghastId, aim: aimAt, looked: false }
+      const fbBox = {
+        min: { x: best.n.x - 1.5, y: best.n.y - 1, z: best.n.z - 1.5 },
+        max: { x: best.n.x + 1.5, y: best.n.y + 2, z: best.n.z + 1.5 }
+      }
+      const safeAim = safeSwatAim(bot, c, aimAt, eye, fbBox, pick)
+      if (!safeAim) {
+        best.s.hitAt = -5
+        log('шар гаста: нет безопасного открытого луча отбития — пропускаю удар', { d: +best.d.toFixed(2) })
+        return
+      }
+      st.pend = { id: best.s.id, ghast: ghastId != null && safeAim === aimAt, ghastId: safeAim === aimAt ? ghastId : null, aim: safeAim, looked: false }
     } catch {}
   }
   // Взгляд — на поздней границе тика (physicTick, прямо перед пакетом движения): навык и pathfinder ставят свой взгляд в
