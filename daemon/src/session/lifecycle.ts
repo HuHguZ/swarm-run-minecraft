@@ -113,6 +113,10 @@ function connect (this: Session, { bootstrapPaused }: any = {}): Promise<any> {
           this.updateMovements(true)
           this.watchDrop()
           this.wire()
+          if (process.env.ND_USE_NAV === '1') {
+            const { trackNetherBody } = require('../nether-no-giveup') as typeof import('../nether-no-giveup')
+            trackNetherBody(bot, this.journal)
+          }
           this.tactics.attach(bot)
           await withTimeout(bot.waitForChunksToLoad(), 12000, 'чанки вокруг игрока не загрузились — вход не готов', gameClock.wall)
           await this.waitUntilWorldLoaded(10000)

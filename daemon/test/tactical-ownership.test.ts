@@ -4,6 +4,8 @@ import { EventEmitter } from 'node:events'
 import lock = require('../src/reflex-lock')
 import { Autopilot } from '../src/autopilot'
 import { TacticalSystem, observeTactics } from '../src/tactics/minecraft'
+import { TacticalArbiter } from '../src/tactics/arbiter'
+import { HandLock, HAND_PRIORITY } from '../src/tactics/hand-lock'
 import { threatLevel } from '../src/tactics/state'
 import { Vec3 } from 'vec3'
 
@@ -189,6 +191,36 @@ test('a Nether refuge choice reaches the refuge executor instead of the guard me
   } finally { survival.refuge = originalRefuge; guard.react = originalReact }
 })
 
+test('Защита учитывает видимую подготовку выстрела до вылета снаряда, смена состава врагов не сбрасывает прогресс', () => {
+  const { session, bot } = observingFixture()
+  bot.game.dimension = 'the_nether'
+  bot.health = 5
+  bot.inventory.slots[45] = { name: 'shield' }
+  bot.registry.entitiesByName.blaze = { metadataKeys: ['flags'] }
+  bot.world = { raycast: () => null }
+  const mob = { id: 2, name: 'blaze', position: new Vec3(5, 64, .5), height: 1.8, width: .6, equipment: [], metadata: [0] }
+  bot.entities[2] = mob
+  const observe = () => ({ ...observeTactics(session), blocks: 40, contact: true, canFight: false, escapeRoute: false })
+  const idle = observe()
+  const arbiter = new TacticalArbiter()
+  const wall = { ...idle, shelter: 'BlockOff' as const }
+  assert.equal(arbiter.decide(wall).selected?.id, 'BlockOff')
+  bot.entities[3] = { ...mob, id: 3, position: new Vec3(6, 64, 1), metadata: [0] }
+  assert.equal(arbiter.decide({ ...observe(), shelter: 'BlockOff' }).change, false)
+  mob.position.x = 3.2
+  mob.metadata[0] = 1
+  const shot = observe()
+  assert.equal(shot.incomingProjectiles, 0)
+  assert.equal(shot.owGuard?.id, mob.id)
+  for (const shelter of ['BlockOff', null] as const) {
+    const first = arbiter.decide({ ...shot, shelter })
+    assert.equal(first.selected?.id, 'Shield')
+    assert.equal(arbiter.decide({ ...shot, shelter, at: shot.at + 150 }).change, false)
+  }
+  bot.world.raycast = () => ({ position: new Vec3(1, 65, 0) })
+  assert.ok(!observe().owGuard)
+})
+
 test('a visible attacker preempts an active fire-resistant climb without losing its shore goal', async () => {
   const clock: typeof import('../src/game-clock') = require('../src/game-clock')
   const c = clock.activate(new clock.GameClock({ manual: true, epoch: 0 }))
@@ -307,17 +339,84 @@ test('bounded cover and combat complete before weaker contact selects Shield or 
       await new Promise<void>(resolve => setImmediate(resolve))
       tactics.update(true)
       assert.equal(tactics.snapshot().action, action, `${action}: weaker contact cannot cancel the pending executor`)
+      assert.equal(tactics.snapshot().active, true)
       assert.ok(!events.some(event => event.type === 'tactical_finished'))
       completions[0]({ acted: true, box: { ok: true } })
       await tactics.waitForRelease()
       assert.equal(events.find(event => event.type === 'tactical_finished').result, 'completed')
       assert.equal(tactics.snapshot().action, null)
+      assert.equal(tactics.snapshot().active, false)
       if (visible) {
         tactics.update(true)
         assert.equal(tactics.snapshot().action, null, 'a zombie five blocks away supplies no imminent block; the completed executor still released its hands')
       }
     } finally { for (const complete of completions) complete({ cancelled: true }); tactics.detach() }
   }
+})
+
+test('Еда и готовка делят руку по времени до регена и доступности печи', async () => {
+  const { session, bot } = observingFixture()
+  session.playPolicy = { mode: 'speedrun' }
+  bot.time = { timeOfDay: 3500 }
+  bot.health = 4
+  bot.food = 8
+  const inv: Record<string, number> = { mutton: 2, cobblestone: 8, coal: 1, oak_log: 1 }
+  bot.inventory.items = () => Object.entries(inv).filter(([, count]) => count > 0).map(([name, count]) => ({ name, count }))
+  bot.registry.foodsByName = (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11').foodsByName
+  const actions: string[] = []
+  const system = new TacticalSystem(session, { record() {}, execute: async action => { actions.push(action.id); return {} } })
+  try {
+    system.attach(bot)
+    await system.requestGuard()
+    const tactics = system.snapshot()
+    assert.equal(tactics.state?.cookMs, 2 * (10000 + 1600))
+    assert.deepEqual(actions, [])
+    for (const [food, coal, time] of [[6, 1, 3500], [17, 1, 3500], [8, 0, 3500], [8, 1, 11700]]) {
+      bot.food = food; inv.coal = coal; bot.time.timeOfDay = time
+      assert.equal(observeTactics(session)?.cookMs, undefined)
+    }
+    bot.food = 8; inv.coal = 1; bot.time.timeOfDay = 3500
+    const state = { health: 4, food: 8, dimension: 'overworld', pos: { x: 0, y: 64, z: 0 },
+      inventory: inv, playPolicy: session.playPolicy, tactics }
+    const { campaign } = require('./campaign-fixture') as typeof import('./campaign-fixture')
+    const c = campaign(state, { surface: true, foes: 0, night: false, free: 8 }, (method, p) => {
+      actions.push(p.item || method)
+      if (p.item === 'oak_planks') { inv.oak_log--; inv.oak_planks = 4 }
+      if (p.item === 'crafting_table') { inv.oak_planks -= 4; inv.crafting_table = 1 }
+      if (method === 'smelt') { inv.cooked_mutton = p.count; inv.mutton -= p.count }
+      if (method === 'eat') { state.food = 20; state.health = 16 }
+      return {}
+    })
+    await c.rest()
+    assert.deepEqual(actions, ['oak_planks', 'crafting_table', 'cooked_mutton', 'eat'])
+    assert.equal(inv.cooked_mutton, 2)
+    await system.requestGuard()
+    await system.waitForRelease()
+    assert.equal(actions.at(-1), 'Eat')
+  } finally { system.detach() }
+})
+
+test('Предупредительный блок отдаёт руку навыку до появления новой угрозы', async () => {
+  const { session, bot } = observingFixture()
+  const state = { ...observeTactics(session), shield: true, contact: false, owGuard: undefined, escapeRoute: false,
+    enemies: [{ id: 2, kind: 'piglin_brute', distance: 11, player: false, threatening: true }] }
+  const actions: string[] = []
+  const system = new TacticalSystem(session, { observe: () => state, record() {},
+    execute: async action => { actions.push(action.id); return { shielded: true } } })
+  try {
+    system.attach(bot)
+    for (let i = 0; i < 10; i++) {
+      state.at += 3000
+      await system.requestGuard()
+      await system.waitForRelease()
+      assert.equal(system.snapshot().active, false)
+    }
+    assert.deepEqual(actions, ['Shield'])
+    state.incomingProjectiles = 1
+    await system.requestGuard()
+    await system.waitForRelease()
+    assert.deepEqual(actions, ['Shield', 'Shield'])
+  } finally { system.detach() }
 })
 
 test('a native fall cancels pending cover immediately despite its completion protection', async () => {
@@ -383,6 +482,97 @@ test('a selected fight never calls combat when its observed target vanished befo
   } finally { combat.fight = previous }
 })
 
+test('При временной защите пересчитывается маршрут, при аварии отменяется сам навык', async () => {
+  const { session, bot } = observingFixture()
+  const route = { interrupted: false }
+  const ctl = { aborted: false, onAbort: [], replanAfterReflex: route, abort() { this.aborted = true } }
+  session.current = { name: 'goto', ctl }
+  let state = { ...observeTactics(session), health: 12, food: 10, cover: true, contact: true, canFight: false, enemies: [] }
+  const actions: string[] = []
+  const incidents: Record<string, unknown>[] = []
+  const system = new TacticalSystem(session, { observe: () => state,
+    record(row) { if (row.level === 'tactical_episode') incidents.push(row) },
+    execute: async action => { actions.push(action.id); return { confirmed: true } } })
+  try {
+    system.attach(bot)
+    await system.requestGuard()
+    await system.waitForRelease()
+    assert.ok(actions.length)
+    assert.equal(route.interrupted, true)
+    assert.equal(ctl.aborted, false)
+    assert.equal(system.snapshot().replanRevision, 0)
+    state = { ...state, health: 5, lava: true, burning: true, water: true }
+    await system.requestGuard()
+    assert.equal(ctl.aborted, true)
+    await system.waitForRelease()
+    state = { ...state, health: 20, food: 20, contact: false, cover: false, lava: false, burning: false, water: false }
+    system.update(true)
+    assert.equal(system.snapshot().replanRevision, 1)
+    assert.equal(incidents.length, 1)
+    assert.equal(incidents[0].threat, 4)
+    assert.equal(incidents[0].hp0, 5)
+  } finally { system.detach() }
+})
+
+test('Бой владеет решением об отходе, пока потери в нём не исчерпали бюджет и нет дешёвого укрытия', async () => {
+  const { session, bot } = observingFixture()
+  const ctl = { aborted: false, onAbort: [], abort() { this.aborted = true } }
+  session.current = { name: 'fight', params: { retreatAtHealth: 8 }, ctl }
+  const state = { ...observeTactics(session), health: 16, blocks: 12, escapeRoute: false, contact: true,
+    canFight: false, enemies: [{ id: 2, kind: 'zombie', distance: 4, threatening: true, player: false, hit: 3 }],
+    shelter: 'BlockOff' as const, shelterMs: 400, buildCostHp: 0 }
+  const actions: string[] = []
+  const system = new TacticalSystem(session, { observe: () => state, record() {},
+    execute: async action => { actions.push(action.id) } })
+  try {
+    system.attach(bot)
+    await system.requestGuard()
+    state.health = 9
+    await system.requestGuard()
+    assert.equal(ctl.aborted, false)
+    state.health = state.buildCostHp = 8
+    await system.requestGuard()
+    assert.equal(ctl.aborted, false)
+    state.buildCostHp = 0
+    await system.requestGuard()
+    await system.waitForRelease()
+    assert.equal(ctl.aborted, true)
+    assert.deepEqual(actions, ['BlockOff'])
+  } finally { system.detach() }
+})
+
+test('Защита получает руку прерванного шага Nav, но не чужой постройки с тем же приоритетом', async () => {
+  const { session, bot } = observingFixture()
+  bot.game.dimension = 'the_nether'
+  const hand = session.handLock = new HandLock()
+  const route = { interrupted: false }
+  const ctl = { aborted: false, replanAfterReflex: route, abort() { this.aborted = true } }
+  session.current = { name: 'goto', ctl }
+  const state = { ...observeTactics(session), blocks: 16, netherHide: true, contact: true,
+    enemies: [{ id: 2, kind: 'piglin_brute', distance: 5, player: false, threatening: true }] }
+  const actions: string[] = []
+  const system = new TacticalSystem(session, { observe: () => state, record() {},
+    execute: async action => {
+      if (hand.claim('cover', 'build', HAND_PRIORITY.BUILD, 2000)) actions.push(action.id)
+    } })
+  try {
+    system.attach(bot)
+    const other = hand.claim('builder', 'build', HAND_PRIORITY.BUILD, 2000)!
+    await system.requestGuard()
+    assert.equal(route.interrupted, false)
+    assert.equal(hand.current(), other)
+    hand.release(other)
+    const step = hand.claim('nav', 'build', HAND_PRIORITY.BUILD, 2000)!
+    await system.requestGuard()
+    await system.waitForRelease()
+    assert.deepEqual(actions, ['PillarUp'])
+    assert.equal(route.interrupted, true)
+    assert.equal(ctl.aborted, false)
+    assert.equal(hand.release(step), false)
+    assert.equal(hand.current()?.owner, 'cover')
+  } finally { system.detach() }
+})
+
 test('calm observation keeps an unfinished recovery lease until its executor confirms completion', async () => {
   const clock: typeof import('../src/game-clock') = require('../src/game-clock'), timer = clock.activate(new clock.GameClock({ manual: true, epoch: 0 }))
   try {
@@ -413,13 +603,13 @@ test('calm observation keeps an unfinished recovery lease until its executor con
   } finally { timer.dispose(); clock.activate(null) }
 })
 
-async function unreachablePiglin(action = 'Fight', configure = (_f: any) => {}) {
+async function unreachableDuel(action = 'Fight', configure = (_f: any) => {}, kind = 'piglin') {
   const f = observingFixture(), guard: typeof import('../src/ne-guard/react') = require('../src/ne-guard/react'), combat: typeof import('../src/combat') = require('../src/combat')
   f.bot.game.dimension = 'the_nether'
   configure(f)
-  f.bot.registry.entitiesByName.piglin = { metadataKeys: ['mob_flags'] }
-  const piglin = f.bot.entities[2] = { id: 2, name: 'piglin', position: new Vec3(7.5, 64, .5), height: 1.95, width: .6,
-    isValid: true, metadata: [4], equipment: [{ name: 'crossbow' }] }
+  f.bot.registry.entitiesByName[kind] = { metadataKeys: ['mob_flags', 'living_entity_flags'] }
+  const foe = f.bot.entities[2] = { id: 2, name: kind, position: new Vec3(kind === 'piglin' ? 7.5 : 15.5, 64, .5), height: 1.95, width: .6,
+    isValid: true, metadata: [4, 0], yaw: Math.PI / 2, equipment: [{ name: kind === 'piglin' ? 'crossbow' : 'bow' }] }
   const state = observeTactics(f.session)
   assert.ok(state.enemies.some(enemy => enemy.id === 2 && enemy.threatening))
   const react = guard.react, fight = combat.fight
@@ -428,17 +618,24 @@ async function unreachablePiglin(action = 'Fight', configure = (_f: any) => {}) 
   try {
     await (new TacticalSystem(f.session) as any).execute({ id: action, score: 90, reason: 'contact' }, { aborted: false, onAbort: [] }, state)
   } finally { guard.react = react; combat.fight = fight }
-  return { ...f, piglin, threatening: () => observeTactics(f.session).enemies.some(enemy => enemy.id === 2 && enemy.threatening) }
+  return { ...f, foe, threatening: () => observeTactics(f.session).enemies.some(enemy => enemy.id === 2 && enemy.threatening) }
 }
 
 test('a confirmed unreachable duel is not retried by elapsed time, for Fight and LastStand', async () => {
   const clock: typeof import('../src/game-clock') = require('../src/game-clock'), timer = clock.activate(new clock.GameClock({ manual: true, epoch: 0 }))
   try {
-    for (const action of ['Fight', 'LastStand']) {
-      const f = await unreachablePiglin(action)
+    for (const action of ['Fight', 'LastStand']) for (const kind of ['piglin', 'skeleton']) {
+      const f = await unreachableDuel(action, undefined, kind)
       assert.equal(f.threatening(), false)
       timer.advanceTicks(1200)
       assert.equal(f.threatening(), false, `${action}: an unchanged gap is still a gap after a minute`)
+      if (kind === 'skeleton') {
+        f.bot.inventory.slots[45] = { name: 'shield', count: 1 }
+        f.foe.metadata[1] = 1
+        const state = observeTactics(f.session)
+        assert.equal(state.owGuard?.id, f.foe.id)
+        assert.equal(new TacticalArbiter().decide(state).selected?.id, 'Shield')
+      }
     }
   } finally { timer.dispose(); clock.activate(null) }
 })
@@ -446,13 +643,13 @@ test('a confirmed unreachable duel is not retried by elapsed time, for Fight and
 test('unreachable contact reopens immediately on a changed stance, target cell, route or weapon', async () => {
   const mutations = [
     (f: any) => { f.bot.entity.position.x += 1 },
-    (f: any) => { f.piglin.position.z += 1 },
+    (f: any) => { f.foe.position.z += 1 },
     (f: any) => { const read = f.bot.blockAt; f.bot.blockAt = (p: any) => p.x === 1 && p.y === 63 && p.z === 0
       ? { name: 'air', boundingBox: 'empty', position: p.floored(), shapes: [] } : read(p) },
     (f: any) => { f.bot.inventory.items = () => [{ name: 'diamond_sword', count: 1 }] }
   ]
   for (const mutate of mutations) {
-    const f = await unreachablePiglin()
+    const f = await unreachableDuel()
     assert.equal(f.threatening(), false)
     mutate(f)
     assert.equal(f.threatening(), true, mutate.toString())
@@ -460,17 +657,17 @@ test('unreachable contact reopens immediately on a changed stance, target cell, 
 })
 
 test('unrelated inventory and health changes do not repair an unreachable contact', async () => {
-  const f = await unreachablePiglin(), items = f.bot.inventory.items()
+  const f = await unreachableDuel(), items = f.bot.inventory.items()
   f.bot.health = 19
   f.bot.inventory.items = () => [...items, { name: 'arrow', count: 12 }]
   assert.equal(f.threatening(), false)
-  f.piglin.position.x = 3.5
+  f.foe.position.x = 3.5
   assert.equal(f.threatening(), true, 'arrival at contact range is an immediate exit from the failed path')
 })
 
 test('changed collision reopens the route with the same block name; unrelated block state does not', async () => {
   let open = false, unrelated = false
-  const f = await unreachablePiglin('Fight', ({ bot }) => {
+  const f = await unreachableDuel('Fight', ({ bot }) => {
     const read = bot.blockAt
     bot.blockAt = (p: any) => p.x === 1 && p.y === 63 && p.z === 0
       ? { name: 'oak_trapdoor', stateId: open ? 2 : unrelated ? 3 : 1, boundingBox: open ? 'empty' : 'block', position: p.floored(), shapes: open ? [] : [[0, 0, 0, 1, 1, 1]] }
@@ -485,9 +682,9 @@ test('changed collision reopens the route with the same block name; unrelated bl
 
 test('a reused entity id and a dimension transfer cannot inherit another unreachable encounter', async () => {
   for (const replace of [true, false]) {
-    const f = await unreachablePiglin()
+    const f = await unreachableDuel()
     assert.equal(f.threatening(), false)
-    if (replace) f.bot.entities[2] = { ...f.piglin, position: f.piglin.position.clone() }
+    if (replace) f.bot.entities[2] = { ...f.foe, position: f.foe.position.clone() }
     else {
       f.bot.game.dimension = 'overworld'
       f.session.autopilot = { lastHurt: { at: (require('../src/game-clock') as typeof import('../src/game-clock')).now(), dimension: 'overworld', sourceId: 2, byMob: true, type: 'mob_attack' } }
@@ -542,6 +739,30 @@ test('lower priority cannot replace the active emergency controller', async () =
   assert.equal(ran, false)
   release()
   await emergency
+})
+
+test('После возврата тела старая операция не меняет цель, предмет или движение, а навык может начать новую', async () => {
+  const { session, bot, writes } = fixture()
+  const ctl = { aborted: false }
+  session.current = { name: 'goto', ctl }
+  bot.pathfinder.setGoal = (goal: string) => { if (goal) writes.push(goal) }
+  bot._client = { write: (_name: string, value: string) => writes.push(value) }
+  let wake!: () => void, delayed!: Promise<void>
+  const gate = new Promise<void>(resolve => { wake = resolve })
+  const input = (value: string) => {
+    bot.pathfinder.setGoal(value)
+    for (const packet of ['held_item_slot', 'block_dig', 'player_input']) bot._client.write(packet, value)
+  }
+  bot.lookAt = async () => { delayed = gate.then(() => input('stale')) }
+  lock.install(session)
+  await lock.run(session, ctl, () => bot.lookAt())
+  await lock.start(session, () => input('guard'), { source: 'Shield' })
+  // Отложенный callback плагина наследует эпоху операции, даже если его
+  // Promise завершился до захвата тела, а сам callback проснулся позже.
+  wake()
+  await delayed
+  lock.run(session, ctl, () => input('resume'))
+  assert.deepEqual(writes, [...Array(4).fill('guard'), ...Array(4).fill('resume')])
 })
 
 test('creative preparation cancels the active rescue lease and fences its late controls without aborting an unrelated skill', async () => {

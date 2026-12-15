@@ -1,4 +1,5 @@
 'use strict'
+import { navigationMode } from './fixtures/navigation'
 // Wave 185 behavioral tests (0 source-regex, LF, dist/-compatible):
 // - W185-1: pearls/seek treats unseen memory-only brutes behind a wall as retreat+climb vectors instead of
 //   instant 1.8s abort ('piglin_brute вплотную'), skips leaveTunnel when it pulls back into avoid/bastion,
@@ -18,7 +19,8 @@ import { cjsContext } from './cjs-context'
 import { declSource } from './source-fixture'
 import { campaign } from './campaign-fixture'
 
-test('W185-1: pearls/seek retreats and climbs out of y=47 pit on unseen memory-only brute (0 picks) instead of instant abort, and never pulls back into bastion via leaveTunnel (w184-l25 s1, w184-l3 s1)', async () => {
+test('W185-1: pearls/seek retreats and climbs out of y=47 pit on unseen memory-only brute (0 picks) instead of instant abort, and never pulls back into bastion via leaveTunnel (w184-l25 s1, w184-l3 s1)', async t => {
+  navigationMode(t, false)
   let nowMs = 1_000_000
   const walkTargets: Array<{ target: any; allowClimb: boolean; scafLen: number }> = []
   let barterCalls = 0

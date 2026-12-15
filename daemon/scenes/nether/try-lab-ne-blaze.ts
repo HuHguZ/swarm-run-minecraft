@@ -16,6 +16,7 @@ const KEEPINV = process.env.KEEPINV === 'true' ? 'true' : 'false'
 import path = require('path')
 import { execFileSync } from 'child_process'
 import { connect, createKit, sleep } from '../lib/scene-kit'
+import { farmBootstrap } from '../lib/farm-bootstrap'
 
 const WS = process.env.ND_WS || 'ws://127.0.0.1:8821'
 const PLAYER = process.env.MC_USERNAME || 'NeuroFarm21'
@@ -134,7 +135,8 @@ function underCell (sl, sp) {
 
 async function main () {
   await conn.ready
-  await call('connect')
+  if (process.env.FARM_SLOT) await farmBootstrap(call, WS, PLAYER)
+  else await call('connect')
   await call('stop')
   const t0 = gameClock.now()
   const fail = why => {

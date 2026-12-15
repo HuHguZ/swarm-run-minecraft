@@ -9,7 +9,7 @@ import { log } from '../log'
 import { have, y, dim, LOGS, COBBLE, FOOD, foodUnits, PICK_STONE, PICK_IRON, PICK_DIAMOND, planksFor, woodNow, fillerCount,
   portalBuckets, rodsNow, goldOn, shieldOn, lighter } from '../queries'
 import { sense, readMemory, lavaBadSites, refresh } from '../observe'
-import { canWorkAtNight, nightHold, weakAndHungry, fightReady, defStage, FOOD_STOCK, foodShort, near3,
+import { canWorkAtNight, nightHold, fightReady, defStage, FOOD_STOCK, foodShort, near3,
   surfaceLavaNear, owFastTrack } from './table'
 import { act } from '../act'
 import { awayFromWater, leaveWater, mobInTheWay, inlandWaterOrigin } from '../danger'
@@ -590,7 +590,6 @@ defStage('iron', () => (!known.portal && have(/bucket$/) < portalBuckets()) ||
   const confirmedSkyLava = typeof skyLavaSeen !== 'undefined' && !!skyLavaSeen && !skyLavaSeen.hint
   const useMemory = process.env.ND_OW_IRON_MEMORY !== '0' && dim() === 'overworld'
   await sense()
-  if (weakAndHungry()) { log(`хп ${Math.round(state.health ?? 0)} и еды нет — вниз не иду, сначала охота`); return }
   if (!owFastTrack()) await cook()
   if ((state.food ?? 20) < 18 && have(FOOD)) await act('eat')
   if (useMemory) {
@@ -1050,7 +1049,6 @@ defStage('cast', () => !known.portal && (process.env.ND_CAST_NEEDS_WATER === '0'
   let surfaceLooks = 0
   await sense()
   if (typeof leaveWardenAtLava === 'function' && !sit.surface && y() <= -40 && await leaveWardenAtLava()) return
-  if (weakAndHungry()) { log(`хп ${Math.round(state.health ?? 0)} и еды нет — к лаве не иду, сначала охота`); return }
   if (OW_DEEP) {
     await readMemory()
     if (portalBuckets() === 2 && skyLavaSeen && NATURAL && naturalTried < 1) { if (await naturalCast()) { if (known.portal && typeof ensurePreNetherKit === 'function') await ensurePreNetherKit(); return } if (died) return }

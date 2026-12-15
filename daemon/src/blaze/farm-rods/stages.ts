@@ -115,7 +115,7 @@ export async function rodsApproach (fr: RodsFarm) {
     const approachStopIf = () => !canApproachSpawner(bot, fr.dead)
     fr.walked = bot.entity.position.distanceTo(fr.spawner) > 32
       ? await (require('../../nether') as typeof import('../../nether')).walkToward(session, ctl, fr.spawner, Math.min(fr.deadline, gameClock.now() + 150000), { range: 7, stopIf: approachStopIf })
-      : await walkNear(bot, ctl, fr.spawner, 7, Math.max(5000, Math.min(60000, fr.deadline - gameClock.now())), { stopIf: approachStopIf })
+      : await walkNear(bot, ctl, fr.spawner, 7, Math.min(60000, fr.deadline - gameClock.now()), { session, stopIf: approachStopIf })
   }
 }
 
@@ -163,7 +163,10 @@ export async function rodsEngage (fr: RodsFarm) {
   // (abS1-s17-1 21.10: в 4 бл. под троном, 377 с, FR не выпит, шары — смерть).
   if (!fr.bail && !p.legacy && (fr.spawner || process.env.ND_BLAZE_STANCE !== '0') && !fr.camp && process.env.ND_BLAZE_MELEE !== '0') {
     fr.phase = 'бой мечом у спавнера'
-    fr.held = await (require('../../blaze-melee') as typeof import('../../blaze-melee')).meleeCamp(session, ctl, { spawner: fr.spawner, want: fr.want, deadline: fr.deadline, dead: fr.dead, allowRanged: p.allowRanged, setPhase: s => { fr.phase = s } })
+    fr.held = await (require('../../blaze-melee') as typeof import('../../blaze-melee')).meleeCamp(session, ctl, {
+      spawner: fr.spawner, want: fr.want, deadline: fr.deadline, dead: fr.dead, allowRanged: p.allowRanged,
+      setPhase: s => { fr.phase = s }, holdForExit: guard => { fr.exitShield = guard }
+    })
     log('бой мечом', fr.held)
     fr.stopped = fr.held.stopped === 'набрал' ? null : fr.held.stopped
     fr.bail = !!fr.held.bail
@@ -188,10 +191,51 @@ export async function rodsEngage (fr: RodsFarm) {
 
 export async function rodsLeave (fr: RodsFarm) {
   const { bot, ctl, session } = fr
-  // ND_BLZ_EXIT_TACTICS=1 (blz 21.10): бой мечом кончился — руки больше не его: иначе тактика считает встречу защищённой (observe.ts
-  // protectedEncounter: blaze + _blazeCombatCtl, иссушитель и магмовый куб — «их бьёт цикл боя») и на выходе на иссушителя не отвечает
-  // никто (fB11-s19-1: 13 убийств, 6 стержней, «домой по следу» — иссушитель 7.9 × 3 за 2 с, смерть с 6 стержнями).
+  // Отказ от боя и его завершение делят одну попытку закрыться. Пока
+  // проверяем геометрию, за управление и уже поднятый щит отвечает бой.
+  if (fr.held?.boxed && !fr.dugIn) {
+    fr.dugIn = { ok: true, sealed: true, at: xyz(bot.entity.position), how: 'коробка (boxIn) на выходе из melee' }
+  }
+  if (fr.bail && !fr.dugIn?.ok && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
+      (bot.health ?? 20) <= 12 && !hasEffect(bot, 'fire_resistance')) {
+    try {
+      const fortify: typeof import('../../fortify') = require('../../fortify')
+      const options = { toward: fr.spawner, roof: true, ctl, timeoutMs: 800, hard: false }
+      const closeHere = async () => {
+        // boxIn сам проверит клетку. Отдельная проверка нужна только до снятия щита.
+        const plan = fr.exitShield?.stats.worn && fortify.boxCheck(bot, options)
+        if (plan && !plan.ok) return plan
+        if (ctl.aborted || (bot.health ?? 0) <= 0) return null
+        await fr.exitShield?.raise(false)
+        if (ctl.aborted) return null
+        const bx = await fortify.boxIn(bot, options)
+        if (!ctl.aborted && !bx.sealed && !bx.unclosable && bx.plan?.length && typeof fortify.patch === 'function') {
+          await fortify.patch(bot, bx.plan, { timeoutMs: 500, ctl }).catch(() => 0)
+        }
+        // После отбрасывания даже герметичная коробка на прежней клетке не защищает.
+        if (bx.cell && bot.entity.position.floored().equals(bx.cell) && fortify.enclosure(bot, bx.cell).sealed) {
+          fr.dugIn = { ok: true, sealed: true, at: xyz(bot.entity.position), how: 'коробка (boxIn) на выходе' }
+          log('выход: закрылся коробкой (boxIn)', { hp: Math.round(bot.health ?? 0), placed: bx.placed })
+        }
+        return bx
+      }
+      fr.phase = 'коробка на выходе'
+      const bx = await closeHere()
+      if (bx?.unclosable && !fr.dugIn?.ok && !ctl.aborted && (bot.health ?? 0) > 4) {
+        const bunker: typeof import('../bunker') = require('../bunker')
+        const flatSpot = bunker.boxSpot(bot, bot.entity.position.floored(), 3)
+        if (flatSpot) {
+          const hp = bot.health
+          await walkNear(bot, ctl, flatSpot, 0, 1600, { session, stopIf: () => bot.health < hp })
+          if (bot.entity.position.floored().equals(flatSpot)) await closeHere()
+        }
+      }
+    } catch (e) { log('выход: не удалось закрыться', { why: e.message }) }
+  }
+  fr.exitShield?.close()
+  fr.exitShield = undefined
   if (process.env.ND_BLZ_EXIT_TACTICS === '1' && session._blazeCombatCtl === ctl) delete session._blazeCombatCtl
+  if (fr.bail && fr.dugIn?.ok && fr.dugIn.sealed) return
   // Бросая бой, не стоять под шарами: намерение кончится, а автопилот уводит
   // тело только ниже своего порога (autopilot fleeIfDying). Бег с оглядкой на
   // всех, кто рядом (flee.js smartFlee), до 12 с.
@@ -267,41 +311,6 @@ export async function rodsLeave (fr: RodsFarm) {
     fr.dugIn = await digInNear(bot, ctl, 4, { skipScreen: true }).catch(e => ({ ok: false, why: e.message }))
     if (!fr.dugIn?.ok && !hasEffect(bot, 'fire_resistance')) fr.bail = true
     log('в толщу на месте', fr.dugIn)
-  }
-  // W199 (w198-l25 s3@24.1м: blaze_rod×4 без FR вышел на hp=7 на кирпичной палубе, яма digInNear не встала → открытый flee сгорел):
-  // при выходе на низком хп (<=11) без FR до открытого бегства под шарами пробуем мгновенную коробку fortify.boxIn!
-  if (fr.bail && !(fr.dugIn && fr.dugIn.ok) && !ctl.aborted && fr.here === 'the_nether' && (bot.health ?? 0) > 0 &&
-      (bot.health ?? 20) <= 11 && !hasEffect(bot, 'fire_resistance')) {
-    try {
-      const fortify: typeof import('../../fortify') = require('../../fortify')
-      if (typeof fortify?.boxIn === 'function') {
-        fr.phase = 'коробка на выходе'
-        let bx = await fortify.boxIn(bot, { toward: fr.spawner, roof: true, ctl, timeoutMs: 800, hard: false })
-        // W202 (w201-l25 s3@21.1м: на ступеньке/ограде (83,77,12) boxIn вернул unclosable → DIED):
-        // при unclosable на неполном блоке делаем 1..3-бл. шаг на ровный кирпич (boxSpot) и сразу закрываемся!
-        if (bx.unclosable && !ctl.aborted && (bot.health ?? 0) > 4) {
-          try {
-            const bunker: typeof import('../bunker') = require('../bunker')
-            const curF = bot.entity?.position?.floored?.()
-            const flatSpot = curF && typeof bunker?.boxSpot === 'function' ? bunker.boxSpot(bot, curF, 3) : null
-            if (flatSpot) {
-              await walkNear(bot, ctl, flatSpot, 0, 1600)
-              if (!ctl.aborted && (bot.health ?? 0) > 0) {
-                bx = await fortify.boxIn(bot, { toward: fr.spawner, roof: true, ctl, timeoutMs: 800, hard: false })
-              }
-            }
-          } catch {}
-        }
-        if (!bx.sealed && !bx.unclosable && bx.plan?.length && typeof fortify.patch === 'function') {
-          await fortify.patch(bot, bx.plan, { timeoutMs: 500 }).catch(() => 0)
-        }
-        const enc = bx.cell && typeof fortify.enclosure === 'function' ? fortify.enclosure(bot, bx.cell) : { sealed: !!bx.sealed }
-        if (enc.sealed) {
-          fr.dugIn = { ok: true, sealed: true, at: xyz(bot.entity.position), how: 'коробка (boxIn) на выходе' }
-          log('выход: закрылся коробкой (boxIn)', { hp: Math.round(bot.health ?? 0), placed: bx.placed })
-        }
-      }
-    } catch {}
   }
   if (fr.bail && !(fr.dugIn && fr.dugIn.ok) && !ctl.aborted && (watchers(bot, fr.dead) > 0 || !survival.safeGround(bot))) {
     try {

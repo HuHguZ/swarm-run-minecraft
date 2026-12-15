@@ -432,6 +432,20 @@ test('P0-S8: sight.seesBlock falls back to visible face corners; perception.eyeP
   const obs = observeTactics(sessHear)!
   assert.ok(obs.enemies.some(e => e.id === 5 && e.unseen === true), 'heard close creeper must appear as unseen threat')
   assert.equal(obs.protectedEncounter, false, 'heard close creeper must prevent projectileWork suppression')
+  // Шипение даёт пеленг на время запала. Скрытое движение цели
+  // не уточняет дальность и не продлевает предупреждение.
+  botHear.inventory.slots[45] = { name: 'shield' }
+  creeper.position = new Vec3(-6, 64, .5)
+  const hidden = observeTactics(sessHear)!
+  assert.equal(hidden.enemies.find(e => e.id === 5)?.distance, obs.enemies.find(e => e.id === 5)?.distance)
+  assert.equal(hidden.heardCloseHostile, true)
+  assert.equal(threatLevel(hidden), 4)
+  assert.equal(hidden.explosion, obs.explosion)
+  botHear._ndEars.log[0].t = clock.now() - 1600
+  creeper.position = new Vec3(-2, 64, .5)
+  const faded = observeTactics(sessHear)!
+  assert.equal(threatLevel(faded), 1)
+  assert.deepEqual(candidates(faded), [])
 })
 
 // ---------------------------------------------------------------- P0-S9

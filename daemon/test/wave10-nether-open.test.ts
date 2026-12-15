@@ -1,23 +1,9 @@
 'use strict'
 import test from 'node:test'
+import { navigationMode } from './fixtures/navigation'
 import assert from 'node:assert/strict'
-import path from 'node:path'
-import fs from 'node:fs'
-import vm from 'node:vm'
-import { createRequire } from 'node:module'
-import { transformSync } from 'esbuild'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
-import { REPO_ROOT } from '../src/paths'
-
-function loadModuleWithMocks (relPath: string, overrides: Record<string, any>) {
-  const full = path.join(REPO_ROOT, relPath)
-  const local = createRequire(full)
-  const code = transformSync(fs.readFileSync(full, 'utf8'), { loader: 'ts', format: 'cjs', sourcefile: full }).code
-  const mod = { exports: {} as any }
-  const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname){\n${code}\n})`, { filename: full })
-  fn(mod.exports, (id: string) => Object.prototype.hasOwnProperty.call(overrides, id) ? overrides[id] : local(id), mod, full, path.dirname(full))
-  return mod.exports
-}
+import { loadModuleWithMocks } from './fixtures/load-module'
 
 // ---------------------------------------------------------------------------
 // 1. W10-1a: fortress/legs.ts legTo prefers guarded open walking FIRST on
@@ -32,7 +18,7 @@ test('W129/s2: after barter a nearby piglin changes the detour before open diggi
     blockAt: () => ({ name: 'air', boundingBox: 'empty' })
   }
   const session = { bot, journal: { state: { places: { 'бастион (ад)': { x: 99, y: 55, z: 32 } } } } }
-  const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
+  const mod = loadModuleWithMocks(require.resolve('../src/fortress/legs'), {
     '../game-clock': { now: () => 0, setTimeout: fn => fn() },
     '../movement': {},
     '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
@@ -75,7 +61,8 @@ test('W129/s2: after barter a nearby piglin changes the detour before open diggi
   }
 })
 
-test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260, and falls back to closedBore on threats/walls/opt-out', async () => {
+for (const nav of ['0', '1']) test('W10-1a: legTo walks open Nether terrain first and uses closedBore on threats or opt-out, ND_USE_NAV=' + nav, async t => {
+  navigationMode(t, nav === '1', 'rsg')
   const calls: string[] = []
   let seen: any[] = []
   let heardList: any[] = []
@@ -83,7 +70,7 @@ test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260,
   let walkOk = true
   let picks = 500
 
-  const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
+  const mod = loadModuleWithMocks(require.resolve('../src/fortress/legs'), {
     '../game-clock': { now: () => 0, setTimeout: (fn: any) => fn() },
     '../movement': { travelXZ: async () => ({ ok: walkOk }), gotoPath: async () => ({ ok: walkOk }) },
     '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
@@ -97,6 +84,7 @@ test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260,
       bore: async () => { calls.push('bore'); return { ok: true, moved: 16, dug: 32 } }
     },
     '../nether-cover': {
+      mouthThreat: () => null,
       closedBore: async () => { calls.push('cover'); return { ok: true, moved: 16, dug: 32 } }
     },
     '../bastion/take-gold-block': { goldWorn: () => false, armGold: async () => false },
@@ -140,16 +128,16 @@ test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260,
     await mod.legTo(session, { aborted: false }, 76, -25, 60000)
     assert.deepEqual(calls, ['cover'], 'close heard ghast while unarmored must switch to closedBore')
 
-    // 4) Open walk blocked by solid ridge/cliff -> falls back to closedBore
+    // 4) Единый поиск уже сравнил прокоп, при неудаче не дублируем работу.
     calls.length = 0; seen = []; heardList = []; walkOk = false
     await mod.legTo(session, { aborted: false }, 76, -25, 60000)
-    assert.deepEqual(calls, ['walk', 'cover'], 'failed open walk while unarmored must fall back to closedBore')
+    assert.deepEqual(calls, nav === '1' ? ['walk'] : ['walk', 'cover'])
 
-    // 5) Enclosed inside solid netherrack (<3 open rays >= 8) -> goes straight to closedBore
+    // 5) В толще Nav тоже сравнивает открытые и закрытые направления.
     calls.length = 0; walkOk = true
     openRays = Array.from({ length: 8 }, (_, k) => ({ k, clear: k === 0 ? 5 : 1 }))
     await mod.legTo(session, { aborted: false }, 76, -25, 60000)
-    assert.deepEqual(calls, ['cover'], 'enclosed netherrack must use closedBore')
+    assert.deepEqual(calls, nav === '1' ? ['walk'] : ['cover'])
 
     // 6) Explicit opt-out ND_GRAPH2_OPEN_WALK=0 -> preserves closedBore even in open terrain
     calls.length = 0; openRays = Array.from({ length: 8 }, (_, k) => ({ k, clear: 24 }))
@@ -166,7 +154,7 @@ test('W10-1a: legTo walks open Nether terrain first even with pickBudget >= 260,
 
 test('W10-1a: goldOnTheWay mines visible nether_gold_ore while walking open Nether terrain when no piglins are around', async () => {
   let mined = false
-  const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
+  const mod = loadModuleWithMocks(require.resolve('../src/fortress/legs'), {
     '../game-clock': { now: () => 1000, setTimeout: (fn: any) => fn() },
     '../movement': { travelXZ: async () => ({ ok: true }), gotoPath: async () => ({ ok: true }) },
     '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },

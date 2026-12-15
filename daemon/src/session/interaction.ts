@@ -70,11 +70,11 @@ function lookAt (this: Session, { x, y, z }: any): Promise<any> {
     })
 }
 
-function observeIntent (this: Session, { radius = 24, fair }: any = {}): Promise<any> {
+function observeIntent (this: Session, { radius = 24, fair, forage = false }: any = {}): Promise<any> {
     return this.immediate(async () => {
       const bot = this.require()
       const useFair = fair === undefined ? this.cfg.fairPlay : !!fair
-      const result = observe(bot, this.mcData, { radius, fair: useFair })
+      const result = observe(bot, this.mcData, { radius, fair: useFair, forage: forage === true })
       this.tactics?.observed()
       return { ...result, tactics: this.tactics?.snapshot() || null }
     })

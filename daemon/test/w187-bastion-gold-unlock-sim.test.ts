@@ -253,7 +253,9 @@ function runVaultE2E (initial: WorldState, opts: { partialFirstBarter?: boolean 
 }
 
 test('W187-2: StrategicDirector turns unlocked 65-ingot vault haul into PiglinBarter -> FindFortress -> GetBlazeRods -> netherPass -> KillDragon (0 ReturnHome)', async () => {
-  const { stopped, executed, netherPassAtExit } = await runVaultE2E(makeBastionVaultState({ gold: 65 }))
+  const start = makeBastionVaultState({ gold: 65 })
+  start.facts.barter_setup_seconds = fact(0, 'observed', 0)
+  const { stopped, executed, netherPassAtExit } = await runVaultE2E(start)
 
   assert.equal(stopped, 'goal', `expected goal, got ${stopped}; executed=${executed.join(' -> ')}`)
   assert.equal(executed[0], 'PiglinBarter')

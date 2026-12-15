@@ -220,8 +220,17 @@ export async function sgGuard (sg: SealedRun): Promise<Turn> {
 export async function sgTargets (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, session, st, S } = sg
   // Предсказания, уже выкопанные попутно (штрек прошёл сквозь них), — снять.
-  for (const [k, v] of [...st.pred.entries()]) { const b = bot.blockAt(v.pos); if (b && b.boundingBox === 'empty' && S.own.has(k)) st.pred.delete(k) }
-  for (const [k, g] of st.gold) if (!st.pred.has(k) && !S.own.has(k)) st.pred.set(k, { pos: g.pos, piece: 'видно', rank: 0 })
+  for (const [k, v] of st.pred) {
+    if (S.own.has(k) && bot.blockAt(v.pos)?.boundingBox === 'empty') {
+      st.pred.delete(k)
+      st.gold.delete(k)
+    }
+  }
+  // Факт наблюдения сильнее гипотезы, даже когда кусок предсказал эту же
+  // клетку первым. При отбраковке гипотезы увиденная цель должна остаться.
+  for (const [k, g] of st.gold) {
+    if (!S.own.has(k) && st.pred.get(k)?.piece !== 'видно') st.pred.set(k, { pos: g.pos, piece: 'видно', rank: 0 })
+  }
   // Без железной кирки (st.chestsOnly) — только сундуки: золото ей не взять, а железо в сундуках есть.
   // Цели в 6 бл. от дома брута копии — не трогать (S1d s1d-N-2: сундук у брута, 2 удара за секунду, смерть на 7-й мин).
   const BH6 = (require('../../nether-route') as typeof import('../../nether-route')).bruteSpots(session)
@@ -261,7 +270,9 @@ export async function sgTargets (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const dryTreasurePreds = hasTreasureCenter ? preds.filter(([, v]) => !/^treasure\/bases\/centers\//.test(v?.piece || '')) : []
   const activePreds = dryTreasurePreds.length ? dryTreasurePreds : preds
   const upperTreasurePreds = dryTreasurePreds.filter(([, v]) => (v?.pos?.y ?? 0) >= 80)
-  const finalPreds = upperTreasurePreds.length ? upperTreasurePreds : activePreds
+  const finalPreds = upperTreasurePreds.length
+    ? activePreds.filter(([k, v]) => st.gold.has(k) || v.pos.y >= 80)
+    : activePreds
   // W59 (w58-l2-bastion s2@y83: с железной киркой и золотой бронёй отвлёкся на открытый сундук стены → 2 слитка,
   // 5 злых пиглинов, TACTICAL hp10, flee и слив 46 взмахов вместо 12 сухих блоков золота top_wall рядом!):
   // когда уже есть top_wall (y>=80), железная кирка и золотая броня — идём сразу за 12 блоками золота, без обходных сундуков!
@@ -269,5 +280,5 @@ export async function sgTargets (sg: SealedRun, tk: SealTick): Promise<Turn> {
     ? (st.chestsOnly || st.goldless ? chestsOk.filter(c => c.pos.y >= 78) : [])
     : (dryTreasurePreds.length ? chestsOk.filter(c => c.pos.y >= 55) : chestsOk)
   tk.minRank = finalPreds.length ? Math.min(...finalPreds.map(([, v]) => v.rank || 0)) : 0
-  tk.tg = [...finalPreds.map(([k, v]) => ({ k, pos: v.pos, ...(process.env.ND_BASTION_GOLD_EVIDENCE === '1' ? { rank: v.rank || 0 } : {}) })), ...activeChests]
+  tk.tg = [...finalPreds.map(([k, v]) => ({ k, pos: v.pos, confirmed: st.gold.has(k), rank: v.rank || 0 })), ...activeChests]
 }

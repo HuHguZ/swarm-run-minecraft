@@ -166,9 +166,13 @@ test('P0-C5: empty 128m sky lava survey is recorded and suppresses stationary to
       return { best: null, sites: [] }
     }
     return {}
-  })
+  }, { env: { ND_OW_DEEP_LAVA: '1' } })
   await c.act('portal_natural', { mode: 'survey', radius: 128 })
   assert.equal(surveys, 1)
+  assert.equal((await c.intelligenceObservation()).facts.lava_empty_searches.value, 1)
+  state.pos.x++
+  await c.act('portal_natural', { mode: 'survey', radius: 128 })
+  assert.equal((await c.intelligenceObservation()).facts.lava_empty_searches.value, 1, 'same view still counts once')
   // Step 1 block away — must still be marked surveyed inside 96 bl., while 120 bl. away is fresh
   const stateMod = require('../campaign/state')
   stateMod.clearEmptySkySurveys()

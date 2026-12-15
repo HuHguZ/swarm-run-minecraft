@@ -7,20 +7,6 @@ import { Vec3 } from 'vec3'
 import { cjsContext } from './cjs-context'
 import { transformSync } from 'esbuild'
 
-test('C8 bucket reach-only mode never gives pathfinder a hidden walking job; default still approaches', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/obsidian.ts'), 'utf8')
-  let walks = 0
-  const ctx: any = { REACH: 4.5, countOf: (b, name) => name === 'bucket' ? 1 : 0,
-    visibleSources: () => [{ position: new Vec3(9, 40, 0) }], eye: () => new Vec3(.5, 41.62, .5),
-    goals: { GoalNear: class {} }, walk: async () => { walks++; return false } }
-  vm.runInNewContext(transformSync(source.slice(source.indexOf('async function fillBucket ('), source.indexOf('\nasync function breachWall (')) + '\nthis.run=fillBucket', { loader: 'ts' }).code, cjsContext(ctx))
-  const session = { bot: {} }, ctl = { aborted: false }
-  assert.match((await ctx.run(session, ctl, { walk: false })).stopped, /отдельный подход/)
-  assert.equal(walks, 0)
-  await ctx.run(session, ctl, {})
-  assert.equal(walks, 1)
-})
-
 test('C8 shelter box and light modes never dig a hole or choose a new refuge location', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/survival/enter-shelter.ts'), 'utf8'), calls: string[] = []
   const ctx: any = { boxShelter: async () => { calls.push('box'); return { sealed: true } },

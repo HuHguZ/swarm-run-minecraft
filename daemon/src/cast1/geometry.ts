@@ -111,7 +111,7 @@ export function sourceState1 (bot, plan) {
 // ни одного за 20 клеток): между кликами не меньше GAP (55 мс). Нет ответа за wait — клик пропал (не задержался:
 // при повторе через 1.1 с предмет был прежний) — ещё раз тем же прицелом, до tries.
 const GAP = () => Number(process.env.ND_CAST1_GAP || 55)
-export async function useAt (bot, aim, from, { tries = 2, wait = 260, ctl = null }: any = {}) {
+export async function useAt (bot, aim, from, { tries = 2, wait = 260, ctl = null, expect = null }: any = {}) {
   if (ctl?.aborted || !aim || !(await C().hold(bot, from))) return false
   const before = C().countOf(bot, from)
   const prevLavaWork = bot._ndLavaWork
@@ -124,8 +124,28 @@ export async function useAt (bot, aim, from, { tries = 2, wait = 260, ctl = null
       if (gap > 0 && bot._ndCast1Last) { const w = bot._ndCast1Last + gap - gameClock.now(); if (w > 0) await sleep(w) }
       if (ctl?.aborted) return false
       // Между наведением и use_item нет таймера: пакет несёт текущие yaw/pitch.
-      if (process.env.ND_CAST1_AIM !== '0') { try { await bot.lookAt(aim, true) } catch { return false } }
+      if (process.env.ND_CAST1_AIM !== '0') {
+        try {
+          // lookAt считает от entity.eyeHeight. У крадущегося или плывущего
+          // игрока она может ещё не соответствовать позе, от которой считали луч.
+          const h = bot.entity?.eyeHeight
+          const dy = Number.isFinite(h) ? bot.entity.position.y + h - C().eyes(bot).y : 0
+          await bot.lookAt(dy ? aim.offset(0, dy, 0) : aim, true)
+        } catch { return false }
+      }
       if (ctl?.aborted) return false
+      if (expect) {
+        // Между расчисткой и use_item тело могло сдвинуться. Проверяем
+        // направление, которое действительно уйдёт с кликом, уже после поворота.
+        const { yaw, pitch } = bot.entity
+        if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return false
+        const cp = Math.cos(pitch)
+        const ray = C().eyes(bot).offset(-Math.sin(yaw) * cp, Math.sin(pitch), -Math.cos(yaw) * cp)
+        if (!C().landing(bot, ray)?.cell.equals(expect)) {
+          bot._ndCast1Drop = `${from}: луч ушёл с ${keyOf(expect)}`
+          return false
+        }
+      }
       bot._ndCast1Last = gameClock.now()
       try { bot.activateItem() } catch {}
       const t0 = gameClock.now()

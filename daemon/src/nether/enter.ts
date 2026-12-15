@@ -5,6 +5,7 @@ import { xyz } from '../movement'
 import { placeBlockAt, pickFiller } from '../build'
 import { fullCube } from '../fortify'
 import { itemNamed, countOf } from '../items'
+import { seesBlock } from '../sight'
 import * as worlds from '../worlds'
 import { FRAME_BLOCK, IGNITERS, isFluid, PROTECTED, REACH, eyes, centre, reader, neighbours, sameCell } from './shape'
 import { findFrames, rememberPortal, igniterShortfall } from './plan'
@@ -26,7 +27,14 @@ const HOLD_LIMIT_MS = 25000
 const SETTLE_MS = 15000
 const cellKey = p => `${p.x},${p.y},${p.z}`
 
-// Все клетки одного портала: заливка по nether_portal от найденной. Ось — из
+// В живом мире даже для собственной рамы нужно текущее наблюдение.
+// В автономном симуляторе без мира reader уже задаёт доступные клетки.
+function visibleCell (bot, p) {
+  const b = bot.blockAt(p, false)
+  return b && (!bot.world || seesBlock(bot, b)) ? b : null
+}
+
+// Видимая часть портала: заливка по nether_portal от найденной. Ось — из
 // состояния блока (axis x: плоскость X-Y, тонкий по Z; axis z — наоборот), так
 // что рамы не 2x3 и порталы, поставленные сервером, понимаются так же.
 function portalCells (bot, start, max = 441) {
@@ -37,7 +45,7 @@ function portalCells (bot, start, max = 441) {
       const k = cellKey(n)
       if (seen.has(k)) continue
       seen.add(k)
-      const b = bot.blockAt(n)
+      const b = visibleCell(bot, n)
       if (b && b.name === 'nether_portal') cells.push(n)
     }
   }
@@ -54,19 +62,18 @@ function describePortal (bot, start) {
   return { cells, axis, bottom, origin, keys: new Set(cells.map(cellKey)) }
 }
 
-// Ближайший горящий портал в scan. Портал — свой, его видно, поэтому
-// bot.findBlocks, а не честное зрение: вопрос тут «где дверь», а не «что вижу».
 /** A lit portal is ours when one of its cells is within 8 bl. of the remembered standing spot of this world. */
 function notForeign (door, recV) { return door.cells.some(c => c.distanceTo(recV) <= 8) }
 const xyzOf = v => ({ x: v.x, y: v.y, z: v.z })
 
 function findLitPortal (bot, mcData, scan, near = null) {
   const ids = [mcData.blocksByName.nether_portal.id]
+  // Запись в журнале определяет приоритет дверей. Обзор всегда от тела.
   const at = near || bot.entity.position
-  const found = bot.findBlocks({ matching: ids, maxDistance: scan, count: 64, point: near || undefined })
-  if (!found.length) return null
+  const found = bot.findBlocks({ matching: ids, maxDistance: scan, count: 64 })
   found.sort((a, b) => a.distanceTo(at) - b.distanceTo(at))
-  return describePortal(bot, found[0])
+  const first = found.find(p => visibleCell(bot, p)?.name === 'nether_portal')
+  return first ? describePortal(bot, first) : null
 }
 
 // Клетка, где можно стоять у портала и из которой шаг ведёт внутрь: пол
@@ -303,56 +310,50 @@ async function enFind (en: EnterRun) {
   // Горящий портал не наш (S1d: 7777… s1c-H-2/F-3/I-2 — чужой портал у маршрута к бастиону увёл тело в верхний мир к
   // −579,68,43, петля EnterNether): при записи своего портала в этом мире — сперва он, ближайший — только без записи.
   const recV = en.rec ? new Vec3(en.rec.x, en.rec.y, en.rec.z) : null
-  const ours = d => !d || !recV || p.anyPortal || notForeign(d, recV)
-  en.door = findLitPortal(bot, mcData, en.scan)
-  if (!ours(en.door)) { en.base.foreignPortal = xyzOf(en.door.origin); en.door = null }
-  let walked = null
-  if (!en.door && en.rec) {
-    const target = new Vec3(en.rec.x, en.rec.y, en.rec.z)
-    const nearScan = Math.max(en.scan, 32)
+  const findDoor = (scan: number) => {
+    const door = findLitPortal(bot, mcData, scan, p.anyPortal ? null : recV)
+    if (!door || !recV || p.anyPortal || notForeign(door, recV)) return door
+    en.base.foreignPortal = xyzOf(door.origin)
+    return null
+  }
+  en.door = findDoor(en.scan)
+  // Даже в радиусе поиска дверь за поворотом может быть не видна.
+  // Доходим до запомненного порога и заново проверяем, горит ли рама.
+  if (!en.door && recV && bot.entity.position.distanceTo(recV) > 1) {
+    const target = recV
     const nearEnoughForClose = () => {
       const p0 = bot.entity.position
       return Math.hypot(target.x - p0.x, target.z - p0.z) <= 24 && Math.abs(target.y - p0.y) <= 28
     }
-    if (bot.entity.position.distanceTo(target) > en.scan - 2) {
-      // W9-2a / W10-1b: если бот уже в радиусе closeApproach (<=24 по XZ, <=28 по Y, как слот 1 на 21 бл. под порталом),
-      // оставляем половину бюджета времени для безопасного подъёма/моста/прокопа в enThreshold.
-      const walkBudget = nearEnoughForClose()
-        ? Math.min(en.deadline, gameClock.now() + Math.min(45000, Math.max(15000, Math.floor((en.deadline - gameClock.now()) * 0.5))))
-        : en.deadline
-      walked = await walkToward(session, ctl, target, walkBudget)
-      if (ctl.aborted) return { ...en.base, went: false, stopped: 'прервано по дороге к порталу' }
-      if (!walked.ok) {
-        const nearDoor = nearEnoughForClose() && gameClock.now() < en.deadline
-          ? findLitPortal(bot, mcData, nearScan, recV)
-          : null
-        if (nearDoor && ours(nearDoor)) {
-          en.door = nearDoor
-        } else {
-          return {
-            ...en.base,
-            went: false,
-            walked,
-            awayBlocks: Math.round(bot.entity.position.distanceTo(target)),
-            stopped: `до портала из памяти («${en.key}» на ${en.rec.x},${en.rec.y},${en.rec.z}) не дошёл: ${walked.error}. ` +
-              'Подойди ближе mc_goto и позови снова.'
-          }
-        }
+    // У рамы оставляем часть бюджета на безопасный подход в enThreshold.
+    const walkBudget = nearEnoughForClose()
+      ? Math.min(en.deadline, gameClock.now() + Math.min(45000, Math.max(15000, Math.floor((en.deadline - gameClock.now()) * 0.5))))
+      : en.deadline
+    const useTrail = en.from === 'the_nether' && p.viaTrail && process.env.ND_USE_NAV === '1'
+    const walked = useTrail
+      ? await approachHomePortal(en, target)
+      : await walkToward(session, ctl, target, walkBudget, { range: 1 })
+    if (ctl.aborted) return { ...en.base, went: false, stopped: 'прервано по дороге к порталу' }
+    en.door = findDoor(nearEnoughForClose() ? 32 : en.scan)
+    if (!en.door && !walked.ok && bot.entity.position.distanceTo(target) > en.scan - 2) {
+      return {
+        ...en.base,
+        went: false,
+        walked,
+        awayBlocks: Math.round(bot.entity.position.distanceTo(target)),
+        stopped: `до портала из памяти («${en.key}» на ${en.rec.x},${en.rec.y},${en.rec.z}) не дошёл: ${walked.error}. ` +
+          'Подойди ближе mc_goto и позови снова.'
       }
-    }
-    if (!en.door) {
-      en.door = findLitPortal(bot, mcData, en.scan, recV) ||
-        (nearEnoughForClose() ? findLitPortal(bot, mcData, nearScan, recV) : null)
-      if (!ours(en.door)) { en.base.foreignPortal = xyzOf(en.door.origin); en.door = null }
     }
   }
   en.lit = null
   if (!en.door) {
     const obs = bot.findBlocks({ matching: [mcData.blocksByName[FRAME_BLOCK].id], maxDistance: en.scan, count: 64 })
-    const frames = findFrames(en.read, obs)
+    const read = p => visibleCell(bot, p)
+    const frames = findFrames(read, obs.filter(p => read(p)?.name === FRAME_BLOCK))
     if (frames.some(f => !f.lit) && IGNITERS.some(n => itemNamed(bot, n))) {
       en.lit = await portal(session, ctl, { scan: en.scan, timeoutSeconds: Math.max(20, Math.round((en.deadline - gameClock.now()) / 1000)) })
-      en.door = findLitPortal(bot, mcData, en.scan)
+      en.door = findDoor(en.scan)
     }
   }
   if (!en.door) {
@@ -365,6 +366,27 @@ async function enFind (en: EnterRun) {
         (en.from === 'overworld' ? '. Построить: mc_portal mode=build.' : '. Портал прибытия мог погаснуть от гаста — зажечь огнивом: mc_portal mode=build рядом с рамой.')
     }
   }
+}
+
+// Рама за стеной: расстояние до записи не даёт права войти. Проверка
+// двери повторяется в enFind после подхода, в том числе при неполном пути.
+async function approachHomePortal (en: EnterRun, target) {
+  const { bot, session, ctl, p } = en
+  const { gotoNether } = require('./nav') as typeof import('./nav')
+  const strict = session.surfaceStrict || session.gotoArena
+  const restore = p.ironOk === false
+    ? (require('../fortress/legs') as typeof import('../fortress/legs')).protectBastionTravelPick(bot, en.mcData, ctl)
+    : null
+  try {
+    const path = await gotoNether(session, ctl, target, en.deadline, {
+      range: 1, viaTrail: true, maxFallHp: 0,
+      allowDig: !strict && bot.pathfinder.movements?.canDig !== false,
+      allowHandDig: !strict && !bot.inventory.items().some(i => /_pickaxe$/.test(i.name)),
+      allowPlace: !strict
+    })
+    en.base.walked = path
+    return { ...path, error: path.reason ?? path.status }
+  } finally { restore?.() }
 }
 
 async function enThreshold (en: EnterRun) {

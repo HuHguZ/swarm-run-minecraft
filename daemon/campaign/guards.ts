@@ -9,7 +9,7 @@ import { have, y, dim, RAW, FOOD, planksFor, portalFar, hungerOnlyCook } from '.
 import { sense, refresh, readMemory } from './observe'
 import { canWorkAtNight } from './stages/table'
 import { act } from './act'
-import { afterRefuge, refugeRun, waitDugOut, markSealedBurrow, inSealedBurrow, parseDryLedge, markFallingCeiling, nearFallingCeiling, markDryEscapeFire, recentDryEscapeFire } from './danger'
+import { defenseOwnsBody, afterRefuge, refugeRun, waitDugOut, markSealedBurrow, inSealedBurrow, parseDryLedge, markFallingCeiling, nearFallingCeiling, markDryEscapeFire, recentDryEscapeFire } from './danger'
 import { homeLeash, walkAway, goToward, returnFromNether } from './travel'
 import { craft, ensurePick } from './kit'
 import { makeBed, cook, quickHunt } from './food'
@@ -20,6 +20,7 @@ async function rest (minHp = 16) {
   setResting(true)
   try {
     await sense()
+    if (state.tactics?.owner && defenseOwnsBody()) return
     if (sit.buried) await waitDugOut()
     if (sit.inLava) {
       log('я в лаве — сначала выход из лавы, а не нора/уборка/ход')
@@ -135,37 +136,26 @@ async function rest (minHp = 16) {
       const noPickUndergroundCrowd = !sit.surface && !hasDigPick && boxBlocksHere >= 6 && (sit.foes ?? 0) >= 2 && (state.health ?? 20) <= 10
       let pitSealed = false
       if ((((state.health ?? 20) <= 8 && rangedFoe && !shieldHere) || noPickUndergroundCrowd) && !sit.inWater && dim() === 'overworld' && !died) {
-        // W206 (w205-l3/s3,s4 cave Skeleton y=17..22): underground with >=6 blocks & clear cell, seal instant shelter(box) BEFORE slow shelter(enter)!
-        if (!sit.surface && rangedFoe && !shieldHere && boxBlocksHere >= 6 && !mobInCellHere) {
-          log(`мало хп (${Math.round(state.health ?? 0)}) в пещере при стрелке (${rangedFoe.name}) — мгновенная коробка (box) до норы`)
-          const bxCave = await act('shelter', { mode: 'box' })
-          if (!died && (typeof closedShelter === 'function' ? closedShelter(bxCave) : !!(bxCave && bxCave.detail && bxCave.detail.sealed))) {
-            if (typeof markSealedBurrow === 'function') markSealedBurrow()
+        // Одна попытка каждого доступного укрытия. При смене владельца
+        // оставшиеся действия больше не относятся к исходному наблюдению.
+        const dig = hasDigPick && !closeMeleeFoe && rangedFoe && !shieldHere
+        const box = boxBlocksHere >= 6 && !mobInCellHere && (!sit.surface || !dig)
+        const options = [...(box ? [{ mode: 'box' }] : []), ...(dig ? [{ mode: 'enter', depth: 2 }] : [])]
+        for (const option of options) {
+          log(`мало хп (${Math.round(state.health ?? 0)}) при ${rangedFoe?.name || 'толпе'} — укрытие ${option.mode}`)
+          const shelter = await act('shelter', option)
+          if (died || shelter?.status === 'interrupted' || shelter?.code === 'TACTICAL') return
+          if (closedShelter(shelter)) {
+            markSealedBurrow()
             pitSealed = true
+            break
           }
         }
-        if (!pitSealed && !died && hasDigPick && !closeMeleeFoe && rangedFoe && !shieldHere) {
-          log(`мало хп (${Math.round(state.health ?? 0)}) при стрелке (${rangedFoe.name}) без щита — сначала закрытая нора под ноги`)
-          const sh = await act('shelter', { mode: 'enter', depth: 2 })
-          if (!died && (typeof closedShelter === 'function' ? closedShelter(sh) : !!(sh && sh.detail && sh.detail.sealed))) {
-            if (typeof markSealedBurrow === 'function') markSealedBurrow()
-            pitSealed = true
-          }
-        } else if (!pitSealed && !died) {
-          if (boxBlocksHere >= 6 && !mobInCellHere) {
-            log(`мало хп (${Math.round(state.health ?? 0)}) при ${closeMeleeFoe ? 'враге в упор' : 'отсутствии кирки'} — быстрая коробка (box), не открытое бегство/яма`)
-            const bx = await act('shelter', { mode: 'box' })
-            if (!died && (typeof closedShelter === 'function' ? closedShelter(bx) : !!(bx && bx.detail && bx.detail.sealed))) {
-              if (typeof markSealedBurrow === 'function') markSealedBurrow()
-              pitSealed = true
-            }
-          }
-          if (!pitSealed && !died) {
-            log(`мало хп (${Math.round(state.health ?? 0)}) — ${mobInCellHere ? 'моб в клетке' : 'коробка/нора не вышли'}, рву дистанцию (flee)`)
-            await act('flee', { timeoutSeconds: 15 })
-            await sense()
-            pitSealed = true
-          }
+        if (!pitSealed && !died && !dig) {
+          log(`мало хп (${Math.round(state.health ?? 0)}) — ${mobInCellHere ? 'моб в клетке' : 'укрытие не вышло'}, рву дистанцию (flee)`)
+          await act('flee', { timeoutSeconds: 15 })
+          await sense()
+          pitSealed = true
         }
       }
       if (dim() === 'the_nether' && !sit.inLava && (state.health ?? 20) <= 11 && !died) {
@@ -176,7 +166,11 @@ async function rest (minHp = 16) {
         const stillOnFire = (sit.onFire || state.onFire) && !(state.fireResistance || (state.tactics && state.tactics.state && state.tactics.state.fireResistance))
         const rangedFireFoe = /^(blaze|ghast)$/.test(String(firstFoe.name || '')) ||
           order.some(o => o && /^(blaze|ghast)$/.test(String(o.name || '')))
-        const unclosableParapet = (sit.work && sit.work.floor === false) || (sit.surface === true && (sit.foes ?? 0) >= 5)
+        // W207 (w206-l25/s3@14.6m: blaze() exited at hp=9 under 9 Blazes with 124 blocks -> unclosableParapet skipped
+        // shelter(box) and died in open flee on the spot): only treat surface+>=5 foes as unclosableParapet at critical
+        // 1-shot hp<=6 (preserving W196-3 at hp=5); at hp 7..11 with solid floor & >=6 blocks, seal instant shelter(box) first!
+        const unclosableParapet = (sit.work && sit.work.floor === false) ||
+          (sit.surface === true && (sit.foes ?? 0) >= 5 && (state.health ?? 20) <= 6)
         let boxBlockedCell = mobInCellHere || unclosableParapet
         if (!boxBlockedCell && (state.health ?? 20) <= 11 && (sit.foes ?? 0) >= 2 && rangedFireFoe && boxBlocksHere >= 6) {
           log(`в Аду мало хп (${Math.round(state.health ?? 0)}) под огнём (${sit.foes} врагов) — мгновенная коробка (box), не долгий ne_burrow`)
@@ -239,12 +233,13 @@ async function rest (minHp = 16) {
         const preferStay = (state.health ?? 20) <= 8 && !sit.surface && dim() === 'overworld' && canHealInside && !!rangedFoe && !shieldHere
         const rf = await refugeRun(`мало хп (${Math.round(state.health ?? 0)}), врагов ${sit.foes}`, preferStay ? { stayIn: true } : {})
         const rfCode = rf && (rf.code || rf.detail?.code)
-        if (rfCode === 'NO_FOOD') refugeNoFood = true
-        if (rf && (rf.status === 'interrupted' || rfCode === 'CORNERED' || rfCode === 'NO_BLOCKS' || rfCode === 'TACTICAL')) refugeFailed = true
+        if (rfCode === 'NO_FOOD' || rf?.detail?.code === 'NO_FOOD') refugeNoFood = true
+        refugeFailed = rf?.status === 'interrupted' || rfCode === 'TACTICAL' || rfCode === 'CORNERED' || rfCode === 'NO_BLOCKS'
       }
     }
     if (died || (state.health ?? 0) >= minHp) return
     await sense()
+    if (state.tactics?.owner && defenseOwnsBody()) return
     if (dim() === 'overworld' && !have(FOOD) && !have(RAW) && (state.food ?? 20) < 18 &&
         (!sit.night || state.playPolicy?.mode === 'speedrun')) {
       if (sit.night && (state.health ?? 20) <= 4) {
@@ -256,7 +251,13 @@ async function rest (minHp = 16) {
       // "сижу, пока не сгорят" and re-ran refugeRun in open air -> killed by Skeleton):
       // NEVER wait for dawn outside a confirmed sealed shelter (!sit.work?.sealed) or right after refuge failed!
       // W181 (w180-l3 s3@68.8m): inSealedBurrow is a function, not a boolean — call it so open caves aren't treated as sealed!
-      const sealedShelterNow = !!(sit.work && sit.work.sealed === true) || (typeof inSealedBurrow === 'function' ? !!inSealedBurrow() : (typeof inSealedBurrow !== 'undefined' && !!inSealedBurrow))
+      const sealedShelterNow = sit.work?.sealed === true || (typeof inSealedBurrow === 'function' && inSealedBurrow())
+      if (refugeNoFood && sealedShelterNow && !refugeFailed) {
+        // Укрытие уже решило задачу защиты. Враги пропали из поля зрения
+        // за стеной. Это не подтверждение, что можно вскрывать потолок.
+        setRestIdleUntil(gameClock.now() + 60000)
+        return
+      }
       if (!sit.night && process.env.ND_REFUGE_SIT !== '0' && sit.foes > 0 && (state.health ?? 20) < 10 && !died) {
         if (sealedShelterNow && !refugeFailed) {
           log(`еды нет, рассвет, хп ${Math.round(state.health ?? 0)}, врагов рядом ${sit.foes} — сижу, пока не сгорят или уйдут`)
@@ -358,47 +359,30 @@ async function rest (minHp = 16) {
             log('под колонкой gravel/sand и не удалось уйти вбок ≥ 3 бл. — не лезу tunnel(up)/pillar в той же колонке')
             setRestIdleUntil(gameClock.now() + 15000)
           } else {
-            // Стлэс вверх (tunnel up, allowLowHp) + surface/pillar — ограниченный подъём к деревьям/животным.
-            // W173 (w172-l3 s2@39..55m: hp=2, 0 food, 0 blocks at y=-27 -> tunnel(up,10) reached y=-17 cleanly, then
-            // surface() refused "здоровья 2 — критически мало" -> trapped underground 16m until knocked into chasm):
-            // when hp<=4 with a pickaxe during calm daytime underground, keep stair-climbing via tunnel(up, allowLowHp:true)
-            // (which also harvests cobblestone blocks!) up to 3 legs toward y=60 instead of aborting on surface's hp<=4 gate!
+            // Цена подъёма зависит от инструмента. После каждого отрезка
+            // заново проверяем угрозу и полученное управление до нового шага.
             const towerBlocks = have(/^(cobblestone|cobbled_deepslate|netherrack|blackstone|dirt|stone|andesite|diorite|granite|tuff|basalt|sandstone|gravel)$|_planks$/)
-            let upFalling = false
-            const noteUpFalling = (res) => {
-              const s = String((res && res.detail && res.detail.stopped) || (res && res.error) || '')
-              if (/сверху сыплется блок|колонка gravel|sand/i.test(s)) {
-                upFalling = true
-                if (typeof markFallingCeiling === 'function' && state.pos) markFallingCeiling(state.pos)
-              }
-            }
-            if (hpNow <= 4 && have(/_pickaxe$/) > 0) {
-              for (let leg = 0; leg < 3 && !sit.surface && !died && !sit.night && (sit.foes ?? 0) === 0 && y() < 60 && have(/_pickaxe$/) > 0; leg++) {
-                const yBefore = y()
-                const upRes = await act('tunnel', { direction: 'up', length: 24, allowLowHp: true, timeoutSeconds: 120 })
-                noteUpFalling(upRes)
-                await sense()
-                if (upFalling || y() - yBefore < 2) break
-              }
-            } else if (hpNow <= 4 && have(/_pickaxe$/) === 0 && tacThreat === 0 && towerBlocks >= 4) {
-              // W175 (w174-l3 s4@81..126m WATCHDOG:food at y=7 with hp=1, 0 pickaxes, 1 plank, 800+ blocks):
-              // calm daytime underground with 0 pickaxes and tower blocks -> break overhead stone by hand and pillar out
-              // instead of aborting on stone and spinning wait(5s) for 45 min into WATCHDOG!
-              for (let leg = 0; leg < 2 && !sit.surface && !died && !sit.night && (sit.foes ?? 0) === 0 && y() < 60 && have(/_pickaxe$/) === 0; leg++) {
-                const yBefore = y()
-                const upRes = await act('tunnel', { direction: 'up', length: 16, allowLowHp: true, hand: true, timeoutSeconds: 180 })
-                noteUpFalling(upRes)
-                await sense()
-                if (upFalling || (upRes && /рядом враг|прерываю столб/i.test(String(upRes.detail && upRes.detail.stopped || '')))) break
-                if (y() - yBefore < 2) break
-              }
-            } else {
-              const handUp = have(/_pickaxe$/) === 0 && tacThreat === 0 && towerBlocks >= 4
-              const upRes = await act('tunnel', { direction: 'up', length: 10, allowLowHp: true, ...(handUp ? { hand: true, timeoutSeconds: 180 } : { timeoutSeconds: 90 }) })
-              noteUpFalling(upRes)
+            const withPick = have(/_pickaxe$/) > 0
+            const hand = !withPick && tacThreat === 0 && towerBlocks >= 4
+            const longClimb = hpNow <= 4 && (withPick || hand)
+            const legs = longClimb ? (hand ? 2 : 3) : 1
+            const length = longClimb ? (hand ? 16 : 24) : 10
+            const timeoutSeconds = hand ? 180 : longClimb ? 120 : 90
+            const climbClear = () => !died && !sit.surface && !sit.night && !sit.inWater && !(sit.foes > 0) &&
+              (state.tactics?.threatLevel ?? 0) < (hand ? 1 : 2)
+            let falling = false
+            for (let leg = 0; leg < legs && climbClear() && (!longClimb || y() < 60); leg++) {
+              if (withPick !== (have(/_pickaxe$/) > 0)) break
+              const yBefore = y()
+              const up = await act('tunnel', { direction: 'up', length, allowLowHp: true, ...(hand ? { hand: true } : {}), timeoutSeconds })
               await sense()
+              const stopped = String(up?.detail?.stopped || up?.error || '')
+              if (up?.status === 'interrupted' || up?.code === 'TACTICAL' || /рядом враг|прерываю столб/i.test(stopped)) return
+              falling = /сверху сыплется блок|колонка gravel|sand/i.test(stopped)
+              if (falling && typeof markFallingCeiling === 'function' && state.pos) markFallingCeiling(state.pos)
+              if (falling || y() - yBefore < 2) break
             }
-            if (!sit.surface && !died && !upFalling) await act('surface', { targetY: Math.max(y() + 8, 63), timeoutSeconds: 60, preferPillar: true })
+            if (climbClear() && !falling) await act('surface', { targetY: Math.max(y() + 8, 63), timeoutSeconds: 60, preferPillar: true })
             await sense()
           }
           if (!died && sit.surface && !sit.night && (sit.foes ?? 0) === 0 && (state.health ?? 20) >= 10) {
@@ -423,10 +407,11 @@ async function rest (minHp = 16) {
     // before eating -> killed by Phantom): at critical 1-shot HP (<=4) below regen threshold (food<18) with no
     // cooked food, skip open cooking and eat safe raw food immediately so natural regen activates right away!
     const safeRawFood = have(/^(beef|porkchop|mutton|rabbit|cod|salmon|carrot|potato|melon_slice|sweet_berries|glow_berries|apple|bread|dried_kelp)$/) > 0
-    const urgentRawEat = dim() === 'overworld' && (state.health ?? 20) <= 4 && (state.food ?? 20) < 18 && !have(FOOD) && safeRawFood
-    if (have(RAW) && !urgentRawEat && !sit.foes && !sit.onFire && !sit.inLava && ((state.tactics?.threatLevel ?? 0) < 1 || hungerOnlyCook()) &&
+    const forRegen = !!state.tactics?.state?.cookMs && hungerOnlyCook()
+    const urgentRawEat = dim() === 'overworld' && (state.health ?? 20) <= 4 && (state.food ?? 20) < 18 && !have(FOOD) && safeRawFood && !forRegen
+    if (have(RAW) && !urgentRawEat && !sit.foes && !sit.onFire && !sit.inLava && ((state.tactics?.threatLevel ?? 0) < 1 || forRegen || hungerOnlyCook()) &&
         !(dim() === 'the_nether' && (have(FOOD) >= 4 || (state.health ?? 20) < 12)) &&
-        !(routeHealing && process.env.ND_ROUTE_ENTERHEAL !== '0')) await cook()
+        !(routeHealing && process.env.ND_ROUTE_ENTERHEAL !== '0')) await cook(forRegen ? { reserveHunger: 18 - state.food } : {})
     // W169 (w168-l3-fullrun s4@31.8m: hp=4, food=18 on night surface under Skeleton -> open eat {} -> DIED)
     // + W170 (w169-l3-fullrun s4@24.6m: hp=6, food=6 after refuge NO_FOOD with only raw chicken -> open eat {} -> DIED):
     // at critical hp<=6 under live foes, OR at hp<=8 on exposed night surface when food>=18 already enables

@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { navigationMode } from './fixtures/navigation'
 import assert from 'node:assert/strict'
 
 // ND_GRAPH2_OPEN_WALK (поток graph2 sr27): отрезок поиска без золотой вещи — ногами, пока пиглинов не видно и не слышно;
@@ -10,7 +11,7 @@ const stub = (rel: string, exports: Record<string, unknown>) => {
 const calls: string[] = []
 let seen: any[] = []
 let boreMoved = 16
-stub('../src/nether-cover', { closedBore: async () => { calls.push('cover'); return { ok: boreMoved > 0, moved: boreMoved, dug: 2, why: boreMoved ? undefined : 'на открытом: ни вниз, ни в стену — закрылся на месте' } } })
+stub('../src/nether-cover', { mouthThreat: () => null, closedBore: async () => { calls.push('cover'); return { ok: boreMoved > 0, moved: boreMoved, dug: 2, why: boreMoved ? undefined : 'на открытом: ни вниз, ни в стену — закрылся на месте' } } })
 stub('../src/nether', { guarded: async () => { calls.push('walk'); return { ok: true } }, bore: async () => { calls.push('bore'); return { ok: true, dug: 30 } } })
 stub('../src/bastion/take-gold-block', { goldWorn: () => false })
 stub('../src/perception/eyes', { entities: () => seen })
@@ -32,7 +33,8 @@ const run = async (env: string | undefined) => {
   return calls.slice()
 }
 
-test('graph2 open walk: без золота и без пиглинов — ногами; без флага — закрытый штрек, как прежде', async () => {
+test('graph2 legacy без золота и без пиглинов идёт ногами с флагом открытого хода', async t => {
+  navigationMode(t, false, 'rsg')
   seen = []
   assert.deepEqual(await run(undefined), ['cover'])
   assert.deepEqual(await run('1'), ['walk'])
@@ -44,7 +46,19 @@ test('graph2 open walk: без золота и без пиглинов — но�
   biome = 'soul_sand_valley'
 })
 
-test('graph2 open walk: пиглин на виду в 24 — штрек и с флагом; брут — штрек', async () => {
+test('Nav RSG сравнивает открытый маршрут и копку даже без золота и при большом запасе кирок', async t => {
+  navigationMode(t, true, 'rsg')
+  seen = []
+  for (const terrain of ['soul_sand_valley', 'nether_wastes', 'crimson_forest']) {
+    biome = terrain
+    assert.deepEqual(await run(undefined), ['walk'])
+    assert.deepEqual(await run('1'), ['walk'])
+  }
+  biome = 'soul_sand_valley'
+})
+
+for (const nav of ['0', '1']) test('Видимый близкий пиглин или брут требует укрытия, ND_USE_NAV=' + nav, async t => {
+  navigationMode(t, nav === '1', 'rsg')
   seen = [{ seen: true, name: 'piglin', dist: 12 }]
   assert.deepEqual(await run('1'), ['cover'])
   seen = [{ seen: true, name: 'piglin_brute', dist: 30 }]
@@ -72,8 +86,9 @@ test('graph2 stone way: камень кирок по пути — только �
   } finally { delete process.env.ND_GRAPH2_STONE_WAY }
 })
 
-test('graph2 cover stall: два штрека без шага с клетки — третий не копает, пока тело не сдвинулось', async () => {
-  seen = []; boreMoved = 0
+for (const nav of ['0', '1']) test('Два закрытых штрека без шага при видимой угрозе, ND_USE_NAV=' + nav, async t => {
+  navigationMode(t, nav === '1', 'rsg')
+  seen = [{ name: 'hoglin', seen: true, dist: 8 }]; boreMoved = 0
   process.env.ND_GRAPH2_COVER_STALL = '1'
   try {
     for (let i = 0; i < 3; i++) await run(undefined)

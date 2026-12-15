@@ -2,7 +2,7 @@
 // Мост к стратегии (src/campaign/intelligence): наблюдение для графа и исполнение его команд.
 import { EYES_NEED, BEDS_END, END_PREP_PRICE } from './flags'
 import { call, sleep } from './rpc'
-import { T0, stage, strategyInterrupted, state, sit, died, known, netherExplored, quickHuntAt, lavaSourceKnown, nearEmptySkySurvey,
+import { T0, stage, strategyInterrupted, state, sit, died, known, netherExplored, quickHuntAt, lavaSourceKnown, nearEmptySkySurvey, emptySkySurveys,
   routeDeadline, routeStructureSeconds, bastionGoldDug, bastionIngotsTraded, barterZero, setBarterZero, setBastionIngotsTraded,
   setQuickHuntAt, setRouteDeadline, setRouteStructureSeconds, setStage, setStrategyExecuting, setStrategyInterrupted,
   setStrategyTail } from './state'
@@ -11,7 +11,7 @@ import { have, dim, foodUnits, lighter, fireResNow, fireResReady } from './queri
 import { sense, refresh, readMemory, bState } from './observe'
 import { STAGES, READY, DONE, stageRun } from './stages/table'
 import { EXIT_KIT, pendingExitFrame, obsShort, eyesWant, notePortalEyes, nextBastion, activeBastion, barterExhausted, barterSite,
-  bastionSearchWanted, bastionPearlsPending, netherRetryState, endermenSecondsPerPearl, bastionPriceChoice, netherSupply,
+  bastionSearchWanted, bastionPearlsPending, netherRetryState, endermenSecondsPerPearl, bastionPriceChoice, traderAccess, barterReserve, noteTrade, netherSupply,
   netherSupplyState, chestApproachReady, barterFlow } from './nether-plan'
 import { act } from './act'
 import { rest } from './guards'
@@ -43,14 +43,27 @@ async function intelligenceObservation () {
   await sense()
   await readMemory()
   graphFact('nether_ready', READY.nether())
+  graphFact('lava_source', known.lava ? lavaSourceKnown === true : null)
   if (known.foodReturnSeconds || graphFacts.food_return_seconds) graphFact('food_return_seconds', known.foodReturnSeconds || 0)
   if (Number.isFinite(sit.tod)) graphFact('tod', sit.tod)
   graphFact('nether_portal', !!known.netherPortal)
   if (known.netherPortal && Number.isFinite(known.netherPortal.x) && Number.isFinite(known.netherPortal.z)) {
     graphFact('nether_portal_position', { x: known.netherPortal.x, y: known.netherPortal.y ?? 64, z: known.netherPortal.z })
   }
-  if (process.env.ND_OW_DEEP_LAVA === '1') graphFact('deep_lava_pick_swings', sit.pickLeft ?? 0)
-  graphFact('nether_tools_ready', netherSupply.netherToolsReady(netherSupplyState()))
+  if (process.env.ND_OW_DEEP_LAVA === '1') {
+    graphFact('deep_lava_pick_swings', sit.pickLeft ?? 0)
+    // Обзор со старта и во время других навыков тоже оплачен. Обзор и
+    // переход разведки могут совпадать, не суммируем их как независимые.
+    graphFact('lava_empty_searches', Math.max(lavaEmptySearches, emptySkySurveys.length))
+  }
+  if (died || dim() !== 'the_nether') {
+    if (typeof netherToolsDryStreak === 'number') netherToolsDryStreak = 0
+    if (typeof netherToolsDeferredUntil === 'number') netherToolsDeferredUntil = 0
+    if (typeof fortressDryBeforeBastion === 'number') fortressDryBeforeBastion = 0
+  }
+  const toolsDeferred = dim() === 'the_nether' && !died && have(/_pickaxe$/) > 0 &&
+    typeof netherToolsDeferredUntil === 'number' && gameClock.now() < netherToolsDeferredUntil
+  graphFact('nether_tools_ready', netherSupply.netherToolsReady(netherSupplyState()) || toolsDeferred)
   graphFact('nether_wood_seen', !!netherSupplyState().woodAt)
   graphFact('nether_pick_swings', sit.pickLeft ?? 0)
   graphFact('fortress_explored', netherExplored)
@@ -88,7 +101,11 @@ async function intelligenceObservation () {
   graphFact('end_ready', DONE.endkit())
   graphFact('endermen_seconds_per_pearl', Math.round(endermenSecondsPerPearl()))
   const activeB = activeBastion()
-  const carriedGoldReady = have('gold_ingot') + 9 * have('gold_block') >= 8 && !barterExhausted()
+  const traderSeen = dim() === 'the_nether' && Number.isFinite(sit.traderDistance)
+  graphFact('barter_trader_seen', traderSeen)
+  const reservedGold = dim() === 'the_nether' ? barterReserve() : 0
+  graphFact('barter_armor_reserve', reservedGold, 'inferred')
+  const carriedGoldReady = have('gold_ingot') + 9 * have('gold_block') > reservedGold && (traderSeen || !barterExhausted())
   // W201 (w200-l25/slot-3@1.2..47m: крепость в 53 бл., но FindBastions увёл на 159 бл. на 45 мин):
   // если при известной крепости и нехватке стержней поиск бастиона уже дал сухой проход, временно откладываем
   // поиск бастиона на 6 мин (bastions_exhausted=true, bastion=false), чтобы граф сразу забрал стержни в крепости.
@@ -102,6 +119,9 @@ async function intelligenceObservation () {
   // или все бастионы spent (nextBastion() === null) — не держим устаревший fact bastion=true (оставляем unknown при поиске или false).
   const bridgeDeferred = !!(candidateNext && (bState(candidateNext).bridgeDeferredUntil || 0) > gameClock.now())
   const next = activeB || (carriedGoldReady ? candidateNext : (bridgeDeferred ? null : candidateNext))
+  graphFact('barter_setup_seconds', traderAccess(next).setupSeconds, 'inferred')
+  const history = next && bState(next)
+  graphFact('barter_delivery', history?.payouts ? barterFlow.deliveryEstimate(history.delivered, history.payouts) : null, 'inferred')
   graphFact('bastion_chest_tools_ready', chestApproachReady(next))
   if (next) {
     graphFact('bastion', true, 'map')
@@ -126,11 +146,13 @@ let seekTacPos = null
 let seekTacCount = 0
 let lastBlazeFarmPos = null
 let lastBlazeFarmAt = 0
-let homeStallCount = 0
-let homeStallPos = null
-let homeStallKey = ''
-let homeStallCooldownUntil = 0
-let homeStallBestDist = Infinity
+let homeStall: {
+  pos: { x: number; y: number; z: number }
+  key: string
+  bestDist: number
+  count: number
+  until: number
+} | null = null
 let homeStallSupplyTriedAt = 0
 const bastionEmptyHits = new Map()
 const bastionDryTotal = new Map()
@@ -138,6 +160,9 @@ let bastionSearchWithFortressDry = 0
 let bastionSearchWithFortressDeferUntil = 0
 let fortressExitAngleIdx = 0
 let fortressBastionEscapeStreak = 0
+let fortressDryBeforeBastion = 0
+let netherToolsDryStreak = 0
+let netherToolsDeferredUntil = 0
 let peakDescentAttempt = 0
 // W164 + W185 + W193 (w163-l3 s1@57..90м, w184-l3 s1@148м gold×72, w184-l25 s1@52м gold×14, w192-l25 s4@32..75м gold×27):
 // при застревании seek на piglin_brute / «пиглинов не нашёл» реально смещаемся на 40 бл.:
@@ -304,7 +329,43 @@ async function executeStrategy (command, signal) {
       setRouteStructureSeconds(search.spentMs / 1000)
       if (search.blocked) return { outcome: 'FAILURE', reason: 'путь поиска построек заблокирован до исчерпания бюджета', events: [] }
     } else if (skill === 'netherTools') {
+      // W207 (w206-l3/slot-4@79..101m: 22 мин цикла AcquireNetherTools с oak_planks×3 + stick×1 / stick×5 + камнем):
+      // если в рюкзаке УЖЕ есть камень/чернит (>=3) и палки/доски (>=2), сразу крафтим stone_pickaxe на месте,
+      // а после 2 сухих отказов replenishNetherSupply при наличии хоть 1 кирки откладываем на 5 мин вместо 20× цикла.
+      const picksBefore = have(/_pickaxe$/)
+      const stoneCount = () => have('cobblestone') + have('cobbled_deepslate') + have('blackstone')
+      const canTable = () => have('crafting_table') > 0 || have(/_planks$/) >= 4
+      if (!died && !strategyInterrupted && dim() === 'the_nether' && stoneCount() >= 3 && canTable()) {
+        if (have('stick') < 2 && have(/_planks$/) >= 2) {
+          await craft('stick', 4)
+          await refresh()
+        }
+        while (!died && !strategyInterrupted && have('stone_pickaxe') < 2 && have('stick') >= 2 && stoneCount() >= 3 && canTable()) {
+          const beforeSp = have('stone_pickaxe')
+          await craft('stone_pickaxe', 1)
+          await refresh()
+          if (have('stone_pickaxe') <= beforeSp) break
+        }
+        if (have('stone_pickaxe') > 0 && netherSupply.netherToolsReady(netherSupplyState())) {
+          if (typeof netherToolsDryStreak === 'number') netherToolsDryStreak = 0
+          if (typeof netherToolsDeferredUntil === 'number') netherToolsDeferredUntil = 0
+          return { outcome: 'SUCCESS', events: [] }
+        }
+      }
       const supply = await replenishNetherSupply()
+      await refresh()
+      const picksGained = have(/_pickaxe$/) > picksBefore
+      if (supply.ready || picksGained) {
+        if (typeof netherToolsDryStreak === 'number') netherToolsDryStreak = 0
+        if (typeof netherToolsDeferredUntil === 'number') netherToolsDeferredUntil = 0
+      } else if (!supply.interrupted && !died && dim() === 'the_nether') {
+        if (typeof netherToolsDryStreak === 'number') netherToolsDryStreak++
+        if (typeof netherToolsDryStreak === 'number' && netherToolsDryStreak >= 2) {
+          if (typeof netherToolsDeferredUntil === 'number') netherToolsDeferredUntil = gameClock.now() + 300000
+          netherToolsDryStreak = 0
+          log(`инструменты Ада: 2× сухой отказ пополнения (кирок ${have(/_pickaxe$/)}) — откладываю AcquireNetherTools на 5 мин`)
+        }
+      }
       if (!supply.ready) return { outcome: supply.interrupted ? 'INTERRUPTED' : 'FAILURE', reason: supply.reason, events: [] }
     } else if (skill === 'bastionSupply') {
       // ND_BAST_GOLD_ON: ботинки до торга — граф ведёт шаги плана подряд, мимо loopSelect (R2-P слот 14: 27 слитков → seek без брони).
@@ -328,7 +389,7 @@ async function executeStrategy (command, signal) {
       setStage('cast')
       setRouteDeadline(gameClock.now() + budget * 1000)
       try {
-        const result = await runDeepLava({ now: () => gameClock.now(), stopped: () => died || strategyInterrupted || signal.aborted,
+        const result = await runDeepLava({ survey: known.tunnelSurvey, now: () => gameClock.now(), stopped: () => died || strategyInterrupted || signal.aborted,
           position: () => state.pos, portal: () => !!known.portal, water: () => have('water_bucket') > 0, prepare: spares, act, hear: process.env.ND_OW_HEAR !== '0',
           cast: async params => { const r = await castForKit(params); await readMemory(); return r } }, budget)
         log(`глубокая лава: ${result}`)
@@ -357,7 +418,7 @@ async function executeStrategy (command, signal) {
       const viewed = cell()
       if (viewed && !lavaScoutCells.has(viewed)) { lavaScoutCells.add(viewed); lavaScoutViews++ }
       graphFact('lava_scout_views', lavaScoutViews)
-      if (process.env.ND_OW_DEEP_LAVA === '1' && (lavaScoutViews > scoutViewsBefore || alreadyEmptyHere) && !known.lava && !died && !strategyInterrupted) {
+      if (process.env.ND_OW_DEEP_LAVA === '1' && lavaScoutViews > scoutViewsBefore && !known.lava && !died && !strategyInterrupted) {
         lavaEmptySearches++
         graphFact('lava_empty_searches', lavaEmptySearches)
       }
@@ -390,18 +451,17 @@ async function executeStrategy (command, signal) {
       const invHomeKey = () => [have(/^(wooden|stone)_pickaxe$/), have(/^(iron|diamond|netherite)_pickaxe$/),
         have(/_(log|stem|wood|hyphae)$/), have(/_planks$/), have('obsidian'), lighter() ? 1 : 0].join(':')
       const portalDistOf = p => (known.netherPortal && p && Number.isFinite(known.netherPortal.x) && Number.isFinite(known.netherPortal.z))
-        ? Math.hypot(p.x - known.netherPortal.x, p.z - known.netherPortal.z) : null
+        ? Math.hypot(p.x - known.netherPortal.x, p.z - known.netherPortal.z,
+          Number.isFinite(p.y) && Number.isFinite(known.netherPortal.y) ? p.y - known.netherPortal.y : 0) : null
       const curPortalDist = portalDistOf(state.pos)
-      const movedCloserToPortal = curPortalDist !== null && Number.isFinite(homeStallBestDist) && curPortalDist <= homeStallBestDist - 12
-      const movedNoPortal = curPortalDist === null && homeStallPos && state.pos &&
-        Math.hypot(state.pos.x - homeStallPos.x, state.pos.y - homeStallPos.y, state.pos.z - homeStallPos.z) >= 8
-      if (dim() !== 'the_nether' || movedCloserToPortal || movedNoPortal || (homeStallKey && invHomeKey() !== homeStallKey)) {
-        homeStallCount = 0; homeStallPos = null; homeStallKey = ''; homeStallCooldownUntil = 0; homeStallBestDist = Infinity
+      if (homeStall) {
+        const { pos, key, bestDist } = homeStall
+        const closer = curPortalDist !== null ? curPortalDist <= bestDist - 12
+          : state.pos && Math.hypot(state.pos.x - pos.x, state.pos.y - pos.y, state.pos.z - pos.z) >= 8
+        if (dim() !== 'the_nether' || closer || invHomeKey() !== key) homeStall = null
       }
-      // W191 + W195 + W201 (w190-l3 s1@69м, w194-l3 s4@43..123м, w200-l25 s1@26..75м 52 мин без кирки с iron_ingot×7 и gold_ingot×10):
-      // после 2 подряд отказов без приближения к порталу (>=8 бл.) ставим 90с кулдаун; при 0 кирок снимаем паузу малого бартера
-      // и пробуем собрать кирку на месте в Аду (replenishNetherSupply), чтобы не крутиться 52 мин вдали от портала.
-      if (isSupplyReturn && dim() === 'the_nether' && homeStallCooldownUntil > gameClock.now()) {
+      // После двух попыток без продвижения пересматриваем снабжение на месте.
+      if (isSupplyReturn && homeStall && homeStall.until > gameClock.now()) {
         if (typeof barterSmallCooldownUntil === 'number' && barterSmallCooldownUntil > 0) {
           barterSmallCooldownUntil = 0
           barterSmallCooldownPos = null
@@ -418,15 +478,13 @@ async function executeStrategy (command, signal) {
             await refresh()
           } catch {}
           if (have(/_pickaxe$/) > 0) {
-            homeStallCount = 0; homeStallPos = null; homeStallKey = ''; homeStallCooldownUntil = 0; homeStallBestDist = Infinity
+            homeStall = null
             return { outcome: 'INTERRUPTED', reason: 'кирка восстановлена на месте в Аду — перепланирую без возврата домой', events: [] }
           }
         }
         log('возврат домой: 2× отказ без приближения к порталу — кулдаун 90с без пустого цикла')
         return { outcome: 'FAILURE', reason: 'возврат домой на паузе после отказов без приближения к порталу', events: [] }
       }
-      const startPos = state.pos ? { x: state.pos.x, y: state.pos.y, z: state.pos.z } : null
-      const distBefore = portalDistOf(startPos)
       // W192 (w191-l3 s3@49.7м): на критически малом хп (<=8) перед выходом из норы к порталу доедаем переносимую еду,
       // если не в лаве и не в огне, чтобы запустить регенерацию до вскрытия укрытия.
       if (isSupplyReturn && dim() === 'the_nether' && !died && !strategyInterrupted &&
@@ -437,9 +495,13 @@ async function executeStrategy (command, signal) {
       const foodTrip = isSupplyReturn && dim() === 'the_nether' &&
         foodReturnNeeded(foodUnits(), state.health ?? 20, state.food ?? 20)
       const left = gameClock.now()
+      let startPos = null
       try {
         if (SH_NETHER && known.stronghold && !known.endPortal && canLink() && !obsShort()) { await stageRun('stronghold')(); await refresh() }
-        if (dim() === 'the_nether' && !died && !pendingExitFrame()) await returnFromNether()
+        if (dim() === 'the_nether' && !died && !pendingExitFrame()) {
+          startPos = state.pos && { ...state.pos }
+          await returnFromNether()
+        }
       } finally {
         // W130/s5, W132/s8: после прерываний последний участок занимает меньше минуты.
         // Суммируем сами попытки, без пауз между ними. Переход мог успеть до отмены действия.
@@ -451,22 +513,25 @@ async function executeStrategy (command, signal) {
             log(`возврат за едой: ${foodUnits()} порц., ещё один путь туда и обратно ≈ ${Math.round(known.foodReturnSeconds)} с`)
           }
         } else delete known.foodReturnLegMs
-      }
-      if (dim() !== 'the_nether') {
-        homeStallCount = 0; homeStallPos = null; homeStallKey = ''; homeStallCooldownUntil = 0; homeStallBestDist = Infinity
-      } else if (!died && !strategyInterrupted) {
-        const moved = startPos && state.pos ? Math.hypot(state.pos.x - startPos.x, state.pos.y - startPos.y, state.pos.z - startPos.z) : 0
-        const distAfter = portalDistOf(state.pos)
-        const homeProgressed = distBefore !== null && distAfter !== null ? distAfter <= distBefore - 8 : moved >= 4
-        if (isSupplyReturn && !homeProgressed && state.pos) {
-          homeStallCount++
-          homeStallPos = { x: state.pos.x, y: state.pos.y, z: state.pos.z }
-          homeStallKey = invHomeKey()
-          if (distAfter !== null) homeStallBestDist = Math.min(homeStallBestDist, distAfter)
-          if (homeStallCount >= 2) homeStallCooldownUntil = gameClock.now() + 90000
-        } else if (homeProgressed) {
-          homeStallCount = 0; homeStallPos = null; homeStallKey = ''; homeStallCooldownUntil = 0; homeStallBestDist = Infinity
+
+        // Дистанция меняется и при перехвате тактикой. Исключение из навыка
+        // должно дойти до арбитра, а результат перемещения — остаться в памяти.
+        if (dim() !== 'the_nether' || died) homeStall = null
+        else if (startPos && state.pos) {
+          const { x, y, z } = state.pos
+          const before = portalDistOf(startPos), after = portalDistOf(state.pos)
+          const progressed = before !== null && after !== null ? after <= before - 8
+            : Math.hypot(x - startPos.x, y - startPos.y, z - startPos.z) >= 4
+          if (progressed) homeStall = null
+          else if (isSupplyReturn) {
+            const count = (homeStall?.count ?? 0) + 1
+            homeStall = { pos: { x, y, z }, key: invHomeKey(), count,
+              bestDist: Math.min(homeStall?.bestDist ?? Infinity, after ?? Infinity),
+              until: count >= 2 ? gameClock.now() + 90000 : 0 }
+          }
         }
+      }
+      if (dim() === 'the_nether' && !died && !strategyInterrupted) {
         return { outcome: 'FAILURE', reason: 'выход из Ада не завершён', events: [] }
       }
     }
@@ -487,21 +552,36 @@ async function executeStrategy (command, signal) {
       if (!bread || !(await craft('bread', bread.count))) return { outcome: 'FAILURE', reason: 'хлеб из принесённых ингредиентов не подтверждён', events: [] }
     }
     else if (skill === 'piglinBarter') {
+      if (process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg' && process.env.ND_BARTER_SEEK !== '0') {
+        // The graph already compared mining, trading and hunting. A dry search
+        // returns its measured price instead of opening a second path planner.
+        if (dim() !== 'the_nether' || died) return { outcome: 'FAILURE', reason: 'нет доступа к пиглинам', events: [] }
+        if (process.env.ND_BAST_GOLD_ON === '1') await goldUp()
+        if (strategyInterrupted) return { outcome: 'INTERRUPTED', events: [] }
+        if (died || dim() !== 'the_nether' || barterFlow.stock(state.inventory || {}) <= 0) {
+          return { outcome: 'FAILURE', reason: 'нет золота на обмен в Аду', events: [] }
+        }
+        const { result, spent } = await require('./stages/nether').seekOpenTrade(nextBastion() || activeBastion(), 360)
+        if (strategyInterrupted) return { outcome: 'INTERRUPTED', events: [] }
+        if (!spent) return { outcome: 'FAILURE', reason: result.detail?.stopped || result.error || 'нет подтверждённых сделок', events: [] }
+        return { outcome: 'SUCCESS', events: [] }
+      }
       // W189 (w188-l25 s1@15..67м: 49 мин бартера на 1 зол.бл. = 9 слитков при пустых seek):
       // при малом запасе золота (8..17 сл.) и >=2 пустых раундах подряд — 3-мин кулдаун на месте (<32 бл.),
       // чтобы граф сразу докопал остаток золота бастиона или пошёл в крепость; при росте золота >=18 или сдвиге >=32 бл. снимается.
       const totalGoldNow = have('gold_ingot') + 9 * have('gold_block')
+      const traderSeen = Number.isFinite(sit.traderDistance)
       const movedSinceSmallCooldown = !!(barterSmallCooldownPos && state.pos &&
         Math.hypot(state.pos.x - barterSmallCooldownPos.x, state.pos.z - barterSmallCooldownPos.z) >= 32)
-      if (totalGoldNow >= 18 || movedSinceSmallCooldown) {
+      if (traderSeen || totalGoldNow >= 18 || movedSinceSmallCooldown) {
         barterSmallCooldownUntil = 0
         barterSmallCooldownPos = null
       }
-      if (totalGoldNow >= 8 && totalGoldNow < 18 && gameClock.now() < barterSmallCooldownUntil) {
+      if (totalGoldNow > 0 && totalGoldNow < 18 && gameClock.now() < barterSmallCooldownUntil) {
         log(`бартер графа: кулдаун малого запаса (${totalGoldNow} сл.) активен — отдаю ход графу (добор золота/крепость)`)
         return { outcome: 'FAILURE', reason: 'бартер с малым золотом на кулдауне — добор золота/крепость', events: [] }
       }
-      if (totalGoldNow >= 8 && totalGoldNow < 18 && barterZero >= 2) {
+      if (!traderSeen && totalGoldNow > 0 && totalGoldNow < 18 && barterZero >= 2) {
         barterSmallCooldownUntil = gameClock.now() + 180000
         barterSmallCooldownPos = state.pos ? { x: state.pos.x, z: state.pos.z } : null
         setBarterZero(0)
@@ -511,7 +591,7 @@ async function executeStrategy (command, signal) {
       // W141 fix 7 + W164 (w163-l3 s1@57..90м): K пустых бартер-раундов подряд (stock>=18, ingotsTraded==0) —
       // меняем место РЕАЛЬНО (другой бастион или закрытый штрек на 40 бл. от бастиона/брута); bastion_site++ только
       // при подтверждённом сдвиге >=20 бл. или переключении бастиона, иначе не ломаем backoff графа.
-      const stall = barterStallWiring(barterZero, state.inventory || {})
+      const stall = !traderSeen && barterStallWiring(barterZero, state.inventory || {})
       if (stall) {
         const b = nextBastion() || activeBastion()
         graphFact('barter_stall', true)
@@ -573,10 +653,10 @@ async function executeStrategy (command, signal) {
       if (process.env.ND_BAST_GOLD_ON === '1' && dim() === 'the_nether') await goldUp()
       // W163: распаковываем все gold_block сразу до seek/barter, чтобы сливать всю добытую партию золота за 1 сессию без лишнего обхода.
       if (have('gold_block')) await craft('gold_ingot', 9 * have('gold_block'))
-      if (have('gold_ingot') < 8) return { outcome: 'FAILURE', reason: 'сервер не подтвердил восемь слитков для бартера', events: [] }
+      if (have('gold_ingot') <= 0) return { outcome: 'FAILURE', reason: 'сервер не подтвердил слитки для бартера', events: [] }
       // W199 (w198-l25/slot-4@37..55m: 18 мин без кирки с cobblestone×39 + stick×2 + crafting_table×1, т.к.
       // AcquireNetherTools выключен графом при gold>=8): восстанавливаем кирку до релокации и бартера.
-      if (dim() === 'the_nether' && !died && !strategyInterrupted && have(/_pickaxe$/) === 0 && typeof tryNetherPickRecovery === 'function') {
+      if (!traderSeen && dim() === 'the_nether' && !died && !strategyInterrupted && have(/_pickaxe$/) === 0 && typeof tryNetherPickRecovery === 'function') {
         await tryNetherPickRecovery()
         await refresh()
         if (died || strategyInterrupted || dim() !== 'the_nether') {
@@ -603,7 +683,7 @@ async function executeStrategy (command, signal) {
         const nearDugBastionAfterTac = !!(seekTacCount >= 1 && b && state.pos &&
           Number.isFinite(b.x) && Number.isFinite(b.z) &&
           Math.hypot(state.pos.x - b.x, state.pos.z - b.z) <= 44)
-        if (nearPrevTac || nearDugBastionAfterTac) {
+        if (!traderSeen && (nearPrevTac || nearDugBastionAfterTac)) {
           if (barterRelocateAttempt < 6 && !died && !strategyInterrupted && dim() === 'the_nether') {
             log(`бартер графа: прошлый seek прерван тактикой (${seekTacCount}× у ${seekTacPos ? `${Math.round(seekTacPos.x)},${Math.round(seekTacPos.z)}` : '?'}) — сначала ухожу закрытым штреком на 40 бл. наружу`)
             const moved = await relocateForBarter(b)
@@ -631,6 +711,7 @@ async function executeStrategy (command, signal) {
           const r = await act('pearls', { mode: 'seek', pearls: Math.max(0, eyesWant() - have('ender_eye')), timeoutSeconds: 360, ...(b ? { avoid: { x: b.x, z: b.z, r: 20 } } : {}) })
           await refresh()
           setBastionIngotsTraded(bastionIngotsTraded + (Number(r.detail?.spent) || 0))
+          if (b) noteTrade(bState(b), Number(r.detail?.spent) || 0, r.detail)
           log(`бартер графа: торг на открытом — слитков ${r.detail?.spent ?? 0}, жемчуг +${r.detail?.pearls ?? 0}; ${r.detail?.stopped || r.error || r.status}`)
           return r
         }
@@ -676,7 +757,7 @@ async function executeStrategy (command, signal) {
             relocateFailedHere = true
           }
         }
-        if (spent > 0 || wasInterrupted || died || dim() !== 'the_nether' || have('gold_ingot') + 9 * have('gold_block') < 8) {
+        if (spent > 0 || wasInterrupted || died || dim() !== 'the_nether' || have('gold_ingot') + 9 * have('gold_block') <= 0) {
           // W163/W164/W173: прерывание TACTICAL — не пустой раунд бартера; при успехе сбрасываем barterZero, seekTac и счётчик смещений.
           if (spent > 0) { setBarterZero(0); barterRelocateAttempt = 0; barterHomeAttempt = 0; barterPearlsFallbackFails = 0; barterSmallCooldownUntil = 0; barterSmallCooldownPos = null; seekTacCount = 0; seekTacPos = null }
           else if (!wasInterrupted && !died) setBarterZero(barterZero + 1)
@@ -791,6 +872,19 @@ async function executeStrategy (command, signal) {
           await refresh()
         }
         return { outcome: 'INTERRUPTED', reason: 'выход из зоны бастиона к крепости при FR/жемчуге — без карантина FindFortress', events: [] }
+      }
+      // W207 (w206-l3/slot-4@30..67m: 37 мин 9× FindFortress подряд при !known.bastion, каждый раз возвращая SUCCESS):
+      // после 2 подряд сухих проходов FindFortress без найденной крепости и без известного бастиона возвращаем FAILURE,
+      // чтобы граф переключился на FindBastions → BastionBarter, а не стачивал все кирки в одном регионе.
+      if (known.fortress || known.bastion || dim() !== 'the_nether' || died) {
+        if (typeof fortressDryBeforeBastion === 'number') fortressDryBeforeBastion = 0
+      } else if (!strategyInterrupted && !hasFrOrPearls && bastionSearchWanted()) {
+        if (typeof fortressDryBeforeBastion === 'number') fortressDryBeforeBastion++
+        if (typeof fortressDryBeforeBastion === 'number' && fortressDryBeforeBastion >= 2) {
+          fortressDryBeforeBastion = 0
+          log('поиск крепости: 2× сухой проход без известного бастиона — отдаю ход FindBastions')
+          return { outcome: 'FAILURE', reason: 'крепость не найдена за 2 сухих прохода — переключение на FindBastions', events: [] }
+        }
       }
     }
     else if (skill === 'nether') {

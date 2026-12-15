@@ -4,7 +4,7 @@
 // from fresh Overworld spawn all the way to KillDragon, verifying:
 // 1) Full spawn -> KillDragon progression with zero oscillation and zero false ReturnHomeForSupply on healthy kits;
 // 2) Healthy Nether kit stays in Nether (BastionBarter/FindFortress), while true pick depletion (pickSw=0, wood=0) cleanly routes ReturnHomeForSupply;
-// 3) Unified PiglinBarter seam threshold (gold >= 8) across speedrun.ts and barter-model.ts (gold=7 -> false/mine, gold=8 -> true/trade);
+// 3) Price trading on sight against a fresh search with the same carried gold.
 // 4) Transient TACTICAL interrupts during Nether/Stronghold strategies resume cleanly without permanently poisoning the strategy;
 // 5) 0-bed flexible End entry seam (FindStronghold -> PrepareEnd -> EnterEnd -> KillDragon) completes cleanly.
 import test = require('node:test')
@@ -161,7 +161,7 @@ function createCampaignSimEnv (initial: WorldState, opts: { interruptOnce?: Set<
             pearls: state.resources.pearls ?? 0, required: 12, gold: state.resources.gold, delivery: 0.9,
             timing: STD_TIMING, here: { gold: 0, travelSeconds: 0 }, endermenSecondsPerPearl: 60
           })
-          assert.equal(dec.action, 'trade', 'carried >= 8 gold at bastion must decide trade')
+          assert.equal(dec.action, 'trade', 'the trader is already at the mined site')
           state.resources.gold = 0
           state.inventory.gold_ingot = 0
           state.resources.pearls = 12
@@ -172,14 +172,16 @@ function createCampaignSimEnv (initial: WorldState, opts: { interruptOnce?: Set<
           setFact('blaze_allowed', true)
           break
         }
-        case 'PiglinBarter':
-          assert.ok((state.resources.gold ?? 0) >= 8, `PiglinBarter seam violation: called with gold=${state.resources.gold}`)
+        case 'PiglinBarter': {
+          const spent = state.resources.gold ?? 0
+          assert.ok(spent > 0, `PiglinBarter seam violation: called with gold=${state.resources.gold}`)
           state.resources.gold = 0
           state.inventory.gold_ingot = 0
           state.resources.pearls = Math.max(state.resources.pearls ?? 0, 12)
           state.inventory.ender_pearl = state.resources.pearls
-          setFact('bastion_traded', Number(state.facts.bastion_traded?.value ?? 0) + 8)
+          setFact('bastion_traded', Number(state.facts.bastion_traded?.value ?? 0) + spent)
           break
+        }
         case 'FindFortress':
           setFact('fortress', true)
           setFact('fortress_position', { x: -90, y: 64, z: 70 })
@@ -302,38 +304,25 @@ test('W159-SIM-2: healthy Nether kit never triggers ReturnHomeForSupply, while t
     `tool-depleted Nether state after AcquireNetherTools/FindBastions failure must route ReturnHomeForSupply, got: ${pDepleted.steps.map(s => s.id).join(' -> ')}`)
 })
 
-test('W159-SIM-3: unified PiglinBarter seam contract (gold < 8 blocked in speedrun + mine in barter-model; gold >= 8 enabled + trade)', () => {
-  const reg = speedrunRegistry({ eyes: 12, beds: 5 })
-  const barter = reg.get('PiglinBarter')!
-  assert.ok(barter)
-
-  const mk = (gold: number): WorldState => {
-    const s = freshSpawnWorld()
-    s.dimension = 'the_nether'
-    s.resources = { gold, food: 8, blocks: 64 }
-    s.inventory = { gold_ingot: gold }
-    s.facts.bastion = fact(true, 'observed', 0)
-    return s
+test('W159-SIM-3: the same stock is traded on sight and saved when a fresh search costs more', () => {
+  const state = {
+    pearls: 0, required: 11, delivery: 0.85, timing: STD_TIMING, here: null,
+    unsurveyed: { travelSeconds: 40, surveySeconds: 30, siteGold: KNOWN_SITE_GOLD },
+    endermenSecondsPerPearl: 900
   }
-
-  // At gold=7: speedrun.ts precondition MUST be false (matches strategy-bridge.ts:337 >= 8 gate!),
-  // and barter-model prefers mining unsurveyed known bastion instead of stalling on <8 scraps.
-  assert.equal(barter.preconditions(mk(7)), false, 'PiglinBarter precondition must be false at gold=7 (matches strategy-bridge >= 8)')
-  const d7 = barterPlan({
-    pearls: 0, required: 12, gold: 7, delivery: 0.9, timing: STD_TIMING, here: null,
-    unsurveyed: { travelSeconds: 40, surveySeconds: 30, siteGold: KNOWN_SITE_GOLD, reach: 1.0 },
-    endermenSecondsPerPearl: 600
-  })
-  assert.equal(d7.action, 'mine', 'at gold=7 with known unsurveyed bastion, barter-model must mine rather than trade scraps')
-
-  // At gold=8: BOTH speedrun.ts and barter-model agree to trade!
-  assert.equal(barter.preconditions(mk(8)), true, 'PiglinBarter precondition must be true at gold=8')
-  const d8 = barterPlan({
-    pearls: 0, required: 12, gold: 8, delivery: 0.9, timing: STD_TIMING, here: null,
-    unsurveyed: { travelSeconds: 40, surveySeconds: 30, siteGold: KNOWN_SITE_GOLD, reach: 1.0 },
-    endermenSecondsPerPearl: 600
-  })
-  assert.equal(d8.action, 'trade', 'at gold=8, barter-model must immediately trade paid-for ingots')
+  for (const gold of [4, 7, 8, 18, 44]) {
+    const seen = barterPlan({ ...state, gold, trader: { setupSeconds: 0 } })
+    const unknown = barterPlan({ ...state, gold, trader: { setupSeconds: STD_TIMING.switchSeconds } })
+    assert.equal(seen.action, 'trade')
+    assert.equal(unknown.action, 'mine')
+    for (const d of [seen, unknown]) {
+      const first = d.options.find(o => o.action === d.action)!
+      assert.equal(first.eSeconds, d.eSeconds)
+      assert.equal(first.pReach, d.pReach)
+      assert.equal(first.pBatch, d.pBatch)
+      assert.ok(first.pBatch! < first.pProgress! && first.pProgress! < first.pReach)
+    }
+  }
 })
 
 test('W159-SIM-4: transient TACTICAL interrupts on FindBastions and FindStronghold resume cleanly without poisoning strategy', async () => {

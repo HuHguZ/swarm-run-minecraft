@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 'use strict'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -84,7 +85,6 @@ test('W163-1: SL.plan caches cls/dig and solves w162-l3 s1 hoglin_stable chest p
 })
 
 test('W163-2: sgRoute promotes to live-guarded mid-breach after 3 fresh-opening stops when safe, never when goldless or brute near', async () => {
-  const src = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
   let brutePresent = false
   let capturedBreachOk: ((ck: string, nk: string) => boolean) | null = null
   let planCallCount = 0
@@ -124,33 +124,7 @@ test('W163-2: sgRoute promotes to live-guarded mid-breach after 3 fresh-opening 
       return { ok: false, done: 0, why: `новый проём после вскрытия у 8,6${idx},131; закладка да` }
     }
   }
-  const ctx = cjsContext({
-    process: { env: { ND_BASTION_HYP_FOCUS: '1' } },
-    planView: () => ({ cls: () => SL.SOLID, dig: () => 0.4, forget () {} }),
-    lowY: () => 33,
-    downPillar: async () => false,
-    noteRouteStop () {},
-    routeRetryAt: (ms: number) => 100000 + ms,
-    log () {},
-    sleep: async () => {},
-    xyz: (p: any) => p,
-    mobs: (_b: any, name: string) => (name === 'piglin_brute' && brutePresent ? [{ position: pos.offset(6, 0, 0) }] : []),
-    seesMob: () => false,
-    goals: {},
-    gameClock: { now: () => 100000, wall: { now: () => 100000 } },
-    angerSet: () => [],
-    Vec3,
-    walkUnlessBrute: async () => ({ ok: true }),
-    burrow: async () => ({ ok: false }),
-    sealBody: async () => {},
-    hunker: async () => false,
-    require: (id: string) => {
-      if (id.includes('nether-cover')) return { blind: () => true, closedBore: async () => ({ ok: false }) }
-      if (id.includes('sealed')) return SL
-      return {}
-    }
-  })
-  const sgRoute = vm.runInNewContext(`${src}; sgRoute`, ctx)
+  const sgRoute = miningRoute({ dig: 0.4, mobs: (_b, name) => name === 'piglin_brute' && brutePresent ? [{ position: pos.offset(6,0,0) }] : [] })
 
   const makeRun = (goldless: boolean) => {
     const S: any = {

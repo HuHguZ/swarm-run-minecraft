@@ -5,6 +5,7 @@ import { goals } from 'mineflayer-pathfinder'
 import { xyz, stuckGuard, gotoPath } from '../movement'
 import * as worlds from '../worlds'
 import { sleep, bore } from './dig'
+import { walkWithMiniBaritone } from './nav'
 
 // Бьют по дороге — ответить, а не идти дальше: эндермен, разозлённый взглядом
 // по пути, убил тело за 10 с, пока разведка шла следующим отрезком
@@ -103,7 +104,7 @@ async function standAndSwing (session, ctl, mob, ms) {
 
 // До записанного портала своего мира, если он дальше, чем видно.
 const MAX_WALK_DEPTH = 2
-async function walkToward (session, ctl, target, deadline, { range = 3, xz = false, _depth = 0, stopIf = null, maxFallHp = null }: any = {}) {
+async function walkToward (session, ctl, target, deadline, { range = 3, xz = false, sphere = false, _depth = 0, stopIf = null, maxFallHp = null, stepCost, afterStep, onDig }: any = {}) {
   const bot = session.bot
   const { travelXZ }: typeof import('../movement') = require('../movement')
   if (stopIf?.()) return { ok: false, stopped: 'stopIf', error: 'подход прерван: опасность на линии' }
@@ -138,7 +139,11 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
     const d = String(bot?.game?.dimension || '')
     return d.includes('nether') ? 'the_nether' : d
   })()
-  const inNether = worldName === 'the_nether'
+  const inNether = worldName === 'the_nether' || worldName === 'minecraft:the_nether'
+  if (inNether && process.env.ND_NAV_TRACE === '1') {
+    console.log('[nav-start]', JSON.stringify({ via: process.env.ND_USE_NAV === '1' ? 'nav' : 'legacy',
+      from: bot.entity?.position, to: { x: target.x, y: target.y, z: target.z }, range, xz, maxFallHp }))
+  }
   const mov = bot.pathfinder?.movements
   const clampNether = !!mov && inNether
   let movClamped = false
@@ -158,13 +163,14 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
   const noFallDamage = maxFallHp === 0
   const floorBand = noFallDamage ? 3 : (lowHpWalk || (!hasAnyPickWalk && startY >= 65)) ? 4 : 6
   const minFloorY = inNether ? Math.min(Math.floor(startY), Math.floor(targetY)) - floorBand : -Infinity
+  const safeDrop = (y: number) => noFallDamage
+    ? (y >= 40 ? 1 : 2)
+    : (lowHpWalk || (!hasAnyPickWalk && y >= 65)) ? 1 : 2
   const applySafeMov = () => {
     const curMov = bot.pathfinder?.movements
     if (!curMov || (!inNether && !noFallDamage)) return
     const curY = bot.entity?.position?.y ?? startY
-    const maxDrop = noFallDamage
-      ? (curY >= 40 ? 1 : 2)
-      : (lowHpWalk || (!hasAnyPickWalk && curY >= 65)) ? 1 : 2
+    const maxDrop = safeDrop(curY)
     if (typeof curMov.maxDropDown === 'number') curMov.maxDropDown = Math.min(curMov.maxDropDown, maxDrop)
     else curMov.maxDropDown = maxDrop
     curMov.allowParkour = false
@@ -185,6 +191,24 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
       }
     : origStopIf
   const stopGuard = floorStopIf
+  if (inNether && process.env.ND_USE_NAV === '1') {
+    const locks = require('../reflex-lock') as typeof import('../reflex-lock')
+    const started = gameClock.now()
+    // Условие остановки проверяется и внутри шага. Сработавший сигнал не
+    // должен исчезнуть, пока ждём смену слота, поворот или подтверждение блока.
+    const control = { get aborted() {
+      if (ctl.aborted || !locks.allowed(session)) return true
+      return stoppedByGuard ||= !!stopGuard?.()
+    } }
+    if (started >= deadline) return { ok: false, via: 'nav', stopped: 'timeout', error: 'timeout' }
+    const res = await walkWithMiniBaritone(bot, control, target, {
+      range, xz, sphere, maxFallHp, session, maxMs: deadline - started, stepCost, afterStep, onDig,
+      maxDrop: Math.min(prevDrop ?? Infinity, safeDrop(startY)), allowDig: hasAnyPickWalk && prevCanDig !== false
+    })
+    const reason = stoppedByGuard ? 'stopIf' : res.reason
+    if (process.env.ND_NAV_TRACE === '1') console.log('[nav]', JSON.stringify({ ...res, reason, ms: gameClock.now() - started }))
+    return { ...res, stopped: reason, error: reason }
+  }
   const checkFloorDrop = () => {
     if (inNether && ((bot.entity?.position && bot.entity.position.y < minFloorY) || (bot.health ?? 20) <= hpWalk0 - 4)) {
       if (bot.entity?.position && bot.entity.position.y < minFloorY) dropFloorHit = true
@@ -323,4 +347,4 @@ async function walkToward (session, ctl, target, deadline, { range = 3, xz = fal
   }
 }
 
-export { guarded, walkToward }
+export { guarded, walkToward, walkWithMiniBaritone }

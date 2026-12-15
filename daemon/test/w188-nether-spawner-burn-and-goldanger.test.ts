@@ -1,5 +1,6 @@
 'use strict'
 import { describe, it } from 'node:test'
+import { navigationMode } from './fixtures/navigation'
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import { Vec3 } from 'vec3'
@@ -262,10 +263,11 @@ describe('Wave 188 Nether: fortress deck depth, throneless guard, burn-no-FR bai
     assert.ok(typeof needsBurnBailFn === 'function')
   })
 
-  it('W188-4: post-gold-ore Piglin anger window blocks open highLook tower & forces closedBore even with golden_boots (w187-l3 s2)', async () => {
+  for (const [nav, knowledge] of [['0', 'rsg'], ['1', 'ssg'], ['1', 'rsg']] as const) it(`W188-4: post-gold-ore Piglin anger window blocks highLook and open travel even with golden_boots (ND_USE_NAV=${nav}, ${knowledge})`, async t => {
+    navigationMode(t, nav === '1', knowledge)
     let nowMs = 500000
     let coveredCalls = 0
-    let walkCalls = 0
+    const walks: string[] = []
     let towerCalls = 0
 
     const angeredBot: any = {
@@ -299,10 +301,17 @@ describe('Wave 188 Nether: fortress deck depth, throneless guard, burn-no-FR bai
     await withMockedModule('../src/fortress/legs', {
       '../game-clock': { now: () => nowMs, setTimeout, clearTimeout, setInterval, clearInterval },
       '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
-      '../movement': { travelXZ: async () => { walkCalls++; return { ok: true } }, gotoPath: () => Promise.resolve() },
+      '../movement': { travelXZ: async () => { walks.push('travelXZ'); return { ok: true } }, gotoPath: () => Promise.resolve() },
+      '../nether/nav': { walkWithMiniBaritone: async () => { walks.push('nav'); return { ok: true, status: 'reached' } } },
+      './nav-leg': { scoutLeg: async (_s, _c, _x, _z, _deadline, opts) => {
+        assert.equal(opts.threatened(), false)
+        walks.push('scout')
+        return { ok: true }
+      } },
+      '../reflex-lock': { allowed: () => true },
       '../blaze/potions': { hasEffect: () => false },
       '../bastion/take-gold-block': { goldWorn: () => true, armGold: async () => false },
-      '../nether-cover': { closedBore: async () => { coveredCalls++; return { ok: true, moved: 12, dug: 24, placed: 4 } } },
+      '../nether-cover': { mouthThreat: () => null, closedBore: async () => { coveredCalls++; return { ok: true, moved: 12, dug: 24, placed: 4 } } },
       '../nether': { guarded: async (_s: any, c: any, fn: any) => fn(c), bore: async () => ({ ok: true, moved: 12 }) },
       '../tunnel': { lowUses: () => 200, pickBudget: () => ({ total: 200 }), makeToolFilter: () => () => true },
       '../perception/eyes': { entities: () => [{ name: 'piglin', seen: true, dist: 12 }] },
@@ -312,12 +321,13 @@ describe('Wave 188 Nether: fortress deck depth, throneless guard, burn-no-FR bai
       const legRes = await legsMod.legTo(session, ctl, 47, -23, nowMs + 60000)
       assert.equal(legRes.ok, true)
       assert.equal(coveredCalls, 1, 'legTo must use closedBore during post-gold-ore Piglin anger window when Piglins are near')
-      assert.equal(walkCalls, 0, 'legTo must NOT open-walk into angered Piglins during 32s window')
+      assert.deepEqual(walks, [], 'legTo must NOT open-walk into angered Piglins during 32s window')
 
       nowMs += 35000
       const legAfter = await legsMod.legTo(session, ctl, 47, -23, nowMs + 60000)
       assert.equal(legAfter.ok, true)
-      assert.equal(walkCalls, 1, 'after 32s gold anger expires, golden_boots allows normal open walk')
+      assert.deepEqual(walks, [nav === '0' ? 'travelXZ' : knowledge === 'rsg' ? 'scout' : 'nav'], 'after 32s gold anger expires, golden_boots allows normal open walk')
+      assert.equal(coveredCalls, 1)
     })
   })
 })

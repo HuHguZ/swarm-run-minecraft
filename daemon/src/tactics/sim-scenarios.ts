@@ -138,7 +138,58 @@ export const SCENARIOS: Scenario[] = [
     skill: 'mine',
     events: [
       { at: 10, type: 'enemy', kind: 'skeleton', distance: 8.5, angle: .2 },
-      { at: 28, type: 'enemy', kind: 'skeleton', distance: 11, angle: -1.1 }] }
+      { at: 28, type: 'enemy', kind: 'skeleton', distance: 11, angle: -1.1 }] },
+  // NeuroDown 2.0 Stage 0.2 — Wave 180-207 death-class regression matrix:
+  // 1) Dry fire on Nether brick/parapet under 4 blazes without Fire Resistance (w206-l25/s3, w199-l3/s4).
+  { name: 'w207-dry-fire-4-blazes', seed: 2071, ticks: 600,
+    skill: 'walk',
+    body: { hp: 16, food: 18, armor: 1, weapon: 'stone_sword', shield: true, blocks: 64, meals: 6, frPotion: 0 },
+    world: { nether: true, floorDiggable: false, blazeIgnite: true },
+    events: [
+      { at: 10, type: 'enemy', kind: 'blaze', distance: 7.5, angle: 0 },
+      { at: 16, type: 'enemy', kind: 'blaze', distance: 9.5, angle: 1.4 },
+      { at: 22, type: 'enemy', kind: 'blaze', distance: 11.5, angle: 2.8 },
+      { at: 28, type: 'enemy', kind: 'blaze', distance: 13, angle: 4.4 }] },
+  // 2) Nether cliff drop into lava while retreating (w205-l25/s1 y=57->31, w204-l3/s1 lava edge).
+  { name: 'w207-nether-lava-edge-drop', seed: 2072, ticks: 600,
+    skill: 'walk',
+    body: { hp: 14, food: 18, armor: 1, weapon: 'iron_sword', shield: true, blocks: 32, meals: 4, frPotion: 0 },
+    world: { nether: true, floorDiggable: false },
+    events: [
+      { at: 10, type: 'enemy', kind: 'piglin', distance: 7.5, angle: .4, ranged: true, damage: 5, every: 45 },
+      { at: 22, type: 'lava' }] },
+  // 3) Unsealed burrow/dig under piglin crossbow fire >3.5 bl (w203-l25/s4, w203-l3/s3).
+  { name: 'w207-unsealed-burrow-piglin-crossbows', seed: 2073, ticks: 600,
+    skill: 'mine',
+    body: { hp: 16, food: 18, armor: 0, weapon: 'iron_sword', shield: true, blocks: 64, meals: 4 },
+    world: { nether: true, cover: false, floorDiggable: true },
+    events: [
+      { at: 8, type: 'enemy', kind: 'piglin', distance: 9, angle: .3, ranged: true, damage: 5, every: 45 },
+      { at: 24, type: 'enemy', kind: 'piglin', distance: 11, angle: -1.1, ranged: true, damage: 5, every: 45 }] },
+  // 4) Active crafting/recovery under ranged/melee threat — HandLock / meal-protection invariant (w194-l25/s1).
+  { name: 'w207-eat-under-threat-handlock', seed: 2074, ticks: 600,
+    skill: 'craft',
+    body: { hp: 13, food: 12, armor: 2, weapon: 'iron_sword', shield: true, blocks: 32, meals: 4 },
+    world: { nether: true, cover: false, floorDiggable: true },
+    events: [
+      { at: 8, type: 'enemy', kind: 'skeleton', distance: 9.5, angle: .5 },
+      { at: 35, type: 'enemy', kind: 'piglin', distance: 9.5, angle: -1.4, ranged: true, damage: 5, every: 45 }] },
+  // 5) Overworld cave skeleton at y=19 without shield (w205-l3/s3, s4).
+  { name: 'w207-cave-skeleton-y19-refuge', seed: 2075, ticks: 600,
+    skill: 'mine',
+    body: { hp: 11, food: 16, armor: 0, weapon: 'stone_sword', shield: false, blocks: 32, meals: 4 },
+    world: { exits: true, cover: false, floorDiggable: true },
+    events: [
+      { at: 8, type: 'enemy', kind: 'skeleton', distance: 8.5, angle: .2 },
+      { at: 26, type: 'enemy', kind: 'skeleton', distance: 11.5, angle: -1.3 }] },
+  // 6) Underwater cave surfacing (y=32/y=19) with drowned pressure & blocked ceiling (w203-l3/s1).
+  { name: 'w207-underwater-drowned-y19', seed: 2076, ticks: 700,
+    body: { hp: 16, food: 16, armor: 0, weapon: 'stone_sword', shield: false, blocks: 16, meals: 4 },
+    world: { waterCeiling: true },
+    events: [
+      { at: 4, type: 'water', ticks: 500 },
+      { at: 15, type: 'enemy', kind: 'drowned', distance: 5.5, angle: .4 },
+      { at: 30, type: 'enemy', kind: 'drowned', distance: 7.5, angle: -1.2 }] }
 ]
 
 // Round 4 (S4c): zombies (a spider in every fifth) around a body without blocks on stage B's rough ground (1-block steps),

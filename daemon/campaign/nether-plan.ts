@@ -5,7 +5,7 @@ import { state, sit, memorySnapshot, known, netherExplored, netherViewRevision, 
   bastionDry, barterZero, bastionSearchRuns, bastionSearchSeconds, bastionPausedUntil, lastBastionGoldLeft, ironChestTried,
   supplyBlockedAt, supplyBlockedState, setBastionDry, died } from './state'
 import { log } from './log'
-import { have, dim, foodUnits, PICK_DIAMOND, lighter, fireResReady, fireResNow, pearlsNow } from './queries'
+import { have, dim, foodUnits, goldOn, PICK_DIAMOND, lighter, fireResReady, fireResNow, pearlsNow } from './queries'
 import { bState } from './observe'
 import { READY } from './stages/table'
 import * as path from 'path'
@@ -45,9 +45,16 @@ const bastionBlocked = b => {
   const mark = bState(b).blocked
   return process.env.ND_NE_RECOVER === '1' && !!mark && mark.observed === netherFailureState('bastion', mark.origin)
 }
+// seek can start crafting boots with four ingots. armGold then melts whole stacks of nine
+// nuggets, so those additional ingots can replace part of the cost.
+function barterReserve () {
+  if (goldOn() || have(/^golden_(helmet|chestplate|leggings|boots)$/)) return 0
+  const recovered = barterFlow.stock(state.inventory || {}) >= 4 ? Math.floor(have('gold_nugget') / 9) : 0
+  return Math.max(0, 4 - recovered)
+}
 const nextBastion = () => {
   const left = (known.bastions || []).filter(b => !bState(b).spent)
-  if (barterFlow.enabled() && pearlsNow() < eyesWant() && have('gold_ingot') + 9 * have('gold_block') >= 8 && state.pos) {
+  if (barterFlow.enabled() && pearlsNow() < eyesWant() && barterFlow.stock(state.inventory || {}) > barterReserve() && state.pos) {
     // Свои слитки — и к выработанному бастиону (10.10 server-run: «выработан» после 50 слитков — кончилось НАШЕ золото, пиглины
     // на месте; с 85 слитками кампания шла копать к бастиону 2 за 570 бл. и без кирок — домой).
     const nearby = (known.bastions || []).filter(b => !bastionBlocked(b) && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) < 96)
@@ -179,19 +186,42 @@ function endermenSecondsPerPearl () {
   const prior = forestToHunt() ? 240 : 900
   return (pearlTrips.seconds + prior * 2) / (pearlTrips.pearls + 2)
 }
-// Reuse the loot model; unseen gold remains unknown, so blind discovery keeps its own budget.
-// W147/2: бастион известен (позиция есть), но золото не разведано (siteIngots null) — это цель «дойти/разведать/
-// копать золотую руду Ада и выторговать», а не «целей нет». Раньше здесь returns null / here=null и бартер не
-// тарифицировался (r1/s4: E 9853 с эндерменов → ReturnHome вместо работы найденного бастиона).
+// A confirmed trade supplies a search location, never a live entity. A failed search replaces that
+// location with its measured cost until the next sighting.
+function traderAccess (b) {
+  const bs = b && bState(b)
+  const fresh = bs?.tradeSpot ? gameClock.now() - bs.tradeSpot.at < barterFlow.TRADE_SPOT_MS : bs?.tradedHere
+  const spot = fresh ? bs.tradeSpot || b : null
+  const distance = Number.isFinite(sit.traderDistance) ? sit.traderDistance :
+    spot && state.pos ? Math.hypot(spot.x - state.pos.x, (spot.y ?? 64) - state.pos.y, spot.z - state.pos.z) : null
+  return barterFlow.tradeAccess(distance, bs?.seekSeconds)
+}
+function noteTrade (bs, spent: number, detail?: { seconds?: number, delivered?: number, payouts?: number, tradeSpot?: { x: number, y: number, z: number, at: number } }) {
+  if (!bs) return
+  bs.tradedHere = spent > 0
+  // The skill may have walked on after the last trade. Prefer the actual handover point.
+  bs.tradeSpot = spent > 0 ? detail?.tradeSpot ?? (state.pos && { ...state.pos, at: gameClock.now() }) : null
+  bs.seekSeconds = spent > 0 ? 0 : detail?.seconds
+  // Only visible payouts and confirmed collections update the delivery probability.
+  if (detail?.payouts > 0) {
+    bs.payouts = (bs.payouts || 0) + detail.payouts
+    bs.delivered = (bs.delivered || 0) + (detail.delivered || 0)
+  }
+}
 function bastionPriceChoice (b = nextBastion()) {
   if (process.env.ND_BASTION_PRICE !== '1') return null
-  const gold = barterFlow.stock(state.inventory || {})
-  const siteIngots = Array.isArray(b?.gold) && b.gold.length > 0 ? b.gold.length * 9 : null
+  const bs = b && bState(b)
+  const gold = Math.max(0, barterFlow.stock(state.inventory || {}) - barterReserve())
   const known = !!b && Number.isFinite(b.x) && Number.isFinite(b.z) && !!state.pos
-  const travel = known && state.pos ? Math.hypot(b.x - state.pos.x, (b.y ?? 64) - state.pos.y, b.z - state.pos.z) / 2.5 : 0
-  if (gold <= 0 && siteIngots === null && !known) return null
+  const travel = known ? barterFlow.siteTravelSeconds(state.pos, b) : 0
+  if (gold <= 0 && !known) return null
+  // Gold blocks need an iron-tier pick. Chest approaches can supply one. Keep preparation available
+  // when there is no trade to compare against yet.
+  const canMine = !bs?.spent && (!gold || have(/^(iron|diamond|netherite)_pickaxe$/) || chestApproachReady(b))
+  const siteIngots = !canMine ? 0 : b?.gold?.length ? b.gold.length * 9 : null
   return barterFlow.plan({ pearls: pearlsNow(), required: eyesWant(), gold, siteIngots,
     bastionKnown: known, siteTravelSeconds: travel,
+    trader: traderAccess(b), delivered: bs?.delivered, thrown: bs?.payouts,
     endermenSecondsPerPearl: endermenSecondsPerPearl() })
 }
 import * as netherSupply from '../src/campaign/nether-supply'
@@ -207,4 +237,4 @@ export { noteNetherRecovery, EXIT_KIT, exitKitNow, pendingExitFrame, obsShort, e
   bastionBlocked, nextBastion, activeBastion, deferredBastionPositions, barterExhausted, barterSite, BASTION_SEARCH_S, bastionSearchWanted,
   BASTION_FIRST, bastionPearlsPending, rodsShort, rodsWanted, netherRetryState, netherFailureName, netherFailureState,
   overworldFailureState, PEARL_STYLE, pearlTrips, emptyForests, failedHuntSites, forestEmpty, forestToHunt,
-  endermenSecondsPerPearl, bastionPriceChoice, netherSupply, netherSupplyState }
+  endermenSecondsPerPearl, bastionPriceChoice, traderAccess, barterReserve, noteTrade, netherSupply, netherSupplyState }

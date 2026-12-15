@@ -8,7 +8,7 @@ const Vec3: typeof import('vec3').Vec3 = require('vec3')
 const registry = (require('prismarine-registry') as typeof import('prismarine-registry'))('1.21.11')
 const Block: any = (require('prismarine-block') as typeof import('prismarine-block'))(registry)
 const World = (require('prismarine-world') as typeof import('prismarine-world').default)('1.21.11')
-import { visibleSources } from '../src/obsidian'
+import { fillBucket, visibleSources } from '../src/obsidian'
 import { liveLava, aimFor, scoopAim } from '../src/cast'
 import { cells, judge1, geom1 } from '../src/cast1'
 
@@ -44,6 +44,40 @@ test('bucket does not promote a hidden source, and still accepts a nearby visibl
   const out=visibleSources(bot,'water',32)
   assert.ok(out.some(b=>b.position.equals(new Vec3(-2,65,2))))
   assert.ok(out.every(b=>b.position.x<0),'sealed box stays unseen')
+})
+
+test('C8 bucket reach-only mode never gives pathfinder a hidden walking job; default still approaches', async () => {
+  const { bot } = waterWorld()
+  let walks = 0
+  Object.assign(bot, {
+    inventory: { items: () => [{ name: 'bucket', count: 1 }] },
+    pathfinder: { goto: async () => { walks++; throw Error('unreachable') }, setGoal: () => {} }
+  })
+  const ctl = { aborted: false, onAbort: [] }
+  const local = await fillBucket({ bot }, ctl, { walk: false })
+  assert.match(local.stopped || '', /отдельный подход/)
+  assert.equal(walks, 0)
+  await fillBucket({ bot }, ctl)
+  assert.equal(walks, 1)
+})
+
+test('Ведро достаёт видимый край источника, даже если центр за камнем', async () => {
+  const { bot, put } = waterWorld()
+  const at = new Vec3(-5, 64, -2)
+  put(at.x, at.y, at.z, 'water', { level: 0 })
+  put(-3, 66, -1, 'stone')
+  const aim = scoopAim(bot, at)
+  assert.ok(aim)
+  let held = 'bucket', gaze: any
+  Object.assign(bot, {
+    heldItem: { name: held },
+    inventory: { items: () => [{ name: held, count: 1 }] },
+    lookAt: async (target: any) => { gaze = target },
+    activateItem: () => { if (gaze?.distanceTo(aim) < 1e-6) held = 'water_bucket' }
+  })
+  const r = await fillBucket({ bot }, { aborted: false, onAbort: [] }, { radius: 8, walk: false })
+  assert.equal(r.filled, true, r.stopped)
+  assert.deepEqual(r.from, { x: at.x, y: at.y, z: at.z })
 })
 
 test('water switch restores the old pre-visibility cutoff for the paired control',()=>{

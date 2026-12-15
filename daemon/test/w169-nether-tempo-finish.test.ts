@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 'use strict'
 import test = require('node:test')
 import assert = require('node:assert/strict')
@@ -276,7 +277,6 @@ test('W169-2b: returnFromNether runs nether_tunnel(radius:2, matchY:true) and re
 })
 
 test('W169-3: sgRoute accelerates thin-wall breach promotion to 2 stops after 1st promo (up to 8) and promotes repeated foreign-air stops when safe', async () => {
-  const src = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
   const pos = new Vec3(9, 65, 127)
   const bot: any = {
     health: 20,
@@ -303,33 +303,7 @@ test('W169-3: sgRoute accelerates thin-wall breach promotion to 2 stops after 1s
     execute: async () => ({ ok: false, done: 0, why: executeWhy })
   }
   let executeWhy = 'новый проём после вскрытия у 8,65,131; закладка да'
-  const ctx = cjsContext({
-    process: { env: { ND_BASTION_HYP_FOCUS: '1' } },
-    planView: () => ({ cls: () => SL.SOLID, dig: () => 0.4, forget () {} }),
-    lowY: () => 33,
-    downPillar: async () => false,
-    noteRouteStop () {},
-    routeRetryAt: (ms: number) => 100000 + ms,
-    log () {},
-    sleep: async () => {},
-    xyz: (p: any) => p,
-    mobs: () => [],
-    seesMob: () => false,
-    goals: {},
-    gameClock: { now: () => 100000, wall: { now: () => 100000 } },
-    angerSet: () => [],
-    Vec3,
-    walkUnlessBrute: async () => ({ ok: true }),
-    burrow: async () => ({ ok: false }),
-    sealBody: async () => {},
-    hunker: async () => false,
-    require: (id: string) => {
-      if (id.includes('nether-cover')) return { blind: () => true, closedBore: async () => ({ ok: false }) }
-      if (id.includes('sealed')) return SL
-      return {}
-    }
-  })
-  const sgRoute = vm.runInNewContext(`${src}; sgRoute`, ctx)
+  const sgRoute = miningRoute({ dig: 0.4 })
 
   const S: any = {
     own: new Set(['9,65,127', '9,66,127']), exposed: false, honest: true,

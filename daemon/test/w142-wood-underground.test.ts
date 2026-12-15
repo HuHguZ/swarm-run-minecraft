@@ -11,6 +11,7 @@
 //   P5 — счётчик _ndLumberAttempts инкрементился даже когда рубка пропущена (под землёй/ночью) и не сбрасывался.
 //        Фикс: инкремент только при фактической рубке; сброс при успехе и при смене измерения.
 import test from 'node:test'
+import { pickMaterials, spareStickTarget } from '../src/campaign/nether-supply'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -112,7 +113,7 @@ function p5Ctx (inventory: Record<string, number>, state: Record<string, any>, s
   return {
     died: false, strategyInterrupted: false,
     LOGS: /_(log|stem)$/, PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
-    state, sit, dim: () => 'overworld', y: () => y, have,
+    state, sit, dim: () => 'overworld', y: () => y, have, pickMaterials, spareStickTarget,
     refresh: async () => {}, sense: async () => {}, log: () => {},
     ensureTable: async () => false, lumber, sticks: async () => {}, smeltAll: async () => {},
     craft: async () => false, act: async () => ({ status: 'done', detail: {} }),

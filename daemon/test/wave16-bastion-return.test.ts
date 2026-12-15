@@ -220,7 +220,7 @@ test('W16-2b: sweep runs breakoutFromEnclosed on "2 отрезка в толще
   const mod = loadModuleWithMocks('daemon/src/fortress/sweep.ts', {
     '../game-clock': { now: () => nowMs, setTimeout: (fn: any) => { fn(); return 0 }, clearTimeout () {} },
     '../movement': { xyz: (p: any) => ({ x: Math.round(p.x), y: Math.round(p.y), z: Math.round(p.z) }) },
-    '../worlds': { portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
+    '../worlds': { worldOf: () => 'the_nether', portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
     '../blaze/potions': { drinkable: () => false },
     '../nether': {
       bore: async () => {

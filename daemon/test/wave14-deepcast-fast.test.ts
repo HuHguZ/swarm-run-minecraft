@@ -361,7 +361,7 @@ test('W14-3d: oneCells steps back onto G(ox.col,0) when slipped to y=-55 trough 
       if (Math.floor(b.entity.position.y) < -54) return null
       return ref.offset(0.5, 1, 0.5)
     },
-    landing: (_b: any, c: any) => ({ hit: c.floored() }),
+    landing: (_b: any, c: any) => ({ hit: c.floored(), cell: bucketState === 'water' ? allCells[4].w : allCells[4].c }),
     scoopAim: (_b: any, p: any) => p.offset(0.5, 0.8, 0.5),
     walk: async (b: any, _ctl: any, goal: any) => {
       b.entity.position = new Vec3(goal.x + 0.5, goal.y, goal.z + 0.5)
@@ -378,16 +378,20 @@ test('W14-3d: oneCells steps back onto G(ox.col,0) when slipped to y=-55 trough 
 
   // Bot starts slipped 1 block down into the trough at (144,-55,-259)!
   const bot: any = {
-    entity: { position: new Vec3(144.5, -55, -258.5) },
+    entity: { position: new Vec3(144.5, -55, -258.5), yaw: 0, pitch: 0 },
     entities: {},
     blockAt: (p: any) => makeBlock(p, blocks.get(k(p)) || 'air'),
     inventory: { items: () => [{ name: 'water_bucket', count: 1 }] },
     lookAt: async () => {},
     activateItem: () => {
-      if (bucketState === 'water') bucketState = 'empty'
-      else if (bucketState === 'empty') {
-        if (blocks.get(k(allCells[4].c)) === 'obsidian') bucketState = 'water'
-        else bucketState = 'lava'
+      if (bucketState === 'water') {
+        blocks.set(k(allCells[4].w), 'water')
+        bucketState = 'empty'
+      } else if (bucketState === 'empty') {
+        if (blocks.get(k(allCells[4].c)) === 'obsidian') {
+          blocks.delete(k(allCells[4].w))
+          bucketState = 'water'
+        } else bucketState = 'lava'
       } else {
         bucketState = 'empty'
         blocks.set(k(allCells[4].c), 'obsidian')
@@ -418,7 +422,7 @@ test('W14-3d: oneCells steps back onto G(ox.col,0) when slipped to y=-55 trough 
   const prevSafe = process.env.ND_CAST1_SAFE
   process.env.ND_CAST1_SAFE = '0'
   try {
-    await t.oneCells(ox)
+    assert.equal(await t.oneCells(ox), null, 'the recovered position must allow completion of the last cell')
   } finally {
     if (prevSafe === undefined) delete process.env.ND_CAST1_SAFE
     else process.env.ND_CAST1_SAFE = prevSafe

@@ -10,6 +10,7 @@ import { plan } from '../src/core/strategy'
 import { applyCosts } from '../src/core/cost-model'
 import { loadCosts } from '../src/environments/cost-data'
 import { fact } from '../src/core/world-state'
+import { spareStickTarget } from '../src/campaign/nether-supply'
 import { worldFromObservation } from '../src/environments/mineflayer'
 import { runDeepLava } from '../src/campaign/deep-lava'
 import { declarationsOf } from './source-fixture'
@@ -51,6 +52,7 @@ test('W8-2a: ensurePreNetherKit reclaims crafting_table up to R12 / ownTableBack
       strategyInterrupted: false,
       LOGS: /_(log|stem)$/,
       PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
+      spareStickTarget,
       state: { health: 20, pos: { x: 385, y: -54, z: 29 }, inventory },
       sit: { surface: false, night: false },
       dim: () => 'overworld',
@@ -95,6 +97,7 @@ test('W8-2a: ensurePreNetherKit reclaims crafting_table up to R12 / ownTableBack
       strategyInterrupted: false,
       LOGS: /_(log|stem)$/,
       PICK_IRON: /^(iron|diamond|netherite)_pickaxe$/,
+      spareStickTarget,
       state: { health: 20, pos: { x: 10, y: 64, z: 10 }, inventory },
       sit: { surface: true, night: false },
       dim: () => 'overworld',

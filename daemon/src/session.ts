@@ -3,6 +3,7 @@
 // session/*.ts (вход и провода, настройки пути, goto, общение, память, ресурсы, продвижение, снаряжение, бой): они
 // подмешиваются в прототип ниже (Object.assign), а их типы — слиянием interface Session с типами частей (PartMethods).
 import { stateSummary } from './perception'
+import { HandLock } from './tactics/hand-lock'
 import * as playPolicy from './play-policy'
 import { skyLightAt } from './session/shared'
 import type { PartMethods } from './session/types'
@@ -33,6 +34,7 @@ export interface Session extends PartMethods<typeof lifecycle>, PartMethods<type
 export class Session {
   declare replanRevision: number
   declare tactics: import('./tactics/minecraft').TacticalSystem
+  declare handLock: HandLock
 
   declare cfg: any
   declare bus: any
@@ -98,6 +100,7 @@ export class Session {
     this.connecting = null
     this.bootstrapPaused = false
     this.replanRevision = 0
+    this.handLock = new HandLock()
     this.tactics = new ((require('./tactics/minecraft') as typeof import('./tactics/minecraft')).TacticalSystem)(this)
     this.playPolicy = playPolicy.configure(journal.state?.playPolicy)
     // Характер: как бот отвечает человеку, который его бьёт (autopilot.js

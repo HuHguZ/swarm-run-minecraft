@@ -16,7 +16,7 @@ import { declSource } from './source-fixture'
 // 3. W195-3: nether-cover.ts coverHere seals walls in DRY fire (!inFireBlock) at hp=8 without FR
 //    (fixing w194-l3/s1@77.1m conflict), while still refusing when standing IN an unextinguished fire block.
 // 4. W195-4: travel.ts passes maxFallHp:0/sprint:false at hp<=6 in Nether, returnFromNether eats at hp<=4
-//    with carried food before goto, and nether/walk.ts clamps maxDropDown=1 at hp<=6 (w194-l3/s4 & l25/s3).
+//    with carried food before goto. Ограничения шага проверяются в nav-nether-walk-contract.test.ts.
 // 5. W195-5: fortress/legs.ts legTo aborts at hp<=12 when unarmored (!goldWorn) with Piglins nearby (w194-l3/s3).
 
 function withMockedModule<T> (relFromTest: string, mocks: Record<string, any>, run: (mod: any) => Promise<T> | T): Promise<T> {
@@ -193,7 +193,7 @@ describe('Wave 195 Nether: spawner walk without FR, bastion unrecognized cap, dr
     assert.equal(liveFire.sealCalls, 0)
   })
 
-  it('W195-4: hp<=6 Nether goto enforces maxFallHp:0/sprint:false, returnFromNether eats at hp<=4, and walkToward clamps maxDropDown=1 (w194-l3 s4 & l25 s3)', async () => {
+  it('W195-4: hp<=6 Nether goto enforces maxFallHp:0/sprint:false, returnFromNether eats at hp<=4 (w194-l3 s4 & l25 s3)', async () => {
     // Part A: travel.ts goToward at hp=1 passes maxFallHp:0, sprint:false, sprintJump:false, descent:false
     const st1: any = {
       health: 1,
@@ -243,33 +243,6 @@ describe('Wave 195 Nether: spawner walk without FR, bastion unrecognized cap, dr
     const gotoIdx = order.indexOf('goto')
     assert.ok(eatIdx >= 0 && (gotoIdx === -1 || eatIdx < gotoIdx),
       `returnFromNether at hp=3 with food MUST eat before walking out; order=${JSON.stringify(order)}`)
-
-    // Part C: nether/walk.ts walkToward clamps maxDropDown=1 at hp=4 even WITH a pickaxe & y<65
-    let seenDrop: number | null = null
-    const movements: any = { maxDropDown: 4, allowParkour: true, allowSprinting: true, allow1by1towers: true, canDig: true }
-    await withMockedModule('../src/nether/walk', {
-      '../worlds': { worldOf: () => 'the_nether' },
-      '../movement': {
-        xyz: (p: any) => p,
-        stuckGuard: () => ({ promise: new Promise(() => {}), stop () {} }),
-        travelXZ: async () => { seenDrop = movements.maxDropDown; return { ok: true } },
-        gotoPath: () => { seenDrop = movements.maxDropDown; return Promise.resolve() }
-      },
-      './dig': { sleep: async () => {}, bore: async () => ({ ok: false, dug: 0, moved: 0 }) }
-    }, async (walkMod) => {
-      const bot: any = {
-        health: 4,
-        game: { dimension: 'the_nether' },
-        entity: { position: new Vec3(0, 55, 0) },
-        inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }] },
-        pathfinder: { movements, setGoal () {} },
-        on () {},
-        removeListener () {}
-      }
-      await walkMod.walkToward({ bot }, { aborted: false, onAbort: [] }, new Vec3(10, 55, 0), Date.now() + 10000, { range: 2 })
-    })
-    assert.equal(seenDrop, 1, `walkToward at hp=4 in Nether MUST clamp maxDropDown=1; got ${seenDrop}`)
-    assert.equal(movements.maxDropDown, 4, 'walkToward must restore movements.maxDropDown afterward')
   })
 
   it('W195-5: fortress/legs.ts needsBurnBail aborts at hp=12 when unarmored (!goldWorn) with Piglins nearby (w194-l3 s3@32.1m)', () => {

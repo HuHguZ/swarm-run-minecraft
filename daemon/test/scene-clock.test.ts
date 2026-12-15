@@ -221,6 +221,12 @@ test('scene RNG reset salts every copy of a seed and confirms the chat-only repl
   const salt = await kit.randomReset('')
   assert.ok(Number.isInteger(salt) && salt >= 0 && salt < 2 ** 31)
   assert.equal(asked[0], `/random reset * ${salt}`)
+  asked.length = 0
+  const delayed = createKit({ call: (method, params) => reply(asked.length ? ['Reset 2 random sequence(s)'] : ['Set own game mode to Spectator Mode'])(method, params) })
+  assert.equal(await delayed.randomReset('77'), 77)
+  assert.deepEqual(asked, ['/random reset * 77', '/random reset * 77', '/execute in minecraft:the_nether run random reset * 77'])
+  asked.length = 0
   await assert.rejects(createKit({ call: reply([]), heard: [], replyMs: 10 }).randomReset(1), /не подтверждён/)
+  assert.equal(asked.length, 2)
   await assert.rejects(kit.randomReset('abc'), /не int/)
 })

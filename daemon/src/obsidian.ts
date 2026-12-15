@@ -60,7 +60,7 @@ function countOf (bot, name) {
 }
 
 function eye (bot) {
-  return bot.entity.position.offset(0, 1.62, 0)
+  return pick.eyeOf(bot)
 }
 
 // Видно ли глазами: луч от глаз до верхней части клетки не упирается в
@@ -74,11 +74,13 @@ function visibleSources (bot, name, radius) {
   const id = bot.registry.blocksByName[name] && bot.registry.blocksByName[name].id
   if (id === undefined) return []
   const me = bot.entity.position
-  const candidates = process.env.ND_OW_KIT_WATER === '0' ? bot.findBlocks({ matching: id, maxDistance: radius, count: 400 }).map(p => bot.blockAt(p))
+  // visibleOf уже проверяет видимые грани из глаз текущей позы. Второй
+  // луч в центр отвергал доступный угол источника за кромкой берега.
+  const candidates = process.env.ND_OW_KIT_WATER === '0'
+    ? bot.findBlocks({ matching: id, maxDistance: radius, count: 400 }).map(p => bot.blockAt(p))
+      .filter(b => isSource(b, name) && seen(bot, b.position))
     : (require('./sight') as typeof import('./sight')).visibleOf(bot, [id], radius, { max: 24, rays: 1500, skip: p => !isSource(bot.blockAt(p), name) })
-  return candidates
-    .filter(b => isSource(b, name) && seen(bot, b.position))
-    .sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))
+  return candidates.sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))
 }
 
 async function holdItem (bot, name) {
@@ -140,29 +142,41 @@ async function fillBucket (session, ctl, { fluid = 'water', radius = 24, walk: a
   }
   if (ctl.aborted) return { filled: false, stopped: 'прервано' }
   if (!sources.length) {
-    return { filled: false, stopped: `не вижу источника ${fluid === 'water' ? 'воды' : 'лавы'} в ${radius} блоках (текущая не годится: ведро берёт только источник)${sourceCensus(bot, fluid, radius)}` }
+    return { filled: false, stopped: `не вижу источника ${fluid === 'water' ? 'воды' : 'лавы'} в ${radius} блоках (текущая не годится: ведро берёт только источник)` }
   }
   // Почему не вышло — по каждому источнику (лаборатория ow-W, 02.10: «не набралось ни из одного» без причины).
   const why = []
-  for (const src of sources.slice(0, 6)) {
+  // Сначала проверенные лучи с места. Ближний центр может быть
+  // за кромкой, а до угла соседней клетки ведро уже дотягивается.
+  const { scoopAim } = require('./cast/bucket') as typeof import('./cast/bucket')
+  const ready = [], walkTo = []
+  for (const src of sources) (scoopAim(bot, src.position) ? ready : walkTo).push(src)
+  for (const src of [...ready, ...walkTo].slice(0, 6)) {
     if (ctl.aborted) break
     const p = src.position
     const tag = `${p.x},${p.y},${p.z}`
     // Подойти так, чтобы верх клетки был в досягаемости, и не встать в лаву.
-    if (p.offset(0.5, 0.85, 0.5).distanceTo(eye(bot)) > REACH - 0.3) {
+    if (p.offset(0.5, 0.85, 0.5).distanceTo(eye(bot)) > REACH - 0.3 && !scoopAim(bot, p)) {
       if (!approach) { why.push(`${tag}: вне досягаемости, нужен отдельный подход`); continue }
       const goal = new goals.GoalNear(p.x, p.y + 1, p.z, 2)
       if (!(await walk(bot, ctl, goal))) { why.push(`${tag}: не дошёл`); continue }
     }
     const d = p.offset(0.5, 0.85, 0.5).distanceTo(eye(bot))
-    if (d > REACH - 0.2) { why.push(`${tag}: далеко ${d.toFixed(1)}`); continue }
+    if (d > REACH - 0.2 && !scoopAim(bot, p)) { why.push(`${tag}: далеко ${d.toFixed(1)}`); continue }
     if (!(await holdItem(bot, 'bucket'))) { why.push('ведро не взял в руку'); break }
     // Клик ведром — как в cast1.useAt: поворот в самом use_item, до 3 повторов с ожиданием ответа (Paper роняет use_item,
     // замок руки автопилота отменяет клик; rt3 03.10: «черпак мимо (пусто)» у шести источников подряд при чистом луче).
-    await (require('./cast1') as typeof import('./cast1')).useAt(bot, p.offset(0.5, 0.85, 0.5), 'bucket', { tries: 3, wait: 400 })
-    if (await waitHeld(bot, full, 600)) {
+    const take = async () => {
+      if (ctl.aborted || !isSource(bot.blockAt(p), fluid)) return false
+      const aim = scoopAim(bot, p)
+      if (!aim) return false
+      await (require('./cast1') as typeof import('./cast1')).useAt(bot, aim, 'bucket', { tries: 3, wait: 400, ctl })
+      return waitHeld(bot, full, 600)
+    }
+    if (await take()) {
       return { filled: true, have: full, from: { x: p.x, y: p.y, z: p.z } }
     }
+    if (ctl.aborted) break
     // Вода за стенкой (водоносный карман у штрека, озеро за краем): человек сломал бы стенку и зачерпнул. Для воды это
     // безопасно — она зальёт пол штрека, а ведро (SOURCE_ONLY) берёт источник сквозь текущую. Ломается только блок,
     // в который упёрся луч черпака, вплотную к источнику, по видимой грани (pick.faceAim), не свой пол.
@@ -170,10 +184,7 @@ async function fillBucket (session, ctl, { fluid = 'water', radius = 24, walk: a
       const b = await breachWall(bot, ctl, p)
       if (b === true) {
         await sleep(400)
-        if (await holdItem(bot, 'bucket')) {
-          await (require('./cast1') as typeof import('./cast1')).useAt(bot, p.offset(0.5, 0.85, 0.5), 'bucket', { tries: 3, wait: 400 })
-          if (await waitHeld(bot, full, 600)) return { filled: true, have: full, from: { x: p.x, y: p.y, z: p.z }, breached: true }
-        }
+        if (await holdItem(bot, 'bucket') && await take()) return { filled: true, have: full, from: { x: p.x, y: p.y, z: p.z }, breached: true }
         why.push(`${tag}: стенку сломал, черпак мимо (${firstOnRay(bot, p.offset(0.5, 0.85, 0.5))})`)
         continue
       }
@@ -250,18 +261,6 @@ async function breachWall (bot, ctl, src) {
   }
   if (ctl.aborted) return 'прервано'
   return solid(bot.blockAt(w)) ? `стенка ${b.name} не сломалась` : true
-}
-
-// Диагностика «не вижу»: сколько клеток жидкости в радиусе, сколько из них источники, сколько видно.
-function sourceCensus (bot, name, radius) {
-  try {
-    const id = bot.registry.blocksByName[name] && bot.registry.blocksByName[name].id
-    const all = bot.findBlocks({ matching: id, maxDistance: radius, count: 400 }).map(p => bot.blockAt(p)).filter(Boolean)
-    const src = all.filter(b => isSource(b, name))
-    const vis = src.filter(b => seen(bot, b.position))
-    const near = src[0] ? ` ближний ${src[0].position.x},${src[0].position.y},${src[0].position.z} lvl ${levelOf(src[0])}` : (all[0] ? ` ближняя ${all[0].position.x},${all[0].position.y},${all[0].position.z} lvl ${levelOf(all[0])}` : '')
-    return ` [клеток ${all.length}, источников ${src.length}, видно ${vis.length}${near}]`
-  } catch (e) { return ` [перепись: ${e.message}]` }
 }
 
 // Что первым стоит на луче черпака (для причины промаха): имя и клетка.

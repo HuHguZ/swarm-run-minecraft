@@ -12,7 +12,7 @@ import { have, y, dim, RAW, FOOD, todNow } from './queries'
 import { acceptResult, sense, refresh, lavaBad, shoreDistance, stopLava } from './observe'
 import { castNear, nightHold, weakAndHungry, lavaApproachSeconds } from './stages/table'
 import { pearlTrips } from './nether-plan'
-import { refugeRunning, awaitRefuge, afterRefuge, tunnelAway, hurtCause, hurtSource, awayFromDanger, answerThreat,
+import { defenseOwnsBody, refugeRunning, awaitRefuge, afterRefuge, tunnelAway, hurtCause, hurtSource, awayFromDanger, answerThreat,
   waitDugOut, mobInTheWay, markFallingCeiling, markDryEscapeFire } from './danger'
 import { rest } from './guards'
 import { eatTo, ensurePick } from './kit'
@@ -34,6 +34,17 @@ export async function duringNightTrip<T> (work: () => Promise<T>): Promise<T> {
 
 async function act (method, params: any = {}, again = 0) {
   const wallEmergency = method === 'unstuck' && params.cause === 'in_wall' && process.env.ND_OW_BURIAL_STEP === '1' && dim() === 'overworld'
+  // Между выбором шага и открытием окна крафта может прорваться вода.
+  // Подводный потолок виден сразу, ещё до первого урона и передачи управления.
+  if ((method === 'pack' || method === 'craft') && state.tactics) {
+    const t = state.tactics.state
+    if ((state.tactics.owner && defenseOwnsBody()) || t?.waterCeilingBlocked || t?.waterEmergency || t?.drowning || t?.criticalAir) {
+      const error = 'TACTICAL: сначала выйти из опасности, инвентарь не открываю'
+      // Ночное литьё запускает тот же исполнитель напрямую, без графа.
+      if (strategyExecuting || stage === 'cast') throw Object.assign(new Error(error), { strategyInterrupted: true })
+      return { status: 'interrupted', code: 'TACTICAL', error, detail: {} }
+    }
+  }
   const safeNight = stage === 'nightWork' && process.env.ND_NIGHT_WORK_SAFE !== '0'
   if (safeNight) {
     if (method === 'dig_down' || method === 'tunnel') params = { ...params, nightWork: true }
@@ -156,7 +167,7 @@ async function act (method, params: any = {}, again = 0) {
   if (method === 'portal' && params.mode === 'enter') seamSnapshot('before-portal')
   if (method === 'stronghold' && params.mode === 'fill' && params.enter) seamSnapshot('before-end')
   let r
-  const dimBefore = state.dimension || 'overworld'
+  const dimBefore = state.dimension || 'overworld', hpBefore = state.health ?? 20
   const pearlTrial = method === 'pearls' && params.mode !== 'seek' && params.mode !== 'barter' && process.env.ND_EM_PRICE_RECEIPTS === '1' ? { at: gameClock.now(), pearls: have('ender_pearl') } : null
   const tel = telemetry.on() ? { t0: gameClock.now(), wallT0: gameClock.wall.now(), before: telemetry.snapshot(state, sit) } : null
   try {
@@ -339,8 +350,11 @@ async function act (method, params: any = {}, again = 0) {
   const endTransit = (stage === 'dragon' || stage === 'stronghold') && (dim() === 'the_end' || !!known.endPortal)
   if (!endTransit && !safeNight && !resting && !fighting && method !== 'wait' && (state.health ?? 20) < 10 && !died &&
     (gameClock.now() > restIdleUntil || have(FOOD) || have(RAW))) await rest()
-  // Возврат за едой уже выполняется. Дать ему закончить переход, сохранив реакцию на урон и угрозы выше.
-  if (!endTransit && !safeNight && !died && !resting && !fighting && !hunting && !returningFromNether && stage !== '-' && stage !== 'food' && weakAndHungry()) {
+  // В обычном мире граф уже оценил здоровье вместе с ценой добычи еды.
+  // Переоценка нужна при новом уроне или фактическом отказе навыка по здоровью.
+  const recheckHealth = !strategyExecuting || dimBefore !== 'overworld' || hurt || hpVal < hpBefore || d.lowHp || r.code === 'LOW_HP'
+  if (recheckHealth && !endTransit && !safeNight && !died && !resting && !fighting && !hunting &&
+      !returningFromNether && stage !== '-' && stage !== 'food' && weakAndHungry()) {
     throw new Error(`хп ${Math.round(state.health ?? 0)} и еды нет — бросаю «${stage}», сначала еда`)
   }
   return r

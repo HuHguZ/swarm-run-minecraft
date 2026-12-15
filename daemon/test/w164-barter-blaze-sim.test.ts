@@ -258,7 +258,9 @@ test('W164-BB-2: real strategy-bridge piglinBarter with failed relocation (moved
 
 test('W164-BB-3: 84 gold ingots -> PiglinBarter (14 pearls + FR) -> FindFortress -> GetBlazeRods -> CraftEyes -> LeaveNether -> KillDragon', async () => {
   const registry = speedrunRegistry({ eyes: 12, beds: 4 })
-  const sim = createBarterBlazeEnv(make84IngotNetherWorld())
+  const start = make84IngotNetherWorld()
+  start.facts.barter_setup_seconds = fact(0, 'observed', 0)
+  const sim = createBarterBlazeEnv(start)
   const { stopped } = await runDir(sim, registry)
 
   assert.equal(stopped, 'goal', `expected goal, got ${stopped}; executed=${sim.executed.join(' -> ')}`)

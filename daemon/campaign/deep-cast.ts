@@ -387,6 +387,7 @@ async function deepCast () {
     }
     if (died || strategyInterrupted) return
     let len = 24
+    let soundDirection = false
     // W4-4a: слушать лаву в deepCast только у целевого горизонта (<= DEEP_Y + 20) и не чаще раза на 12 бл. горизонтали / 8 бл. глубины.
     // W187 (w186-l3 s2@39..40m): after a short heard-lava tunnel (e.g. 13 bl. -> pack(tidy) stepped 3 bl. back = 10 bl. < 12),
     // use an 8-bl. threshold when actively tracking lastHeard so we re-listen right over the lava instead of walking 225 bl. past it!
@@ -430,8 +431,9 @@ async function deepCast () {
         dir = (dirs.indexOf(heard.dir) + 1) % 4
         heard = null
       }
-      if (heard) lastHeard = { dir: heard.dir, at: { ...state.pos } }
-      if (heard) {
+      if (heard && dirs.includes(heard.dir)) {
+        soundDirection = true
+        lastHeard = { dir: heard.dir, at: { ...state.pos } }
         dir = dirs.indexOf(heard.dir)
         len = Math.max(4, Math.min(32, (heard.flat || 0) + 3))
         log(`литьё глубоко: слышу лаву — ${heard.dir}, ~${heard.dist} бл.${heard.below ? ', ниже' : heard.above ? ', выше' : ''}`)
@@ -449,8 +451,11 @@ async function deepCast () {
       }
     }
     const tunnelStart = state.pos && { ...state.pos }
+    const survey = known.tunnelSurvey
+    if (survey && !soundDirection && tunnelStart) dir = dirs.indexOf(survey.heading(tunnelStart, dirs[dir], len))
     const t = await act('tunnel', { direction: dirs[dir], length: len, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
     if (died || strategyInterrupted || tacticalStop(t)) return
+    if (tunnelStart) survey?.record(tunnelStart, state.pos, dirs[dir])
     if (t.detail?.stopped && typeof leaveWardenAtLava === 'function' && await leaveWardenAtLava(tunnelStart)) return
     if (await mobInTheWay(t)) {
       // W33 (w32-l3-fullrun slot-1@49.1m): if tunnel stopped immediately (walked=0) on a close zombie/spider
@@ -607,13 +612,18 @@ async function deepWater ({ legs = 5 } = {}) {
     await unclutter()
     await spares(120)
     let len = 32
+    let soundDirection = false
     if (OW_HEAR) {
       const h = await act('portal', { mode: 'cast', listen: 16, fluid: 'water', timeoutSeconds: 30 })
       const heard = h.detail && Array.isArray(h.detail.heard) && h.detail.heard[0]
-      if (heard) { dir = dirs.indexOf(heard.dir); len = Math.max(4, Math.min(32, (heard.flat || 0) + 3)); log(`вода глубоко: слышу ручей — ${heard.dir}, ~${heard.dist} бл.`) }
+      if (heard && dirs.includes(heard.dir)) { soundDirection = true; dir = dirs.indexOf(heard.dir); len = Math.max(4, Math.min(32, (heard.flat || 0) + 3)); log(`вода глубоко: слышу ручей — ${heard.dir}, ~${heard.dist} бл.`) }
     }
+    const from = state.pos && { ...state.pos }
+    const survey = known.tunnelSurvey
+    if (survey && !soundDirection && from) dir = dirs.indexOf(survey.heading(from, dirs[dir], len))
     const t = await act('tunnel', { direction: dirs[dir], length: len, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 300 })
     if (died) return false
+    if (from) survey?.record(from, state.pos, dirs[dir])
     if (await mobInTheWay(t)) {
       // W33 (w32-l3-fullrun slot-1@49.1m): if tunnel stopped immediately (walked=0) on a close zombie/spider
       // and mobInTheWay did not clear it (e.g. corner occlusion -> wait(3)), fight or rotate direction instead of looping!

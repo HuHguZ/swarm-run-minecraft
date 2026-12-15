@@ -199,8 +199,12 @@ function canApproachSpawner (bot, dead) {
   if ((bot.health ?? 20) <= 14) return false
   return watchers(bot, dead) === 0
 }
-async function walkNear (bot, ctl, target, range, ms, { stopIf = null }: any = {}) {
+async function walkNear (bot, ctl, target, range, ms, { session, stopIf = null, afterStep }: any = {}) {
   if (stopIf?.()) return { ok: false, error: 'на пути линия огня — сначала бой или укрытие' }
+  if (session && process.env.ND_USE_NAV === '1') {
+    const { walkToward } = require('../nether/walk') as typeof import('../nether/walk')
+    return walkToward(session, ctl, target, gameClock.now() + ms, { range, stopIf, afterStep })
+  }
   const guard = stuckGuard(bot, ctl)
   let timer = null
   const path = gotoPath(bot, new goals.GoalNear(target.x, target.y, target.z, range))
@@ -299,7 +303,7 @@ async function rest (session, ctl, dead, { until = 18, maxMs = 45000 }: any = {}
   for (const s of spots.slice(0, 4)) {
     if (ctl.aborted) break
     tried++
-    await walkNear(bot, ctl, s.pos, 0, 15000)
+    await walkNear(bot, ctl, s.pos, 0, 15000, { session })
     // Свидетель — где тело стоит и видит ли его кто-то, а не «pathfinder
     // закончил»: он кончает и без пути.
     if (bot.entity.position.floored().distanceTo(s.pos) > 1.5) continue

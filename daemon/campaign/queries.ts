@@ -24,11 +24,12 @@ const FOOD = /^(cooked_[a-z_]+|bread|baked_potato|golden_carrot|apple|carrot|swe
 function hungerOnlyCook () {
   const t = state.tactics?.state
   return state.tactics?.threatLevel === 1 && t?.hungry && t.edible && Array.isArray(t.enemies) &&
-    !t.enemies.some(e => e.threatening) && !t.contact && !t.incomingProjectiles &&
+    !t.enemies.some(e => e.threatening) && !t.contact && !t.incomingProjectiles && !t.heardCloseHostile &&
     dim() === 'overworld' && state.playPolicy?.mode === 'speedrun' && sit.surface && !sit.night && !sit.dusk &&
     !sit.foes && !sit.inWater && !sit.inLava && !sit.onFire && !sit.buried &&
-    (state.food ?? 0) > 0 && !have(FOOD) && have(RAW) && (have('furnace') || (have('crafting_table') && have(COBBLE) >= 8)) &&
-    have(/^(coal|charcoal|lava_bucket|(?!crimson_|warped_).+_planks)$/) > 0
+    (state.food ?? 0) > 0 && !have(FOOD) && have(RAW) && (!!t.cookMs ||
+      (have('furnace') || (have('crafting_table') && have(COBBLE) >= 8)) &&
+      have(/^(coal|charcoal|lava_bucket|(?!crimson_|warped_).+_planks)$/) > 0)
 }
 import { foodUnits as unitsOfFood, foodPoints as pointsOfFood } from '../src/play-policy'
 const foodUnits = () => unitsOfFood(state.inventory)

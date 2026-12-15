@@ -6,12 +6,40 @@ import * as gameClock from '../game-clock'
 import movement = require('../movement')
 import * as flee from '../flee'
 import * as moves from '../moves'
+import pick = require('../pick')
+import { heard, hearPoint } from '../perception/senses'
 import { instantBlasts, type InstantBlast } from './instant-blast'
 
 type Bot = Record<string, any>
 export interface Blast { id: number; kind: 'tnt' | 'falling_block' | 'charged_creeper'; distance: number; fuse: number | null; reach: number; alarm: boolean }
 
 export const TNT_REACH = 8
+
+// Состояние запала читается только у видимой цели. Если за стеной
+// слышен запуск, 30 тиков доступен румб и полоса дальности из субтитров.
+// Точка звука не является целью удара, её нельзя связать с движением моба.
+export function creeperSignals(bot: Bot, radius: number) {
+  const signals: Array<{ e: Bot; d: number; swelling: boolean; audible?: boolean }> = []
+  for (const e of Object.values(bot.entities || {}) as Bot[]) {
+    if (e?.name !== 'creeper' || !e.position || e.isValid === false) continue
+    const d = e.position.distanceTo(bot.entity.position)
+    if (d <= radius && pick.canHit(bot, e, { range: radius })) signals.push({ e, d, swelling: flee.creeperSwelling(bot, e) })
+  }
+  if (!signals.some(s => s.swelling)) {
+    const hiss = heard(bot, { sinceMs: 30 * 50, match: /^(minecraft:)?entity\.creeper\.primed$/ })[0]
+    const p = hiss && hearPoint(bot, hiss)
+    if (p) {
+      const position = Object.assign(bot.entity.position.clone(), p)
+      const d = position.distanceTo(bot.entity.position)
+      if (d <= radius) signals.push({ e: { id: null, name: 'creeper', position, _ndVisible: false }, d, swelling: true, audible: true })
+    }
+  }
+  return signals
+}
+
+export function blastHostiles(bot: Bot) {
+  return flee.hostilesAround(bot, 16).filter((h: Bot) => pick.canHit(bot, h.e, { range: 16 }))
+}
 
 function keyOf(bot: Bot, key: string, fallback: number): number {
   const index = bot.registry?.entitiesByName?.creeper?.metadataKeys?.indexOf(key)
@@ -80,7 +108,8 @@ export function blastNear(bot: Bot, margin = 0): Blast | null {
       const above = entity.position.y - me.y
       const reach = 0.8 + margin / 4
       if (dx < reach && dz < reach && above > 0.5 && above < 12) blast = { id: entity.id, kind: 'falling_block', distance: Math.hypot(dx, dz), fuse: null, reach, alarm: dx < 0.8 && dz < 0.8 }
-    } else if (entity.name === 'creeper' && entity.metadata?.[keyOf(bot, 'is_powered', 17)] === true) {
+    } else if (entity.name === 'creeper' && entity.metadata?.[keyOf(bot, 'is_powered', 17)] === true &&
+        pick.canHit(bot, entity, { range: 13 + margin })) {
       const distance = entity.position.distanceTo(me)
       const swelling = entity.metadata?.[keyOf(bot, 'swell_dir', 16)] === 1
       if (distance <= 13 + margin) blast = { id: entity.id, kind: 'charged_creeper', distance, fuse: null, reach: 13 + margin, alarm: swelling || distance <= 3.3 }
@@ -106,10 +135,8 @@ export function shieldableBlast(bot: Bot, enemies?: string[]): { entity: Bot; ki
   const instant = actionableInstantBlasts(bot, enemies).sort((a, b) => a.at.distanceTo(me) - b.at.distanceTo(me))[0]
   if (instant) return { entity: { position: instant.at, height: 0 }, kind: instant.kind, distance: instant.at.distanceTo(me) }
   let best: { entity: Bot; kind: string; distance: number } | null = null
-  for (const entity of Object.values(bot.entities || {}) as Bot[]) {
-    if (entity?.name !== 'creeper' || !entity.position || entity.isValid === false) continue
-    const distance = entity.position.distanceTo(me)
-    if (distance <= 7 && (flee.creeperSwelling(bot, entity) || distance <= 3.3) && (!best || distance < best.distance)) best = { entity, kind: 'creeper', distance }
+  for (const { e: entity, d: distance, swelling } of creeperSignals(bot, 7)) {
+    if ((swelling || distance <= 3.3) && (!best || distance < best.distance)) best = { entity, kind: 'creeper', distance }
   }
   return best
 }
@@ -221,7 +248,7 @@ export async function dodgeBlast(session: Bot, ctl: { aborted: boolean; onAbort:
       // chain block counts before it is lit.
       for (const contact of instant) source.push({ e: { position: contact.at }, doc: { radius: contact.reach + 1, weight: 10, blast: contact.reach }, d: contact.at.distanceTo(me), swelling: true })
       const others = inReach.map(c => ({ e: { position: c.position }, doc: { radius: TNT_REACH + 3, weight: 10, blast: TNT_REACH + 3 }, d: c.position.distanceTo(me), swelling: true }))
-      const plan: { yaw: number; dir: { x: number; z: number } } | null = flee.pickDirection(bot, [...source, ...others, ...flee.hostilesAround(bot, 16)], prevYaw, [], null,
+      const plan: { yaw: number; dir: { x: number; z: number } } | null = flee.pickDirection(bot, [...source, ...others, ...blastHostiles(bot)], prevYaw, [], null,
         o => blastExposure(me, o, inReach))
       if (!plan) { cornered = true; stop(); break }
       prevYaw = plan.yaw

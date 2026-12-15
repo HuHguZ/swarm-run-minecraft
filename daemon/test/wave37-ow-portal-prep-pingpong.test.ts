@@ -1,5 +1,6 @@
 'use strict'
 import test from 'node:test'
+import { spareStickTarget } from '../src/campaign/nether-supply'
 import assert from 'node:assert/strict'
 import * as vm from 'node:vm'
 import { transformSync } from 'esbuild'
@@ -123,7 +124,7 @@ test('W37-1b: enterNether crafts fresh stone_pickaxes when worn picks total 42/2
     have: (q: any) => typeof q === 'string'
       ? (inv[q] || 0)
       : Object.entries(inv).reduce((s, [k, v]) => s + (q.test(k) ? v : 0), 0),
-    netherSupplyState: () => ({ pickSwings: swings }),
+    netherSupplyState: () => ({ pickSwings: swings }), spareStickTarget,
     lighter: () => true,
     goldOn: () => false,
     shieldOn: () => false,

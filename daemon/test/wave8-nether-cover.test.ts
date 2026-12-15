@@ -1,5 +1,6 @@
 'use strict'
 import test from 'node:test'
+import { navigationMode } from './fixtures/navigation'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -10,15 +11,7 @@ const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { REPO_ROOT } from '../src/paths'
 import * as SL from '../src/sealed'
 
-function loadModuleWithMocks (relPath: string, overrides: Record<string, any>) {
-  const full = path.join(REPO_ROOT, relPath)
-  const local = createRequire(full)
-  const code = transformSync(fs.readFileSync(full, 'utf8'), { loader: 'ts', format: 'cjs', sourcefile: full }).code
-  const mod = { exports: {} as any }
-  const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname){\n${code}\n})`, { filename: full })
-  fn(mod.exports, (id: string) => Object.prototype.hasOwnProperty.call(overrides, id) ? overrides[id] : local(id), mod, full, path.dirname(full))
-  return mod.exports
-}
+import { loadModuleWithMocks } from './fixtures/load-module'
 
 test('W8-1a: sealed.plan uses weighted A* (fast, low nodes) and respects strict maxNodes / maxMs bounds', async () => {
   // 20-block solid netherrack corridor with own pocket at (0,60,0).
@@ -55,7 +48,7 @@ test('W8-1b: bastion sealed-gold sgRoute bounds SL.plan (<=4000 nodes, <=250ms) 
   const pos = new Vec3(13, 75, 53)
   const planCalls: any[] = []
   let execCount = 0
-  const mod = loadModuleWithMocks('daemon/src/bastion/sealed-gold/route.ts', {
+  const mod = loadModuleWithMocks(require.resolve('../src/bastion/sealed-gold/route'), {
     '../take-gold-block': {
       log() {}, sleep: async () => {}, xyz: (p: any) => ({ x: p.x, y: p.y, z: p.z }),
       mobs: () => [], goals: { GoalBlock: class {} }, gameClock: { now: () => 1000, wall: { now: () => 1000 } },
@@ -125,7 +118,7 @@ test('W128/s29: planned gold tunnel retries the opening on failed descent, unpla
     }
     const st = { sealedState: S, breach: planned, pred: new Map(), skip: new Map() }
     let bore: any
-    const route = loadModuleWithMocks('daemon/src/bastion/sealed-gold/route.ts', {
+    const route = loadModuleWithMocks(require.resolve('../src/bastion/sealed-gold/route'), {
       '../take-gold-block': { log() {}, xyz: (p: any) => p, mobs: () => [], gameClock: { now: () => 1000, wall: { now: () => 1000 } }, Vec3 },
       '../booth-trade': {}, '../defense': {}, './state': { routeRetryAt: (ms: number) => ms },
       '../../sealed': { worldView: () => ({ cls: () => SL.SOLID, dig: () => 0.15 }) },
@@ -192,17 +185,18 @@ test('W8-1c: nether-cover.coveredTo detects 4-block bubble oscillation and retur
   assert.equal(search.ok, true)
 })
 
-test('W8-2b: fortress/legs legTo uses open walk when pickBudget < 260 and no piglins/brutes near, preserving closed cover near piglins or high pick budget', async () => {
+for (const nav of ['0', '1']) test('W8-2b: fortress/legs legTo preserves picks on open terrain and takes cover near piglins, ND_USE_NAV=' + nav, async t => {
+  navigationMode(t, nav === '1', 'rsg')
   const calls: string[] = []
   let seen: any[] = []
   let picks = 200
-  const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
+  const mod = loadModuleWithMocks(require.resolve('../src/fortress/legs'), {
     '../game-clock': { now: () => 0, setTimeout: (fn: any) => fn() },
     '../movement': { travelXZ: async () => ({ ok: true }), gotoPath: async () => ({ ok: true }) },
     '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
     './look': { log() {}, bastionNear: () => false },
     '../nether': { guarded: async () => { calls.push('walk'); return { ok: true } }, bore: async () => { calls.push('bore'); return { ok: true } } },
-    '../nether-cover': { closedBore: async () => { calls.push('cover'); return { ok: true, moved: 16, dug: 32 } } },
+    '../nether-cover': { mouthThreat: () => null, closedBore: async () => { calls.push('cover'); return { ok: true, moved: 16, dug: 32 } } },
     '../bastion/take-gold-block': { goldWorn: () => false, armGold: async () => false },
     '../perception/eyes': { entities: () => seen },
     '../perception/senses': { heard: () => [] },
@@ -224,10 +218,10 @@ test('W8-2b: fortress/legs legTo uses open walk when pickBudget < 260 and no pig
     await mod.legTo(session, { aborted: false }, 16, 0, 60000)
     assert.deepEqual(calls, ['cover'], 'must use closed cover when piglin is nearby even with low picks')
 
-    // High pickaxe budget (>=260) with flag unset -> preserves existing closed cover!
+    // У Nav большой запас кирок не требует тратить их на пустом пути.
     calls.length = 0; picks = 500; seen = []
     await mod.legTo(session, { aborted: false }, 16, 0, 60000)
-    assert.deepEqual(calls, ['cover'], 'must preserve closed cover when pickBudget >= 260 and ND_GRAPH2_OPEN_WALK unset')
+    assert.deepEqual(calls, nav === '1' ? ['walk'] : ['cover'])
   } finally {
     if (old === undefined) delete process.env.ND_GRAPH2_OPEN_WALK
     else process.env.ND_GRAPH2_OPEN_WALK = old

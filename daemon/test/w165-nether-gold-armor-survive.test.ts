@@ -1,5 +1,6 @@
 'use strict'
 import test = require('node:test')
+import { navigationMode } from './fixtures/navigation'
 import assert = require('node:assert/strict')
 import path = require('node:path')
 import fs = require('node:fs')
@@ -104,6 +105,7 @@ test('W165-2: bastion run-approach stops walkToSite retry loop after Hoglin burr
     const ctx = cjsContext({
       Vec3,
       BASTION_REACH: 48,
+      entities: () => Object.entries(entities).map(([id, e]) => ({ id, name: e.name, seen: true })),
       log () {},
       sleep: async () => {},
       gameClock: {
@@ -168,12 +170,22 @@ test('W165-2: bastion run-approach stops walkToSite retry loop after Hoglin burr
   assert.equal(h2.burrows.length, 1)
 })
 
-test('W165-3: fortress/legs legTo keeps closed cover in crimson_forest, respects recent piglin memory, and aborts open walk mid-leg on piglin sighting', async () => {
+for (const [nav, knowledge] of [['0', 'rsg'], ['1', 'ssg'], ['1', 'rsg']] as const) test(`W165-3: fortress/legs legTo keeps cover and aborts open walk on piglin sighting (ND_USE_NAV=${nav}, ${knowledge})`, async t => {
+  navigationMode(t, nav === '1', knowledge)
   const calls: string[] = []
   let seen: any[] = []
   let biome = 'crimson_forest'
   let midLegTrigger = false
   const intervals: Array<() => void> = []
+  const openLeg = (name: string) => async (_bot: any, sub: any) => {
+    calls.push(name)
+    if (midLegTrigger) {
+      seen = [{ seen: true, name: 'piglin', dist: 16 }]
+      for (const fn of intervals.slice()) fn()
+      assert.equal(sub.aborted, true, 'the active movement must observe cancellation')
+    }
+    return sub.aborted ? { ok: false, status: 'aborted', error: 'aborted' } : { ok: true, status: 'reached' }
+  }
 
   const mod = loadModuleWithMocks('daemon/src/fortress/legs.ts', {
     '../game-clock': {
@@ -182,16 +194,18 @@ test('W165-3: fortress/legs legTo keeps closed cover in crimson_forest, respects
       setInterval: (fn: any) => { intervals.push(fn); return intervals.length },
       clearInterval: () => {}
     },
-    '../movement': {
-      travelXZ: async (_bot: any, sub: any) => {
-        if (midLegTrigger) {
-          seen = [{ seen: true, name: 'piglin', dist: 16 }]
-          for (const fn of intervals.slice()) fn()
-        }
-        return sub.aborted ? { ok: false, error: 'aborted' } : { ok: true }
-      },
-      gotoPath: async () => ({ ok: true })
-    },
+    '../movement': { travelXZ: openLeg('travelXZ'), gotoPath: async () => ({ ok: true }) },
+    '../nether/nav': { walkWithMiniBaritone: openLeg('nav') },
+    './nav-leg': { scoutLeg: async (_s, _c, _x, _z, _deadline, opts) => {
+      calls.push('scout')
+      if (biome === 'crimson_forest') assert.equal(opts.cautious, true)
+      assert.equal(opts.threatened(), false)
+      if (midLegTrigger) seen = [{ seen: true, name: 'piglin', dist: 16 }]
+      const danger = opts.threatened()
+      assert.equal(danger, midLegTrigger)
+      return { ok: !danger, danger }
+    } },
+    '../reflex-lock': { allowed: () => true },
     '../worlds': { worldOf: () => 'the_nether', worldOfRecord: () => 'the_nether' },
     './look': {
       log () {},
@@ -207,6 +221,7 @@ test('W165-3: fortress/legs legTo keeps closed cover in crimson_forest, respects
       bore: async () => { calls.push('bore'); return { ok: true, moved: 16, dug: 32 } }
     },
     '../nether-cover': {
+      mouthThreat: () => null,
       closedBore: async () => { calls.push('cover'); return { ok: true, moved: 16, dug: 32 } }
     },
     '../bastion/take-gold-block': { goldWorn: () => false, armGold: async () => false },
@@ -218,9 +233,9 @@ test('W165-3: fortress/legs legTo keeps closed cover in crimson_forest, respects
 
   const session: any = {
     bot: {
-      entity: { position: new Vec3(20, 64, -15) },
+      entity: { position: new Vec3(20, 64, -15), onGround: true },
       inventory: { items: () => [] },
-      blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+      blockAt: (p: { y: number }) => p.y < 64 ? { name: 'netherrack', boundingBox: 'block' } : { name: 'air', boundingBox: 'empty' },
       pathfinder: { setGoal () {} }
     },
     journal: { state: {} }
@@ -231,21 +246,24 @@ test('W165-3: fortress/legs legTo keeps closed cover in crimson_forest, respects
   delete process.env.ND_GRAPH2_OPEN_WALK
   delete process.env.ND_GRAPH2_OPEN_WALK_ANY
   try {
-    // 1) Unarmored in crimson_forest with high pick budget -> closedBore immediately (s3 fix)
+    // В RSG опасный биом повышает цену выхода. Видимый противник
+    // по-прежнему требует закрытого прохода на обоих движках.
+    const scout = nav === '1' && knowledge === 'rsg'
     calls.length = 0; seen = []; biome = 'crimson_forest'; midLegTrigger = false
     await mod.legTo(session, { aborted: false }, 36, -15, 60000)
-    assert.deepEqual(calls, ['cover'], 'unarmored legTo in crimson_forest must use closedBore')
+    assert.deepEqual(calls, scout ? ['walk', 'scout'] : ['cover'])
 
     // 2) Unarmored in nether_wastes with recently remembered Piglin (ageMs <= 15s) -> closedBore (s3 post-burrow fix)
     calls.length = 0; biome = 'nether_wastes'; midLegTrigger = false
-    seen = [{ seen: false, ageMs: 4000, name: 'piglin', dist: 10 }]
+    seen = [scout ? { seen: false, ago: 4, name: 'piglin', lastPos: { x: 30, y: 64, z: -15 } }
+      : { seen: false, ageMs: 4000, name: 'piglin', dist: 10 }]
     await mod.legTo(session, { aborted: false }, 36, -15, 60000)
     assert.deepEqual(calls, ['cover'], 'recently remembered piglin <= 15s must keep closedBore')
 
     // 3) Unarmored open walk in nether_wastes spots a Piglin mid-leg -> aborts walkLeg and switches to closedBore (s2 fix)
     calls.length = 0; intervals.length = 0; biome = 'nether_wastes'; seen = []; midLegTrigger = true
     await mod.legTo(session, { aborted: false }, 36, -15, 60000)
-    assert.deepEqual(calls, ['walk', 'cover'], 'mid-leg piglin sighting must abort open walk and switch straight to closedBore')
+    assert.deepEqual(calls, ['walk', scout ? 'scout' : nav === '1' ? 'nav' : 'travelXZ', 'cover'], 'mid-leg piglin sighting must abort open walk and switch straight to closedBore')
   } finally {
     if (oldOpen === undefined) delete process.env.ND_GRAPH2_OPEN_WALK
     else process.env.ND_GRAPH2_OPEN_WALK = oldOpen

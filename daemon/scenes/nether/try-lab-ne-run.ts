@@ -252,10 +252,15 @@ async function nrBody (nr: NeRun) {
   await setup()
   // Портал верхнего мира — сам (этап portal кампании: тот же RPC), кровать у него — точка возрождения (этап prep).
   nr.pr = null
-  const p0 = (await status()).pos || { x: 0, z: 0 }
+  const start = (await status()).pos
+  const p0 = start || { x: 0, z: 0 }
+  // Только подготовка L2.5. /spreadplayers после неудачи строителя давал
+  // разные порталы в A и B даже с одинаковыми respawn_radius и RNG_SEED.
+  const fixedEntry = process.env.DETERMINISTIC_SPAWN === '1' && !!process.env.FARM_SLOT && !nr.reuseEntry
+  if (fixedEntry && ![start?.x, start?.y, start?.z].every(Number.isFinite)) throw new Error('Нет позиции для фиксированного портала L2.5')
   let moves = 0
   const isLit = (pr: any) => !!((pr && pr.detail && pr.detail.lit) || /горит/.test(JSON.stringify(pr || '')))
-  for (let k = 0; k < 2; k++) {
+  for (let k = 0; !fixedEntry && k < 2; k++) {
     nr.pr = await call('portal', { timeoutSeconds: 240 }).catch(e => ({ status: 'failed', error: e.message }))
     const st = await status()
     console.log('портал подготовки, попытка', k + 1, JSON.stringify(nr.pr).slice(0, 240))
@@ -275,9 +280,9 @@ async function nrBody (nr: NeRun) {
   // ставим ровную площадку и горящую раму 4×5 рядом с телом и принимаем её нативным portal(mode='build', scan=16) до старта замера.
   const stAfterBuild = await status()
   if (!isLit(nr.pr) && stAfterBuild.dimension === 'overworld') {
-    const bp = stAfterBuild.pos || p0
+    const bp = fixedEntry ? start : stAfterBuild.pos || p0
     const bx = Math.floor(bp.x), by = Math.floor(bp.y), bz = Math.floor(bp.z)
-    console.log('портал подготовки не встал — creative /fill-фоллбек у', bx, by, bz)
+    console.log(fixedEntry ? 'фиксированная площадка L2.5' : 'портал подготовки не встал — creative /fill-фоллбек у', bx, by, bz)
     await kit.cmd(`/fill ${bx - 3} ${by - 1} ${bz - 3} ${bx + 3} ${by - 1} ${bz + 3} minecraft:cobblestone`)
     await kit.cmd(`/fill ${bx - 3} ${by} ${bz - 3} ${bx + 3} ${by + 5} ${bz + 3} minecraft:air`)
     await kit.cmd(`/fill ${bx - 1} ${by} ${bz + 2} ${bx + 2} ${by + 4} ${bz + 2} minecraft:obsidian`)
@@ -291,7 +296,7 @@ async function nrBody (nr: NeRun) {
       await sleep(1000)
       nr.pr = await call('portal', { mode: 'build', scan: 16, timeoutSeconds: 60 }).catch(e => ({ status: 'failed', error: e.message }))
     }
-    console.log('портал подготовки (/fill-фоллбек):', JSON.stringify(nr.pr).slice(0, 240))
+    console.log(fixedEntry ? 'фиксированный портал L2.5' : 'портал подготовки (/fill-фоллбек)', JSON.stringify(nr.pr).slice(0, 240))
   }
 }
 

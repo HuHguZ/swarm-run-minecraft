@@ -9,17 +9,17 @@ import { transformSync } from 'esbuild'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { REPO_ROOT } from '../src/paths'
 
-function loadModuleWithMocks (relPath: string, overrides: Record<string, any>) {
+function loadModuleWithMocks (relPath: string, overrides: Record<string, any>, runtime: Pick<NodeJS.Process, 'env'> = process) {
   const full = path.join(REPO_ROOT, relPath)
   const local = createRequire(full)
   const distLocal = createRequire(path.join(REPO_ROOT, 'dist', relPath.replace(/\.ts$/, '.js')))
   const code = transformSync(fs.readFileSync(full, 'utf8'), { loader: 'ts', format: 'cjs', sourcefile: full }).code
   const mod = { exports: {} as any }
-  const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname){\n${code}\n})`, { filename: full })
+  const fn = vm.runInThisContext(`(function(exports, require, module, __filename, __dirname, process){\n${code}\n})`, { filename: full })
   fn(mod.exports, (id: string) => {
     if (Object.prototype.hasOwnProperty.call(overrides, id)) return overrides[id]
     try { return local(id) } catch { return distLocal(id) }
-  }, mod, full, path.dirname(full))
+  }, mod, full, path.dirname(full), runtime)
   return mod.exports
 }
 
@@ -270,7 +270,7 @@ test('W11-2b: mouthThreat catches aggressive/angered Piglins even with golden_he
   }
 })
 
-function approachFixture (supplyOnCall = 0) {
+function approachFixture (supplyOnCall = 0, nav = true, retry = false) {
   const pos = new Vec3(2, 68, 50)
   const calls: Array<any> = []
   let coveredCalls = 0
@@ -284,45 +284,57 @@ function approachFixture (supplyOnCall = 0) {
     './take-gold-block': {
       log () {}, sleep: async () => {}, gameClock: { now: () => 50000, setInterval: () => 1, clearInterval () {} },
       inLava: () => false, lavaEscape: async () => true, lavaEscapeDeep: async () => true, Vec3,
-      fireRes: () => 0, drinkFireRes: async () => null, effectOn: () => false, goldWorn: () => true
+      fireRes: () => 0, drinkFireRes: async () => null, effectOn: () => false, goldWorn: () => !retry
     },
     './booth-trade': { lavaWatched: async (_b: any, ctl: any, fn: any) => fn(ctl) },
     './predict-gold': { eatIfHungry: async () => {} },
     './mining-cycle': { needsKnownGoldApproach: () => true },
+    '../perception/eyes': {
+      entities: () => Object.entries(bot.entities).map(([id, e]: [string, any]) =>
+        ({ id, seen: !e.hidden, name: e.name, dist: e.position.distanceTo(bot.entity.position) }))
+    },
     './brute-risk': { approachGold: (xs: any[]) => xs },
     './defense': { burrow: async () => { calls.push('burrow'); return { ok: false, why: 'mouth' } } },
     './run': { report: (bx: any, why: string) => ({ stopped: why, supplyNeeded: bx.st.supplyNeeded }) },
     '.././nether': {
       walkToward: async (_s: any, _c: any, to: any, _dl: any, opts: any) => {
         calls.push({ walk: { x: to.x, z: to.z }, opts })
-        if (to.x === 99 && to.z === 32) { pos.x = 76; pos.y = 58; pos.z = 36 }
+        if (nav && supplyOnCall && pos.distanceTo(to) > 48) return { ok: false, stopped: 'pick_reserve' }
+        if (retry) pos.set(to.x, pos.y, to.z)
+        if (to.x === 99 && to.z === 32) pos.set(76, 55, 36)
+        if (to.x === 45 && to.z === 50) pos.set(23, 68, 50)
         return { ok: true }
       }
     },
     '.././nether-route': { enabled: () => false, gridOf: () => null, bruteSpots: () => [] },
     '.././nether-cover': {
       blind: () => true,
-      coveredTo: async () => {
+      coveredTo: async (_s, _c, goal) => {
         coveredCalls++
         calls.push(`coveredTo#${coveredCalls}`)
+        if (retry && coveredCalls > 1) {
+          pos.set(goal.x, goal.y, goal.z)
+          return { ok: true, segs: 1, moved: 30, dug: 40 }
+        }
         if (coveredCalls === supplyOnCall) return { ok: false, segs: 2, moved: 0, dug: supplyOnCall === 1 ? 26 : 0,
           why: 'не сломал netherrack: BASTION_SEARCH_SUPPLY: preserve iron_pickaxe reserve for bastion gold (block=netherrack)' }
         return { ok: false, stalled: true, segs: 1, moved: 0, dug: 8, why: 'устье в пещеру (проёмов 2)' }
       }
     }
-  })
+  }, { env: { ND_USE_NAV: nav ? '1' : '0', ND_KNOWLEDGE: 'rsg' } })
 
   return { mod, bot, calls }
 }
 
 test('W132/s8: a reserved pick ends a distant approach before repeating the tunnel or walking into the open', async () => {
-  for (const supplyOnCall of [1, 2]) {
-    const { mod, bot, calls } = approachFixture(supplyOnCall)
+  for (const [supplyOnCall, nav] of [[1, true], [1, false], [2, false]] as const) {
+    const { mod, bot, calls } = approachFixture(supplyOnCall, nav)
     bot.entity.position = new Vec3(36, 66, 16)
     const bx = { session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: false },
       mode: 'auto', rec: { x: 99, y: 43, z: 48 }, memo: null, deadline: 1200000 }
     const out = await mod.approachSite(bx)
-    assert.equal(calls.at(-1), `coveredTo#${supplyOnCall}`, JSON.stringify(calls))
+    if (nav) assert.deepEqual(calls.map(c => !!c.walk), [true])
+    else assert.equal(calls.at(-1), `coveredTo#${supplyOnCall}`, JSON.stringify(calls))
     assert.equal(out?.supplyNeeded, true)
     assert.equal(bot._ndLavaStrict, undefined)
   }
@@ -336,7 +348,42 @@ test('W132: a reserved pick still allows a walk to a nearby bastion perimeter', 
   assert.ok(calls.some(c => c.walk?.x === 45))
 })
 
-test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golden_helmet, burrows after 8-dug dead-end, and stops at Bastion perimeter (range 24)', async () => {
+test('W7-1b: Nav can reach a quiet perimeter without gold or a separate bore', async () => {
+  for (const nav of [false, true]) {
+    const { mod, bot, calls } = approachFixture(0, nav, true)
+    bot.entity.position.set(103, 71, -27)
+    const out = await mod.approachSite({
+      session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: true },
+      mode: 'normal', rec: { x: 39, y: 47, z: 35 }, memo: null, deadline: 600000
+    })
+    assert.equal(calls.includes('burrow'), !nav)
+    assert.equal(calls.some(c => c.walk), true)
+    assert.equal(calls.includes('coveredTo#2'), !nav)
+    if (nav) assert.equal(calls.length, 1)
+    assert.equal(out, undefined)
+  }
+})
+
+test('W167-2: only an unrecognized bastion needs a closer survey at 37 blocks', async () => {
+  for (const nav of [true, false]) {
+    for (const recognized of [true, false]) {
+      const { mod, bot, calls } = approachFixture(0, nav)
+      bot.entity.position.set(16, 61, 59)
+      const result = await mod.approachSite({
+        session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, deadline: 1200000,
+        mode: 'both', memo: recognized ? { starts: [{}] } : null,
+        rec: { x: 14, y: 79, z: 91 }, st: { pred: recognized ? new Map([['1,2,3', {}]]) : new Map() }
+      })
+      assert.equal(calls.includes('coveredTo#1'), !recognized && !nav)
+      if (nav && !recognized) {
+        assert.match(result.stopped, /не дошёл/, 'an immobile walk cannot report arrival')
+        assert.equal(calls.filter(c => c.walk).length, 1)
+      }
+    }
+  }
+})
+
+test('W11-3: visible danger interrupts the Nav approach even in gold armour, a clear path stops at the perimeter', async () => {
   const { mod, bot, calls } = approachFixture()
   // 1) approachFoeNear catches Brute, Hoglin, and aggressive Piglin even when goldWorn=true
   bot.entities = { 1: { name: 'piglin', position: new Vec3(5, 68, 50), aggressive: false } }
@@ -345,19 +392,26 @@ test('W11-3: run-approach watches Brute/Hoglin/aggressive Piglin even with golde
   assert.equal(mod.approachFoeNear(bot, 14)?.name, 'piglin_brute', 'piglin_brute must trigger even with golden_helmet')
   bot.entities = { 3: { name: 'piglin', position: new Vec3(6, 68, 50), aggressive: true } }
   assert.equal(mod.approachFoeNear(bot, 14)?.name, 'piglin', 'aggressive piglin must trigger even with golden_helmet')
+  bot.entities = { 4: { name: 'hoglin', position: new Vec3(6, 68, 50), hidden: true } }
+  assert.equal(mod.approachFoeNear(bot, 14), null, 'a hidden hoglin cannot change the route')
 
-  // 2) Full Slot 3 approach: coveredTo digs 8 blocks (4 cave mouths, moved=0) -> tries burrow -> shifts -> walks to Bastion perimeter (range 24)
-  bot.entities = {}
+  // The hidden hoglin cannot change the path to the perimeter.
   const bx: any = {
     session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: false },
     mode: 'auto', rec: { x: 99, y: 55, z: 32 }, memo: null, deadline: 1200000
   }
   const out = await mod.approachSite(bx)
   assert.equal(out, undefined, `gold-armored bot must reach Bastion perimeter cleanly, got: ${JSON.stringify(out)}`)
-  assert.ok(calls.includes('burrow'), `must try burrow when coveredTo returns moved=0, dug=8: ${JSON.stringify(calls)}`)
+  assert.equal(calls.length, 1)
   const perimeterWalk = calls.find(c => c && typeof c === 'object' && c.walk?.x === 99 && c.walk?.z === 32)
   assert.ok(perimeterWalk, `must fall back to perimeter walk when gold-armored: ${JSON.stringify(calls)}`)
   assert.equal(perimeterWalk.opts?.range, 24, `blind gold-armored walkToSite must stop at outer perimeter range=24, not courtyard range=6`)
+  assert.equal(perimeterWalk.opts?.sphere, true)
+  calls.length = 0
+  bot.entity.position.set(2, 68, 50)
+  bot.entities[4].hidden = false
+  assert.match((await mod.approachSite(bx)).stopped, /не дошёл/)
+  assert.deepEqual(calls, ['burrow'])
 })
 
 test('W11-4: angerSet covers full 1.21.11 16-block radius while sneaking, lootChest skips Brute-watched chests, and sgWindow seals exposed tunnels before breaking gold_block', async () => {

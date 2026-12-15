@@ -38,4 +38,42 @@ function observedGold (st, k, name) {
   st.pieces = (st.pieces || []).filter(c => !rejected.has(pieceKey(c)))
 }
 
+// A single approach opens a face-connected vein. Count each cell once, even
+// when several templates predict it. A seen cell no longer depends on a roll.
+type GoldTarget = { k: string; confirmed?: boolean; chest?: boolean; pos: { x: number; y: number; z: number } }
+export function veinYields (targets: readonly GoldTarget[], probability?: (k: string) => number) {
+  const left = new Map(targets.filter(t => !t.chest && (t.confirmed || probability)).map(t => [t.k, t]))
+  const sizes = new Map<string, number>()
+  for (const [k] of left) {
+    const vein = new Set([k])
+    let expected = 0
+    for (const key of vein) {
+      const { pos: { x, y, z }, confirmed } = left.get(key)!
+      expected += confirmed ? 1 : probability!(key)
+      left.delete(key)
+      for (const d of [-1, 1]) {
+        for (const n of [`${x+d},${y},${z}`, `${x},${y+d},${z}`, `${x},${y},${z+d}`]) if (left.has(n)) vein.add(n)
+      }
+    }
+    for (const key of vein) sizes.set(key, expected)
+  }
+  return sizes
+}
+
+type Goal = { g(x: number, y: number, z: number): boolean; h(x: number, y: number, z: number): number; yield: number }
+export function miningObjective (goals: Goal[]) {
+  return {
+    estimate (x: number, y: number, z: number, cost: number, weight: number) {
+      let best = Infinity
+      for (const q of goals) best = Math.min(best, (cost + weight * q.h(x,y,z)) / q.yield)
+      return best
+    },
+    atGoal (x: number, y: number, z: number, cost: number) {
+      let best = Infinity
+      for (const q of goals) if (q.g(x,y,z)) best = Math.min(best, cost / q.yield)
+      return best
+    }
+  }
+}
+
 export { on, pieceKey, claimGold, observedGold }

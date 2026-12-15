@@ -12,7 +12,7 @@ import * as worlds from '../worlds'
 import * as fastblocks from '../fastblocks'
 import * as edges from '../edges'
 import * as blockmoves from '../blockmoves'
-import { freeDrop, underRoofCost, LAVA_AROUND, CLIFF_SIDES } from './shared'
+import { freeDrop, underRoofCost, terrainStepCost } from './shared'
 import { surfaceWalkOn, priceSurfaceMoves } from './surface-walk'
 import { waterRouteOn, priceWaterMoves } from './water-route'
 
@@ -152,7 +152,7 @@ function updateMovements (this: Session, force = false): void {
         const owCliff = owCliffBase && !!this.surfaceWalk && !this.gotoArena
         const cacheK = (strict ? 1 : 0) | (owCliff ? 2 : 0)
         if (fbm && fbm.live && block._ndLavaVer === fbm.ver && block._ndLavaK === cacheK) return block._ndLavaV
-        const v = lavaStepCost(p, strict, owCliff)
+        const v = terrainStepCost(defAt, p, strict, lavaEdge, owEdge, owCliff)
         if (fbm && fbm.live) { block._ndLavaVer = fbm.ver; block._ndLavaK = cacheK; block._ndLavaV = v }
         return v
       })
@@ -161,60 +161,6 @@ function updateMovements (this: Session, force = false): void {
     // ND_OW_LAVA_EDGE=1: в верхнем мире край лавы — почти запрет (200, как strict), угол лавы по диагонали — 40. Шаг вдоль озера
     // стоил 8: explore за деревом со спавна шёл кромкой озера, срывался в лаву — 15 с горения без воды (int8-s22-1, owE2-02: хп 16→7).
     const owEdge = process.env.ND_OW_LAVA_EDGE === '1' && worlds.worldOf(bot) === 'overworld' && !bot._ndLavaWork
-    function lavaStepCost (p, strict, cliffGuard = false) {
-      for (const [dx, dy, dz] of LAVA_AROUND) {
-        const b = defAt(p.x + dx, p.y + dy, p.z + dz)
-        // _ndLavaStrict (бастион над лавовым морем: две смерти «tried to swim
-        // in lava» на подходе к стене, ферма 29.09) — обходить почти любой ценой.
-        if (b && b.name === 'lava') return strict || owEdge ? 200 : 8
-      }
-      if (owEdge && !strict) {
-        for (const dx of [-1, 1]) for (const dz of [-1, 1]) for (const dy of [0, -1]) {
-          const b = defAt(p.x + dx, p.y + dy, p.z + dz)
-          if (b && b.name === 'lava') return 40
-        }
-      }
-      if (strict) {
-        for (let d = 1; d <= 14; d++) {
-          const b = defAt(p.x, p.y - d, p.z)
-          if (!b) break
-          if (b.name === 'lava') return 1000
-          if (b.boundingBox === 'block') break
-        }
-        // Край обрыва (рядом клетка без пола на 3 вниз): шар гаста отбрасывает на 2–3 бл. — с края тело падало в лавовое
-        // море с y 70–87 (b4g-6-2, b6-7-1 14.10: лава в 40–60 бл. ниже — проверка колонны выше её не видит). Дороже, не запрет.
-        for (const [dx, dz] of CLIFF_SIDES) {
-          const n = defAt(p.x + dx, p.y, p.z + dz)
-          if (!n || n.boundingBox !== 'empty') continue
-          let floor = false
-          for (let d = 1; d <= 3 && !floor; d++) { const b = defAt(p.x + dx, p.y - d, p.z + dz); floor = !b || b.boundingBox === 'block' }
-          if (floor) continue
-          // ND_BLZ_EDGE_LAVA=1 (blz 21.10): под краем — лава (до 48 вниз без опоры) — почти запрет: 4 из 10 сквозных blz сорвались с края
-          // y64–70 в лавовое море y30 (bzC1-s17-2/-4, bzC2-s18-2, bzC5-s18-2).
-          if (lavaEdge) for (let d = 4; d <= 48; d++) {
-            const b = defAt(p.x + dx, p.y - d, p.z + dz)
-            if (!b || b.boundingBox === 'block') break
-            if (b.name === 'lava') return 300
-          }
-          return 30
-        }
-      } else if (cliffGuard && p.y >= 95) {
-        // W170 (w169-l3-fullrun s2@26.6m at y=111 without water_bucket -> fell from high place):
-        // on high Overworld mountains (y>=95) without MLG water, walking right on top of a sheer cliff edge
-        // (adjacent empty column with no floor and no water for >=10 blocks down) is costly — prefer 1+ bl. inland.
-        for (const [dx, dz] of CLIFF_SIDES) {
-          const n = defAt(p.x + dx, p.y, p.z + dz)
-          if (!n || n.boundingBox !== 'empty' || n.name === 'water') continue
-          let safeBelow = false
-          for (let d = 1; d <= 10 && !safeBelow; d++) {
-            const b = defAt(p.x + dx, p.y - d, p.z + dz)
-            safeBelow = !b || b.boundingBox === 'block' || b.name === 'water'
-          }
-          if (!safeBelow) return 40
-        }
-      }
-      return 0
-    }
     if (Array.isArray(movements.exclusionAreasPlace)) {
       movements.exclusionAreasPlace.push(block => {
         const p = block && block.position

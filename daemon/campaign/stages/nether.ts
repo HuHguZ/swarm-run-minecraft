@@ -5,7 +5,7 @@ import { strategyInterrupted, routeDeadline, state, sit, memorySnapshot, died, f
   bastionIngotsTraded, ironChestTried, barterZero, bastionSearchRuns, bastionSearchSeconds, blazeDugInAt, netherSearchFailure,
   setBarterRetryPending, setBarterZero, setBastionDry, setBastionGoldDug, setBastionIngotsTraded,
   setBastionSearchRuns, setBastionSearchSeconds, setBlazeDugInAt, setBlazeDugInPos, setHuntWool, setIronChestTried,
-  setLastBastionGoldLeft, lastBastionGoldLeft, setNetherSearchFailure, setSupplyBlockedAt, setSupplyBlockedState } from '../state'
+  setLastBastionGoldLeft, setNetherSearchFailure, setSupplyBlockedAt, setSupplyBlockedState } from '../state'
 import { log } from '../log'
 import { have, y, dim, LOGS, FOOD, foodUnits, netherFoodHave, planksFor, portalFar, rodsNow, goldOn, shieldOn, shieldLow,
   spawnAtPortal, lighter, fireResNow, fireResReady, pearlsNow } from '../queries'
@@ -13,7 +13,7 @@ import { sense, refresh, readMemory, bState } from '../observe'
 import { READY, netherFoodNeed, fightReady, fightLack, defStage, entrySupplies, foodShort, near3, stageRun, owFastTrack } from './table'
 import { EXIT_KIT, obsShort, eyesWant, barterFlow, deferBastionMining, nextBastion, activeBastion, deferredBastionPositions, barterExhausted,
   BASTION_SEARCH_S, bastionSearchWanted, BASTION_FIRST, bastionPearlsPending, rodsShort, rodsWanted, netherRetryState,
-  netherFailureState, bastionPriceChoice, netherSupply, netherSupplyState, chestApproachReady } from '../nether-plan'
+  netherFailureState, bastionPriceChoice, noteTrade, netherSupply, netherSupplyState, chestApproachReady } from '../nether-plan'
 import { act } from '../act'
 import { answerThreat, hurtCause, hurtSource } from '../danger'
 import { nightGuard, recoverGuard, baseDeposit, rest } from '../guards'
@@ -107,7 +107,6 @@ let rodsFirstSkips = 0 // не больше 3 отказов бастиона р
 // Бастион сам отдал торг на открытое («торг — на открытом (seek)»: закрытый проход кончился, путей к остальному золоту нет) — следующий
 // оборот торгует принесённым, даже если слитков < 90 и шаблон обещает ещё золото: иначе livelock bastion ↔ pearls без копки и торга
 // (sG85-int3-s20: 32 слитка, ~40 вызовов «торг — на открытом» за минуту, потом explore — брут).
-let bastionWantsSeek = false
 let bastionTacStreak = 0
 let bastionSearchPausedUntil = 0
 let fortressTacPos = null
@@ -414,18 +413,31 @@ async function defendInterruptedBastion(result, healthBefore: number) {
   finally { setFighting(false) }
 }
 
-async function finishOpenTrade(result, spent: number, healthBefore: number, bs) {
+// The stage and the graph share one attempt. Only the skill sees the trader,
+// navigates to it and verifies each handover. The campaign prices the next move.
+export async function seekOpenTrade(b, timeoutSeconds: number, avoidSite = true) {
+  const healthBefore = state.health ?? 20
+  const result = await act('pearls', {
+    mode: 'seek', pearls: Math.max(0, eyesWant() - have('ender_eye')), timeoutSeconds,
+    ...(b && avoidSite ? { avoid: { x: b.x, z: b.z, r: 20 } } : {})
+  })
+  await refresh()
+  const detail = result.detail || {}
+  const spent = Number.isSafeInteger(detail.spent) && detail.spent > 0 ? detail.spent : 0
+  const interrupted = result.status === 'interrupted' || result.code === 'TACTICAL' || result.by?.type === 'tactical'
+  log(`${b?.key || 'бартер графа'}: торг на открытом — слитков ${spent}, жемчуг +${detail.pearls ?? 0} (${pearlsNow()}/${eyesWant()}); ${detail.stopped || result.error || result.status}`)
   setBastionIngotsTraded(bastionIngotsTraded + spent)
-  if (spent > 0) { bs.tradedHere = true; setBarterZero(0) }
-  if ((spent > 0 || (state.health ?? 20) < healthBefore) && (result.status === 'interrupted' || result.code === 'TACTICAL' || result.by?.type === 'tactical')) {
+  if (b && (spent || !interrupted)) noteTrade(bState(b), spent, detail)
+  if (spent > 0) setBarterZero(0)
+  const nav = process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg'
+  if (nav && !interrupted && !spent && !died && dim() === 'the_nether') setBarterZero(barterZero + 1)
+  if (interrupted && (nav || spent > 0 || (state.health ?? 20) < healthBefore)) {
     await defendInterruptedBastion(result, healthBefore)
     throw Object.assign(new Error('STRATEGY_INTERRUPTED: бартер прерван, сделки учтены'), { strategyInterrupted: true })
   }
+  return { result, spent }
 }
 
-// Searching for a new trader costs travel. At a proven trading site another
-// ingot is already enough for one more item roll.
-const tradeBatchMinimum = bs => bs?.tradedHere ? 1 : 8
 
 // W26 (w25-l3-fullrun slot-1@110m): в Верхнем мире перед заходом в Ад под известный бастион
 // обязательно добрать 3 железа и скрафтить iron_pickaxe, чтобы не возвращаться к 56 блокам золота с каменной киркой.
@@ -504,8 +516,9 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
   if (!goldOn() && !searchOnly && dim() === 'the_nether' && !died) await ensureNearGoldBoots()
   const nearTradeBastion = nextBastion()
   const canTradeCarriedNear = !searchOnly && barterFlow.enabled() && pearlsNow() < eyesWant() &&
-    !!nearTradeBastion && have('gold_ingot') + 9 * have('gold_block') >= tradeBatchMinimum(bState(nearTradeBastion)) &&
-    (!state.pos || Math.hypot(nearTradeBastion.x - state.pos.x, nearTradeBastion.z - state.pos.z) < 96)
+    !!nearTradeBastion && barterFlow.stock(state.inventory || {}) > 0 &&
+    (bastionPriceChoice(nearTradeBastion)?.action === 'trade' ||
+      (process.env.ND_BASTION_PRICE !== '1' && (!state.pos || Math.hypot(nearTradeBastion.x - state.pos.x, nearTradeBastion.z - state.pos.z) < 96)))
   if (!activeBastion() && !canTradeCarriedNear && bastionSearchWanted() && dim() === 'the_nether' && !died) {
     // W34 + W158: если поиск бастиона на паузе после серии тактических срывов и крепость ждёт — отдать ход графу (GetBlazeRods).
     if (searchOnly && gameClock.now() < bastionSearchPausedUntil && known.fortress && rodsWanted()) {
@@ -607,19 +620,12 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
     const b = nextBastion()
     if (!b) { log('все известные бастионы выработаны'); break }
     const bs = bState(b)
-    // Нести слитки к ДАЛЁКОМУ бастиону в режиме бартера — потерять его золото (S1d s1d-AB-1 слот 22: 9 слитков, бастион 2 в 170 бл.,
-    // barter 540 с «подход к защищённому бартеру не завершён» → «два бартера без слитка» → бастион отложен, к ифритам с 0 жемчуга).
-    // Далёкий бастион — обычным заходом: копка и торг всего, включая принесённое.
-    // ND_BASTION_HYP_FOCUS: золото верной гипотезы ещё в стенах — добрать до ~90 слитков, торг потом (поток ne 21.10, nbf47/48).
-    const carriedGold = have('gold_ingot') + 9 * have('gold_block')
-    // W27 (w26-l2-bastion slot-1: добыл 4 блока = 36 слитков, но кирки сломались (pickSwings=0) → carriedTrade=false
-    // и ушёл в бесконечный replenishNetherSupply без бартера!): если кирки под дальнейшее золото нет,
-    // обязательно выторговать уже добытые >=8 слитков (бартер кирки не требует!).
-    const noPickForMoreGold = !have(/^(iron|diamond|netherite)_pickaxe$/) || (netherSupplyState().pickSwings || 0) < 15
-    const carriedTrade = barterFlow.enabled() && pearlsNow() < eyesWant() && carriedGold >= tradeBatchMinimum(bs) &&
-      (noPickForMoreGold || process.env.ND_BASTION_HYP_FOCUS === '0' || carriedGold >= 90 || !lastBastionGoldLeft || bastionIngotsTraded > 0 || bastionWantsSeek) &&
-      (noPickForMoreGold || !state.pos || Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= 64)
+    const carriedGold = barterFlow.stock(state.inventory || {})
+    if (carriedGold > 0 && process.env.ND_BASTION_PRICE === '1') await sense()
     const price = bastionPriceChoice(b)
+    const carriedTrade = barterFlow.enabled() && pearlsNow() < eyesWant() && carriedGold > 0 &&
+      (price ? price.action === 'trade' : (!!bs.tradedHere || carriedGold >= 8) &&
+        (!state.pos || !have(/^(iron|diamond|netherite)_pickaxe$/) || Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= 64))
     if (price) log(price.line)
     if (price?.action === 'endermen') { await stageRun('pearls')(); return }
     // ND_BARTER_SEEK (по умолчанию вкл., =0 — выкл.): золото на руках — сперва к видимым пиглинам на открытом без брутов рядом (pearls mode=seek), как спидраннер
@@ -631,17 +637,11 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       await refresh()
     }
     if (carriedTrade && goldOn() && process.env.ND_BARTER_SEEK !== '0') {
-      bastionWantsSeek = false
       const beforeSeekPos = state.pos ? { ...state.pos } : null
-      const beforeSeekHp = state.health ?? 20
-      const sk = await act('pearls', { mode: 'seek', pearls: Math.max(0, eyesWant() - have('ender_eye')), timeoutSeconds: 300, avoid: { x: b.x, z: b.z, r: 20 } })
-      await refresh()
+      const { result: sk, spent: spentNow } = await seekOpenTrade(b, 300)
       const sd = sk.detail || {}
-      const spentNow = Number(sd.spent) || 0
-      log(`${b.key}: торг на открытом — слитков ${spentNow}, жемчуг +${sd.pearls ?? 0} (${pearlsNow()}/${eyesWant()}); ${sd.stopped || sk.error || sk.status}`)
-      await finishOpenTrade(sk, spentNow, beforeSeekHp, bs)
-      if (died || dim() !== 'the_nether') return
-      if (pearlsNow() >= eyesWant() || have('gold_ingot') + 9 * have('gold_block') < tradeBatchMinimum(bs)) break
+      if (died || dim() !== 'the_nether' || (process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg')) return
+      if (pearlsNow() >= eyesWant() || barterFlow.stock(state.inventory || {}) <= 0) break
       if (spentNow > 0) { bs.seekStuck = 0; continue }
       // W20-1: если seek прерван брутом/тактикой/таймаутом/зажимом в одной точке бастиона (w19-l2-bastion s1: 20 мин у брута
       // с 36 слитками!), эвакуироваться на 32 бл. прочь от бастиона (в сторону портала или по румбам), где нет брутов, и торговать там!
@@ -651,7 +651,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
         Math.hypot(state.pos.x - beforeSeekPos.x, state.pos.z - beforeSeekPos.z) < 8
       if (tacRepeat) bs.seekStuck = (bs.seekStuck || 0) + 1
       if ((sk.status === 'interrupted' || sk.code === 'TACTICAL') && (bs.seekStuck || 0) < 2) continue
-      if ((bruteOrStuck || (bs.seekStuck || 0) >= 2) && state.pos && have('gold_ingot') + 9 * have('gold_block') >= tradeBatchMinimum(bs) && !died) {
+      if ((bruteOrStuck || (bs.seekStuck || 0) >= 2) && state.pos && barterFlow.stock(state.inventory || {}) > 0 && !died) {
         bs.seekStuck = 0
         bs.seekEscapes = (bs.seekEscapes || 0) + 1
         // W45 + W59 (w58-l2-bastion s1@14..18м: в каньоне на y=51 периметр ±16 бл. дал 0 пиглинов, после чего упали в bastion mode=barter к бруту!):
@@ -756,15 +756,10 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
             if (died || dim() !== 'the_nether') return
           }
         }
-        const retryHp = state.health ?? 20
-        const sk2 = await act('pearls', { mode: 'seek', pearls: Math.max(0, eyesWant() - have('ender_eye')), timeoutSeconds: 240 })
-        await refresh()
+        const { result: sk2, spent: spent2 } = await seekOpenTrade(b, 240, false)
         const sd2 = sk2.detail || {}
-        const spent2 = Number(sd2.spent) || 0
-        log(`${b.key}: повтор торга после эвакуации — слитков ${spent2}, жемчуг +${sd2.pearls ?? 0} (${pearlsNow()}/${eyesWant()}); ${sd2.stopped || sk2.error || sk2.status}`)
-        await finishOpenTrade(sk2, spent2, retryHp, bs)
         if (died || dim() !== 'the_nether') return
-        if (pearlsNow() >= eyesWant() || have('gold_ingot') + 9 * have('gold_block') < tradeBatchMinimum(bs)) break
+        if (pearlsNow() >= eyesWant() || barterFlow.stock(state.inventory || {}) <= 0) break
         if (spent2 > 0) continue
         // W59: после первой периметр-эвакуации (±16 бл.) с «пиглинов не нашёл» делаем 2-й заход с уходом на 36 бл. в открытый Ад до падения в bastion mode=barter!
         if (onlyNoPiglins && bs.seekEscapes === 1 && /пиглинов не нашёл/i.test(String(sd2.stopped || ''))) continue
@@ -816,322 +811,17 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
     const nearAny = !!state.pos && (known.bastions || []).some(x => Math.hypot(x.x - state.pos.x, x.z - state.pos.z) < 80)
     // W63 (w62-l25 s1@15м): не сжигать последние 8 досок на 2 деревянные кирки, если уже есть >=2 каменных кирок и >=220 взмахов.
     if (!nearAny && process.env.ND_NE_ROUTE !== '1' && (have(/^stone_pickaxe$/) < 2 || (sit.pickLeft ?? 0) < 220)) await spares(600)
-    const via0 = dim() === 'the_nether' && state.pos ? netherVia(state.pos, b) : []
-    if (via0.length && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 100) {
-      const end = via0[via0.length - 1]
-      const t = await act('nether_tunnel', { x: end[0], y: end[1], z: end[2], radius: 5, via: via0, budgetCheck: true, noBreachNear: { x: b.x, z: b.z, r: 48 }, timeoutSeconds: 2700 })
-      await refresh()
-      if (died || dim() !== 'the_nether') return
-      const td = t.detail || {}
-      const why = td.why || t.error || ''
-      if (/кирок на дорогу не хватит/.test(why)) { log(`${b.key}: ${why} — сначала пополнить кирки`); break }
-      log(`${b.key}: штрек по маршруту — ${td.ok ? 'дошёл' : 'не дошёл: ' + why} (точек ${td.viaDone ?? '?'}/${via0.length}, копок ${td.dug ?? '?'})`)
-      if (!td.ok && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 100) { log(`${b.key}: до бартера не дошёл — бастион остаётся нужен`); break }
+    // В blind Nav дальний и ближний участки составляют один подход.
+    // За ход и его прерывание отвечает approachSite внутри bastion().
+    // При сравнении со старым движком сохраняем прежний маршрут целиком.
+    const skillApproach = process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg' && !b.gold?.length
+    if (!skillApproach) {
+      const attempt = await legacyBastionApproach(b, bs, carriedTrade)
+      if (attempt === 'stop') return
+      if (attempt === 'replan') break
     }
-    // S1e + W28 (вслепую): бастион узнан глазами издалека (80–118 бл., w27-l3-fullrun s3/s4), золото не известно — сперва
-    // подойти к нему закрытым штреком на 20 бл. С золотой бронёй — goToward (закрытый штрек с фоллбеком при ND_NE_SEALED_APPROACH=0),
-    // без золотой брони — строго закрытый nether_tunnel (без пешего выхода к пиглинам/брутам, ревью 14.10). До 3 подходов.
-    const canBlindApproach = goldOn() || process.env.ND_NE_SEALED_APPROACH !== '0'
-    // W63 (w62-l3 s1@93м, w62-l25 s1): если 3/3 подхода сгорели на 0-сдвиге от тактики, но до бастиона ещё >48 бл. — 1 раз сбросить счётчик, чтобы не идти по открытой лаве к гасту.
-    if (!(b.gold && b.gold.length) && canBlindApproach && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 48 &&
-        (bs.blindApproach || 0) >= 3 && (bs.blindResets || 0) < 1 && dim() === 'the_nether') {
-      bs.blindResets = (bs.blindResets || 0) + 1
-      bs.blindApproach = 0
-      log(`${b.key}: до бастиона ещё ${Math.round(Math.hypot(b.x - state.pos.x, b.z - state.pos.z))} бл. — сбрасываю счётчик закрытых подходов (${bs.blindResets}/1)`)
-    }
-    if (!(b.gold && b.gold.length) && canBlindApproach && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28 && (bs.blindApproach || 0) < 3 && dim() === 'the_nether') {
-      const distBefore = Math.hypot(b.x - state.pos.x, b.z - state.pos.z)
-      const posBeforeBlind = { ...state.pos }
-      let blindTac = false
-      bs.blindApproach = (bs.blindApproach || 0) + 1
-      // W162 (w161-l25 s2@22..31м: бот на потолке Ада y=107..121 пытался идти горизонтально на y=107 к бастиону на y=72):
-      // если тело высоко под потолком (y >= 92 и Δy > 20 над бастионом) — сначала спуститься лестницей/колодцем ниже потолка!
-      if (state.pos && state.pos.y >= 92 && state.pos.y - (b.y ?? 64) > 20 &&
-          have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 30 &&
-          (bs.ceilingDescends || 0) < 3) {
-        bs.ceilingDescends = (bs.ceilingDescends || 0) + 1
-        const stepDepth = Math.min(24, Math.max(10, Math.round(state.pos.y - Math.max(52, (b.y ?? 64)))))
-        const stairDirs = ['north', 'east', 'south', 'west']
-        const dir = stairDirs[(bs.ceilingDescends - 1) % 4]
-        log(`${b.key}: под потолком Ада (y=${Math.round(state.pos.y)} против ${Math.round(b.y ?? 64)}) — спускаюсь перед штреком на ${stepDepth} бл. (${dir}, ${bs.ceilingDescends}/3)`)
-        const descRes = await descendBastionLedge(stepDepth, 120, dir)
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-        // W175 (w174-l25 s2@31.3м: dig_down встал на «лава у -38,92,25», но следом запустился nether_tunnel прямо в лаву → DIED):
-        // если спуск с потолка упёрся в лаву — НЕ запускаем следом штрек с этой же клетки, перепланируем с другого направления!
-        if (descRes?.lava) {
-          log(`${b.key}: спуск с потолка упёрся в лаву — не пускаю штрек в эту же клетку, меняю заход`)
-          break
-        }
-      }
-      // W158: единый владелец подхода к доступной грани тела бастиона через fortress/grid.bastionEntryFace
-      // (y зажат в [32, b.y], не лезем на крышу y=73 и не падаем под y=32); закрытый штрек сохранён и в золотой броне.
-      const face = bastionEntryFace({ x: b.x, y: b.y ?? 64, z: b.z }, { x: state.pos.x, y: state.pos.y, z: state.pos.z })
-      const bodyY = Math.round(face.y)
-      log(`${b.key}: золото не известно, до него ${Math.round(distBefore)} бл. — подхожу${goldOn() ? '' : ' закрытым штреком без золота'} к грани ${face.side} (y=${bodyY}, не вершина ${Math.round(b.y ?? 64)}) (${bs.blindApproach}/3)`)
-      try {
-      if (goldOn()) {
-        await goToward({ x: b.x, y: bodyY, z: b.z }, 20, 1, process.env.ND_NE_SEALED_APPROACH === '0' ? null : 16)
-        await refresh()
-        // W173 (w172-l3 s1@51..56м, w172-l25 s2@37м): если расходные каменные кирки стёрлись на подходе
-        // (BASTION_SEARCH_SUPPLY) — сразу докрафчиваем stone_pickaxe из носимого камня+дерева ДО следующих штреков!
-        if (!died && dim() === 'the_nether' && !have(/^(stone|wooden)_pickaxe$/)) {
-          await craftNetherStonePick()
-          await refresh()
-        }
-        // W74 (w73-l3 s1@31..51м: 3× goToward к hoglin_stable (99,55,32) с открытого уступа y=65 вставал на «устье в пещеру»):
-        // если goToward с золотой бронёй не приблизил к бастиону (>36 бл., сближение <6 бл.), спускаемся лестницей в толщу
-        // ниже уровня проёмов пещеры и идём закрытым штреком на горизонте бастиона!
-        const distAfterGold = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
-        if (!died && dim() === 'the_nether' && state.pos && distAfterGold > 36 && distBefore - distAfterGold < 6 &&
-            have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 40) {
-          const targetFloor = Math.max(44, (b.y ?? 58) - 4)
-          if (state.pos.y > targetFloor + 2) {
-            const dropDepth = Math.min(10, Math.max(6, Math.round(state.pos.y - targetFloor)))
-            log(`${b.key}: подход встал на открытом уступе (до цели ${Math.round(distAfterGold)} бл., y=${Math.round(state.pos.y)}) — спускаюсь в толщу на ${dropDepth} бл.`)
-            await descendBastionLedge(dropDepth, 60)
-            await refresh()
-          }
-          if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
-            const tunY = Math.max(42, Math.min(Math.round(state.pos.y), b.y ?? 58))
-            log(`${b.key}: иду подземным закрытым штреком к бастиону на y=${tunY}`)
-            const ntGold: any = await act('nether_tunnel', { x: b.x, y: tunY, z: b.z, radius: 20, ironOk: false, timeoutSeconds: Math.min(240, Math.max(120, Math.round(distAfterGold * 2.5))) }).catch(() => null)
-            await refresh()
-            // W186 (w185-l25 s2@4м): если штрек сломал последнюю каменную кирку (BASTION_SEARCH_SUPPLY) —
-            // сразу докрафтить каменную кирку ДО следующих штреков доводки!
-            if (!died && dim() === 'the_nether' && (!have(/^(stone|wooden)_pickaxe$/) || /BASTION_SEARCH_SUPPLY/.test(String(ntGold?.detail?.why || ntGold?.detail?.note || ntGold?.error || '')))) {
-              await craftNetherStonePick()
-              await refresh()
-            }
-          }
-        }
-        // W167 (w166-l25 s2@3..29м): если после подхода тело осталось в мёртвой зоне 30..44 бл. (sealedSurvey рвёт >32 бл.),
-        // доводим закрытым штреком вплотную к стене (radius: 16, approachWall: true) до <=28 бл.
-        await refresh()
-        if (!died && dim() === 'the_nether' && !have(/^(stone|wooden)_pickaxe$/)) {
-          await craftNetherStonePick()
-          await refresh()
-        }
-        const distClose = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
-        if (!died && dim() === 'the_nether' && state.pos && distClose > 30 && distClose <= 44 &&
-            have(/^(stone|wooden)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 40) {
-          const closeY = Math.max(42, Math.min(Math.round(state.pos.y), b.y ?? 58))
-          log(`${b.key}: доводка с ${Math.round(distClose)} бл. (зона 30..44) к стене бастиона штреком на y=${closeY}`)
-          await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(distClose * 2.5))) }).catch(() => null)
-        }
-      } else {
-        // W158: закрытый штрек к доступной грани тела бастиона (уровень бота clamp [32, b.y]), а не к вершине y=73.
-        let nt: any = await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, approachWall: true, timeoutSeconds: Math.min(300, Math.max(120, Math.round(distBefore * 2.5))) }).catch(() => null)
-        if (nt?.status === 'interrupted') blindTac = true
-        await refresh()
-        // W173: если штрек без золота встал на BASTION_SEARCH_SUPPLY — сразу докрафтить каменную кирку и повторить штрек.
-        if (!died && dim() === 'the_nether' && /BASTION_SEARCH_SUPPLY/.test(String(nt?.detail?.why || nt?.detail?.note || nt?.error || ''))) {
-          if (await craftNetherStonePick()) {
-            await refresh()
-            nt = await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, approachWall: true, timeoutSeconds: Math.min(300, Math.max(120, Math.round(distBefore * 2.5))) }).catch(() => null)
-            if (nt?.status === 'interrupted') blindTac = true
-            await refresh()
-          }
-        }
-        // W35 (w34-l25-ne-run slot-1: hoglin_stable в 71 бл., nether_tunnel встал на шаге 1 «устье в пещеру» → «до бастиона не дошёл: 71 блоков»):
-        // при обрыве закрытого штрека на проёме/открытом вдалеке (>36 бл.) — сделать касательный обход ниже на 6 бл. и повторить подход.
-        const ntWhy = String(nt?.detail?.why || nt?.detail?.note || nt?.error || '')
-        const distMid = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
-        // W43 (w42-l25-ne-run s2@39м): при «nether_portal в забое» у своего портала — шагнуть вбок на 4 бл. от рамки и повторить штрек.
-        if (!died && dim() === 'the_nether' && state.pos && /nether_portal в забое/.test(ntWhy)) {
-          const dx = b.x - state.pos.x, dz = b.z - state.pos.z, L = Math.hypot(dx, dz) || 1
-          const sideX = Math.round(state.pos.x + (-dz / L) * 4), sideZ = Math.round(state.pos.z + (dx / L) * 4)
-          log(`${b.key}: nether_portal в забое — обхожу рамку вбок на ${sideX},${Math.round(state.pos.y)},${sideZ}`)
-          await act('goto', { x: sideX, y: Math.round(state.pos.y), z: sideZ, range: 2, timeoutSeconds: 20, descent: false }).catch(() => null)
-          await refresh()
-          if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
-            await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, timeoutSeconds: 200 }).catch(() => null)
-          }
-        }
-        if (!died && dim() === 'the_nether' && state.pos && (distMid > 36 && /устье в пещеру|на открытом/.test(ntWhy) || distMid > 36 && /piglin|hoglin|newly visible opening|проём/i.test(ntWhy))) {
-          // W68 (w67-l3 s4@26м): при остановке штрека без золота на «piglin: stopped at a newly visible opening» сначала уходим
-          // на 6 бл. ниже в толщу незерака (dig_down stairs), чтобы пройти ПОД открытым полом пиглинов к бастиону!
-          if (!goldOn() && state.pos.y > 46) {
-            const opening = /piglin|hoglin|newly visible opening/i.test(ntWhy) ? 'проём с пиглином/хоглином' : 'открытая пещера'
-            log(`${b.key}: ${opening} без золота — спускаюсь лестницей в толщу перед обходом`)
-            await descendBastionLedge(6, 45)
-            await refresh()
-          }
-          if (!died && dim() === 'the_nether' && state.pos) {
-            const dx = b.x - state.pos.x, dz = b.z - state.pos.z, L = Math.hypot(dx, dz) || 1
-            const sign = (bs.blindApproach || 1) % 2 === 1 ? 1 : -1
-            const detX = Math.round(state.pos.x + (-dz / L) * 20 * sign)
-            const detZ = Math.round(state.pos.z + (dx / L) * 20 * sign)
-            const detY = Math.max(42, Math.round(state.pos.y) - 6)
-            log(`${b.key}: подход без золота упёрся (${ntWhy.slice(0, 60)}) — обхожу закрытым штреком на ${detX},${detY},${detZ}`)
-            await act('nether_tunnel', { x: detX, y: detY, z: detZ, radius: 6, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
-            await refresh()
-            if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
-              await act('nether_tunnel', { x: b.x, y: Math.min(detY, b.y ?? 58), z: b.z, radius: 20, ironOk: false, timeoutSeconds: 200 }).catch(() => null)
-            }
-          }
-        }
-      }
-      } catch (e: any) {
-        if (e && e.strategyInterrupted) {
-          const movedErr = state.pos ? Math.hypot(state.pos.x - posBeforeBlind.x, state.pos.y - posBeforeBlind.y, state.pos.z - posBeforeBlind.z) : 0
-          if (movedErr < 4) {
-            bs.approachTacStreak = (bs.approachTacStreak || 0) + 1
-            if (bs.approachTacStreak >= 3) {
-              bs.approachTacStreak = 0
-              log(`${b.key}: подход прерван тактикой 3× на одном месте (брут/угроза у стенки) — откладываю бастион, не проламываюсь в брута`)
-              if (typeof deferBastionMining === 'function') deferBastionMining(b)
-            }
-          } else {
-            bs.approachTacStreak = 0
-          }
-        }
-        throw e
-      }
-      await refresh()
-      if (died || dim() !== 'the_nether') return
-      const blindMoved = state.pos ? Math.hypot(state.pos.x - posBeforeBlind.x, state.pos.y - posBeforeBlind.y, state.pos.z - posBeforeBlind.z) : 0
-      if ((blindTac || strategyInterrupted) && blindMoved < 4) {
-        bs.approachTacStreak = (bs.approachTacStreak || 0) + 1
-        if (bs.approachTacStreak >= 3) {
-          bs.approachTacStreak = 0
-          log(`${b.key}: подход прерван тактикой 3× на одном месте (брут/угроза у стенки) — откладываю бастион, не проламываюсь в брута`)
-          if (typeof deferBastionMining === 'function') deferBastionMining(b)
-          return
-        }
-        if ((bs.blindTacRefunds || 0) < 2) {
-          bs.blindTacRefunds = (bs.blindTacRefunds || 0) + 1
-          bs.blindApproach = Math.max(0, (bs.blindApproach || 1) - 1)
-          log(`${b.key}: подход прерван тактикой без сдвига (${blindMoved.toFixed(1)} бл.) — попытку не сжигаю (возврат ${bs.blindTacRefunds}/2)`)
-        }
-      } else if (blindMoved >= 4) {
-        bs.approachTacStreak = 0
-      }
-    }
-    // W62 + W176 + W197 (w196-l25 s4@22..24.1м: незащищённая лестница dig_down(24) прямо над бастионом <=28 бл.
-    // вскрыла двор на Piglin Brute!): над бастионом (<=28 бл.) спускаемся сначала ЗАКРЫТЫМ штреком nether_tunnel
-    // (с mouthThreat/closeThreat против брута на каждом шаге), а короткую лестницу (<=8 бл.) пробуем только 1 раз
-    // при полном отсутствии угроз, если закрытый штрек не сдвинул тело!
-    if (!carriedTrade && state.pos && dim() === 'the_nether' && !died &&
-        Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= 28 &&
-        (state.pos.y - (b.y ?? 64) > 20 || (state.pos.y >= 78 && state.pos.y - (b.y ?? 64) > 5)) &&
-        have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 30 &&
-        (bs.ceilingDescends || 0) < 3) {
-      bs.ceilingDescends = (bs.ceilingDescends || 0) + 1
-      const dyAbove = Math.round(state.pos.y - (b.y ?? 64))
-      const targetDescY = Math.max(42, Math.min(Math.round(state.pos.y) - 6, Math.round((b.y ?? 58) + 4)))
-      const yBeforeDesc = state.pos.y
-      log(`${b.key}: высоко над бастионом (y=${Math.round(state.pos.y)} против ${Math.round(b.y ?? 64)}, Δy=${dyAbove}) — спускаюсь закрытым штреком к y=${targetDescY} (${bs.ceilingDescends}/3)`)
-      const ntDesc: any = await act('nether_tunnel', { x: b.x, y: targetDescY, z: b.z, radius: 12, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: 120 }).catch(() => null)
-      await refresh()
-      if (died || dim() !== 'the_nether') return
-      const ntDescWhy = String(ntDesc?.detail?.note || ntDesc?.detail?.stopped || ntDesc?.error || '')
-      const bruteInDesc = /piglin_brute|hoglin|TACTICAL|tactical/i.test(ntDescWhy) || ntDesc?.code === 'TACTICAL' || ntDesc?.status === 'interrupted'
-      if (!bruteInDesc && state.pos && yBeforeDesc - state.pos.y < 2 && bs.ceilingDescends <= 1 &&
-          (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 2 && !sit.onFire && !sit.inLava) {
-        // Высоко под потолком Ада (y>=96, напр. y=111 над бастионом y=79) спуск на dyAbove-10 остаётся в потолочной породе
-        // выше крыши бастиона; на уровне самих валов бастиона (y<96, w196-l25 s4@y=81) ограничиваем открытую лестницу <=8 бл.!
-        const stepDepth = state.pos.y >= 96
-          ? Math.min(24, Math.max(8, dyAbove > 20 ? dyAbove - 10 : dyAbove + 6))
-          : Math.min(8, Math.max(4, dyAbove > 20 ? 8 : dyAbove))
-        const stairDirs = ['north', 'east', 'south', 'west']
-        const dir = stairDirs[(bs.ceilingDescends - 1) % 4]
-        log(`${b.key}: закрытый спуск не сдвинулся — ступень (${stepDepth} бл., ${dir})`)
-        await descendBastionLedge(stepDepth, 90, dir)
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-      }
-    }
-    let far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
-    // W174 (w173-l25 s1@19..36м 71/68 бл., w173-l3 s1 97/103 бл.): если после закрытых подходов бот всё ещё
-    // за 52+ бл. на уступе/обрыве в золотой броне — делаем ограниченный пеший марш ДО внешнего периметра (40 бл.
-    // от центра, не заходя к брутам!) с обходом обрыва на 2–3-й попытке, чтобы не сжигать 10–15 мин в bastion() издалека.
-    if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 52 && goldOn() &&
-        have(/^(iron|diamond|netherite)_pickaxe$/) > 0 && have(/^(stone|wooden)_pickaxe$/) > 0 &&
-        (state.health ?? 20) >= 16 && !sit.onFire && !sit.inLava && (sit.foes ?? 0) === 0 &&
-        (bs.ridgeLegs || 0) < 3 && dim() === 'the_nether' && !died) {
-      bs.ridgeLegs = (bs.ridgeLegs || 0) + 1
-      const ux = (state.pos.x - b.x) / (far || 1)
-      const uz = (state.pos.z - b.z) / (far || 1)
-      let wpX = Math.round(b.x + ux * 40)
-      let wpZ = Math.round(b.z + uz * 40)
-      if (bs.ridgeLegs >= 2) {
-        const sign = bs.ridgeLegs % 2 === 0 ? 1 : -1
-        const px = -uz * sign, pz = ux * sign
-        wpX = Math.round(state.pos.x + (-ux * 0.55 + px * 0.83) * 28)
-        wpZ = Math.round(state.pos.z + (-uz * 0.55 + pz * 0.83) * 28)
-      }
-      log(`${b.key}: внешний подход по хребту с ${Math.round(far)} бл. к периметру ${wpX},${wpZ} (${bs.ridgeLegs}/3)`)
-      await act('goto', { x: wpX, y: Math.round(state.pos.y), z: wpZ, range: 10, timeoutSeconds: 60, descent: false }).catch(() => null)
-      await refresh()
-      if (died || dim() !== 'the_nether') return
-      far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : far
-    }
-    // W174 + W186 (w173-l25 s2; w185-l25 s2@4..23м: 3× BASTION_SEARCH_SUPPLY + 4× «бастион не узнан» на 29..30 бл.
-    // после «на открытом: ни вниз (лава слышна ниже), ни в стену»):
-    // докрафчиваем каменную кирку до доводки, а при отказе штрека «на открытом» в золотой броне на 24..56 бл. —
-    // делаем безопасный короткий шаг goto к стене бастиона, чтобы sealedSurvey видел стену ближе 24 бл.!
-    if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 24 && far <= 56 && dim() === 'the_nether' && !died) {
-      if (!have(/^(stone|wooden)_pickaxe$/)) {
-        await craftNetherStonePick()
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-      }
-    }
-    if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 24 && far <= 56 &&
-        have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 35 &&
-        (bs.closeInTries || 0) < 3 && dim() === 'the_nether' && !died) {
-      bs.closeInTries = (bs.closeInTries || 0) + 1
-      const closeFace = bastionEntryFace({ x: b.x, y: b.y ?? 64, z: b.z }, { x: state.pos.x, y: state.pos.y, z: state.pos.z })
-      // W176 (w175-l25 s4@5м: уход на y=34 к лаве; w175-l3 s2: 8× bastion с 36 бл. после piglin opening):
-      // держим высоту доводки >=40 (над лавой), а при обрыве на проёме с пиглином — боковой закрытый обход 20 бл. + повтор!
-      const closeY = Math.max(40, Math.round(closeFace.y))
-      const closeStartPos = { ...state.pos }
-      log(`${b.key}: доводка с ${Math.round(far)} бл. к стене бастиона (грань ${closeFace.side}, y=${closeY}, попытка ${bs.closeInTries}/3)`)
-      let ciRes: any = await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(far * 2.5))) }).catch(() => null)
-      await refresh()
-      if (died || dim() !== 'the_nether') return
-      let ciWhy = String(ciRes?.detail?.why || ciRes?.detail?.note || ciRes?.error || '')
-      if (/BASTION_SEARCH_SUPPLY/.test(ciWhy) && await craftNetherStonePick()) {
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-        ciRes = await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(far * 2.5))) }).catch(() => null)
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-        ciWhy = String(ciRes?.detail?.why || ciRes?.detail?.note || ciRes?.error || '')
-      }
-      const ciMoved = state.pos ? Math.hypot(state.pos.x - closeStartPos.x, state.pos.z - closeStartPos.z) : 0
-      if (state.pos && ciMoved < 6 && /piglin|hoglin|newly visible opening|устье в пещеру/i.test(ciWhy)) {
-        const dxC = b.x - state.pos.x, dzC = b.z - state.pos.z, Lc = Math.hypot(dxC, dzC) || 1
-        const signC = (bs.closeInTries % 2 === 1) ? 1 : -1
-        const detX = Math.round(state.pos.x + (-dzC / Lc) * 20 * signC)
-        const detZ = Math.round(state.pos.z + (dxC / Lc) * 20 * signC)
-        // W200 (w199-l3 s1@37..44.7м: 6× «устье в пещеру» без золотой брони на y=50 → в итоге Брут):
-        // на повторном проёме без брони меняем высоту обхода (+6 вверх до 76), а не бьёмся в тот же проём пещеры!
-        const detY = !goldOn() && /устье в пещеру/i.test(ciWhy) && closeY <= 62 ? Math.min(76, closeY + 6) : closeY
-        log(`${b.key}: доводка встала на проёме (${ciWhy.slice(0, 50)}) — боковой закрытый обход к ${detX},${detY},${detZ}`)
-        await act('nether_tunnel', { x: detX, y: detY, z: detZ, radius: 6, ironOk: false, timeoutSeconds: 120 }).catch(() => null)
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-        if (state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
-          await act('nether_tunnel', { x: b.x, y: detY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
-          await refresh()
-          if (died || dim() !== 'the_nether') return
-        }
-      } else if (state.pos && ciMoved < 6 && /на открытом/i.test(ciWhy) && goldOn() &&
-          (sit.foes ?? 0) === 0 && !sit.inLava && !sit.onFire && (state.health ?? 20) >= 16) {
-        const dxO = b.x - state.pos.x, dzO = b.z - state.pos.z, Lo = Math.hypot(dxO, dzO) || 1
-        const stepO = Math.min(16, Math.max(8, Lo - 18))
-        const ox = Math.round(state.pos.x + (dxO / Lo) * stepO)
-        const oz = Math.round(state.pos.z + (dzO / Lo) * stepO)
-        log(`${b.key}: доводка встала на открытом уступе (${Math.round(Lo)} бл.) — подхожу к стене ${ox},${Math.round(state.pos.y)},${oz}`)
-        await act('goto', { x: ox, y: Math.round(state.pos.y), z: oz, range: 4, timeoutSeconds: 30, descent: false }).catch(() => null)
-        await refresh()
-        if (died || dim() !== 'the_nether') return
-      }
-      far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : far
-    }
-    // W174: не сжигать ещё 10–15 мин внутри bastion() с >60 бл. после 2 подряд «до бастиона не дошёл».
+    const far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
+    // Не тратим ещё один полный бюджет на тот же недоступный участок.
     if (!carriedTrade && !(b.gold && b.gold.length) && far > 60 && (bs.farBastionFails || 0) >= 2) {
       log(`${b.key}: всё ещё далеко (${Math.round(far)} бл.) после ${bs.farBastionFails}× «до бастиона не дошёл» — не жгу 10 мин в bastion(), перепланирую подход`)
       break
@@ -1159,7 +849,6 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       if (/до бастиона не дошёл/.test(String(d.stopped || ''))) bs.farBastionFails = (bs.farBastionFails || 0) + 1
       else if (typeof far === 'number' && far <= 48) bs.farBastionFails = 0
     }
-    if (/торг — на открытом \(seek\)/.test(String(d.stopped || ''))) bastionWantsSeek = true
     setLastBastionGoldLeft(Math.max(0, Number(d.knownGoldLeft ?? d.predLeft) || 0))
     // W129/s2: восемь разбитых блоков остались на полу. В граф идёт только
     // подтверждённая добыча, включая слитки, уже переданные в том же заходе.
@@ -1171,7 +860,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
     setBastionGoldDug(bastionGoldDug + retainedBlocks)
     if (retainedBlocks < dugGold) log(`${b.key}: подтверждено золотых блоков ${retainedBlocks}/${dugGold} с учётом обмена`)
     setBastionIngotsTraded(bastionIngotsTraded + (Number(d.ingotsTraded) || 0))
-    if ((Number(d.ingotsTraded) || 0) > 0) { bs.tradedHere = true; setBarterZero(0) }
+    if ((Number(d.ingotsTraded) || 0) > 0) { noteTrade(bs, d.ingotsTraded); setBarterZero(0) }
     if (d.supplyNeeded) await sense()
     if (strategyInterrupted || r.status === 'interrupted' || r.code === 'TACTICAL' || r.by?.type === 'tactical') {
       await defendInterruptedBastion(r, beforeApproachHp)
@@ -1265,7 +954,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
         if ((bs.miningDeferredUntil || 0) <= gameClock.now()) log(`${b.key}: два бартера подряд без единого слитка (${String(d.stopped || r.error || '').slice(0, 100)}) — бартер исчерпан, бастион отложен`)
         deferBastionMining(b)
       }
-      if (pearlsNow() < eyesWant() && have('gold_ingot') + 9 * have('gold_block') >= tradeBatchMinimum(bs)) {
+      if (pearlsNow() < eyesWant() && barterFlow.stock(state.inventory || {}) > 0) {
         setBarterRetryPending(true)
         bs.barterUntil = approached ? 0 : gameClock.now() + 60000
       }
@@ -1401,7 +1090,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
       const targetSideY = bs.sidesTried >= 2 ? Math.min(sideY, 44) : Math.min(sideY, 50)
       const sideStartPos = { ...state.pos }
       log(`${b.key}: ${sideEvery} сухих заходов с этой стороны (${String(d.stopped || '').slice(0, 60)}) — обхожу бастион закрытым штреком (${bs.sidesTried}/2 → ${tx},${targetSideY},${tz})`)
-      const stNt: any = await act('nether_tunnel', { x: tx, y: targetSideY, z: tz, radius: 6, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
+      const stNt: any = await act('nether_tunnel', { x: tx, y: targetSideY, z: tz, radius: 6, cover: true, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
       await refresh()
       const stNtWhy = String(stNt?.detail?.why || stNt?.detail?.note || '')
       const sideMoved = state.pos ? Math.hypot(state.pos.x - sideStartPos.x, state.pos.y - sideStartPos.y, state.pos.z - sideStartPos.z) : 0
@@ -1425,7 +1114,7 @@ defStage('bastion', () => !!known.portal && (!!nextBastion() || bastionSearchWan
           await refresh()
         }
         if (!died && dim() === 'the_nether') {
-          await act('nether_tunnel', { x: tx, y: Math.min(targetSideY, Math.round((state.pos?.y ?? targetSideY) - 2)), z: tz, radius: 6, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
+          await act('nether_tunnel', { x: tx, y: Math.min(targetSideY, Math.round((state.pos?.y ?? targetSideY) - 2)), z: tz, radius: 6, cover: true, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
           await refresh()
         }
       }
@@ -1966,3 +1655,321 @@ export function blazeFrPaused () {
   return process.env.ND_BLZ_FR_HARD_GATE === '1' && !!blazeFrSpentAt && fireResNow() === 0 && (!state.fireResistance || (state.fireResistanceSec ?? 999) < 60)
 }
 export { callFortress, resetFortressTacticalState }
+
+// Отдельный путь для сравнительных прогонов без Nav и сценариев по карте.
+async function legacyBastionApproach (b, bs, carriedTrade: boolean) {
+  const via0 = dim() === 'the_nether' && state.pos ? netherVia(state.pos, b) : []
+  if (via0.length && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 100) {
+    const end = via0[via0.length - 1]
+    const t = await act('nether_tunnel', { x: end[0], y: end[1], z: end[2], radius: 5, via: via0, budgetCheck: true, noBreachNear: { x: b.x, z: b.z, r: 48 }, timeoutSeconds: 2700 })
+    await refresh()
+    if (died || dim() !== 'the_nether') return 'stop'
+    const td = t.detail || {}
+    const why = td.why || t.error || ''
+    if (/кирок на дорогу не хватит/.test(why)) { log(`${b.key}: ${why} — сначала пополнить кирки`); return 'replan' }
+    log(`${b.key}: штрек по маршруту — ${td.ok ? 'дошёл' : 'не дошёл: ' + why} (точек ${td.viaDone ?? '?'}/${via0.length}, копок ${td.dug ?? '?'})`)
+    if (!td.ok && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 100) { log(`${b.key}: до бартера не дошёл — бастион остаётся нужен`); return 'replan' }
+  }
+  // S1e + W28 (вслепую): бастион узнан глазами издалека (80–118 бл., w27-l3-fullrun s3/s4), золото не известно — сперва
+  // подойти к нему закрытым штреком на 20 бл. С золотой бронёй — goToward (закрытый штрек с фоллбеком при ND_NE_SEALED_APPROACH=0),
+  // без золотой брони — строго закрытый nether_tunnel (без пешего выхода к пиглинам/брутам, ревью 14.10). До 3 подходов.
+  const canBlindApproach = goldOn() || process.env.ND_NE_SEALED_APPROACH !== '0'
+  // W63 (w62-l3 s1@93м, w62-l25 s1): если 3/3 подхода сгорели на 0-сдвиге от тактики, но до бастиона ещё >48 бл. — 1 раз сбросить счётчик, чтобы не идти по открытой лаве к гасту.
+  if (!(b.gold && b.gold.length) && canBlindApproach && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 48 &&
+      (bs.blindApproach || 0) >= 3 && (bs.blindResets || 0) < 1 && dim() === 'the_nether') {
+    bs.blindResets = (bs.blindResets || 0) + 1
+    bs.blindApproach = 0
+    log(`${b.key}: до бастиона ещё ${Math.round(Math.hypot(b.x - state.pos.x, b.z - state.pos.z))} бл. — сбрасываю счётчик закрытых подходов (${bs.blindResets}/1)`)
+  }
+  if (!(b.gold && b.gold.length) && canBlindApproach && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28 && (bs.blindApproach || 0) < 3 && dim() === 'the_nether') {
+    const distBefore = Math.hypot(b.x - state.pos.x, b.z - state.pos.z)
+    const posBeforeBlind = { ...state.pos }
+    let blindTac = false
+    bs.blindApproach = (bs.blindApproach || 0) + 1
+    // W162 (w161-l25 s2@22..31м: бот на потолке Ада y=107..121 пытался идти горизонтально на y=107 к бастиону на y=72):
+    // если тело высоко под потолком (y >= 92 и Δy > 20 над бастионом) — сначала спуститься лестницей/колодцем ниже потолка!
+    if (state.pos && state.pos.y >= 92 && state.pos.y - (b.y ?? 64) > 20 &&
+        have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 30 &&
+        (bs.ceilingDescends || 0) < 3) {
+      bs.ceilingDescends = (bs.ceilingDescends || 0) + 1
+      const stepDepth = Math.min(24, Math.max(10, Math.round(state.pos.y - Math.max(52, (b.y ?? 64)))))
+      const stairDirs = ['north', 'east', 'south', 'west']
+      const dir = stairDirs[(bs.ceilingDescends - 1) % 4]
+      log(`${b.key}: под потолком Ада (y=${Math.round(state.pos.y)} против ${Math.round(b.y ?? 64)}) — спускаюсь перед штреком на ${stepDepth} бл. (${dir}, ${bs.ceilingDescends}/3)`)
+      const descRes = await descendBastionLedge(stepDepth, 120, dir)
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+      // W175 (w174-l25 s2@31.3м: dig_down встал на «лава у -38,92,25», но следом запустился nether_tunnel прямо в лаву → DIED):
+      // если спуск с потолка упёрся в лаву — НЕ запускаем следом штрек с этой же клетки, перепланируем с другого направления!
+      if (descRes?.lava) {
+        log(`${b.key}: спуск с потолка упёрся в лаву — не пускаю штрек в эту же клетку, меняю заход`)
+        return 'replan'
+      }
+    }
+    // W158: единый владелец подхода к доступной грани тела бастиона через fortress/grid.bastionEntryFace
+    // (y зажат в [32, b.y], не лезем на крышу y=73 и не падаем под y=32); закрытый штрек сохранён и в золотой броне.
+    const face = bastionEntryFace({ x: b.x, y: b.y ?? 64, z: b.z }, { x: state.pos.x, y: state.pos.y, z: state.pos.z })
+    const bodyY = Math.round(face.y)
+    log(`${b.key}: золото не известно, до него ${Math.round(distBefore)} бл. — подхожу${goldOn() ? '' : ' закрытым штреком без золота'} к грани ${face.side} (y=${bodyY}, не вершина ${Math.round(b.y ?? 64)}) (${bs.blindApproach}/3)`)
+    try {
+    if (goldOn()) {
+      await goToward({ x: b.x, y: bodyY, z: b.z }, 20, 1, process.env.ND_NE_SEALED_APPROACH === '0' ? null : 16)
+      await refresh()
+      // W173 (w172-l3 s1@51..56м, w172-l25 s2@37м): если расходные каменные кирки стёрлись на подходе
+      // (BASTION_SEARCH_SUPPLY) — сразу докрафчиваем stone_pickaxe из носимого камня+дерева ДО следующих штреков!
+      if (!died && dim() === 'the_nether' && !have(/^(stone|wooden)_pickaxe$/)) {
+        await craftNetherStonePick()
+        await refresh()
+      }
+      // W74 (w73-l3 s1@31..51м: 3× goToward к hoglin_stable (99,55,32) с открытого уступа y=65 вставал на «устье в пещеру»):
+      // если goToward с золотой бронёй не приблизил к бастиону (>36 бл., сближение <6 бл.), спускаемся лестницей в толщу
+      // ниже уровня проёмов пещеры и идём закрытым штреком на горизонте бастиона!
+      const distAfterGold = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
+      if (!died && dim() === 'the_nether' && state.pos && distAfterGold > 36 && distBefore - distAfterGold < 6 &&
+          have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 40) {
+        const targetFloor = Math.max(44, (b.y ?? 58) - 4)
+        if (state.pos.y > targetFloor + 2) {
+          const dropDepth = Math.min(10, Math.max(6, Math.round(state.pos.y - targetFloor)))
+          log(`${b.key}: подход встал на открытом уступе (до цели ${Math.round(distAfterGold)} бл., y=${Math.round(state.pos.y)}) — спускаюсь в толщу на ${dropDepth} бл.`)
+          await descendBastionLedge(dropDepth, 60)
+          await refresh()
+        }
+        if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
+          const tunY = Math.max(42, Math.min(Math.round(state.pos.y), b.y ?? 58))
+          log(`${b.key}: иду подземным закрытым штреком к бастиону на y=${tunY}`)
+          const ntGold: any = await act('nether_tunnel', { x: b.x, y: tunY, z: b.z, radius: 20, ironOk: false, timeoutSeconds: Math.min(240, Math.max(120, Math.round(distAfterGold * 2.5))) }).catch(() => null)
+          await refresh()
+          // W186 (w185-l25 s2@4м): если штрек сломал последнюю каменную кирку (BASTION_SEARCH_SUPPLY) —
+          // сразу докрафтить каменную кирку ДО следующих штреков доводки!
+          if (!died && dim() === 'the_nether' && (!have(/^(stone|wooden)_pickaxe$/) || /BASTION_SEARCH_SUPPLY/.test(String(ntGold?.detail?.why || ntGold?.detail?.note || ntGold?.error || '')))) {
+            await craftNetherStonePick()
+            await refresh()
+          }
+        }
+      }
+      // W167 (w166-l25 s2@3..29м): если после подхода тело осталось в мёртвой зоне 30..44 бл. (sealedSurvey рвёт >32 бл.),
+      // доводим закрытым штреком вплотную к стене (radius: 16, approachWall: true) до <=28 бл.
+      await refresh()
+      if (!died && dim() === 'the_nether' && !have(/^(stone|wooden)_pickaxe$/)) {
+        await craftNetherStonePick()
+        await refresh()
+      }
+      const distClose = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
+      if (!died && dim() === 'the_nether' && state.pos && distClose > 30 && distClose <= 44 &&
+          have(/^(stone|wooden)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 40) {
+        const closeY = Math.max(42, Math.min(Math.round(state.pos.y), b.y ?? 58))
+        log(`${b.key}: доводка с ${Math.round(distClose)} бл. (зона 30..44) к стене бастиона штреком на y=${closeY}`)
+        await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(distClose * 2.5))) }).catch(() => null)
+      }
+    } else {
+      // W158: закрытый штрек к доступной грани тела бастиона (уровень бота clamp [32, b.y]), а не к вершине y=73.
+      let nt: any = await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, approachWall: true, timeoutSeconds: Math.min(300, Math.max(120, Math.round(distBefore * 2.5))) }).catch(() => null)
+      if (nt?.status === 'interrupted') blindTac = true
+      await refresh()
+      // W173: если штрек без золота встал на BASTION_SEARCH_SUPPLY — сразу докрафтить каменную кирку и повторить штрек.
+      if (!died && dim() === 'the_nether' && /BASTION_SEARCH_SUPPLY/.test(String(nt?.detail?.why || nt?.detail?.note || nt?.error || ''))) {
+        if (await craftNetherStonePick()) {
+          await refresh()
+          nt = await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, approachWall: true, timeoutSeconds: Math.min(300, Math.max(120, Math.round(distBefore * 2.5))) }).catch(() => null)
+          if (nt?.status === 'interrupted') blindTac = true
+          await refresh()
+        }
+      }
+      // W35 (w34-l25-ne-run slot-1: hoglin_stable в 71 бл., nether_tunnel встал на шаге 1 «устье в пещеру» → «до бастиона не дошёл: 71 блоков»):
+      // при обрыве закрытого штрека на проёме/открытом вдалеке (>36 бл.) — сделать касательный обход ниже на 6 бл. и повторить подход.
+      const ntWhy = String(nt?.detail?.why || nt?.detail?.note || nt?.error || '')
+      const distMid = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
+      // W43 (w42-l25-ne-run s2@39м): при «nether_portal в забое» у своего портала — шагнуть вбок на 4 бл. от рамки и повторить штрек.
+      if (!died && dim() === 'the_nether' && state.pos && /nether_portal в забое/.test(ntWhy)) {
+        const dx = b.x - state.pos.x, dz = b.z - state.pos.z, L = Math.hypot(dx, dz) || 1
+        const sideX = Math.round(state.pos.x + (-dz / L) * 4), sideZ = Math.round(state.pos.z + (dx / L) * 4)
+        log(`${b.key}: nether_portal в забое — обхожу рамку вбок на ${sideX},${Math.round(state.pos.y)},${sideZ}`)
+        await act('goto', { x: sideX, y: Math.round(state.pos.y), z: sideZ, range: 2, timeoutSeconds: 20, descent: false }).catch(() => null)
+        await refresh()
+        if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
+          await act('nether_tunnel', { x: b.x, y: bodyY, z: b.z, radius: 20, ironOk: false, timeoutSeconds: 200 }).catch(() => null)
+        }
+      }
+      if (!died && dim() === 'the_nether' && state.pos && (distMid > 36 && /устье в пещеру|на открытом/.test(ntWhy) || distMid > 36 && /piglin|hoglin|newly visible opening|проём/i.test(ntWhy))) {
+        // W68 (w67-l3 s4@26м): при остановке штрека без золота на «piglin: stopped at a newly visible opening» сначала уходим
+        // на 6 бл. ниже в толщу незерака (dig_down stairs), чтобы пройти ПОД открытым полом пиглинов к бастиону!
+        if (!goldOn() && state.pos.y > 46) {
+          const opening = /piglin|hoglin|newly visible opening/i.test(ntWhy) ? 'проём с пиглином/хоглином' : 'открытая пещера'
+          log(`${b.key}: ${opening} без золота — спускаюсь лестницей в толщу перед обходом`)
+          await descendBastionLedge(6, 45)
+          await refresh()
+        }
+        if (!died && dim() === 'the_nether' && state.pos) {
+          const dx = b.x - state.pos.x, dz = b.z - state.pos.z, L = Math.hypot(dx, dz) || 1
+          const sign = (bs.blindApproach || 1) % 2 === 1 ? 1 : -1
+          const detX = Math.round(state.pos.x + (-dz / L) * 20 * sign)
+          const detZ = Math.round(state.pos.z + (dx / L) * 20 * sign)
+          const detY = Math.max(42, Math.round(state.pos.y) - 6)
+          log(`${b.key}: подход без золота упёрся (${ntWhy.slice(0, 60)}) — обхожу закрытым штреком на ${detX},${detY},${detZ}`)
+          await act('nether_tunnel', { x: detX, y: detY, z: detZ, radius: 6, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
+          await refresh()
+          if (!died && dim() === 'the_nether' && state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
+            await act('nether_tunnel', { x: b.x, y: Math.min(detY, b.y ?? 58), z: b.z, radius: 20, ironOk: false, timeoutSeconds: 200 }).catch(() => null)
+          }
+        }
+      }
+    }
+    } catch (e: any) {
+      if (e && e.strategyInterrupted) {
+        const movedErr = state.pos ? Math.hypot(state.pos.x - posBeforeBlind.x, state.pos.y - posBeforeBlind.y, state.pos.z - posBeforeBlind.z) : 0
+        if (movedErr < 4) {
+          bs.approachTacStreak = (bs.approachTacStreak || 0) + 1
+          if (bs.approachTacStreak >= 3) {
+            bs.approachTacStreak = 0
+            log(`${b.key}: подход прерван тактикой 3× на одном месте (брут/угроза у стенки) — откладываю бастион, не проламываюсь в брута`)
+            if (typeof deferBastionMining === 'function') deferBastionMining(b)
+          }
+        } else {
+          bs.approachTacStreak = 0
+        }
+      }
+      throw e
+    }
+    await refresh()
+    if (died || dim() !== 'the_nether') return 'stop'
+    const blindMoved = state.pos ? Math.hypot(state.pos.x - posBeforeBlind.x, state.pos.y - posBeforeBlind.y, state.pos.z - posBeforeBlind.z) : 0
+    if ((blindTac || strategyInterrupted) && blindMoved < 4) {
+      bs.approachTacStreak = (bs.approachTacStreak || 0) + 1
+      if (bs.approachTacStreak >= 3) {
+        bs.approachTacStreak = 0
+        log(`${b.key}: подход прерван тактикой 3× на одном месте (брут/угроза у стенки) — откладываю бастион, не проламываюсь в брута`)
+        if (typeof deferBastionMining === 'function') deferBastionMining(b)
+        return 'stop'
+      }
+      if ((bs.blindTacRefunds || 0) < 2) {
+        bs.blindTacRefunds = (bs.blindTacRefunds || 0) + 1
+        bs.blindApproach = Math.max(0, (bs.blindApproach || 1) - 1)
+        log(`${b.key}: подход прерван тактикой без сдвига (${blindMoved.toFixed(1)} бл.) — попытку не сжигаю (возврат ${bs.blindTacRefunds}/2)`)
+      }
+    } else if (blindMoved >= 4) {
+      bs.approachTacStreak = 0
+    }
+  }
+  // W62 + W176 + W197 (w196-l25 s4@22..24.1м: незащищённая лестница dig_down(24) прямо над бастионом <=28 бл.
+  // вскрыла двор на Piglin Brute!): над бастионом (<=28 бл.) спускаемся сначала ЗАКРЫТЫМ штреком nether_tunnel
+  // (с mouthThreat/closeThreat против брута на каждом шаге), а короткую лестницу (<=8 бл.) пробуем только 1 раз
+  // при полном отсутствии угроз, если закрытый штрек не сдвинул тело!
+  if (!carriedTrade && state.pos && dim() === 'the_nether' && !died &&
+      Math.hypot(b.x - state.pos.x, b.z - state.pos.z) <= 28 &&
+      (state.pos.y - (b.y ?? 64) > 20 || (state.pos.y >= 78 && state.pos.y - (b.y ?? 64) > 5)) &&
+      have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 30 &&
+      (bs.ceilingDescends || 0) < 3) {
+    bs.ceilingDescends = (bs.ceilingDescends || 0) + 1
+    const dyAbove = Math.round(state.pos.y - (b.y ?? 64))
+    const targetDescY = Math.max(42, Math.min(Math.round(state.pos.y) - 6, Math.round((b.y ?? 58) + 4)))
+    const yBeforeDesc = state.pos.y
+    log(`${b.key}: высоко над бастионом (y=${Math.round(state.pos.y)} против ${Math.round(b.y ?? 64)}, Δy=${dyAbove}) — спускаюсь закрытым штреком к y=${targetDescY} (${bs.ceilingDescends}/3)`)
+    const ntDesc: any = await act('nether_tunnel', { x: b.x, y: targetDescY, z: b.z, radius: 12, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: 120 }).catch(() => null)
+    await refresh()
+    if (died || dim() !== 'the_nether') return 'stop'
+    const ntDescWhy = String(ntDesc?.detail?.note || ntDesc?.detail?.stopped || ntDesc?.error || '')
+    const bruteInDesc = /piglin_brute|hoglin|TACTICAL|tactical/i.test(ntDescWhy) || ntDesc?.code === 'TACTICAL' || ntDesc?.status === 'interrupted'
+    if (!bruteInDesc && state.pos && yBeforeDesc - state.pos.y < 2 && bs.ceilingDescends <= 1 &&
+        (sit.foes ?? 0) === 0 && (state.tactics?.threatLevel ?? 0) < 2 && !sit.onFire && !sit.inLava) {
+      // Высоко под потолком Ада (y>=96, напр. y=111 над бастионом y=79) спуск на dyAbove-10 остаётся в потолочной породе
+      // выше крыши бастиона; на уровне самих валов бастиона (y<96, w196-l25 s4@y=81) ограничиваем открытую лестницу <=8 бл.!
+      const stepDepth = state.pos.y >= 96
+        ? Math.min(24, Math.max(8, dyAbove > 20 ? dyAbove - 10 : dyAbove + 6))
+        : Math.min(8, Math.max(4, dyAbove > 20 ? 8 : dyAbove))
+      const stairDirs = ['north', 'east', 'south', 'west']
+      const dir = stairDirs[(bs.ceilingDescends - 1) % 4]
+      log(`${b.key}: закрытый спуск не сдвинулся — ступень (${stepDepth} бл., ${dir})`)
+      await descendBastionLedge(stepDepth, 90, dir)
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+    }
+  }
+  let far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : 0
+  // W174 (w173-l25 s1@19..36м 71/68 бл., w173-l3 s1 97/103 бл.): если после закрытых подходов бот всё ещё
+  // за 52+ бл. на уступе/обрыве в золотой броне — делаем ограниченный пеший марш ДО внешнего периметра (40 бл.
+  // от центра, не заходя к брутам!) с обходом обрыва на 2–3-й попытке, чтобы не сжигать 10–15 мин в bastion() издалека.
+  if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 52 && goldOn() &&
+      have(/^(iron|diamond|netherite)_pickaxe$/) > 0 && have(/^(stone|wooden)_pickaxe$/) > 0 &&
+      (state.health ?? 20) >= 16 && !sit.onFire && !sit.inLava && (sit.foes ?? 0) === 0 &&
+      (bs.ridgeLegs || 0) < 3 && dim() === 'the_nether' && !died) {
+    bs.ridgeLegs = (bs.ridgeLegs || 0) + 1
+    const ux = (state.pos.x - b.x) / (far || 1)
+    const uz = (state.pos.z - b.z) / (far || 1)
+    let wpX = Math.round(b.x + ux * 40)
+    let wpZ = Math.round(b.z + uz * 40)
+    if (bs.ridgeLegs >= 2) {
+      const sign = bs.ridgeLegs % 2 === 0 ? 1 : -1
+      const px = -uz * sign, pz = ux * sign
+      wpX = Math.round(state.pos.x + (-ux * 0.55 + px * 0.83) * 28)
+      wpZ = Math.round(state.pos.z + (-uz * 0.55 + pz * 0.83) * 28)
+    }
+    log(`${b.key}: внешний подход по хребту с ${Math.round(far)} бл. к периметру ${wpX},${wpZ} (${bs.ridgeLegs}/3)`)
+    await act('goto', { x: wpX, y: Math.round(state.pos.y), z: wpZ, range: 10, timeoutSeconds: 60, descent: false }).catch(() => null)
+    await refresh()
+    if (died || dim() !== 'the_nether') return 'stop'
+    far = state.pos ? Math.hypot(b.x - state.pos.x, b.z - state.pos.z) : far
+  }
+  // W174 + W186 (w173-l25 s2; w185-l25 s2@4..23м: 3× BASTION_SEARCH_SUPPLY + 4× «бастион не узнан» на 29..30 бл.
+  // после «на открытом: ни вниз (лава слышна ниже), ни в стену»):
+  // докрафчиваем каменную кирку до доводки, а при отказе штрека «на открытом» в золотой броне на 24..56 бл. —
+  // делаем безопасный короткий шаг goto к стене бастиона, чтобы sealedSurvey видел стену ближе 24 бл.!
+  if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 24 && far <= 56 && dim() === 'the_nether' && !died) {
+    if (!have(/^(stone|wooden)_pickaxe$/)) {
+      await craftNetherStonePick()
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+    }
+  }
+  if (!carriedTrade && !(b.gold && b.gold.length) && state.pos && far > 24 && far <= 56 &&
+      have(/^(stone|iron|diamond|netherite)_pickaxe$/) > 0 && (sit.pickLeft ?? 0) >= 35 &&
+      (bs.closeInTries || 0) < 3 && dim() === 'the_nether' && !died) {
+    bs.closeInTries = (bs.closeInTries || 0) + 1
+    const closeFace = bastionEntryFace({ x: b.x, y: b.y ?? 64, z: b.z }, { x: state.pos.x, y: state.pos.y, z: state.pos.z })
+    // W176 (w175-l25 s4@5м: уход на y=34 к лаве; w175-l3 s2: 8× bastion с 36 бл. после piglin opening):
+    // держим высоту доводки >=40 (над лавой), а при обрыве на проёме с пиглином — боковой закрытый обход 20 бл. + повтор!
+    const closeY = Math.max(40, Math.round(closeFace.y))
+    const closeStartPos = { ...state.pos }
+    log(`${b.key}: доводка с ${Math.round(far)} бл. к стене бастиона (грань ${closeFace.side}, y=${closeY}, попытка ${bs.closeInTries}/3)`)
+    let ciRes: any = await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(far * 2.5))) }).catch(() => null)
+    await refresh()
+    if (died || dim() !== 'the_nether') return 'stop'
+    let ciWhy = String(ciRes?.detail?.why || ciRes?.detail?.note || ciRes?.error || '')
+    if (/BASTION_SEARCH_SUPPLY/.test(ciWhy) && await craftNetherStonePick()) {
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+      ciRes = await act('nether_tunnel', { x: b.x, y: closeY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: Math.min(180, Math.max(90, Math.round(far * 2.5))) }).catch(() => null)
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+      ciWhy = String(ciRes?.detail?.why || ciRes?.detail?.note || ciRes?.error || '')
+    }
+    const ciMoved = state.pos ? Math.hypot(state.pos.x - closeStartPos.x, state.pos.z - closeStartPos.z) : 0
+    if (state.pos && ciMoved < 6 && /piglin|hoglin|newly visible opening|устье в пещеру/i.test(ciWhy)) {
+      const dxC = b.x - state.pos.x, dzC = b.z - state.pos.z, Lc = Math.hypot(dxC, dzC) || 1
+      const signC = (bs.closeInTries % 2 === 1) ? 1 : -1
+      const detX = Math.round(state.pos.x + (-dzC / Lc) * 20 * signC)
+      const detZ = Math.round(state.pos.z + (dxC / Lc) * 20 * signC)
+      // W200 (w199-l3 s1@37..44.7м: 6× «устье в пещеру» без золотой брони на y=50 → в итоге Брут):
+      // на повторном проёме без брони меняем высоту обхода (+6 вверх до 76), а не бьёмся в тот же проём пещеры!
+      const detY = !goldOn() && /устье в пещеру/i.test(ciWhy) && closeY <= 62 ? Math.min(76, closeY + 6) : closeY
+      log(`${b.key}: доводка встала на проёме (${ciWhy.slice(0, 50)}) — боковой закрытый обход к ${detX},${detY},${detZ}`)
+      await act('nether_tunnel', { x: detX, y: detY, z: detZ, radius: 6, ironOk: false, timeoutSeconds: 120 }).catch(() => null)
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+      if (state.pos && Math.hypot(b.x - state.pos.x, b.z - state.pos.z) > 28) {
+        await act('nether_tunnel', { x: b.x, y: detY, z: b.z, radius: 16, matchY: true, approachWall: true, ironOk: false, timeoutSeconds: 150 }).catch(() => null)
+        await refresh()
+        if (died || dim() !== 'the_nether') return 'stop'
+      }
+    } else if (state.pos && ciMoved < 6 && /на открытом/i.test(ciWhy) && goldOn() &&
+        (sit.foes ?? 0) === 0 && !sit.inLava && !sit.onFire && (state.health ?? 20) >= 16) {
+      const dxO = b.x - state.pos.x, dzO = b.z - state.pos.z, Lo = Math.hypot(dxO, dzO) || 1
+      const stepO = Math.min(16, Math.max(8, Lo - 18))
+      const ox = Math.round(state.pos.x + (dxO / Lo) * stepO)
+      const oz = Math.round(state.pos.z + (dzO / Lo) * stepO)
+      log(`${b.key}: доводка встала на открытом уступе (${Math.round(Lo)} бл.) — подхожу к стене ${ox},${Math.round(state.pos.y)},${oz}`)
+      await act('goto', { x: ox, y: Math.round(state.pos.y), z: oz, range: 4, timeoutSeconds: 30, descent: false }).catch(() => null)
+      await refresh()
+      if (died || dim() !== 'the_nether') return 'stop'
+    }
+  }
+}

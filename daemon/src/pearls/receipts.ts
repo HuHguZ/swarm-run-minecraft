@@ -5,13 +5,15 @@ import * as gameClock from '../game-clock'
 export function watchBarterLoot (bot, acceptedAt: Map<number, number>, visible: (pg: any) => boolean) {
   const result = { payouts: 0, delivered: 0, loot: {} as Record<string, number> }
   const payouts = new Set<number>()
+  const paid = new Map<number, number>()
   const itemType = bot.registry?.entitiesByName?.item?.id
   const spawn = p => {
     if (p.type !== itemType || !acceptedAt.size || payouts.has(p.entityId)) return
     for (const [id, at] of acceptedAt) {
       const pg = bot.entities[id], pos = pg?.position
-      if (!pos || gameClock.now() - at >= 12000 || Math.hypot(pos.x - p.x, pos.z - p.z) >= 0.35 ||
+      if (paid.get(id) === at || !pos || gameClock.now() - at >= 12000 || Math.hypot(pos.x - p.x, pos.z - p.z) >= 0.35 ||
           Math.abs(pos.y + 1.49 - p.y) >= 0.15 || !visible(pg)) continue
+      paid.set(id, at)
       payouts.add(p.entityId)
       result.payouts++
       break

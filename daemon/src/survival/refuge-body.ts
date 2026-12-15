@@ -1031,22 +1031,18 @@ async function dodgeCreeper (session, ctl, { id = null, minDist = 8, maxMs = 300
   try { bot.stopDigging() } catch {}
   try { bot.pathfinder.setGoal(null) } catch {}
   const edgeGuard = (require('.././edges') as typeof import('.././edges')).guard(bot)
+  const { creeperSignals, blastHostiles }: typeof import('.././tactics/blast') = require('.././tactics/blast')
   // Ближний опасный крипер на каждом шаге: шипящий важнее, второй крипер не забывать (ревью Codex 02.10).
   const creeper = () => {
     let best = null
-    for (const x of ((Object.values(bot.entities || {}) as any[]) as any)) {
-      if (!x || x.name !== 'creeper' || !x.position || x.isValid === false) continue
-      const d = x.position.distanceTo(bot.entity.position)
-      if (d >= 9) continue
-      let sw = false
-      try { sw = flee.creeperSwelling(bot, x) } catch {}
-      const score = d - (sw ? 4 : 0) - (x.id === id ? 0.5 : 0)
-      if (!best || score < best.score) best = { e: x, d, score }
+    for (const s of creeperSignals(bot, 9)) {
+      const score = s.d - (s.swelling ? 4 : 0) - (id != null && s.e.id === id ? 0.5 : 0)
+      if (!best || score < best.score) best = { ...s, score }
     }
-    return best ? best.e : null
+    return best
   }
   const startC = creeper()
-  const startDist = startC ? startC.position.distanceTo(bot.entity.position) : 0
+  const startDist = startC?.d ?? 0
   let dist = null
   let plan = null
   let replanAt = 0
@@ -1059,15 +1055,16 @@ async function dodgeCreeper (session, ctl, { id = null, minDist = 8, maxMs = 300
   let stuckSince = 0
   try {
     while (!ctl.aborted && gameClock.now() - t0 < maxMs && (bot.health ?? 0) > 0) {
-      const c = creeper()
-      if (!c) { dist = null; break }
-      dist = c.position.distanceTo(bot.entity.position)
+      const signal = creeper()
+      if (!signal) { dist = null; break }
+      const { e: c, swelling, audible } = signal
+      dist = signal.d
       if (dist >= minDist) break
       const now = gameClock.now()
-      const swelling = (() => { try { return flee.creeperSwelling(bot, c) } catch { return false } })()
       const wetNow = typeof inWater === 'function' && typeof bot.blockAt === 'function' && inWater(bot)
       if (!plan || now >= replanAt) {
-        const hs = flee.hostilesAround(bot, 16)
+        const hs = blastHostiles(bot)
+        if (audible) hs.push({ e: c, d: dist, swelling, doc: flee.DOCTRINE.creeper })
         plan = flee.pickDirection(bot, hs, prevYaw)
         // В извилистых пещерах прямые лучи pickDirection упираются в стены — ищем обход угла через BFS escapeRoute (W8-3b).
         if ((!plan || plan.run < 5) && process.env.ND_FLEE_ROUTE !== '0') {
@@ -1098,7 +1095,7 @@ async function dodgeCreeper (session, ctl, { id = null, minDist = 8, maxMs = 300
           break
         }
       }
-      if ((trapped || !plan || (stuckSince && now - stuckSince > 350)) && dist <= 3.6 && now - hitAt > 650) {
+      if (!audible && (trapped || !plan || (stuckSince && now - stuckSince > 350)) && dist <= 3.6 && now - hitAt > 650) {
         const aimed = (require('.././pick') as typeof import('.././pick')).aim(bot, c)
         if (aimed && aimed.point) {
           stop()

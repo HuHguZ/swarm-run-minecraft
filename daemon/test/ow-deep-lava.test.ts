@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { speedrunRegistry } from '../src/core/speedrun'
 import { emptyWorld, fact, knows } from '../src/core/world-state'
 import { plan } from '../src/core/strategy'
-import { runDeepLava, deepLavaPrice, lavaSearchSeconds } from '../src/campaign/deep-lava'
+import { runDeepLava, deepLavaPrice, lavaSearchSeconds, type DeepLavaPort } from '../src/campaign/deep-lava'
+import { TunnelSurvey } from '../src/campaign/tunnel-survey'
 
 function kit(y = 16) {
   const s = emptyWorld(); s.dimension = 'overworld'; s.position = { x: 0, y, z: 0 }
@@ -27,6 +28,31 @@ test('P graph chooses by price: fresh surface leg, then deep after empty searche
   s.facts.lava = fact(true, 'observed', 0)
   s.facts.lava_position = fact({ x: 2, y: 16, z: 0 }, 'observed', 0)
   assert.equal(plan(registry, s, q => knows(q, 'portal')).steps[0]?.id, 'LavaPoolPortal')
+})
+test('a known pool competes with digging and recovery at the cost of the actual approach', () => {
+  // The legacy stage included blind digging. Its receipts must not price an already seen shore.
+  const registry = speedrunRegistry({ deepLava: true, costs: [
+    { key: 'cast', samples: 32, successes: 4, deaths: 9, deathSamples: 32, medianTicks: 10090, p90Ticks: 10998 },
+    { key: 'food@overworld@wounded', samples: 21, successes: 0, deaths: 1, deathSamples: 21, medianTicks: 138, p90Ticks: 1294 }
+  ] })
+  const s = kit(62)
+  s.facts.lava = fact(true, 'observed', 0)
+  s.facts.lava_position = fact({ x: 36, y: 78, z: 1 }, 'observed', 0)
+  const cast = registry.get('LavaPoolPortal')!
+  const uncertain = cast.estimateCost(s)
+  s.facts.lava_source = fact(true, 'observed', 0)
+  assert.ok(cast.estimateCost(s) < uncertain)
+  assert.equal(plan(registry, s, q => knows(q, 'portal')).steps[0]?.id, 'LavaPoolPortal')
+  s.health = 4
+  s.hunger = 10
+  delete s.inventory.cooked_beef
+  s.resources.food = 0
+  assert.equal(cast.preconditions(s), true)
+  assert.deepEqual(plan(registry, s, q => q.dimension === 'the_nether').steps.slice(0, 3).map(a => a.id),
+    ['FindFood', 'Heal', 'LavaPoolPortal'])
+  s.health = 20
+  s.position.y = -54
+  assert.equal(plan(registry, s, q => knows(q, 'portal')).steps[0]?.id, 'DeepLavaPortal')
 })
 test('P deep route requires real tools/igniter; empty bucket pays for local water, no seed or elapsed trigger', () => {
   const deep = speedrunRegistry({ deepLava: true }).get('DeepLavaPortal')
@@ -90,26 +116,28 @@ test('P sound uses only a direction, remembered/hidden lava never authorizes cas
   assert.ok(s.calls.filter(c => c.method === 'tunnel').every(c => c.params.direction !== 'down'))
 })
 
-for (const mode of ['visible', 'occluded', 'stale']) test(`W130/s5: recheck the walked tunnel after passing lava, ${mode}`, async () => {
+for (const mode of ['visible', 'occluded', 'stale', 'resume']) test(`W130/s5: recheck the walked tunnel after passing lava, ${mode}`, async () => {
   let time = 0, portal = false, legs = 0, casts = 0
   let at = { x: -8, y: -54, z: -6 }
   const views: any[] = []
   const lava = { x: -12, y: -55, z: -7 }
-  await runDeepLava({
+  const canSee = mode === 'visible' || mode === 'resume'
+  const port: DeepLavaPort = {
+    survey: new TunnelSurvey(),
     now: () => time, stopped: () => false, position: () => at, portal: () => portal,
     water: () => true, prepare: async () => {}, hear: true,
     act: async (method, p) => {
       time += 100
       if (method === 'portal') return { detail: { heard: [{ dir: 'west', below: true, flat: 6 }] } }
       if (method === 'observe' && legs) {
-        const visible = mode === 'visible' && at.x === -12
+        const visible = canSee && at.x === -12
         return { detail: { blocks: [{ name: 'lava', nearest: lava, remembered: !visible, ago: mode === 'stale' ? 120 : 8 }] } }
       }
       if (method === 'tunnel') {
         if (++legs > 1) return { status: 'interrupted' }
         time += 22000
         at = { ...at, x: -16 }
-        return { detail: { walked: 8, dug: 14 } }
+        return { detail: { walked: 8, dug: 14, stopped: mode === 'resume' ? 'время вышло' : undefined } }
       }
       if (method === 'goto') {
         views.push(p)
@@ -118,13 +146,19 @@ for (const mode of ['visible', 'occluded', 'stale']) test(`W130/s5: recheck the 
       return { status: 'done' }
     },
     cast: async () => { casts++; portal = true; return { status: 'done' } }
-  }, 600)
+  }
+  if (mode === 'resume') {
+    await runDeepLava(port, 22)
+    assert.equal(views.length, 0)
+    assert.equal(casts, 0)
+  }
+  await runDeepLava(port, 600)
   assert.equal(views.length, mode === 'stale' ? 0 : 1)
   if (views.length) {
     const { x, y, z, walkOnly } = views[0]
     assert.deepEqual({ x, y, z, walkOnly }, { x: -12, y: -54, z: -6, walkOnly: true })
   }
-  assert.equal(casts, mode === 'visible' ? 1 : 0)
+  assert.equal(casts, canSee ? 1 : 0)
   if (portal) assert.equal(legs, 1)
 })
 for (const method of ['observe', 'portal', 'dig_down']) test(`P interruption at ${method} ends the route`, async () => {

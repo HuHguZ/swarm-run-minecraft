@@ -334,7 +334,7 @@ function firstVisible (bot, ids, radius, useFair, dry = false, skip = null) {
 // progress when it runs out of time instead of failing, so the brain can just
 // call it again — one call is one leg of a search, not an all-or-nothing trip.
 async function explore (session, ctl, {
-  block = 'any_log', radius = 48, stepDistance = 40, direction = null, timeoutSeconds = 45, fair, dry = false, surface = false, lavaSource = false, waterSource = false, unlootedContainers = false, newView = false, openView = false
+  block = 'any_log', radius = 48, stepDistance = 40, direction = null, timeoutSeconds = 45, fair, dry = false, surface = false, lavaSource = false, waterSource = false, unlootedContainers = false, newView = false, openView = false, maxFallHp
 }: any = {}) {
   const bot = session.bot
   const ids = resolveBlockIds(block, session.mcData)
@@ -432,6 +432,17 @@ async function explore (session, ctl, {
     } catch {}
   }
   try {
+  if (isNether && process.env.ND_USE_NAV === '1') {
+    const { scoutNether } = require('../nether/scout') as typeof import('../nether/scout')
+    return await scoutNether(session, ctl, {
+      block, stepDistance, deadline, heading: COMPASS[direction], openView, maxFallHp, scan: findHit,
+      remembered: () => {
+        const m = remembered()
+        if (m) memTried.add(posKey(m))
+        return m
+      }
+    })
+  }
   const walk = async (x, z, options): Promise<any> => {
     session.surfaceWalk = walkTop
     session.scoutFromY = walkTop && bot.entity ? bot.entity.position.y : null

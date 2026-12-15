@@ -219,7 +219,7 @@ async function reactBody (session, ctl, opts, h) {
   const big = !!opts.hide || bigMelee(bot, meleeFoes(bot, 8).filter((f: any) => f === e || sees(bot, f)), e)
   const out: any = { acted: true, why: h.why, foe: e.name, foes: foes.length, hp0 }
   // Уже на своём столбе над ними (2.5+): рукой не достают — сидеть и бить сверху, а не строить второй столб.
-  if (big && above(bot, foes)) {
+  if (big && above(bot, opts.walkers?.() ?? foes)) {
     out.how = 'столб (уже)'
     out.sat = await step(rest({ swing: true }))
     if (!out.sat.danger && !out.sat.hit) {
@@ -321,8 +321,11 @@ async function reactBody (session, ctl, opts, h) {
         out.sat = await step(rest({ swing: true }))
         if (bruteGuard && (out.sat.danger || out.sat.hit)) return { ...out, failed: true, reason: 'столб не держит брута' }
         bot.setControlState('sneak', false)
-        // Врагов в 8 нет — слезть (копать столб под собой), иначе дальше план со столба.
-        if (!meleeFoes(bot, 8).length && !ctl.aborted) { try { out.down = (await step((require('../pearls') as typeof import('../pearls')).pillarDown(bot, ctl, session.mcData, f0))).ok } catch {} }
+        // Угроза, ради которой поднялись, может быть дальше радиуса ближнего боя.
+        // Оставляем высоту следующему шагу маршрута, пока она ещё видна.
+        if (!ctl.aborted && !meleeFoes(bot, 8).length && !opts.walkers?.().length) {
+          try { out.down = (await step((require('../pearls') as typeof import('../pearls')).pillarDown(bot, ctl, session.mcData, f0))).ok } catch {}
+        }
         active()
         out.hp = Math.round(bot.health ?? 0); out.s = Math.round((gameClock.now() - t0) / 1000)
         log('ответ', out)

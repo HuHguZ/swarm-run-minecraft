@@ -219,7 +219,7 @@ async function oneCells (ox: OneCast) {
       if (stopped) break
     }
     let r = await castCell(ox, t)
-    for (let k = 0; k < 2 && !r.ok && !r.fatal && !late(ox); k++) {
+    for (let k = 0; k < 2 && !r.ok && !r.fatal && !r.reaim && !late(ox); k++) {
       tr(ox, `${t.c.x},${t.c.y},${t.c.z}: ${r.why} — ещё раз${bot._ndCast1Drop ? ` [${bot._ndCast1Drop}]` : ''}`)
       bot._ndCast1Drop = null
       // W14-3: if bot slipped off ox.pc (e.g. down 1 block into the trough at y=-55, blocking the top-face ray),
@@ -238,10 +238,11 @@ async function oneCells (ox: OneCast) {
     // W159 (w158-l3-fullrun s3@+68m: 9/10 obsidian stopped on block #10 «луч к грани 220,-52,-74 упирается в 220,-52,-74»):
     // when non-fatal aim occlusion hits the support block itself or exceeds reach, shift pillar sideways (or step +1
     // higher on top bar) to get a clean downward ray to the target face instead of abandoning a 9/10 portal!
-    if (!r.ok && !r.fatal && /луч к грани .* упирается в|до грани .* не достать/.test(String(r.why || '')) &&
-        !late(ox) && !hazard(ox, bot.entity.position)) {
-      while (!r.ok && !r.fatal && /луч к грани .* упирается в|до грани .* не достать/.test(String(r.why || '')) &&
-          !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, t.h)) {
+    // Если жидкость легла мимо цели, повтор с той же точки рискует
+    // заменить лавой единственный источник воды и потратить ещё один черпак.
+    const newAngle = () => !r.ok && !r.fatal && (r.reaim || /луч к грани .* упирается в|до грани .* не достать/.test(String(r.why || '')))
+    if (newAngle() && !late(ox) && !hazard(ox, bot.entity.position)) {
+      while (newAngle() && !late(ox) && !hazard(ox, bot.entity.position) && await shiftPillar(ox, t.h)) {
         r = await castCell(ox, t)
       }
       if (!r.ok && !r.fatal && t.h > 0 && /луч к грани .* упирается в/.test(String(r.why || '')) &&

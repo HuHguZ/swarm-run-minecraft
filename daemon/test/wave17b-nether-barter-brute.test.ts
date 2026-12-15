@@ -68,13 +68,16 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
   const prevOpen = process.env.ND_BARTER_OPEN_SITE
   const prevSeek = process.env.ND_BARTER_SEEK
   const prevBooth = process.env.ND_BARTER_WALL_BOOTH
+  const prevPrice = process.env.ND_BASTION_PRICE
+  process.env.ND_BASTION_PRICE = '1'
   process.env.ND_BARTER_OPEN_SITE = '0'
   delete process.env.ND_BARTER_SEEK
   delete process.env.ND_BARTER_WALL_BOOTH
   try {
     let pitCalls = 0
     let boothCalls = 0
-    let seekCalls = 0
+    let seekCalls = 0, directCalls = 0
+    let distance: number | null = 2
     const runTrade = loadModuleWithMocks('daemon/src/bastion/run-trade.ts', {
       './take-gold-block': {
         log () {},
@@ -84,7 +87,7 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
         inLava: () => false,
         countOf: (_b: any, n: string) => n === 'gold_ingot' ? 36 : n === 'gold_block' ? 3 : 0,
         pickUp: async () => {},
-        BF: { enabled: () => true },
+        BF: require('../src/barter-flow'),
         waitWatched: async () => null,
         unpackGold: async () => {},
         goldWorn: () => true
@@ -109,9 +112,11 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
         moveBarterSite: async () => false
       },
       './open-site': { enabled: () => false, chooseOpen: async () => null, tradeOpen: async () => {}, rememberProtected () {} },
-      './run': { spare: () => 63, done: () => false, goldReady: async () => true },
+      './run': { spare: () => 63, done: () => false, goldReady: async () => true,
+        tryBarter: async () => { directCalls++; return true } },
       './hyp-focus': { on: () => false },
       '../pearls/seek': {
+        visibleTraderDistance: () => distance,
         seek: async () => {
           seekCalls++
           return { spent: 36, pearls: 4, gained: { ender_pearl: 4 }, seconds: 25, stopped: 'золото кончилось' }
@@ -146,6 +151,9 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
       deadline: 500_000,
       keep: 0
     }
+    assert.equal(await runTrade.stepTunnelBarter(bx), 'next')
+    assert.deepEqual([directCalls, pitCalls, boothCalls, seekCalls], [1, 0, 0, 0])
+    distance = null
     await runTrade.stepTunnelBarter(bx)
     assert.equal(pitCalls >= 1, true, 'must try digPit first')
     assert.equal(boothCalls >= 1, true, 'must try digBooth fallback by default when digPit returns null')
@@ -161,6 +169,8 @@ test('W17B-1a: stepTunnelBarter falls back from failed pit/booth directly to ope
     else process.env.ND_BARTER_SEEK = prevSeek
     if (prevBooth === undefined) delete process.env.ND_BARTER_WALL_BOOTH
     else process.env.ND_BARTER_WALL_BOOTH = prevBooth
+    if (prevPrice === undefined) delete process.env.ND_BASTION_PRICE
+    else process.env.ND_BASTION_PRICE = prevPrice
   }
 })
 

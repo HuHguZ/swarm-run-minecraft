@@ -62,9 +62,18 @@ test('pearls/blaze: выбор цели — через eyes.knownEntities (эн�
   const src = fs.readFileSync((require('path') as typeof import('path')).join(__dirname, '..', 'src', 'pearls', 'aim.ts'), 'utf8')
   const fn = src.slice(src.indexOf('function nearestEnderman'), src.indexOf('function nearestEnderman') + 700)
   assert.match(fn, /return ents\(bot\)/)
-  // nearestBlaze, droppedRods, arrowsOnFloor и ents живут в blaze/targets.ts (blaze.ts — фасад).
+  const { nearestBlaze } = require('../src/blaze/targets') as typeof import('../src/blaze/targets')
+  const { bot } = world()
+  const blaze = (id: number, z: number) => ({ id, name: 'blaze', type: 'hostile', position: new Vec3(.5, 64, z), height: 1.8 })
+  bot.entities = { 1: blaze(1, 8.5), 2: blaze(2, -4.5) }
+  withEnv({ ND_KNOWLEDGE: 'rsg', ND_HONEST_ENT: undefined }, () => {
+    const eyes = require('../src/perception/eyes') as typeof import('../src/perception/eyes')
+    eyes.install(bot, { every: 100000 })
+    assert.equal(nearestBlaze(bot, 16, new Set())?.id, 1)
+    assert.equal(nearestBlaze(bot, 16, new Set([1])), null, 'более близкая цель за стеной недоступна')
+  })
   const bz = fs.readFileSync((require('path') as typeof import('path')).join(__dirname, '..', 'src', 'blaze', 'targets.ts'), 'utf8')
-  for (const f of ['function nearestBlaze', 'function droppedRods', 'function arrowsOnFloor']) {
+  for (const f of ['function liveBlazes', 'function droppedRods', 'function arrowsOnFloor']) {
     const body = bz.slice(bz.indexOf(f), bz.indexOf(f) + 500)
     assert.match(body, /ents\(bot\)/, f)
     assert.doesNotMatch(body.split('\n').slice(0, 6).join('\n'), /Object\.values\(bot\.entities\)/, f)

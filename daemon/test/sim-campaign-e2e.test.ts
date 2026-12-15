@@ -219,7 +219,9 @@ test('Overworld deep-lava fallback, direct deep-portal entry, triangulation eye-
     sNoSurf.resources = { wood: 12, stone_tool: 1, bucket: 1, lighter: 1, water: 1, food: 6, food_points: 12, blocks: 64 }
     const rNoSurf = await runTrajectory(sNoSurf, { failStrategies: new Set(['ScoutLava']) })
     assert.equal(rNoSurf.end, 'goal')
-    assert.equal(rNoSurf.steps[0], 'DeepLavaPortal')
+    const descent = rNoSurf.steps.indexOf('DeepLavaPortal')
+    assert.ok(descent > 0, 'a blind surface search must actually fail before the fallback is tested')
+    assert.ok(rNoSurf.outcomes.slice(0, descent).every(outcome => outcome === 'ScoutLava:FAILURE'), rNoSurf.outcomes.join(' -> '))
 
     // 2 eyes broke during triangulation (10/12 left, portal lost) -> rebuilds portal, refills eyes, kills dragon
     const sBroke = emptyWorld()

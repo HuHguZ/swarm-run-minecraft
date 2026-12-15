@@ -73,9 +73,9 @@ function acceptResult (r) {
   }
 }
 
-async function sense () {
+async function sense (params?: { priceHome?: import('../src/nav/types').Vec3Like }) {
   try {
-    const r: any = await call('situation')
+    const r: any = await call('situation', params?.priceHome ? { priceHome: params.priceHome } : {})
     acceptResult(r)
     if (r.detail) setSit(r.detail)
   } catch (e) { log(`situation RPC-ОШИБКА ${e.message}`) }

@@ -336,7 +336,7 @@ test('W17-1d: bastionSearchWanted unblocks when 1st bastion is deferred, and sco
     './flags': { only: null, EYES_NEED: 12 },
     './state': stateMock,
     './log': { log: () => {} },
-    './queries': { have: () => 0, dim: () => 'the_nether', foodUnits: () => 10, PICK_DIAMOND: 'diamond_pickaxe', lighter: () => true, fireResReady: () => false, fireResNow: () => 0, pearlsNow: () => 2 },
+    './queries': { have: () => 0, dim: () => 'the_nether', goldOn: () => false, foodUnits: () => 10, PICK_DIAMOND: 'diamond_pickaxe', lighter: () => true, fireResReady: () => false, fireResNow: () => 0, pearlsNow: () => 2 },
     './observe': { bState: (b: any) => bStates.get(b.key) || {} },
     './stages/table': { READY: { bastion: () => true } },
     '../src/game-clock': { now: () => 100_000 },

@@ -134,7 +134,8 @@ test('W8-3b: observeTactics allows armed fight to swing on non-swelling Creeper 
 
 test('W8-3b: TacticalSystem holds active Dodge while Creeper remains within 7.5 blocks, then releases cleanly once safe', async () => {
   const creeper = makeCreeper(931, new Vec3(0.5, 41, -2.5), true)
-  const bot = makeBot({ entities: { 931: creeper } })
+  let wall = false
+  const bot = makeBot({ entities: { 931: creeper }, blockFn: p => p.y < 41 || wall && p.z === -1 ? 'stone' : 'air' })
   const session: any = { bot, bus: new EventEmitter(), cfg: { lowHealth: 8 }, reflex: null, current: null }
   let activeCtl: any = null
   let resolveExec!: (v: any) => void
@@ -180,13 +181,18 @@ test('W8-3b: TacticalSystem holds active Dodge while Creeper remains within 7.5 
   assert.ok(activeCtl && !activeCtl.aborted, 'Dodge episode must start')
 
   // Creeper briefly steps to d=3.5 (unseen behind corner) -> calm observation (level 0), but still < 7.5 blocks!
+  wall = true
   creeper.position = new Vec3(0.5, 41, -3.0)
   observedState = { ...observedState, at: 1300, explosion: false, contact: false, enemies: [] }
   sys.update(true)
   assert.equal(activeCtl.aborted, false, 'Dodge must NOT be cancelled prematurely while Creeper is still 3.5 blocks away')
 
-  // Creeper is now 8.5 blocks away -> Dodge releases cleanly.
+  // The target has moved behind a wall. Only renewed sight can confirm the distance.
   creeper.position = new Vec3(0.5, 41, -8.0)
+  observedState = { ...observedState, at: 1450 }
+  sys.update(true)
+  assert.equal(activeCtl.aborted, false, 'hidden motion cannot release an active Dodge')
+  wall = false
   observedState = { ...observedState, at: 1600 }
   sys.update(true)
   assert.equal(activeCtl.aborted, true, 'Dodge must release cleanly once Creeper is >= 7.5 blocks away')

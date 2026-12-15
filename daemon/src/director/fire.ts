@@ -2,6 +2,9 @@
 // Директор: вон из лавы и огня — вода из ведра под ноги или безопасные шаги к клетке без огня.
 import * as gameClock from '../game-clock'
 import { sleep } from './situation'
+import { Vec3 } from 'vec3'
+import { createMineflayerWorldView } from '../nav/mineflayer-world'
+import { findTouchingFireBlocks } from '../tactics/rescue-primitives'
 
 // Итог escapeFire: status — done / interrupted / failed, detail — отчёт ветки (how, escaped, nether, поля навыка спасения).
 interface FireEscape { status: string; detail: Record<string, any> }
@@ -77,76 +80,37 @@ export async function escapeFire (session, ctl: any = null): Promise<FireEscape>
     const p = bot.entity.position
     return [-0.35, 0, 0.35].some(dx => [-0.35, 0, 0.35].some(dz => [-0.01, 0.05, 0.5, 1.0, 1.7].some(dy => hot(p.offset(dx, dy, dz).floored()))))
   }
-  const isFireBlock = (b: any) => !!b && (b.name === 'fire' || b.name === 'soul_fire')
-  const hasTouchingFireBlock = (): boolean => {
-    const p = bot.entity.position
-    return [-0.35, 0, 0.35].some(dx => [-0.35, 0, 0.35].some(dz => [-0.01, 0.05, 0.5, 1.0, 1.7].some(dy => isFireBlock(bot.blockAt(p.offset(dx, dy, dz).floored())))))
-  }
-  const entityBurningNow = !!(bot.entity?.isOnFire || (bot.entity as any)?.onFire || (bot as any).isOnFire || (((bot.entity as any)?.metadata?.[0] ?? 0) & 0x01))
-  const hasAdjacentNetherFire = (): boolean => {
-    if (!nether || !entityBurningNow) return false
-    const base = bot.entity.position.floored()
-    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) for (const dy of [-1, 0, 1]) {
-      if (isFireBlock(bot.blockAt(base.offset(dx, dy, dz)))) return true
-    }
-    return false
-  }
-  if (!touching() && !hasAdjacentNetherFire()) return { status: 'done', detail: { how: 'не в огне — бег огонь не тушит', ...(nether ? { nether: true } : {}) } }
-  const punchTouchingFire = async (): Promise<number> => {
-    if (typeof bot.dig !== 'function' || ctl.aborted) return 0
-    const seen = new Set<string>()
-    const targets: Array<{ b: any; d2: number }> = []
-    const p = bot.entity.position
-    const base = p.floored()
-    const probe = (v: any) => {
-      const f = v.floored()
-      const k = `${f.x},${f.y},${f.z}`
-      if (seen.has(k)) return
-      seen.add(k)
-      const b = bot.blockAt(f)
-      if (isFireBlock(b)) {
-        const dx = (f.x + 0.5) - p.x, dy = (f.y + 0.5) - (p.y + 0.5), dz = (f.z + 0.5) - p.z
-        targets.push({ b, d2: dx * dx + dy * dy + dz * dz })
-      }
-    }
-    // W194 + W200 + W206 (w199-l25 s1@12.1м; w205-l3 s1@53.9м): проверяем полный 3×3×3 объём вокруг ног/под ногами (dy=-1..+1)
-    // и углы хитбокса ±0.35 (ближайшие первыми), и сбиваем ВСЕ касающиеся/смежные fire|soul_fire за 0 тиков без смены предмета в руке!
-    for (const dx of [-0.35, 0, 0.35]) for (const dz of [-0.35, 0, 0.35]) for (const dy of [-0.01, 0.05, 1.0, 1.7]) probe(p.offset(dx, dy, dz))
-    for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) for (const dy of [-1, 0, 1]) probe(base.offset(dx, dy, dz))
-    targets.sort((a, b) => a.d2 - b.d2)
-    let dug = 0
-    for (const { b: fb, d2 } of targets) {
-      if (ctl.aborted) break
-      if (!touching() && d2 > (entityBurningNow ? 2.25 : 1.25)) break
-      try {
-        if (typeof bot.lookAt === 'function' && fb.position) {
-          try { await bot.lookAt(fb.position.offset(0.5, 0.25, 0.5), true) } catch {}
-        }
-        await Promise.race([
-          Promise.resolve(bot.dig(fb, true)).then(() => { dug++ }).catch(() => {}),
-          sleep(250)
-        ])
-      } catch {}
-    }
-    return dug
-  }
-  // W200: в Аду (без ведра) при касании блока fire/soul_fire тушим его рукой МГНОВЕННО (0 тиков) ДО 1.2–2.4с safe-step/retreat!
+  const burning = !!(bot.entity?.isOnFire || bot.entity?.onFire || bot.isOnFire || ((bot.entity?.metadata?.[0] ?? 0) & 1))
+  const visible = createMineflayerWorldView(bot)
+  const contact = touching()
+  const fireCells = () => findTouchingFireBlocks(visible, bot.entity.position)
+  const fires = nether && (burning || contact) ? fireCells() : []
+  if (!contact && !fires.length) return { status: 'done', detail: { how: 'не в огне — бег огонь не тушит', ...(nether ? { nether: true } : {}) } }
   let extinguishedFire = 0
   let plan: string | null = null
-  if (nether && typeof bot.dig === 'function' && !ctl.aborted && (hasTouchingFireBlock() || hasAdjacentNetherFire())) {
-    extinguishedFire = await punchTouchingFire()
+  const punchTouchingFire = async (cells = fireCells()) => {
+    if (typeof bot.dig !== 'function') return
+    for (const { x, y, z } of cells) {
+      if (ctl.aborted) break
+      const cell = new Vec3(x, y, z)
+      const p = bot.entity.position
+      const d2 = (x + 0.5 - p.x) ** 2 + (y - p.y) ** 2 + (z + 0.5 - p.z) ** 2
+      if (!touching() && d2 > (burning ? 2.25 : 1.25)) continue
+      try {
+        await bot.lookAt?.(cell.offset(0.5, 0.25, 0.5), true)
+        if (ctl.aborted || visible.blockAt(x, y, z)?.category !== 'fire') continue
+        const fire = bot.blockAt(cell)
+        await Promise.race([Promise.resolve(bot.dig(fire, false, undefined, ctl)), sleep(250)])
+        if (bot.blockAt(cell)?.name !== fire.name) extinguishedFire++
+      } catch {}
+    }
     if (extinguishedFire > 0) plan = 'punch-fire'
-    if (!touching()) {
-      return {
-        status: ctl.aborted ? 'interrupted' : 'done',
-        detail: {
-          how: 'потушил огонь рукой',
-          escaped: true,
-          plan: 'punch-fire',
-          extinguishedFire,
-          nether: true
-        }
-      }
+  }
+  if (fires.length) {
+    await punchTouchingFire(fires)
+    if (!touching() && plan) {
+      return { status: ctl.aborted ? 'interrupted' : 'done',
+        detail: { how: 'потушил огонь рукой', escaped: true, plan, extinguishedFire, nether: true } }
     }
   }
   let best = null
@@ -214,9 +178,7 @@ export async function escapeFire (session, ctl: any = null): Promise<FireEscape>
   }
   if (!ctl.aborted && touching()) {
     // W194 (w193-l3 s1@103.2м): если шаги не вывели из блока огня — тушим сам блок огня рукой (0 тиков, без смены предмета)!
-    const dug2 = await punchTouchingFire()
-    extinguishedFire += dug2
-    if (dug2 > 0) plan = 'punch-fire'
+    await punchTouchingFire()
   }
   if (!ctl.aborted && touching()) {
     // W194 + W206 (w205-l3 s1@53.9м на (13,74,2) при hp=1): если огонь остался (magma_block / край уступа / стена вровень),

@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
@@ -6,10 +7,10 @@ import { probeTarget } from '../src/bastion/run-loop'
 import { cjsContext } from './cjs-context'
 import { declSource } from './source-fixture'
 import { campaignVm } from './campaign-source'
+import { loadModuleWithMocks } from './fixtures/load-module'
 
 test('W161-1: entry-route observeSteps skips bot-dug tunnel air cells (_ndDugCells) and scans polished_blackstone facade blocks', () => {
   const Vec3 = require('vec3')
-  const er = require('../src/bastion/entry-route') as any
   const world = { getColumn: () => null, raycast: () => null }
   const dugKey = '11,40,10'
   const naturalAirKey = '9,40,10'
@@ -35,50 +36,22 @@ test('W161-1: entry-route observeSteps skips bot-dug tunnel air cells (_ndDugCel
     blockAt: (p: any) => blocks.get(`${p.x},${p.y},${p.z}`) || null
   }
 
-  const src = declSource(require.resolve('../src/bastion/entry-route'), 'observeSteps')
-  const memoryState: any = { world, dimension: 'the_nether', frames: [], visited: new Set() }
-  const observedFrames: any[] = []
-  const ctx = cjsContext({
-    bot,
-    key: (p: any) => `${p.x},${p.y},${p.z}`,
-    memory: () => memoryState,
-    assessSteps: function * (frames: any[]) {
-      observedFrames.push(frames)
-      return { type: null, hypotheses: [], start: null, entry: null }
-    },
-    require: (id: string) => {
-      if (id === 'vec3') return Vec3
-      if (id.endsWith('sight')) {
-        return {
-          visibleOf: (_b: any, ids: number[]) => {
-            const out: any[] = []
-            if (ids.includes(1)) out.push(blocks.get('10,40,10'))
-            if (ids.includes(2)) out.push(blocks.get('10,41,10'))
-            return out
-          }
-        }
-      }
-      if (id.endsWith('eyes')) return { seesNow: () => true }
-      return require(id)
-    }
+  const entry = loadModuleWithMocks(require.resolve('../src/bastion/entry-route'), {
+    '../sight': { visibleOf: (_bot, ids) => [...blocks.values()].filter(b => ids.includes(bot.registry.blocksByName[b.name]?.id)) },
+    '../perception/eyes': { seesNow: () => true }
   })
-
-  const gen = vm.runInNewContext(src + '\nobserveSteps(bot)', ctx)
-  let step = gen.next()
-  while (!step.done) step = gen.next()
-
-  assert.equal(observedFrames.length, 1)
+  for (const _ of entry.observeSteps(bot)) { /* exhaust the cooperative scanner */ }
+  const memoryState = entry.memory(bot)
+  assert.equal(memoryState.frames.length, 1)
   const namesByPos = new Map(memoryState.current.blocks.map((b: any) => [`${b.position.x},${b.position.y},${b.position.z}`, b.name]))
   assert.equal(namesByPos.get('10,40,10'), 'polished_blackstone', 'polished_blackstone facade must be observed')
   assert.equal(namesByPos.get('10,41,10'), 'chiseled_polished_blackstone', 'chiseled_polished_blackstone facade must be observed')
   assert.equal(namesByPos.has(dugKey), false, 'bot-dug tunnel air cell must NOT be added as template mismatch')
   assert.equal(namesByPos.get(naturalAirKey), 'air', 'natural bastion air adjacent to bricks stays observed')
-  assert.ok(er)
 })
 
 test('W161-2: sealed-gold sgRoute allows tight ±1 window to a visible chest when goldless with no visible piglins, and blocks when piglin is visible', async () => {
   const Vec3 = require('vec3')
-  const src = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
 
   const runCase = async (visiblePiglin: boolean) => {
     const planCalls: any[] = []
@@ -140,30 +113,10 @@ test('W161-2: sealed-gold sgRoute allows tight ±1 window to a visible chest whe
       minRank: 0,
       tg: [{ k: '10,34,36', pos: chestPos, chest: true, rank: 0 }]
     }
-    const ctx = cjsContext({
-      sg,
-      tk,
-      Vec3,
-      planView: () => ({ cls: () => 1, dig: () => 1 }),
-      lowY: () => 33,
-      mobs: (_b: any, kind: string) => (visiblePiglin && kind === 'piglin' ? [{ name: 'piglin', position: new Vec3(12, 34, 36) }] : []),
-      seesMob: () => visiblePiglin,
-      angerSet: () => [],
-      gameClock: { now: () => 1000, wall: { now: () => 1000 } },
-      log () {},
-      xyz: (p: any) => p,
-      sleep: async () => {},
-      burrow: async () => ({ ok: false, why: 'no' }),
-      sealBody: async () => {},
-      hunker: async () => false,
-      downPillar: async () => false,
-      noteRouteStop () {},
-      routeRetryAt: (ms: number) => 1000 + ms,
-      walkUnlessBrute: async () => ({ ok: false }),
-      goals: { GoalBlock: class {} },
-      require: () => ({})
-    })
-    await vm.runInNewContext(src + '\nsgRoute(sg, tk)', ctx)
+    const sgRoute = miningRoute({ now: () => 1000,
+      mobs: (_b, kind) => visiblePiglin && kind === 'piglin' ? [{ name: kind, position: new Vec3(12,34,36) }] : [],
+      seesMob: () => visiblePiglin })
+    await sgRoute(sg, tk)
     return planCalls
   }
 

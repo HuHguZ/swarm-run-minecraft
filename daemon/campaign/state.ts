@@ -2,6 +2,7 @@
 // Общее состояние прогона: переменные, которые читают и пишут разные части. Пишут их только через сеттеры отсюда
 // (импорт ES-модуля только для чтения); чтение — как раньше, по имени.
 import * as gameClock from '../src/game-clock'
+import { TunnelSurvey } from '../src/campaign/tunnel-survey'
 let T0 = gameClock.now()
 gameClock.changes.once('bound', clock => { if (clock) T0 = clock.now() })
 let stage = '-'
@@ -31,7 +32,8 @@ let fighting = false
 let dangerZone = null
 let detached = false
 
-const known: any = { portal: null, netherPortal: null, fortress: null, bastion: null, stronghold: null, endPortal: null, dragonWon: false, spawnBed: null }
+const known: any = { portal: null, netherPortal: null, fortress: null, bastion: null, stronghold: null, endPortal: null, dragonWon: false, spawnBed: null,
+  tunnelSurvey: new TunnelSurvey() }
 
 // Курс поиска еды поверху. ND_HEADING — заданный курс в радианах (лаборатория еды try-lab-food: у пары один курс).
 let heading = process.env.ND_HEADING ? Number(process.env.ND_HEADING) : Math.random() * 2 * Math.PI

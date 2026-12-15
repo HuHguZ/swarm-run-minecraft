@@ -54,6 +54,8 @@ export async function lureTrade (session, ctl, bot, drop, stand, until, keep, wa
       if (freeBefore.has(id) && out.taken < Math.min(out.tossed, startGold - gold()) && now - (acceptedAt.get(id) ?? -Infinity) >= ADMIRE_MS) {
         out.taken++
         acceptedAt.set(id, now)
+        const { x, y, z } = bot.entity.position
+        out.tradeSpot = { x, y, z, at: now }
         lastTake = now
       }
     }

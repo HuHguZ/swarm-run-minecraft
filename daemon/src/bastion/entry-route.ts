@@ -4,6 +4,8 @@ const bp: typeof import('../bastion-pieces') = require('../bastion-pieces')
 const family = s => s === 'G' || s === 'g' ? 'B' : s === 'M' ? 'o' : s
 const bit = { '.': 1, B: 2, b: 4, s: 8, C: 16, L: 32, o: 64 }
 const shapes = new Map()
+const VIEW_SEPARATION = 4
+const separation = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)
 const key = p => `${p.x},${p.y},${p.z}`
 
 function shape (type, r) {
@@ -78,11 +80,28 @@ function agreedStart (hypotheses) {
   if((!supported && !entryOf(first)) || !hypotheses.every(h=>h.type===first.type && h.r===first.r && key(h.t)===key(first.t))) return null
   return {type:first.type,r:first.r,t:first.t}
 }
-function chooseView (nodes, at, pivot, visited) {
+function chooseView (nodes, at, pivot, visited, frames = []) {
   const dx=pivot.x-at.x,dz=pivot.z-at.z,range=Math.hypot(dx,dz)||1
   const lateral=p=>Math.abs((p.x-at.x)*dz-(p.z-at.z)*dx)/range
-  return nodes.filter(n=>n.d>=4 && Math.hypot(n.pos.x-at.x,n.pos.y-at.y,n.pos.z-at.z)>=4 && !visited.has(key(n.pos)))
+  return nodes.filter(n=>n.d>=VIEW_SEPARATION && separation(n.pos,at)>=VIEW_SEPARATION && !visited.has(key(n.pos)) &&
+      frames.every(f=>separation(f.at,n.pos.offset(.5,0,.5))>=VIEW_SEPARATION))
     .sort((a,b)=>(lateral(b.pos)*4-b.d*.2)-(lateral(a.pos)*4-a.d*.2))[0] || null
+}
+// A covered probe stops beside the wall. Price the viewpoint where the body will
+// stand, so two nearby faces cannot keep sending the miner back and forth.
+function wallView (walls, from, frames) {
+  let best = null, cost = Infinity
+  for (const w of walls) {
+    const adjacent = [w.offset(1,0,0), w.offset(-1,0,0), w.offset(0,0,1), w.offset(0,0,-1)]
+    const end = adjacent.reduce((a,b)=>separation(from,a)<=separation(from,b) ? a : b)
+    const distance = separation(from,end)
+    if (!distance || distance >= cost) continue
+    const center = end.offset(.5,0,.5)
+    if (frames.some(frame=>separation(frame.at,center)<VIEW_SEPARATION)) continue
+    best = w
+    cost = distance
+  }
+  return best
 }
 function assess (frames) {
   const g=assessSteps(frames); let next=g.next()
@@ -124,7 +143,7 @@ function * assessSteps (frames) {
   for(const frame of frames) {
     const fresh=frame.blocks.filter(b=>bit[family(bp.symOf(b.name))] && family(bp.symOf(b.name))!=='.' && !seen.has(key(b.position)))
     const compatible=frame.blocks.filter(b=>family(bp.symOf(b.name))!=='.' && (expected(shape(best.type,best.r),best.t,b.position)&bit[family(bp.symOf(b.name))])).length
-    if(previous && Math.hypot(frame.at.x-previous.x,frame.at.y-previous.y,frame.at.z-previous.z)>=4 &&
+    if(previous && separation(frame.at,previous)>=VIEW_SEPARATION &&
         fresh.filter(b=>expected(shape(best.type,best.r),best.t,b.position)&bit[family(bp.symOf(b.name))]).length>=8) separate=true
     for(const b of frame.blocks) seen.add(key(b.position))
     if(compatible>=8)previous ||= frame.at
@@ -167,8 +186,8 @@ function * observeSteps (bot) {
   }
   const m=memory(bot),last=m.frames[m.frames.length-1],p=bot.entity.position
   const frame={at:{x:p.x,y:p.y,z:p.z},blocks:[...cells.values()].map(b=>({name:b.name,position:{x:b.position.x,y:b.position.y,z:b.position.z}}))}
-  const distance=last ? Math.hypot(p.x-last.at.x,p.y-last.at.y,p.z-last.at.z) : Infinity
-  if(distance>=4) m.frames.push(frame)
+  const distance=last ? separation(p,last.at) : Infinity
+  if(distance>=VIEW_SEPARATION) m.frames.push(frame)
   else if(distance<.1) m.frames[m.frames.length-1]=frame
   m.frames=m.frames.slice(-12)
   // Между опорными точками тоже видны новые блоки. Учитываем свежий обзор,
@@ -263,16 +282,11 @@ async function approach (session,ctl,st,deadline) {
     const D: typeof import('../endportal-descent')=require('../endportal-descent')
     const walls=visible.map(b=>new Vec3(b.position.x,F.y,b.position.z)).filter(w=>
       [w,w.offset(0,1,0)].every(q=>/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/.test(D.seen(bot,q)?.name||'')))
-    // W121/s17: у (5,80,104) повторно выбирали (5,80,105). closedBore
-    // останавливается за клетку до стены; для второго вида нужны 4 блока
-    // сдвига, поэтому предпочитаем наблюдаемую стену в 4+1 блоках.
-    const distance=w=>Math.hypot(w.x-F.x,w.z-F.z)
-    target=walls.filter(w=>distance(w)>1).sort((a,b)=>Math.abs(distance(a)-5)-Math.abs(distance(b)-5))[0] || walls[0]
-    // Other mining steps can use observed gold or rank predicted gold by route cost; do not certify a root here.
-    if(!target)return{handled:false,ok:false,why:'no observed level wall for an unconfirmed pose probe'}
+    target=wallView(walls,F,m.frames)
+    if(!target && !visible.length)return{handled:false,ok:false,why:'no observed level wall for an unconfirmed pose probe'}
   }
   if(start && F.y===target.y && Math.hypot(F.x-target.x,F.z-target.z)<=1.5)return{handled:true,ok:true,start,entry:target}
-  if(m.failed===cause(bot,m,target))return{handled:true,ok:false,progress:false,why:'entry route unchanged since its physical failure'}
+  if(target && m.failed===cause(bot,m,target))return{handled:true,ok:false,progress:false,why:'entry route unchanged since its physical failure'}
   const surface=process.env.ND_BASTION_SURFACE_ENTRY==='1'
   const canOpenView = () => surface ? surfaceAllowed(bot) : openStepBruteFree(bot)
   if((!start || surface) && canOpenView()) {
@@ -287,7 +301,7 @@ async function approach (session,ctl,st,deadline) {
     const seen=viewFrame?.blocks.filter(b=>/blackstone|basalt|chest/.test(b.name))||[]
     const pivot=seen.length?{x:seen.reduce((s,b)=>s+b.position.x,0)/seen.length,z:seen.reduce((s,b)=>s+b.position.z,0)/seen.length}:target
     let next=m.aim&&nodes.find(n=>key(n.pos)===key(m.aim))
-    if(!next || next.d===0){if(m.aim)m.visited.add(key(m.aim));next=chooseView(nodes,F,pivot,m.visited);m.aim=next?.pos}
+    if(!next || next.d===0){if(m.aim)m.visited.add(key(m.aim));next=chooseView(nodes,F,pivot,m.visited,m.frames);m.aim=next?.pos}
     if(surface) {
       const walls=visible.map(b=>new Vec3(b.position.x,y,b.position.z)).filter(w=>[w,w.offset(0,1,0)].every(q=>/^(polished_blackstone_bricks|cracked_polished_blackstone_bricks|gilded_blackstone)$/.test(view.blockAt(q)?.name||'')))
       // Route to a visible 1x2 wall face. If its support is not observed/connected, keep the closed variant.
@@ -309,8 +323,7 @@ async function approach (session,ctl,st,deadline) {
     }
   }
   // A probe follows a hypothesis through verified rock; it does not certify that hypothesis or mine hidden gold.
-  if(levelProbe && Math.abs(F.x-target.x)+Math.abs(F.z-target.z)<=1)
-    return{handled:false,ok:false,why:'already beside the only observed level wall'}
+  if(!target)return{handled:false,ok:false,why:'no distinct viewpoint beside the observed walls'}
   const S=st.sealedState||(st.sealedState={own:new Set(),exposed:true,dug:0,moves:0,fills:0,ores:0,bonusBlocks:0,goldPassed:0,plans:0,fails:[],planMs:0,walks:0,honest:true})
   const before=bot.entity.position.clone()
   const boreDeadline=start?deadline:Math.min(deadline,(require('../game-clock') as typeof import('../game-clock')).now()+45000)

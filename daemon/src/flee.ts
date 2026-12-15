@@ -97,7 +97,7 @@ function calmPiglin (bot, e) {
 }
 
 // Взвешенные враги вокруг: только те, о ком есть доктрина, и напавшие игроки из foes (id сущностей).
-function hostilesAround (bot, radius = 32, foes: number[] = []) {
+function hostilesAround (bot, radius = 32, foes: number[] = [], visible?: ReadonlySet<number>) {
   let seenBrutes: Set<number> | null = null
   if (process.env.ND_BRUTE_MEMORY === '1') {
     seenBrutes = new Set()
@@ -110,6 +110,7 @@ function hostilesAround (bot, radius = 32, foes: number[] = []) {
   const bears = (require('./polar-bear') as typeof import('./polar-bear')).enabled() ? (require('./polar-bear') as typeof import('./polar-bear')).risks(bot) : null
   for (const e of ((Object.values(bot.entities) as any[]) as any)) {
     if (!e || e === bot.entity || !e.position || !e.name) continue
+    if (visible && !visible.has(e.id)) continue
     if (seenBrutes && e.name === 'piglin_brute' && !seenBrutes.has(e.id)) continue
     if (calmPiglin(bot, e)) continue
     const bear = e.name === 'polar_bear' ? bears?.find(h => h.e.id === e.id) : null
@@ -809,7 +810,7 @@ async function pearlOut (bot, hs, arena = null, cheaperThan = Infinity, goals = 
 // Штраф pathfinder'у за клетки рядом с врагами — чтобы обычная ходьба
 // (goto, explore, mine) не прокладывала путь сквозь толпу. Позиции врагов
 // кэшируются на полсекунды: функция зовётся на каждую клетку поиска.
-function mobAvoidance (bot) {
+function mobAvoidance (bot, visibleOnly = false) {
   let cache = { at: 0, list: [] }
   return (block) => {
     // Идти К мобу нарочно (удар-вызов эндермена в pearls.js): обход мобов
@@ -818,7 +819,11 @@ function mobAvoidance (bot) {
     if (bot._ndNoMobAvoid) return 0
     const now = gameClock.now()
     if (now - cache.at > 500) {
-      cache = { at: now, list: bot.entity ? hostilesAround(bot, 40).filter(h => process.env.ND_BRUTE_MEMORY !== '1' || h.e.name !== 'piglin_brute').map(h => ({ p: h.e.position, doc: h.doc, swelling: h.swelling, name: h.e.name })) : [] }
+      const visible = visibleOnly ? new Set<number>((require('./perception/eyes') as typeof import('./perception/eyes'))
+        .entities(bot, { radius: 40 }).filter(e => e.seen).map(e => e.id)) : undefined
+      cache = { at: now, list: bot.entity && bot.entities ? hostilesAround(bot, 40, [], visible)
+        .filter(h => process.env.ND_BRUTE_MEMORY !== '1' || h.e.name !== 'piglin_brute')
+        .map(h => ({ p: visibleOnly ? h.e.position.clone() : h.e.position, doc: h.doc, swelling: h.swelling, name: h.e.name })) : [] }
     }
     if (!cache.list.length) return 0
     let cost = 0

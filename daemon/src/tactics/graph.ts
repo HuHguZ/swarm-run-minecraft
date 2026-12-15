@@ -44,7 +44,9 @@ export class TacticalGraph {
   readonly transitions = edges
 
   candidates(state: TacticalState, current: TacticalNodeId = 'Strategic'): Candidate[] {
-    return candidates(state).filter(candidate => candidate.id === current || this.canTransition(current, candidate.id, state))
+    const options = candidates(state)
+    // У Strategic единственное условие ребра — наличие в этом же списке.
+    return current === 'Strategic' ? options : options.filter(candidate => this.canTransition(current, candidate.id, state))
   }
 
   canTransition(from: TacticalNodeId, to: TacticalNodeId, state: TacticalState): boolean {

@@ -60,23 +60,36 @@ export async function sgChest (sg: SealedRun, tk: SealTick): Promise<Turn> {
 
 export async function sgMissing (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const { bot, st, S } = sg
+  // Неизвестная клетка не опровергает шаблон и не подтверждает наличие блока.
+  if (S.honest && !(require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)) {
+    st.skip.set(tk.t.k, routeRetryAt(45000))
+    return 'next'
+  }
   const b = bot.blockAt(tk.t.pos)
+  if (!b) { st.skip.set(tk.t.k, routeRetryAt(45000)); return 'next' }
+  if (b.name !== 'gold_block') st.gold?.delete(tk.t.k)
   // Штрек прошёл сквозь цель (золото взято по пути) — не промах.
-  if (b && b.boundingBox === 'empty' && S.own.has(tk.t.k)) { st.pred.delete(tk.t.k); return 'next' }
-  if (!b || b.name !== 'gold_block') {
+  if (b.boundingBox === 'empty' && S.own.has(tk.t.k)) { st.pred.delete(tk.t.k); return 'next' }
+  if (b.name !== 'gold_block') {
     // Стоим вплотную и видим: не золото — промах гипотезы этого ранга.
-    const rank = (st.pred.get(tk.t.k) || {}).rank
-    if (goldEvidence.on() && b && b.boundingBox === 'block' &&
-        (require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)) goldEvidence.observedGold(st, tk.t.k, b.name)
-    if (b && (require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)) HF.judgeGold(bot, st, st.pred.get(tk.t.k), b.name)
+    // Both consumers need the original sources. observedGold prunes or replaces
+    // them in place, while judgeGold remembers the result across skill calls.
+    const prediction = st.pred.get(tk.t.k)
+    const rank = prediction?.rank
+    const observed = S.honest || (require('../../perception/eyes') as typeof import('../../perception/eyes')).seesNow(bot, tk.t.pos)
+    if (observed && prediction) {
+      const evidence = { ...prediction }
+      if (goldEvidence.on() && b.boundingBox === 'block') goldEvidence.observedGold(st, tk.t.k, b.name)
+      HF.judgeGold(bot, st, evidence, b.name)
+    }
     st.pred.delete(tk.t.k)
     st.predWrong = (st.predWrong || 0) + 1
-    if (!goldEvidence.on() && b && b.boundingBox === 'block') {
+    if (!goldEvidence.on() && rank > 0 && b.boundingBox === 'block') {
       st.rankMiss = st.rankMiss || {}
       st.rankMiss[rank] = (st.rankMiss[rank] || 0) + 1
       if (st.rankMiss[rank] >= 2) for (const [k, v] of [...st.pred.entries()]) if (v.rank === rank || (rank >= 100 && rank % 100 === 0 && Math.floor((v.rank || 0) / 100) === rank / 100)) st.pred.delete(k)
     }
-    log('штрек: не золото', { at: tk.t.k, block: b ? b.name : '?', rank })
+    log('штрек: не золото', { at: tk.t.k, block: b.name, rank })
     return 'next'
   }
 }
@@ -240,6 +253,7 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
   S.own.add(tk.t.k)
   if (observed) goldEvidence.observedGold(st, tk.t.k, 'gold_block')
   st.pred.delete(tk.t.k)
+  st.gold?.delete(tk.t.k)
   st.blocks++
   st.lastBreak = bot._ndGoldBreakAt = gameClock.now()
   // Гипотеза подтверждена (3 золота на местах шаблона) — соседние гипотезы
@@ -247,7 +261,7 @@ export async function sgTake (sg: SealedRun, tk: SealTick): Promise<Turn> {
   const rk = tk.hit.rank ?? 0
   st.rankHit = st.rankHit || {}
   if (!goldEvidence.on()) st.rankHit[rk] = (st.rankHit[rk] || 0) + 1
-  if (!goldEvidence.on() && st.rankHit[rk] >= 3) {
+  if (!goldEvidence.on() && rk > 0 && st.rankHit[rk] >= 3) {
     const mine = [...(st.predAll || [])].filter(q => q.rank === rk)
     for (const [k, v] of [...st.pred.entries()]) if (v.rank !== rk && mine.some(q => q.pos.distanceTo(v.pos) <= 2.5)) st.pred.delete(k)
   }

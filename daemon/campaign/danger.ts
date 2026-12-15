@@ -14,6 +14,13 @@ import { toSurface } from './underground'
 import { goldUp } from './nether-trip'
 import * as gameClock from '../src/game-clock'
 const refugeRunning = () => state.busy === 'refuge' || refugeSeenAt > 0
+// Уровень угрозы сам по себе не означает, что кто-то уже отвечает за тело.
+// Нужна действующая аренда исполнителя. Короткий щит при мирном маршруте
+// остаётся локальной защитой, движение после него продолжит сам маршрут.
+function defenseOwnsBody () {
+  const t = state.tactics
+  return t?.active === true && (t.owner === 'Emergency' || t.owner === 'Tactical' && (t.action !== 'Shield' || t.threatLevel >= 2))
+}
 async function awaitRefuge (why = '') {
   log(`идёт аварийный отход автопилота${why ? ` (${why})` : ''} — жду его конца, своё не зову`)
   for (let i = 0; i < 1200 && !died; i++) {
@@ -30,7 +37,7 @@ async function awaitRefuge (why = '') {
 async function afterRefuge (noBox = false, cornered = false, noFood = false, tacInterrupted = false) {
   if (died) return
   await sense()
-  if (!sit.foes || died) return
+  if (!sit.foes || died || state.tactics?.owner && defenseOwnsBody()) return
   const was = fighting
   setFighting(true)
   try {
@@ -179,6 +186,19 @@ async function refugeRun (why, { minHp = 16, maxSeconds = 120, untilDawn = false
       if (w && (w.status === 'interrupted' || w.code === 'TACTICAL') && typeof resetSealedBurrow === 'function') {
         resetSealedBurrow()
       }
+    }
+    return r
+  }
+  // W207 (w206-l3/s4@135m: returned from Nether at night with hp=9, 0 food -> refuge built a sealed NO_FOOD box
+  // under 3 night foes -> afterRefuge broke out of the sealed box into flee(20) -> killed by Skeleton):
+  // on OW night surface when refuge ALREADY sealed a NO_FOOD box at hp<=10 under live foes, stay sealed 15s!
+  if (dim() === 'overworld' && sit.night === true && sit.surface === true && !died &&
+      d.code === 'NO_FOOD' && sealedRefuge && (d.hp ?? state.health ?? 20) <= 10 && (sit.foes ?? 0) > 0) {
+    markSealedBurrow()
+    log(`в закрытой коробке ночью без еды (хп ${Math.round(d.hp ?? state.health ?? 0)}, врагов ${sit.foes}) — не выхожу в бегство под стрелы, пережидаю 15 с`)
+    const wn = await act('wait', { seconds: 15 })
+    if (wn && (wn.status === 'interrupted' || wn.code === 'TACTICAL') && typeof resetSealedBurrow === 'function') {
+      resetSealedBurrow()
     }
     return r
   }
@@ -431,7 +451,7 @@ async function awayFromWater (dist = 20, visibleOnly = false) {
   try { return await awayFrom(origin, dist) } catch (e) { log(`от воды не ушёл: ${e.message}`); return null }
 }
 function markDanger (why) {
-  if (state.pos) setDangerZone({ x: state.pos.x, z: state.pos.z, until: gameClock.now() + 300000, why })
+  if (state.pos) setDangerZone({ x: state.pos.x, y: state.pos.y, z: state.pos.z, until: gameClock.now() + 300000, why, exitAttempt: 0 })
 }
 function awayFromDanger () {
   if (!dangerZone || gameClock.now() >= dangerZone.until || !state.pos) return null
@@ -442,6 +462,14 @@ function awayFromDanger () {
 }
 async function answerThreat (cause = 'unknown', source = null) {
   await sense()
+  if (died || defenseOwnsBody()) return
+  // В ответе на урон act() может сам получить урон. Пока исходный ответ
+  // не завершён, только арбитр вправе перехватить управление на новом тике.
+  const was = fighting
+  setFighting(true)
+  try { return await respondToThreat(cause, source) } finally { setFighting(was) }
+}
+async function respondToThreat (cause, source) {
   if (process.env.ND_OW_ENV_RESCUE === '1' && dim() === 'overworld' && cause === 'freeze') {
     // LivingEntity.aiStep (1.21.11): fully frozen loses 1 HP per 40 ticks.
     // Pay for breaking the visible snow before a long wait; leave one pulse in reserve.
@@ -658,6 +686,21 @@ async function answerThreat (cause = 'unknown', source = null) {
         }
       }
       if (!died) {
+        // W207 (w206-l3/s3@82.8m crimson_forest 0 picks, 382 blocks, 4 Hoglins at hp=8 -> neMobInCell skipped box
+        // -> 8s open flee killed in the back by Hoglins): when carrying >=6 cover blocks and a melee foe was inside
+        // our cell, run a short 4s breakaway flee and IMMEDIATELY seal shelter(box) once clear!
+        if (neMobInCell && neCritBlocks >= 6 && !neOpenVolley) {
+          log(`в Аду критически мало хп (${Math.round(state.health ?? 0)}) при враге в клетке (${sit.foes}) — короткий рывок (flee 4с) и коробка (box)`)
+          await act('flee', { timeoutSeconds: 4, safeDist: 12 })
+          if (!died && typeof sense === 'function') await sense()
+          if (!died && !sit.inLava && dim() === 'the_nether') {
+            const bxAfterFlee = await act('shelter', { mode: 'box' })
+            if (!died && (typeof closedShelter === 'function' ? closedShelter(bxAfterFlee) : !!(bxAfterFlee && bxAfterFlee.detail && bxAfterFlee.detail.sealed))) {
+              markSealedBurrow()
+            }
+          }
+          return
+        }
         log(`в Аду критически мало хп (${Math.round(state.health ?? 0)}) при врагах (${sit.foes}) — отрыв (flee), не refuge`)
         await act('flee', { timeoutSeconds: 8, safeDist: 16 })
       }
@@ -1087,7 +1130,7 @@ async function fightOrLeave (params) {
     }
     await eatTo(18)
   }
-  if (died) return null
+  if (died || state.tactics?.owner && defenseOwnsBody()) return null
   const f = await act('fight', params)
   const d = (f && f.detail) || {}
   const refused = f && f.status === 'done' && !(d.swings > 0) && !(d.kills && d.kills.length) && FIGHT_REFUSED.test(String(d.stopped || ''))
@@ -1570,7 +1613,7 @@ function nearFallingCeiling (pos = state && state.pos, radius = 2.6) {
 }
 function resetFallingCeiling () { fallingCeilingSpot = null }
 
-export { refugeRunning, awaitRefuge, afterRefuge, refugeRun, boxAndDown, markSealedBurrow, inSealedBurrow, resetSealedBurrow,
+export { defenseOwnsBody, refugeRunning, awaitRefuge, afterRefuge, refugeRun, boxAndDown, markSealedBurrow, inSealedBurrow, resetSealedBurrow,
   markFallingCeiling, nearFallingCeiling, resetFallingCeiling, markDryEscapeFire, recentDryEscapeFire, resetDryEscapeFire,
   tunnelAway, hurtCause, hurtSource, awayFromWater, inlandWaterOrigin, waterNear,
   awayFromDanger, answerThreat, leaveWater, parseDryLedge, resetUndergroundWaterState, waitDugOut, MOB_BLOCKED, mobInTheWay, CAVE_FOES, cavesFoes }

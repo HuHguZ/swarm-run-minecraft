@@ -201,12 +201,14 @@ describe('Wave 196 Nether progression & L3 fixes (behavioral)', () => {
     const origSetTimeout = global.setTimeout
 
     const makeBot = (hp: number) => ({
-      entity: { position: new Vec3(0, 64, 0), onGround: true, velocity: new Vec3(0, 0, 0) },
+      entity: { position: new Vec3(0.5, 64, 0.5), onGround: true, velocity: new Vec3(0, 0, 0) },
       health: hp,
       food: 18,
       heldItem: { name: 'iron_sword' },
       inventory: { items: () => [{ name: 'cobblestone', count: 32 }, { name: 'bread', count: 6 }, { name: 'iron_sword', count: 1 }] },
-      blockAt: () => ({ name: 'netherrack', boundingBox: 'block' }),
+      blockAt: (p: { y: number }) => p.y < 64
+        ? { name: 'netherrack', boundingBox: 'block' }
+        : { name: 'air', boundingBox: 'empty' },
       clearControlStates: () => {},
       equip: async () => {},
       pathfinder: { setGoal: () => {} }

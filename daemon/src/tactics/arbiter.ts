@@ -1,5 +1,6 @@
-import { threatLevel, creeperWalksUp, outpaced, hasObservedTarget, burnRecovery, type ActionId, type Candidate, type TacticalState, type ThreatLevel } from './state'
+import { threatLevel, creeperWalksUp, outpaced, hasObservedTarget, type ActionId, type Candidate, type TacticalState, type ThreatLevel } from './state'
 import { TacticalGraph, type TacticalNodeId } from './graph'
+import { priceRescues, remainingShelter } from './rescue-primitives'
 
 export interface TacticalDecision {
   level: ThreatLevel
@@ -7,6 +8,7 @@ export interface TacticalDecision {
   candidates: Candidate[]
   change: boolean
   release: boolean
+  continueMeal?: boolean
 }
 
 // Bounded actions keep their own goal after contact is lost (level 1): fleeing past contact range is the point of
@@ -65,13 +67,14 @@ export class TacticalArbiter {
     for (const id of snap.foes) this.foes.add(id)
   }
 
-  decide(state: TacticalState): TacticalDecision {
+  decide(state: TacticalState, mealMs?: number): TacticalDecision {
     const level = threatLevel(state)
-    // Construction exposure prices a new build; the running builder must not pay the whole interval again after a hit.
-    const committedBox = this.current?.id === 'BlockOff' && state.shelter === 'BlockOff'
-    const choices = this.graph.candidates(committedBox ? { ...state, buildCostHp: undefined } : state, this.current?.id || this.node)
+    const projected = remainingShelter(state, this.current)
+    const choices = this.graph.candidates(projected, this.current?.id || this.node)
+    const meal = priceRescues(projected, choices, this.current, mealMs)
     const foes = new Set(state.enemies.filter(enemy => enemy.threatening).map(enemy => enemy.id))
     const newFoe = [...foes].some(id => !this.foes.has(id))
+    const replaced = newFoe && ![...foes].some(id => this.foes.has(id))
     if (level === 0 && !this.current) { this.high = 0; this.left.clear(); this.foes.clear() }
     if (newFoe) { this.high = 0; this.left.clear() }
     if (level <= 1 && level < this.high) this.high = level
@@ -94,8 +97,10 @@ export class TacticalArbiter {
       !state.dangerousFall && !state.emergencyController && !state.embedded &&
       (!(this.current?.id === 'BlockOff' || this.current?.id === 'PillarUp') || state.blocks > 0 || state.cover) &&
       (this.current?.id !== 'Heal' || state.edible)
-    const sealed = !!this.current && SHELTERS.has(this.current.id) && level >= 2 && level < 4 && shelterValid
-    const currentScore = (found && SHELTERS.has(found.id) ? { ...found, score: Math.max(found.score, this.current!.score) } : found) ??
+    const aimed = best?.id === 'Shield' && !!state.owGuard?.preventableHp && !state.cover &&
+      (!found?.exposure || found.exposure.ms > (best.exposure?.ms ?? Infinity))
+    const sealed = !!this.current && SHELTERS.has(this.current.id) && level >= 2 && level < 4 && shelterValid && !aimed
+    const currentScore = (found && SHELTERS.has(found.id) && !aimed ? { ...found, score: Math.max(found.score, this.current!.score) } : found) ??
       (level === 1 && this.current && CONTINUES_AT_LEVEL_1.has(this.current.id) || sealed ? this.current! : undefined)
     const release = !!this.current && level === 0
     const invalid = !!this.current && !currentScore
@@ -108,7 +113,7 @@ export class TacticalArbiter {
     // into the run and the body walked 11 blocks back to the skeleton (stress stand fuzz-274); it ends at its safe distance.
     const running = !!currentScore && CONTINUES_AT_LEVEL_1.has(currentScore.id) && (level <= 1 || best?.id === 'Shield' || best?.id === 'Heal' || best?.id === 'Fight' && !!SAME_RUN[currentScore.id]) ||
       !!currentScore && SHELTERS.has(currentScore.id) && (best?.id === 'LastStand' || best?.id === 'Fight') && outpaced(state) ||
-      !!currentScore && SHELTERS.has(currentScore.id) && currentScore.id !== 'PillarUp' && best?.id === 'Shield' ||
+      !!currentScore && SHELTERS.has(currentScore.id) && currentScore.id !== 'PillarUp' && best?.id === 'Shield' && !aimed ||
       // nor for a run from an attacker the walls now hide (unidentified: CreateDistance 85 outscored an armed box's 45 and
       // walked out under the blaze - stand regress-tnt-and-blaze, BlockOff>CreateDistance>BlockOff)
       !!currentScore && SHELTERS.has(currentScore.id) && !!best && !!SAME_RUN[best.id] && !hasObservedTarget(state)
@@ -116,29 +121,34 @@ export class TacticalArbiter {
     const back = !!best && this.left.has(best.id) ? BACK_MARGIN : 0
     const better = !!best && !!currentScore && !running && best.score >= currentScore.score + this.margin + back
     const sameRun = !!best && !!currentScore && !!SAME_RUN[best.id] && SAME_RUN[best.id] === SAME_RUN[currentScore.id]
+    // Потеря HP сама по себе не ускоряет альтернативу. Если продолжение
+    // дешевле или равно и защитит раньше, сохраняем обычный порог смены.
+    const keepProgress = !newFoe && !!found?.exposure && !!best?.exposure &&
+      found.exposure.lossHp <= best.exposure.lossHp && found.exposure.ms <= best.exposure.ms
+    const reconsider = escalated && !keepProgress
     let selected = this.current
     if (release) selected = null
     else if (sameRun && !invalid) selected = currentScore
-    else if (best && (!this.current || invalid || escalated || better)) selected = best
+    else if (best && (!this.current || invalid || reconsider || better)) selected = best
     else if (currentScore) selected = currentScore
     else if (invalid && level > 0) selected = null
     // Airborne rescue belongs to the existing tick controller; no path or shelter action may race it.
     const falling = !state.embedded && (state.dangerousFall || state.emergencyController && !state.waterEmergency)
     if (falling) selected = null
     this.node = falling ? 'EmergencyController' : 'Strategic'
-    // Escalation waives hysteresis when switching to a different action, but must never self-restart the identical running action
-    // (e.g. aborting UseFireResistance mid-drink on magma->lava or restarting BlockOff/Flee on HP<=6).
-    const sameNonRestart = !!selected && (
-      selected.id === 'Surface' && !!state.waterEscape ||
-      selected.id === 'Eat' && burnRecovery(state) ||
-      selected.id === 'PillarUp' && (!!state.netherHide || state.polarBear?.action === 'PillarUp')
-    )
-    const legacyShelterRestart = process.env.ND_OW_NIGHT_BLOCKOFF !== '1' && level === 3 && !newFoe && state.owRangedApproachHp === undefined && !!selected && selected.id === 'BlockOff'
-    const change = selected?.id !== this.current?.id || (escalated && !!selected && !sameNonRestart && (newFoe || legacyShelterRestart))
+    // Новая цель даёт повод пересмотреть выбор. Дополнительный противник
+    // на той же линии не отменяет подъём щита, стену или уже начатый отход.
+    const retarget = replaced && (selected?.id === 'Fight' || selected?.id === 'LastStand')
+    const legacyShelterRestart = process.env.ND_OW_NIGHT_BLOCKOFF !== '1' && level === 3 && (!newFoe || replaced) &&
+      !/nether/.test(state.dimension || '') && state.owRangedApproachHp === undefined && selected?.id === 'BlockOff'
+    const change = selected?.id !== this.current?.id || reconsider && (retarget || legacyShelterRestart)
     if (this.current && selected?.id !== this.current.id && level > 0) this.left.add(this.current.id)
     this.current = selected
     this.level = level
-    return { level, selected, candidates: choices, change, release: release || !selected && (level === 4 || invalid && level > 0) }
+    const continueMeal = mealMs !== undefined && level < 4 && (!meal || !selected || meal.lossHp < state.health ||
+      !!selected.exposure && selected.exposure.lossHp >= meal.lossHp)
+    return { level, selected, candidates: choices, change, release: release || !selected && (level === 4 || invalid && level > 0),
+      ...(continueMeal ? { continueMeal } : {}) }
   }
 
   finished(): void { this.current = null; this.left.clear(); this.high = 0; this.foes.clear() }

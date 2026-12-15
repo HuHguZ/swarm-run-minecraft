@@ -16,7 +16,8 @@ function withEnv (env: Record<string, string | undefined>, fn: () => void) {
 
 test('знание карты: struct — постройки и лава, без руды/гравия/воды/деревьев скана; blocks — всё; 0 и по умолчанию — ничего', () => {
   withEnv({ ND_MAP: undefined, ND_KNOWLEDGE: undefined }, () => assert.strictEqual(route.routeInfo(SEED), null))
-  withEnv({ ND_MAP: 'struct' }, () => {
+  withEnv({ ND_MAP: 'blocks', ND_KNOWLEDGE: 'rsg' }, () => assert.strictEqual(route.routeInfo(SEED), null))
+  withEnv({ ND_MAP: 'struct', ND_KNOWLEDGE: 'ssg' }, () => {
     const i = route.routeInfo(SEED)
     assert.strictEqual(i.map, 'struct')
     for (const k of ['iron', 'ironBuried', 'gravel', 'gravelBuried', 'water', 'trees', 'coal', 'animals']) assert.deepStrictEqual(i.ores[k], [], k)
@@ -28,7 +29,7 @@ test('знание карты: struct — постройки и лава, без
     assert.ok(!wood || wood.src === 'village' || wood.src === 'mapwood' || !wood.at, 'роща не из скана')
     assert.match(route.describe(p), /карта struct/)
   })
-  withEnv({ ND_MAP: 'blocks' }, () => {
+  withEnv({ ND_MAP: 'blocks', ND_KNOWLEDGE: 'scan' }, () => {
     const i = route.routeInfo(SEED)
     assert.strictEqual(i.map, 'blocks')
     assert.ok(i.ores.iron.length > 0 && i.ores.trees.length > 0 && i.ores.water.length > 0)
@@ -65,12 +66,12 @@ test('вслепую с ведром, огнивом и водой, лава н�
 
 test('постройки — ценой против копки: без руды по карте деревня в 215 м в плане; с рудой скана — прежний бюджет 180 с', () => {
   const seed = '8324584926638139164' // деревня 214 м от спавна (seedtool), вне квадрата скана
-  withEnv({ ND_MAP: 'struct' }, () => {
+  withEnv({ ND_MAP: 'struct', ND_KNOWLEDGE: 'ssg' }, () => {
     const p = route.plan(route.routeInfo(seed))
     assert.ok(p.steps.some((s: any) => s.kind === 'village'), route.describe(p))
     assert.ok(p.structureBudgetSeconds >= 600, 'бюджет построек — цена копки: ' + p.structureBudgetSeconds)
   })
-  withEnv({ ND_MAP: 'blocks' }, () => {
+  withEnv({ ND_MAP: 'blocks', ND_KNOWLEDGE: 'scan' }, () => {
     const p = route.plan(route.routeInfo(seed))
     assert.strictEqual(p.structureBudgetSeconds, 180)
   })

@@ -89,6 +89,12 @@ test('W103: a known bastion across an open ledge can be approached without boots
     return true
   })
   t.mock.method(require('../src/endportal-descent'), 'placeAt', async () => false)
+  bot.entity.onGround = false
+  const own = new Set<string>()
+  const falling = await closedBore({ bot }, ctl, target, { approachWall: true, own })
+  assert.equal(falling.ok, false)
+  assert.deepEqual([steps, falling.dug, falling.placed, own.size], [0, 0, 0, 0])
+  bot.entity.onGround = true
   const r = await closedBore({ bot }, ctl, target, { approachWall: true })
   assert.equal(steps, 2)
   assert.equal(r.shelfSteps, 2)

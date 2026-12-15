@@ -7,14 +7,22 @@ import { have, y, dim, LOGS, COBBLE, RAW, FOOD, netherFoodHave, planksFor, hunge
 import { sense, refresh } from './observe'
 import { weakAndHungry, netherFoodNeed, nightWork, FOOD_CAP_MS, entrySupplies, foodShort } from './stages/table'
 import { act, duringNightTrip } from './act'
-import { awayFromWater } from './danger'
+import { awayFromWater, inSealedBurrow } from './danger'
 import { nightGuard, recoverGuard } from './guards'
 import { walkAway } from './travel'
 import { craft, unclutter, smeltAll, ensurePick, eatTo } from './kit'
 import { toSurface } from './underground'
 import { ROUTE_COOKED_HUNGER, routeCookedHunger } from './route-wiring'
 import * as gameClock from '../src/game-clock'
+
+function chestFoodNames () {
+  const foods = (require('minecraft-data') as typeof import('minecraft-data'))('1.21.11').foodsByName
+  const ready = Object.keys(foods).filter(name => FOOD.test(name)).sort((a, b) => foods[b].foodPoints - foods[a].foodPoints)
+  return [...ready, ...Object.keys(foods).filter(name => RAW.test(name)), 'hay_block', 'wheat'].join(',')
+}
+
 async function foodRun () {
+  if (state.tactics?.active && (state.tactics?.threatLevel ?? 0) >= 2) return 'low-hp-threat'
   // S: a cancelled wood action may already have delivered the recipe. Buy the carried pick before a food walk;
   // do not search for extra wood or fund an optional reserve from this food step.
   if (process.env.ND_OW_STARTER === '1' && dim() === 'overworld' && state.playPolicy?.mode === 'speedrun' &&
@@ -36,18 +44,44 @@ async function foodRun () {
   }
   if (!foodShort() && !wantWool()) return
   await sense()
-  // W35 (w34-l3-fullrun slot-4@120.9m) + W173 (w172-l3 s3@95.6m: hp=12 inside sealed night box after returning
-  // from Nether broke out into food stage at night -> Skeleton death): after returning from Nether at night with
-  // wounded HP (<=14), do not break out into dark caves/surface hunting for food straight into night Skeletons.
-  if (typeof known !== 'undefined' && known.portal && typeof dim === 'function' && dim() === 'overworld' && sit.night && (state.health ?? 20) <= 14) {
-    log(`еда: возврат из Ада ночью при хп ${Math.round(state.health ?? 0)} — в темноту за едой не выхожу`)
-    return 'night-deferred'
+  // В темноте раненый бот сначала использует то, что видно отсюда.
+  // Сундук открывается без шага даже из закрытого укрытия. К урожаю
+  // или мирному животному можно идти только на спокойном участке.
+  const woundedNight = sit.night && typeof dim === 'function' && dim() === 'overworld' &&
+    ((!!known.portal && (state.health ?? 20) <= 14) || (!sit.surface && (state.health ?? 20) <= 4))
+  const sealed = () => sit.work?.sealed === true || state.tactics?.state?.cover === true ||
+    (typeof inSealedBurrow === 'function' && inSealedBurrow())
+  const pressure = () => sit.foes || state.tactics?.state?.heardCloseHostile || (state.tactics?.threatLevel ?? 0) >= 2
+  const localClear = () => !died && !state.tactics?.active && sit.surface && !sit.inWater && !sit.inLava &&
+    !sit.onFire && !sealed() && !pressure()
+  const freshDanger = typeof dangerZone !== 'undefined' && dangerZone && state.pos && gameClock.now() < dangerZone.until &&
+    Math.hypot(state.pos.x - dangerZone.x, state.pos.z - dangerZone.z) < 5
+  const localOnly = woundedNight || (sealed() && (state.health ?? 20) < 12 && (state.food ?? 20) < 18 &&
+    (sit.night || pressure() || freshDanger))
+  if (localOnly && (!localClear() && !sealed() || state.tactics?.active || died)) return 'night-deferred'
+  // Подъём уже открывает укрытие. Цену выхода проверяем до него и
+  // после каждого перехода.
+  const critical = () => (state.health ?? 20) <= 4 &&
+    (typeof dim === 'function' ? dim() === 'overworld' : (state.dimension || 'overworld') === 'overworld')
+  if (!localOnly && critical() && pressure()) return 'low-hp-threat'
+  const finishHarvest = async (nearTable = false) => {
+    if (died || state.tactics?.active) return
+    if ((!have(FOOD) && !have(RAW)) && (!localOnly || nearTable)) {
+      // У полного craft() есть запасной выход на поверхность за верстаком.
+      // В укрытии годится только тот, до которого уже можно дотянуться.
+      const make = async (item, count) => {
+        if (localOnly) await act('craft', { item, count, timeoutSeconds: 8 })
+        else await craft(item, count)
+        await refresh()
+      }
+      if (have('hay_block') > 0) await make('wheat', have('hay_block') * 9)
+      if (!died && !state.tactics?.active && have('wheat') >= 3) await make('bread', Math.floor(have('wheat') / 3))
+    }
+    if (!died && !state.tactics?.active && (have(FOOD) || have(RAW)) && (state.food ?? 20) < 18) { await act('eat'); await refresh() }
   }
-  // W176 (w175-l3 s4@15..16.3m: hp=2 in dark cave at night -> foodRun tried to climb out via 75-bl. walk -> DIED):
-  // never leave an underground cave into dark night mobs at critical HP (<=4)!
-  if (typeof dim === 'function' && dim() === 'overworld' && !sit.surface && sit.night && (state.health ?? 20) <= 4) {
-    log(`еда: под землёй ночью при критическом хп ${Math.round(state.health ?? 0)} — в пещеру за едой не выхожу`)
-    return 'night-deferred'
+  if (localOnly && (have(FOOD) || have(RAW))) {
+    await finishHarvest()
+    return
   }
   if (process.env.ND_OW_FOOD_VISIBLE === '1' && !known.portal && dim() === 'overworld' && !sit.surface && (state.food ?? 20) >= 8 &&
       !weakAndHungry() && !(have(/bucket$/) && have(/^(flint_and_steel|fire_charge)$/))) { log('еда: до набора портала с глубины за охотой не поднимаюсь — сытость хватает'); return }
@@ -60,12 +94,12 @@ async function foodRun () {
   const deadline = gameClock.now() + (deepEarly ? Math.min(60000, remaining) : 120000)
   // W130/s6: враг у только что закрытой норы теперь за потолком. Как в tunnelAway,
   // сместим выход хотя бы на 5 блоков. Резервируем кирку на обратный подъём.
-  const danger = sit.night && !sit.surface && sit.work?.roof && dangerZone
-  if (danger && danger.exitAttempt < 4 && gameClock.now() < danger.until && dim() === 'overworld' &&
-      state.pos && !sit.inWater && !sit.foes && Math.hypot(state.pos.x - danger.x, state.pos.z - danger.z) < 5) {
+  const danger = freshDanger && !sit.surface && sit.work?.roof && dangerZone
+  if (danger && danger.exitAttempt < 4 && dim() === 'overworld' && !state.tactics?.active &&
+      !sit.inWater && !sit.foes && (state.tactics?.threatLevel ?? 0) < 2) {
     const depth = danger.y - state.pos.y
     const length = Math.min(10, Math.floor(((sit.pickLeft || 0) - depth - 2) / 2))
-    if (depth > 0 && depth <= 3 && length >= 5) {
+    if ((depth > 0 || depth === 0 && sealed()) && depth <= 3 && length >= 5) {
       const target = stairEntrance || known.portal || danger
       const dx = target.x - state.pos.x, dz = target.z - state.pos.z
       const toward = Math.abs(dx) > Math.abs(dz) ? (dx > 0 ? 1 : 3) : (dz > 0 ? 2 : 0)
@@ -85,53 +119,73 @@ async function foodRun () {
     if (have(RAW) && (have('furnace') || have(COBBLE) >= 8 || have(/_pickaxe$/))) { await cook(); await refresh() }
     if (have(FOOD) && (state.food ?? 20) < 18) { await act('eat'); await refresh() }
   }
-  if (!(await toSurface(4, deadline))) { log('за едой не вышел на поверхность — сначала устранить причину подъёма'); return }
-  await unclutter()
-  if (have(/^bucket$/) && !have('water_bucket')) await act('bucket', { fluid: 'water', radius: 32 })
+  if (!localOnly) {
+    if (!(await toSurface(4, deadline))) { log('за едой не вышел на поверхность — сначала устранить причину подъёма'); return }
+    await unclutter()
+    if (have(/^bucket$/) && !have('water_bucket')) await act('bucket', { fluid: 'water', radius: 32 })
+  }
   let blocked = false
   let climbing = false
   let searchedMelons = false
-  for (let i = 0; i < 4 && gameClock.now() < deadline && (foodShort() > 0 || wantWool()); i++) {
+  for (let i = 0; i < (localOnly ? 1 : 4) && gameClock.now() < deadline && (foodShort() > 0 || wantWool()); i++) {
     await sense()
-    if (sit.night && sit.foes > 0) return
-    if (nightWork()) break
-    await nightGuard()
-    await recoverGuard()
+    if (!localOnly) {
+      if (sit.night && sit.foes > 0) return
+      if (nightWork()) break
+      await nightGuard()
+      await recoverGuard()
+    }
     if (died) return
     if (gameClock.now() >= deadline) break
-    const o = await act('observe', { radius: 64 })
+    const radius = localOnly ? 8 : 64
+    const o = await act('observe', { radius, fair: true, forage: foodShort() > 0 })
+    if (o?.status === 'interrupted' || died) return
+    const seenBlocks = Array.isArray(o.detail?.blocks) ? o.detail.blocks.filter(b => b && !b.remembered) : []
+    const nearTable = seenBlocks.some(b => b.name === 'crafting_table' && b.dist <= 3)
+    if (localOnly) {
+      await sense()
+      if (state.tactics?.active || (!sealed() && !localClear())) return 'night-deferred'
+      const chest = seenBlocks.find(b => /^(chest|barrel)$/.test(b.name) &&
+        b.nearest && [b.nearest.x, b.nearest.y, b.nearest.z].every(Number.isFinite))
+      if (chest) {
+        const got = await act('chest_take', { ...chest.nearest, item: chestFoodNames(), count: 9, visibleOnly: true, stay: true, timeoutSeconds: 8 })
+        if (died || got?.status === 'interrupted') return
+        await sense()
+        if (died || state.tactics?.active || !sealed() && !localClear()) return 'night-deferred'
+      }
+      if (have(FOOD) || have(RAW) || nearTable && (have('hay_block') || have('wheat') >= 3)) {
+        await finishHarvest(nearTable)
+        return
+      }
+      if (!localClear()) return 'night-deferred'
+    }
     // W171 (w170-l3-fullrun s1@83m: hp=2, food=16, threatLevel=3 skeleton -> foodRun launched 64-bl. open goto -> DIED):
     // at critical HP (<=4) under active tactical threat (threatLevel>=2 or live foes), NEVER march across open terrain
     // hunting for food — defer so shelter/recovery handles the threat first!
     // When calm (foes=0, threatLevel<2) and NOT starving (food>=6), cap walkAway to a single cautious 16-bl. step
     // (preserving W12-2a 64-bl. relocation when genuinely starving at food<6 on a calm day).
-    const isOw = typeof dim === 'function' ? dim() === 'overworld' : (state.dimension || 'overworld') === 'overworld'
-    const critHp = isOw && (state.health ?? 20) <= 4
+    const critHp = critical()
     const critHpNotStarving = critHp && (state.food ?? 20) >= 6
-    if (critHp && ((sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 2)) {
+    if (critHp && pressure()) {
       log(`еда: критически мало хп (${Math.round(state.health ?? 0)}) при угрозе (${state.tactics?.threatLevel ?? 0}, врагов ${sit.foes ?? 0}) — в открытый марш за едой не иду`)
       return 'low-hp-threat'
     }
     const ents = (o.detail && o.detail.entities) || []
-    const seenBlocks = Array.isArray(o.detail?.blocks) ? o.detail.blocks : []
-    const melons = seenBlocks.some(b => b.name === 'melon')
-    if (foodShort() > 0 && (melons || (!searchedMelons && /jungle/.test(state.biome || '')))) {
-      searchedMelons = true
-      await act('mine', { block: 'melon', count: Math.min(4, Math.ceil(foodShort() / 1.5)),
-        radius: 64, timeoutSeconds: 30 })
-      if (died) return
-      if (!foodShort() && !wantWool()) break
-    }
-    // W188 (w187-l3 s3@104..110m WATCHDOG at hp=1, food=0): also harvest visible surface crops/berries/hay
-    // when starving on the surface instead of only checking melon + animals!
-    const forageBlock = seenBlocks.find(b => b && /^(hay_block|wheat|sweet_berry_bush|carrots|potatoes)$/.test(String(b.name || '')))
-    if (foodShort() > 0 && forageBlock && sit.surface && !sit.night && !died) {
-      await act('mine', { block: forageBlock.name, count: forageBlock.name === 'hay_block' ? 2 : 6, radius: 64, dry: true, timeoutSeconds: 30 })
-      if (died) return
-      if (typeof refresh === 'function') await refresh()
-      if (have('hay_block') > 0 && typeof craft === 'function') { await craft('wheat', have('hay_block') * 9); if (typeof refresh === 'function') await refresh() }
-      if (have('wheat') >= 3 && typeof craft === 'function') { await craft('bread', Math.floor(have('wheat') / 3)); if (typeof refresh === 'function') await refresh() }
-      if (have(FOOD) && (state.food ?? 20) < 18) { await act('eat'); if (typeof refresh === 'function') await refresh() }
+    const forage = seenBlocks.find(b => b.name === 'melon') ||
+      seenBlocks.find(b => /^(sweet_berry_bush|carrots|potatoes)$/.test(b.name) ||
+        (!localOnly || nearTable) && /^(hay_block|wheat)$/.test(b.name))
+    const jungleSearch = !localOnly && !searchedMelons && /jungle/.test(state.biome || '')
+    if (foodShort() > 0 && !died && (forage || jungleSearch) && (localOnly ? localClear() : sit.surface && !sit.night)) {
+      const block = forage?.name || 'melon'
+      const count = block === 'melon' ? Math.min(4, Math.ceil(foodShort() / 1.5)) : block === 'hay_block' ? 2 : 6
+      if (block === 'melon') searchedMelons = true
+      const harvest = () => act('mine', { block, count, radius, fair: true, dry: true, timeoutSeconds: localOnly ? 8 : 30,
+        ...(localOnly && forage?.nearest ? { at: forage.nearest } : {}) })
+      const got = localOnly ? await duringNightTrip(harvest) : await harvest()
+      if (died || got?.status === 'interrupted') return
+      await refresh()
+      await finishHarvest()
+      if (localOnly) return
       if (!foodShort() && !wantWool()) break
     }
     // Visible water alone is no attacker. Actual drowning/hostiles remain handled by act and the body's reflexes.
@@ -179,7 +233,7 @@ async function foodRun () {
         const starving = (typeof weakAndHungry === 'function' && weakAndHungry()) || (!have(FOOD) && !have(RAW) && (state.health ?? 20) < 12)
         // W26 (w25-l3-fullrun slot-3@22m): if chasing distant prey dropped us into a dark cave (!sit.surface),
         // stop surface hunting instead of calling fight { target: "pig" } underground and pulling cave zombies.
-        if (!sit.surface || ((sit.night || sit.dusk) && !localHunt) || (sit.foes ?? 0) > 0 || ((state.health ?? 20) < 12 && !starving)) break
+        if (localOnly && !localClear() || !sit.surface || ((sit.night || sit.dusk) && !localHunt) || (sit.foes ?? 0) > 0 || ((state.health ?? 20) < 12 && !starving)) break
         const passivePrey = /^(cow|pig|sheep|chicken|rabbit|mooshroom)$/.test(kind)
         const hunt = () => act('fight', { target: kind, timeoutSeconds: localHunt ? 8 : 40,
           retreatAtHealth: localHunt ? 8 : passivePrey && !((sit.foes ?? 0) > 0) ? 0 : (starving ? 2 : 8),
@@ -194,7 +248,8 @@ async function foodRun () {
       // then stalled in rest()/cook() -> killed by Phantom): at critical 1-shot HP (<=4) below regen threshold
       // (food<18) with safe raw food and no cooked food, eat immediately so natural regen starts right away!
       const safeRawAfterHunt = have(/^(beef|porkchop|mutton|rabbit|cod|salmon|carrot|potato|melon_slice|sweet_berries|glow_berries|apple|bread|dried_kelp)$/) > 0
-      if (!died && (state.health ?? 20) <= 4 && (state.food ?? 20) < 18 && !have(FOOD) && safeRawAfterHunt) {
+      if (!died && (state.health ?? 20) <= 4 && (state.food ?? 20) < 18 && !have(FOOD) && safeRawAfterHunt &&
+          !(state.tactics?.state?.cookMs && hungerOnlyCook())) {
         await act('eat')
         await refresh()
       }
@@ -204,6 +259,7 @@ async function foodRun () {
         if ((have(FOOD) || (have(RAW) && (state.food ?? 20) <= 4) || (safeRawStill && (state.health ?? 20) <= 12 && (state.food ?? 20) < 18)) && (state.food ?? 20) < 20) await act('eat')
       }
     } else {
+      if (localOnly) return 'night-deferred'
       // ND_OW_PREP_NEAR=1: портал горит — звери только в поле зрения у портала, без ходов по 64 бл. (owC1-03: после литья на 21-й мин
       // сборы еды увели на 400 бл. от портала, сумерки, ночь — в Ад не вошёл до 40-й мин). Вход — по READY.nether с ценой голода.
       // Пустая охота засчитывается этапом food (foodHuntEmpty) — READY.nether её видит.

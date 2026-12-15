@@ -4,14 +4,22 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { REPO_ROOT } from '../src/paths'
+import { makeBlazeHarness } from './blaze-melee-fixture'
+import { Vec3 } from 'vec3'
 
 describe('Wave 56 Nether: behind-screen blaze heal & no-fire-bail, seek pickaxe wall breakout, and Treasure 40-bl iron finish', () => {
-  it('W56-1: blaze-melee.ts heals behind 2-block screen (canScreenHeal -> лечение за заслоном) up to hp>=16 and forbids bail while on fire (fireBurnHold)', () => {
-    const blazeSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/blaze-melee.ts'), 'utf8')
-    assert.match(blazeSrc, /const canScreenHeal = \(bot\.health \?\? hp\) < 15 && !earlyWitherNear/)
-    assert.match(blazeSrc, /phaseTo\('лечение за заслоном'\)/)
-    assert.match(blazeSrc, /const fireBurnHold = !!\(bot as any\)\.isOnFire && curHp <= 8 && \(fillerCount\(\) >= 4 \|\| hasFoodInv\(\)\)/)
-    assert.match(blazeSrc, /if \(exposedLowHp \|\| hostileHoldLowHp \|\| fireBurnHold\)/)
+  it('W56-1: перед едой боец заново проверяет защиту от каждого залпа', async () => {
+    for (const exposed of [true, false]) {
+      const h = makeBlazeHarness({
+        blazes: [1, 2].map(id => ({ id, name: 'blaze', position: new Vec3(121 + id, 62, 151) })),
+        charged: true, seesMe: e => exposed && e.id === 2, hp: 8, burning: true, food: 17, blocks: 0,
+        eat: bot => { bot.health = 16; bot.food = 20; bot.entity.isOnFire = false },
+        maxTicks: 3
+      })
+      const out = await h.run()
+      assert.equal(out.eats, exposed ? 0 : 1)
+      assert.equal(!!out.bail, exposed)
+    }
   })
 
   it('W56-2: pearls/seek.ts equips stone/iron (>36) pickaxe in doPlugBreak and punches out of 2-block pockets, and stages/nether.ts skips nether_tunnel when seek is stuck', () => {

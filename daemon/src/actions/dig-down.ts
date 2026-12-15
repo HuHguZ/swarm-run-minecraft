@@ -155,7 +155,7 @@ interface StairsCtx {
   session: any; ctl: any; bot: any; mcData: any; dir: any; dx: any; dz: any; want: any; deadline: any; again: any;
   before: any; from: any; drops: any; guard: any; torchEvery: any; maxFallHp: any; nightWork: any;
   cut: any; stalls: any; torches: any; stopped: any; noFooting: any; bridged: any; propped: any; underside: any;
-  spent: any; ledge: any; nightRefusal?: any; oreBlocked?: boolean; stepBlocked?: boolean; plugs: ReturnType<typeof plugBudget>
+  spent: any; ledge: any; nightRefusal?: any; lowHp?: true; oreBlocked?: boolean; stepBlocked?: boolean; plugs: ReturnType<typeof plugBudget>
 }
 
 interface StairsLevel { feet: any; head: any; mid: any; low: any; land: any; drop: any; jump: any; work: any }
@@ -250,7 +250,7 @@ async function stairsFooting (sc: StairsCtx, lv: StairsLevel, opened = false): P
   if (gameClock.now() >= deadline) { sc.stopped = `время вышло на ${sc.cut}-й ступеньке`; return 'stop' }
   const hp = bot.health ?? 20
   const hpDisplay = hp > 0 ? Math.ceil(hp) : 0
-  if (hp < 6) { sc.stopped = `здоровья ${hpDisplay} — дальше не копаю`; return 'stop' }
+  if (hp < 6) { sc.lowHp = true; sc.stopped = `здоровья ${hpDisplay} — дальше не копаю`; return 'stop' }
 
   const worn = checkPickShortfall(bot, mcData, { need: SWINGS_PER_LEVEL })
   if (worn) { sc.stopped = worn; return 'stop' }
@@ -570,6 +570,7 @@ async function stairsReport (sc: StairsCtx) {
     ...guard.report(),
     ledge: ledge || undefined,
     nightRefusal: sc.nightRefusal,
+    lowHp: sc.lowHp,
     stopped: stopped || undefined
   }
 }

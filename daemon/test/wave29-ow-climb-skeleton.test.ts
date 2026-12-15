@@ -29,7 +29,7 @@ test('W29-1a: refugeRun(stayIn) on unsealed pocket does not latch inSealedBurrow
     'refugeRun',
     'tunnelAway',
     'tunnelAwayBody',
-    'answerThreat'
+    'defenseOwnsBody', 'respondToThreat', 'answerThreat'
   )
   const calls: Array<{ method: string; params: any }> = []
   let now = 1000
@@ -118,7 +118,7 @@ test('W29-1a: refugeRun(stayIn) on unsealed pocket does not latch inSealedBurrow
 
 test('W29-1b: answerThreat digs shelter enter depth:2 when Skeleton is 2nd in fight.order (unshielded, hp<=8)', async () => {
   const source = campaignTs()
-  const code = declarationsOf(source, 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'answerThreat')
+  const code = declarationsOf(source, 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'defenseOwnsBody', 'respondToThreat', 'answerThreat')
   const calls: Array<{ method: string; params: any }> = []
   const ctx: any = {
     process: { env: {} },

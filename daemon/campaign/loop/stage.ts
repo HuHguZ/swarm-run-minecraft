@@ -69,7 +69,7 @@ async function loopStage (loop: CampaignTurn, s: any, turn: number): Promise<Tur
       }
     }
     log('навык прерван — новое наблюдение и план')
-    if (process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld' && !off && !progressed && !movedProgress && !died && !attemptInterrupted) {
+    if (process.env.ND_OW_PAUSE_CAUSE === '1' && dim() === 'overworld' && !off && !progressed && !movedProgress && !died && !attemptInterrupted && !s.retryHandled?.()) {
       const tacticalActive = !!(state?.tactics && ((state.tactics.threatLevel ?? 0) >= 1 || state.tactics.action)) ||
         (typeof sit !== 'undefined' && !!sit && ((sit.foes ?? 0) > 0 || !!sit.inWater || !!sit.inLava || !!sit.onFire))
       if (tacticalActive) {
@@ -120,7 +120,7 @@ async function loopStage (loop: CampaignTurn, s: any, turn: number): Promise<Tur
     fails.delete(attemptedKey)
     if (climbProgress) loop.lastProgressAt = gameClock.now()
     log(`подъём к поверхности (${s.name}) продвинулся (+${Math.round(movedUp)} бл.) — продолжаю без паузы`)
-  } else failStage(pauseName, attemptedKey)
+  } else if (!s.retryHandled?.()) failStage(pauseName, attemptedKey)
   if (died) { log('умер — проверяю, какие ресурсы действительно потеряны'); resetPauses('смерть') }
 }
 

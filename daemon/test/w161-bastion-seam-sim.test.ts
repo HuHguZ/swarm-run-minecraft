@@ -380,12 +380,14 @@ test('W161-SIM-4: economy bastion seam (AcquireGold -> PiglinBarter -> FindFortr
   // Verify barterPlan agrees: at gold=2 -> mine; after mining 36 ingots (gold=38) -> trade
   const beforeMine = barterPlan({
     pearls: 0, required: 12, gold: 2, here: { gold: KNOWN_SITE_GOLD, travelSeconds: 0 },
+    trader: { setupSeconds: STD_TIMING.switchSeconds },
     next: [], delivery: 0.85, timing: STD_TIMING, endermenSecondsPerPearl: 900
   })
   assert.equal(beforeMine.action, 'mine', 'barterPlan at gold=2 near bastion must choose mine')
 
   const afterMine = barterPlan({
     pearls: 0, required: 12, gold: 38, here: { gold: KNOWN_SITE_GOLD - 36, travelSeconds: 0 },
+    trader: { setupSeconds: 0 },
     next: [], delivery: 0.85, timing: STD_TIMING, endermenSecondsPerPearl: 900
   })
   assert.equal(afterMine.action, 'trade', 'barterPlan at gold=38 must choose trade')

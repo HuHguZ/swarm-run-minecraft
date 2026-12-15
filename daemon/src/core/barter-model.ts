@@ -21,6 +21,14 @@ export const BARTER_WEIGHT = BARTER_TABLE.reduce((sum, entry) => sum + entry.wei
  *  for a found-but-unsurveyed bastion; a gold block is 9 ingots at once (no smelting), so it is priced with
  *  the block mining rate, not the ore rate. Same number as core/speedrun.ts BASTION_GOLD (barter-piglins.md 4.2). */
 export const KNOWN_SITE_GOLD = 153
+export const SITE_SURVEY_SECONDS = 45
+type Location = { x: number; y?: number; z: number }
+/** Same travel estimate for the graph and its live executor. */
+export function siteTravelSeconds(from?: Location | null, to?: Location | null): number {
+  if (!from || !to) return 0
+  const distance = Math.hypot(to.x - from.x, (to.y ?? 64) - (from.y ?? 64), to.z - from.z)
+  return Number.isFinite(distance) ? distance / 2.5 : 0
+}
 /** W149/3: universal Nether gold ore is NOT a block — ore → raw_gold → 1 ingot per smelt. Furnace smelt time
  *  is 10 s/item (containers/fuel.ts KINDS furnace ms=10000, jar 1.21.11); the ore price carries that smelt
  *  cost, which is why ore honestly loses to the known site (blocks, no smelting). */
@@ -158,8 +166,8 @@ export interface BarterState {
   timing: BarterTiming
   /** Enderman hunting rate (game s per pearl); undefined when not allowed yet. */
   endermenSecondsPerPearl?: number
-  /** Compare hunting now with trading carried gold first; opt-in campaign experiment. */
-  directHunt?: boolean
+  /** Time to find/reach a trader, separate from the rate once trading. A missed approach keeps the gold. */
+  trader?: { setupSeconds: number; reach?: number }
   /** Secondary goods with marginal value in game seconds (trade or mine for them only when it pays). */
   wants?: Partial<Record<Exclude<Good, 'ender_pearl'>, { have: number; want: number; valueSeconds: number }>>
   /** Cost of ending without enough pearls (run lost). */
@@ -172,38 +180,45 @@ export interface BarterState {
   unsurveyed?: { travelSeconds: number; surveySeconds: number; siteGold?: number; reach?: number }
 }
 export type BarterAction = 'trade' | 'mine' | 'move' | 'endermen' | 'stop'
-export interface BarterOption { action: BarterAction; eSeconds: number; pReach: number; batch: number; site?: number }
+export interface BarterOption {
+  action: BarterAction
+  /** Time and success probability for the whole plan, including conditional fallbacks. */
+  eSeconds: number
+  pReach: number
+  batch: number
+  site?: number
+  /** First action only, excluding any later source of pearls. */
+  firstSeconds?: number
+  pBatch?: number
+  pProgress?: number
+}
 export interface BarterDecision extends BarterOption { why: string; deficit: number; options: BarterOption[] }
 
-interface Outcome { seconds: number; p: number; mined: number }
-/** Expected seconds to reach `deficit` pearls with carried gold g, then minable gold G here, then `fallback(r)`. */
-function siteOutcome(deficit: number, carried: number, site: BarterSite, s: BarterState, fallback: (left: number) => { seconds: number; p: number }): Outcome & { batch: number } {
-  const t = s.timing
-  if (deficit <= 0) return { seconds: 0, p: 1, mined: 0, batch: 0 }
-  const progress = new BarterProgress({ ender_pearl: deficit }, s.delivery)
-  let seconds = 0, mined = 0
-  const supply = carried + Math.max(0, site.gold)
-  for (let n = 0; n < supply; n++) {
-    const left = 1 - progress.done()
-    if (left < 1e-9) break
-    seconds += left * (t.tradeSecondsPerIngot + (n >= carried ? t.mineSecondsPerIngot : 0))
-    if (n >= carried) mined += left
-    progress.step()
+/** Every alternative sees the same loot stream. Store its capped distribution once per supply size.
+ *  For any remaining deficit d the tail P(X_n < d) prices the next roll and each prepaid mining batch. */
+function pearlStream(deficit: number, delivery: number) {
+  const progress = new BarterProgress({ ender_pearl: deficit }, delivery)
+  const rows = [progress.marginal('ender_pearl')]
+  const expected = [new Float64Array(deficit + 1)]
+  const at = (n: number) => {
+    while (progress.ingots < n) {
+      const prev = rows[progress.ingots]!, used = expected[progress.ingots]!.slice()
+      let left = 0
+      for (let d = 1; d <= deficit; d++) {
+        left += prev[d - 1]!
+        used[d] += left
+      }
+      expected.push(used)
+      progress.step()
+      rows.push(progress.marginal('ender_pearl'))
+    }
+    return rows[n]!
   }
-  const reached = progress.done()
-  const marginal = progress.marginal('ender_pearl')
-  let pFallback = 0
-  for (let k = 0; k < deficit; k++) {
-    if (!marginal[k]) continue
-    const f = fallback(deficit - k)
-    seconds += marginal[k]! * f.seconds
-    pFallback += marginal[k]! * f.p
+  return {
+    at,
+    used(n: number, need: number) { at(n); return expected[n]![need]! },
+    remaining(n: number, need: number) { return at(n).slice(0, need).reduce((sum, p) => sum + p, 0) }
   }
-  // Mine in batches: B* = √(2·S·E_mined / c_g) balances switches against overshoot, rounded up to whole blocks.
-  const raw = Math.sqrt(2 * t.switchSeconds * mined / Math.max(0.1, t.mineSecondsPerIngot))
-  const batch = mined > 0 ? Math.min(Math.max(9, Math.ceil(raw / 9) * 9), Math.max(9, Math.ceil(site.gold / 9) * 9)) : 0
-  seconds += site.travelSeconds + (mined > 0 ? Math.ceil(mined / batch) * t.switchSeconds : 0)
-  return { seconds, p: reached + pFallback, mined, batch }
 }
 /** One economic step of bartering: trade, mine (batch), move to another bastion, hunt endermen, or stop. */
 export function barterPlan(s: BarterState): BarterDecision {
@@ -215,7 +230,6 @@ export function barterPlan(s: BarterState): BarterDecision {
   const pearlValue = spareLeft > 0 ? s.spare!.valueSeconds : 0
   const secondary = Object.entries(s.wants ?? {}).reduce((sum, [good, want]) => want && want.have < want.want ? sum + meanPerIngot(good as Good, s.delivery) * want.valueSeconds : sum, 0)
   const ingotValue = meanPerIngot('ender_pearl', s.delivery) * pearlValue + secondary
-  const endermen = (left: number) => s.endermenSecondsPerPearl !== undefined ? { seconds: left * s.endermenSecondsPerPearl, p: 1 } : { seconds: failSeconds, p: 0 }
   if (deficit === 0) {
     if (s.gold > 0 && ingotValue >= t.tradeSecondsPerIngot) return { action: 'trade', batch: s.gold, eSeconds: s.gold * t.tradeSecondsPerIngot, pReach: 1, deficit,
       options: [], why: `loot value ${ingotValue.toFixed(1)} s per ingot ≥ trade ${t.tradeSecondsPerIngot.toFixed(1)} s` }
@@ -227,65 +241,99 @@ export function barterPlan(s: BarterState): BarterDecision {
     }
     return { action: 'stop', batch: 0, eSeconds: 0, pReach: 1, deficit, options: [], why: 'required pearls held; more loot is worth less than the time' }
   }
-  // Every option trades the carried gold first (it is already paid for), then continues from its own source.
-  const sites = s.next ?? []
-  const afterHere = (left: number) => [endermen(left), ...sites.map(site => {
-    const there = siteOutcome(left, 0, site, s, endermen)
-    return { seconds: there.seconds + t.switchSeconds, p: there.p }
-  })].sort((a, b) => a.seconds - b.seconds)[0]!
-  const options: BarterOption[] = []
-  if (s.gold > 0) {
-    const trade = siteOutcome(deficit, s.gold, { gold: 0, travelSeconds: 0 }, s, afterHere)
-    options.push({ action: 'trade', eSeconds: trade.seconds, pReach: trade.p, batch: s.gold })
-  }
-  if (s.here && s.here.gold > 0) {
-    const here = siteOutcome(deficit, s.gold, s.here, s, afterHere)
-    options.push({ action: 'mine', eSeconds: here.seconds, pReach: here.p, batch: here.batch })
-  }
-  sites.forEach((site, index) => {
-    const there = siteOutcome(deficit, s.gold, site, s, endermen)
-    options.push({ action: 'move', eSeconds: there.seconds + t.switchSeconds, pReach: there.p, batch: there.batch, site: index })
-  })
-  if (s.endermenSecondsPerPearl !== undefined) {
-    const hunt = s.directHunt ? { seconds: deficit * s.endermenSecondsPerPearl, p: 1 }
-      : siteOutcome(deficit, s.gold, { gold: 0, travelSeconds: 0 }, s, endermen)
-    options.push({ action: 'endermen', eSeconds: hunt.seconds, pReach: hunt.p, batch: 0 })
-  }
-  // W147/2 (r1/s4: бастион найден@107м, но «не узнан — целей нет», зол.блоков 0, сундук 0 → бартер не выбран,
-  // model видела лишь эндермен-фолбэк E 9853 с и отдала ReturnHome): найденный, но не разведанный бастион — не
-  // «целей нет», а цена «дойти/разведать/выторговать».
-  // W149/3: ценить бастион как ИЗВЕСТНЫЙ САЙТ, а не «руду всеобщу». Жилой бастион держит ~17 зол.блоков
-  // (KNOWN_SITE_GOLD=153 сл.): зол.блок = 9 слитков сразу, БЕЗ плавки, c_g блочный — это и есть быстрый путь.
-  // Dисконт P(reach) по факту обзора (reach ≤ 1): сколько золота бот честно добывает. 1 бастион (153 сл) даёт
-  // ≥10 жемчуга лишь ~41% → нужен 2-й источник; итог на 10–12 жемчуга ≈192–228 слитков (jar-таблица 1.21.11).
-  // Всеобщая зол. руда Ада — более медленный фолбэк: руда → raw_gold → 1 слиток/плавку (~10 с, не 9), плавка
-  // в цене, и она честно проигрывает сайту. Иначе бастион невидим для модели (here=null) и остаётся абсурдный
-  // эндермен-фолбэк, дороже отступления домой.
-  if (deficit > 0 && s.unsurveyed && !(s.here && s.here.gold > 0)) {
-    const u = s.unsurveyed
-    if (u.siteGold && u.siteGold > 0) {
-      const reach = Math.max(0, Math.min(1, u.reach ?? 1))
-      const there = siteOutcome(deficit, s.gold, { gold: u.siteGold, travelSeconds: u.travelSeconds }, s, endermen)
-      options.push({ action: 'mine', eSeconds: there.seconds + u.surveySeconds, pReach: there.p * reach, batch: there.batch })
-    } else {
-      const expected = Math.min(expectedIngots({ ender_pearl: deficit }, s.delivery, 600), 600)
-      const there = siteOutcome(deficit, s.gold, { gold: expected, travelSeconds: u.travelSeconds }, s, endermen)
-      options.push({ action: 'mine', eSeconds: there.seconds + u.surveySeconds + expected * ORE_SMELT_SECONDS_PER_INGOT, pReach: there.p, batch: there.batch })
+  // Compare expected losses at the game's tick resolution. Equal plans keep the earlier trade
+  // instead of letting floating-point differences in the same loot distribution choose a detour.
+  const loss = (o: BarterOption) => Math.round((o.eSeconds + (1 - o.pReach) * failSeconds) * 20) / 20
+  // A failed plan incurs the penalty once, in loss(), never again as elapsed time.
+  const failed: BarterOption = { action: 'stop', batch: 0, eSeconds: 0, pReach: 0 }
+  const cheapest = (options: BarterOption[]) => options.sort((a, b) => loss(a) - loss(b))[0] ?? failed
+  const hunt = (need: number): BarterOption[] => s.endermenSecondsPerPearl === undefined ? [] :
+    [{ action: 'endermen', batch: 0, eSeconds: need * s.endermenSecondsPerPearl, pReach: 1 }]
+  const stream = pearlStream(deficit, s.delivery)
+  const carried = Math.max(0, Math.floor(s.gold))
+  const u = s.unsurveyed
+  const ore = !s.here?.gold && u && !u.siteGold
+  const local = s.here?.gold ? s.here : u ? {
+    gold: u.siteGold ?? Math.ceil(expectedIngots({ ender_pearl: deficit }, s.delivery, 600)),
+    travelSeconds: u.travelSeconds + u.surveySeconds
+  } : null
+  const price = (need: number, held: number, site: BarterSite, action: 'trade' | 'mine' | 'move',
+    fallback: (left: number) => BarterOption, reach = 1, missed = failed): BarterOption => {
+    const supply = Math.max(0, Math.floor(site.gold))
+    const total = held + supply
+    const mineCost = t.mineSecondsPerIngot + (action === 'mine' && ore ? ORE_SMELT_SECONDS_PER_INGOT : 0)
+    // B* balances switch time against gold mined before seeing the first result. Each batch
+    // must be paid for up front, even if a single roll from the carried stack would have sufficed.
+    const batchSize = (target: number, stock: number) => {
+      const expectedMined = stream.used(stock + supply, target) - stream.used(stock, target)
+      const raw = Math.sqrt(2 * t.switchSeconds * expectedMined / Math.max(0.1, mineCost))
+      return Math.min(supply, Math.max(9, Math.ceil(raw / 9) * 9))
     }
+    const mineSeconds = (batch: number) => {
+      let seconds = 0
+      for (let n = 0; n < supply; n += batch) {
+        const cost = Math.min(batch, supply - n) * mineCost + t.switchSeconds
+        seconds += cost * (n ? stream.remaining(held + n, need) : 1)
+      }
+      return seconds
+    }
+    // Observing a trade can never force a worse batch. Keep the original one when rounding B*
+    // up to a whole block would increase cost at the new deficit.
+    const original = batchSize(deficit, carried)
+    let batch = batchSize(need, held)
+    if (original !== batch && mineSeconds(original) < mineSeconds(batch)) batch = original
+    const first = held + batch
+    let seconds = stream.used(total, need) * t.tradeSecondsPerIngot + mineSeconds(batch)
+    let p = 1
+    const counts = stream.at(total)
+    for (let k = 0; k < need; k++) {
+      const mass = counts[k]!
+      if (!mass) continue
+      const next = fallback(need - k)
+      seconds += mass * next.eSeconds
+      p -= mass * (1 - next.pReach)
+    }
+    const access = Math.max(0, Math.min(1, reach))
+    const setup = site.travelSeconds + (action === 'move' ? t.switchSeconds : 0)
+    return { action, batch: action === 'trade' ? held : batch,
+      eSeconds: setup + access * seconds + (1 - access) * missed.eSeconds,
+      pReach: access * Math.max(0, p) + (1 - access) * missed.pReach,
+      firstSeconds: setup + access * (stream.used(first, need) * t.tradeSecondsPerIngot +
+        (batch ? batch * mineCost + t.switchSeconds : 0)),
+      pBatch: access * stream.at(first).slice(need).reduce((sum, p) => sum + p, 0),
+      pProgress: access * Math.max(0, 1 - stream.at(first)[0]!) }
   }
-  options.sort((a, b) => a.eSeconds - b.eSeconds)
-  // W158: carried gold >= 8 is already paid for — trade it promptly unless directHunt prefers endermen.
-  // Small scraps (< 8 ingots, e.g. 1 stray ingot) fall through to expected-loss comparison so a found/known
-  // bastion (mine) still wins instead of stalling on a 1-ingot trade.
-  if (s.gold >= 8 && !(s.directHunt && options[0]?.action === 'endermen')) {
-    const best = options[0]!
-    return { action: 'trade', batch: s.gold, eSeconds: best.eSeconds, pReach: best.pReach, deficit, options,
-      why: `pearls short by ${deficit}: ${s.gold} carried ingots already paid for; then ${options.find(o => o.action !== 'trade')?.action ?? 'nothing'}` }
+  const outside = (need: number, held: number) => [
+    ...hunt(need),
+    ...(s.next ?? []).map((site, index) => ({
+      ...price(need, held, site, 'move', left => hunt(left)[0] ?? failed), site: index
+    }))
+  ]
+  const later = new Map<number, BarterOption>()
+  const afterHere = (need: number) => {
+    if (!later.has(need)) later.set(need, cheapest(outside(need, 0)))
+    return later.get(need)!
   }
-  const loss = (o: BarterOption) => o.eSeconds + (1 - o.pReach) * failSeconds
+  const alternatives = (need: number, held: number) => {
+    const options = outside(need, held)
+    if (local && local.gold > 0) {
+      const reach = s.here?.gold ? 1 : u?.reach ?? 1
+      options.push(price(need, held, local, 'mine', afterHere, reach, cheapest(options)))
+    }
+    return options
+  }
+  const options = alternatives(deficit, carried)
+  if (carried) {
+    // A trade can still use the same bastion afterwards, but only for the actual residual deficit.
+    // If no trader is reached, the original alternatives still have the carried gold.
+    // A caller already at the trading site has paid the switch on its preceding mine action.
+    const setup = s.trader?.setupSeconds ?? (s.here ? 0 : t.switchSeconds)
+    const trade = price(deficit, carried, { gold: 0, travelSeconds: setup },
+      'trade', left => cheapest(alternatives(left, 0)), s.trader?.reach, cheapest(options))
+    options.unshift(trade)
+  }
   const best = options.slice().sort((a, b) => loss(a) - loss(b))[0]
-  if (!best) return { action: 'stop', batch: 0, eSeconds: failSeconds, pReach: 0, deficit, options, why: `pearls short by ${deficit} and no gold, bastion or endermen left` }
+  if (!best) return { ...failed, deficit, options, why: `pearls short by ${deficit} and no gold, bastion or endermen left` }
   return { ...best, deficit, options,
-    why: `${best.action}: ${Math.round(best.eSeconds)} s expected, P(reach) ${best.pReach.toFixed(2)}, expected loss ${Math.round(loss(best))} s` +
-      (s.gold > 0 && best.action !== 'trade' ? `; trades the ${s.gold} carried ingots first` : '') }
+    why: `${best.action}, expected loss ${Math.round(loss(best))} s` }
 }

@@ -29,12 +29,19 @@ function openLeg (bot, dx, dz, reach = 32) {
 // Прямая по направлению отрезками по 16 блоков, взгляд после каждого, пока
 // кирпич не увиден или не кончились maxWalk/время. start и along — откуда
 // считать отрезки. stopWhen(v) — когда взгляд кончает прямую (по умолчанию — кирпич крепости или бастион).
-async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, deadline, glance, legs, onStep = null, stopWhen = null, resume = null, onProgress = null, pie = null, blindMax = 2, deltasOk = false, openLegs = false }: any) {
+async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, deadline, glance, legs, onStep = null, stopWhen = null, resume = null, onProgress = null, pie = null, blindMax = 2, deltasOk = false, openLegs = false, attempts }: any) {
   const bot = session.bot
   const [dx, dz] = DIRS[dirName]
+  const nav = process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg' && worlds.worldOf(bot) === 'the_nether'
   along = resume?.along ?? along
   let side = resume?.side ?? 0
   let fails = resume?.fails ?? 0
+  const detour = () => {
+    if (Math.abs(side) >= 24 || ++fails > 6) return false
+    // Прямо не прошёл (лавовое озеро, обрыв) — то же расстояние, но вбок.
+    side = side <= 0 ? -side + 8 : -side
+    return true
+  }
   let v: any = { seen: 0 }
   let stopped = null
   let blocked = false
@@ -44,8 +51,9 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
       stopped = `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
       break
     }
-    const step = 16
-    const me = bot.entity.position
+    // У Nav радиус подхода три блока. Последний отрезок ограничиваем
+    // остатком прямой, чтобы не перелетать цель и затем идти назад.
+    const step = nav ? Math.min(16, maxWalk - along + 3) : 16
     // Цель — впереди по направлению, со сдвигом вбок, если прямо не пройти.
     let tx = Math.round(start.x + dx * (along + step) + (dz !== 0 ? side : 0))
     let tz = Math.round(start.z + dz * (along + step) + (dx !== 0 ? side : 0))
@@ -55,13 +63,30 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
     await keepBlocks(session, ctl)
     const biomeHere = () => { try { return String((require('../perception') as typeof import('../perception')).biomeName(bot, bot.entity.position.floored()) || '') } catch { return '' } }
     const inDelta0 = bot._ndAvoidDeltas ? /basalt_deltas/.test(biomeHere()) : false
+    // У разных полос и колец часто один и тот же первый отрезок.
+    // Запоминаем только поиск без единого шага, изменения стены или
+    // расхода. Другая опора или новое снаряжение дают новую попытку.
+    const attempt = nav && attempts && [Math.floor(me0.x), Math.round(me0.y), Math.floor(me0.z), tx, tz,
+      ...((bot.inventory?.items?.() ?? []).map(i => [i.name, i.count, i.durabilityUsed]))].join(':')
+    if (attempt && attempts.has(attempt)) {
+      if (detour()) continue
+      stopped = 'с этой опоры все подходы уже проверены'
+      blocked = true
+      break
+    }
     const w = await legTo(session, ctl, tx, tz, deadline, { onOpen: glance, stop: stopWhen || (x => !!(x && (x.seen || x.bastion))) })
-    legs.push({ to: { x: tx, z: tz }, ...(open ? { open: { clear: open.clear, off: open.off, pitch: open.pitch } } : {}), ok: w.ok, down: w.down, bored: w.bored, covered: w.covered, fought: w.fought, error: w.ok ? undefined : w.error, from: xyz(me) })
+    legs.push({ to: { x: tx, z: tz }, ...(open ? { open: { clear: open.clear, off: open.off, pitch: open.pitch } } : {}), ok: w.ok, down: w.down, bored: w.bored, covered: w.covered, fought: w.fought, error: w.ok ? undefined : w.error, from: xyz(me0) })
+    if (attempt) {
+      if (w.via === 'nav' && !w.moved && !w.bored && !w.stepsCompleted && !w.fought && !w.interrupted &&
+          ['search_timeout', 'max_nodes', 'max_replans', 'unreachable', 'stuck'].includes(w.error)) attempts.add(attempt)
+      else attempts.clear()
+    }
     if (w.burnAbort || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
       stopped = w.error || `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
       break
     }
-    if (ctl.aborted) {
+    const movingNav = nav && w.via === 'nav'
+    if (ctl.aborted || (movingNav && w.interrupted && !w.fought)) {
       // Прерывание могло прийти уже на подходе к цели. Сохраняем реальное
       // продвижение вдоль прямой, не засчитывая попытку обхода как неудачную.
       const at = bot.entity.position
@@ -75,6 +100,7 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
       stopped = 'прервано'
       break
     }
+    if (movingNav && w.observed) { v = w.view; break }
     // Поиск бастиона: базальтовые дельты (биом под ногами, F3) — бастионов там не бывает (bastion_remnant: все биомы Ада, кроме
     // дельт), а магмовые кубы и гасты в базальте убивали (b0-7-1 14.10: хп 20 → 1 за 2 с) — направление закрыто. Только вход в
     // дельты: из дельт, где уже стоим, отрезки выводят (b6-6-1 14.10: стоял в дельтах — каждый вызов «не иду» за 0 с).
@@ -98,25 +124,25 @@ async function walkLine (session, ctl, { start, dirName, along = 0, maxWalk, dea
     if (ctl.aborted) { stopped = 'прервано'; break }
     await woodOnTheWay(session, ctl)
     await stoneOnTheWay(session, ctl)
+    const at = bot.entity.position
+    const projected = Math.floor((Math.floor(at.x) - start.x) * dx + (Math.floor(at.z) - start.z) * dz)
     if (w.fought) {
       // Отбился — тот же отрезок заново; не отбился и хп мало — стоп.
       if ((bot.health ?? 0) < 8) { stopped = w.error + `, хп ${Math.round(bot.health ?? 0)} — дальше не иду`; break }
-    } else if (w.ok || open && ((bot.entity.position.x - me0.x) * dx + (bot.entity.position.z - me0.z) * dz) >= 4) {
+    } else if (movingNav ? (w.ok || w.advanced) && projected > along :
+        w.ok || (open || w.advanced) && ((at.x - me0.x) * dx + (at.z - me0.z) * dz) >= 4) {
       // По открытому отрезку — вдоль оси засчитано столько, сколько тело реально продвинулось по ней.
-      along = open ? Math.max(along, Math.round((bot.entity.position.x - start.x) * dx + (bot.entity.position.z - start.z) * dz)) : along + step
+      along = movingNav ? projected : open || w.advanced ? Math.max(along, Math.round((at.x - start.x) * dx + (at.z - start.z) * dz)) : along + step
       side = 0
       if (onStep) onStep(along)
-    } else if (Math.abs(side) < 24 && ++fails <= 6) {
-      // Прямо не прошёл (лавовое озеро, обрыв) — то же расстояние, но вбок.
-      side = side <= 0 ? -side + 8 : -side
-    } else {
+    } else if (!detour()) {
       stopped = `на ${WORDS[dirName]} дороги нет ни прямо, ни в стороны на 24 блока: ${w.error}`
       blocked = true
     }
     // ND_BLZ_BLIND_LEGS=1 (blz 21.10): отрезок кончился в толще (из 8 лучей обзора дальше 6 бл. — меньше трёх: свой штрек назад — один)
     // — из штрека не видно ничего, а кирки уходят: два таких подряд — прямая закрыта, обход берёт следующую точку (bzC1-s17-2: 8 отрезков
     // штреком на север от портала, 455 незерака, «кирпича не видно» — кирка съедена за 5 мин, крепость была на юге).
-    if ((process.env.ND_BLZ_BLIND_LEGS === '1' || (process.env.ND_BLZ_BLIND_LEGS !== '0' && w.covered)) && !blocked) {
+    if ((process.env.ND_BLZ_BLIND_LEGS === '1' || (process.env.ND_BLZ_BLIND_LEGS !== '0' && (w.covered || (movingNav && w.bored)))) && !blocked) {
       const enclosed = openDirections(bot).filter(o => o.clear >= 6).length < 3
       blindLegs = enclosed ? blindLegs + 1 : 0
       if (resume) resume.blind = blindLegs
@@ -174,7 +200,7 @@ async function pieLead (session, ctl, { type, deadline, glance, legs, hit }) {
           if (ctl.aborted || gameClock.now() >= until) return { ok: false, error: ctl.aborted ? 'прервано' : 'время вышло' }
           v = await glance()
           if (hit(v)) return { ok: true }
-          if (!w.ok || d - Math.hypot(x - bot.entity.position.x, z - bot.entity.position.z) < 1) return { ok: false, error: w.error || 'пирог: нет продвижения' }
+          if ((!w.ok && !(w.via === 'nav' && w.advanced)) || d - Math.hypot(x - bot.entity.position.x, z - bot.entity.position.z) < 1) return { ok: false, error: w.error || 'пирог: нет продвижения' }
         }
         return { ok: hit(v), error: ctl.aborted ? 'прервано' : 'время вышло' }
       }
@@ -199,7 +225,7 @@ async function pieLead (session, ctl, { type, deadline, glance, legs, hit }) {
     legs.push({ ok: !!w.ok, at: xyz(bot.entity.position), pie: { type, n, yaw: arc.center }, covered: w.covered, error: w.ok ? undefined : w.error })
     log('пирог: к постройке', { type, n, yaw: arc.center, ok: !!w.ok, at: xyz(bot.entity.position) })
     v = w.view && hit(w.view) ? w.view : await glance()
-    if (hit(v) || !w.ok) break
+    if (hit(v) || (!w.ok && !(w.via === 'nav' && w.advanced))) break
   }
   return v
 }
@@ -324,8 +350,9 @@ function axisScoreOf (p, origin, skip) {
 
 // До точки по прямым: сначала по оси, где дальше, потом по другой — отрезками
 // по 16 со взглядом после каждого (walkLine).
-async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = null, resume = {}, onProgress = null, pie = null, blindMax = 2, deltasOk = false, openLegs = false }: any) {
+async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = null, resume = {}, onProgress = null, pie = null, blindMax = 2, deltasOk = false, openLegs = false, attempts }: any) {
   const bot = session.bot
+  const began = legs.length
   let v: any = { seen: 0 }
   let stopped = null
   // Ось закрыта (лава, обрыв) — другая ось, потом снова первая: полосу в 128
@@ -366,7 +393,7 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
       pie,
       blindMax,
       deltasOk,
-      openLegs
+      openLegs, attempts
     })
     v = r.v
     if (stopWhen ? stopWhen(v) : (v.seen || v.bastion)) { stopped = null; break }
@@ -389,7 +416,8 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
     onProgress?.()
     if (ctl.aborted || gameClock.now() >= deadline) break
   }
-  return { v, stopped }
+  const repeated = !!stopped && attempts?.size > 0 && began === legs.length && closed.size > 0 && !ctl.aborted && gameClock.now() < deadline
+  return { v, stopped, repeated }
 }
 
 // want='bastion' — тот же обход регионов, но цель — бастион (fortress mode=bastion): свой план в памяти (bastionSearch),
@@ -397,6 +425,8 @@ async function walkTo (session, ctl, to, { deadline, glance, legs, stopWhen = nu
 // когда взгляд увидел бастион; кирпич крепости обход не останавливает.
 async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortress', high = false, rings = [128, 256], skipSites = [] }: any) {
   const bot = session.bot
+  const attempts = new Set<string>()
+  let blockedHere = false
   const forBastion = want === 'bastion'
   const KEY = forBastion ? 'bastionSearch' : 'fortressSearch'
   const hit = forBastion ? (x => !!(x && x.bastion)) : (x => !!(x && x.seen))
@@ -648,6 +678,9 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     const movedFromStart = () => Math.hypot(bot.entity.position.x - startPos.x, bot.entity.position.z - startPos.z) + Math.abs(bot.entity.position.y - startPos.y)
     let moved = Math.hypot(bot.entity.position.x - startPos.x, bot.entity.position.z - startPos.z)
     let openNow = openDirections(bot).filter(o => o.clear >= 6).length >= 3
+    // Nav уже сравнил спуск, прокоп и обход на доступных глазу гранях.
+    // Не тратим ещё две кирки на слепое повторение неудачного перехода.
+    if (w.via === 'nav') return { moved: movedFromStart(), openNow, v: view }
     if (hit(view) || moved >= 6 || openNow || ctl.aborted || gameClock.now() >= deadline) {
       return { moved, openNow, v: view }
     }
@@ -763,7 +796,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
         return typeof tg?.goldWorn === 'function' ? !!tg.goldWorn(bot) : false
       } catch { return false }
     })()
-    const r = await walkTo(session, ctl, to, { deadline: wpDeadline, glance, legs, stopWhen: hit, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner',
+    const r = await walkTo(session, ctl, to, { deadline: wpDeadline, glance, legs, attempts, stopWhen: hit, resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner',
       // ND_BLZ_AXES + W166: в золотой броне на поиске бастиона даём 3 отрезка в толще (не обрывать за 16 бл. до пещеры) и открытый ход по пещерам (openLegs).
       blindMax: plan.rings.axes ? 4 : (forBastion && goldWornNow ? 3 : 2),
       // ND_BLZ_AXES: дельты на луче — цена (магмовые кубы, колонны над лавой), не запрет, если есть зелье FR: 5730 — крепость за дельтами
@@ -774,6 +807,14 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
       openLegs: (!!plan.rings.axes && (process.env.ND_BLZ_OPEN_LEGS === '1' || (goldWornNow && process.env.ND_BLZ_OPEN_LEGS !== '0'))) || (forBastion && goldWornNow && process.env.ND_BLZ_OPEN_LEGS !== '0') })
     v = r.v
     if (hit(v)) { stopped = null; save(); return { v, stopped, plan: { origin: plan.origin, region: plan.region, regionsDone: plan.done.length, point: plan.i, of: plan.wps.length, rings: plan.rings.i, ringsOf: plan.rings.wps.length } } }
+    if (r.repeated) {
+      // Исчерпаны варианты с этой опоры, а не точки кольца и не регион.
+      blockedHere = true
+      stopped = r.stopped
+      delete plan.walk
+      save()
+      break
+    }
     if (/огонь без огнестойкости \/ низкое хп/.test(String(r.stopped || '')) || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
       stopped = r.stopped || `огонь без огнестойкости / низкое хп (${Math.round(bot.health ?? 0)}) — прерываю разведку`
       save()
@@ -896,7 +937,7 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
   // A1: a visible template piece can cross a start-region boundary.
   const bastionHere = x => process.env.ND_BLZ_REGION_HINTS !== '1' && !!(x && x.bastion && x.bastion.nearest) && same(regionOf(x.bastion.nearest.x, x.bastion.nearest.z), plan.region)
   let exhausted = false
-  while (!ctl.aborted && gameClock.now() < deadline) {
+  while (!blockedHere && !ctl.aborted && gameClock.now() < deadline) {
     if (plan.i >= plan.wps.length || (!forBastion && bastionHere(v))) {
       // Регион пройден, или в нём бастион (одна постройка на регион) — дальше.
       if (!plan.done.some(r => same(r, plan.region))) plan.done.push(plan.region)
@@ -924,10 +965,15 @@ async function sweep (session, ctl, { deadline, glance, legs, v, want = 'fortres
     if (siteSkipped(to)) { plan.i++; delete plan.walk; save(); continue }
     const dist0 = Math.hypot(to.x - bot.entity.position.x, to.z - bot.entity.position.z)
     const tStart = gameClock.now()
-    const r = await walkTo(session, ctl, to, { deadline, glance, legs, stopWhen: forBastion ? hit : x => hit(x) || bastionHere(x), resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
+    const r = await walkTo(session, ctl, to, { deadline, glance, legs, attempts, stopWhen: forBastion ? hit : x => hit(x) || bastionHere(x), resume: plan.walk ||= {}, onProgress: save, pie: forBastion ? 'chest' : 'spawner' })
     v = r.v
     stopped = r.stopped
     if (hit(v)) { stopped = null; break }
+    if (r.repeated) {
+      delete plan.walk
+      save()
+      break
+    }
     if (/огонь без огнестойкости \/ низкое хп/.test(String(stopped || '')) || ((!worlds?.worldOf || worlds.worldOf(bot) === 'the_nether') && typeof needsBurnBail === 'function' && needsBurnBail(bot))) {
       save()
       break

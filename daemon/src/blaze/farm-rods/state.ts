@@ -25,6 +25,7 @@ export interface RodsFarm {
   bot: any
   mcData: any
   combat: typeof import('../../combat')
+  exitShield?: ReturnType<typeof import('../../combat').makeShield>
   actions: typeof import('../../actions')
   t0: number
   deadline: number
@@ -160,6 +161,7 @@ export function openRods (session, ctl, p: any = {}): RodsFarm {
 // Конец навыка (прежний finally farmRods): отписки, руки — тактике, итог урона в журнал.
 export function closeRods (fr: RodsFarm) {
   const { bot, session, ctl } = fr
+  fr.exitShield?.close()
   bot.removeListener('entityDead', fr.onDead)
   if (session._blazeCombatCtl === ctl) delete session._blazeCombatCtl
   bot.removeListener('entityGone', fr.onGone)

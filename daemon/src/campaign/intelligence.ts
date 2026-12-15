@@ -12,6 +12,7 @@ export interface CampaignStage {
   name: string; needed(): boolean; ready(): boolean; defer(): boolean; done(): boolean; run(): Promise<void>
   progressed?(): boolean
   interrupted?(): boolean
+  retryHandled?(): boolean
 }
 export interface CampaignPort {
   observe(): Promise<Observation>
@@ -27,6 +28,7 @@ export interface CampaignPort {
 export function createCampaignIntelligence(port: CampaignPort) {
   const noGiveup = process.env.ND_NE_NO_GIVEUP === '1'
   const recoveryEnabled = process.env.ND_NE_RECOVER === '1' || noGiveup
+  const directedRetry = recoveryEnabled && process.env.ND_USE_NAV === '1' && process.env.ND_KNOWLEDGE === 'rsg'
   // Flags from the S3 simulator search (06.10), off by default — нужна ферма: ND_GRAPH_ECONOMY=1 needs the skills
   // bastionGold {ingots} and bastionMove in the campaign (S1); ND_GRAPH_RETRY_S — timed re-admission backoff (sim: 60–120 s beat 300 s).
   const registry = speedrunRegistry({ eyes: port.eyes, beds: port.beds, economy: process.env.ND_GRAPH_ECONOMY === '1',
@@ -35,6 +37,7 @@ export function createCampaignIntelligence(port: CampaignPort) {
     scoutBudgetMs: process.env.ND_OW_SCOUT_MS ? Number(process.env.ND_OW_SCOUT_MS) : undefined })
   const progressFor = (skill: string): Strategy['progressCondition'] => skill === 'scoutLava'
     ? (before, after) => Number(after.facts.lava_scout_views?.value ?? 0) > Number(before.facts.lava_scout_views?.value ?? 0)
+    : directedRetry && skill === 'piglinBarter' ? (before, after) => netherStageProgress('trade', before, after)
     : skill === 'netherTools' ? netherSupplyProgress : ['bastion', 'bastionSupply', 'piglinBarter', 'nether'].includes(skill)
     ? (before, after) => netherStageProgress(skill === 'nether' ? 'nether' : 'bastion', before, after) : undefined
   for (const strategy of registry.all()) {
@@ -47,6 +50,9 @@ export function createCampaignIntelligence(port: CampaignPort) {
       (before.position && after.position && Math.hypot(after.position.x-before.position.x, after.position.y-before.position.y, after.position.z-before.position.z) >= 8) ||
       (before.facts.nether_tools_ready?.value !== true && after.facts.nether_tools_ready?.value === true) || before.threatLevel !== after.threatLevel)
   if (recoveryEnabled) for (const strategy of registry.all()) {
+    // The trade producer already reopens on new stock, a new site or a visible adult.
+    // Exploring unrelated terrain must not erase the cost of a fruitless visit.
+    if (directedRetry && strategy.skill === 'piglinBarter') continue
     // ND_GRAPH_TOOLS_PRICE (graph sr27): a failed resupply reopens only when what it fetches changed — supplies in the bag
     // (netherSupplyImproved) or stems came into view; walking 8 blocks reopened a blind stem hunt every turn (sr27-graph-B2: 176 turns).
     if (process.env.ND_GRAPH_TOOLS_PRICE === '1' && strategy.skill === 'netherTools') {
@@ -82,15 +88,20 @@ export function createCampaignIntelligence(port: CampaignPort) {
   const stageBySkill: Record<string, string> = { enterNether: 'nether', enterEnd: 'dragon', leaveNether: 'eyes', findFortress: 'nether', findBastions: 'bastion',
     piglinBarter: 'bastion', ruinedPortal: 'cast', portalKit: 'iron', scoutStructures: 'iron', scoutLava: 'cast', deepLavaCast: 'cast', heal: 'food', eatFood: 'food', prepareBread: 'food', structureIron: 'iron' }
   function stageFor(strategy: Strategy): string { return stageBySkill[strategy.skill] ?? strategy.skill }
-  function wrapStrategy(strategy: Strategy, stage?: CampaignStage): CampaignStage {
+  function wrapStrategy(strategy: Strategy, stage?: CampaignStage, recovery = false): CampaignStage {
     let outcome: SkillOutcome | undefined
+    let verified = false
     return {
       name: stage?.name ?? strategy.id,
       ...(process.env.ND_OW_PAUSE_CAUSE === '1' ? { pauseKey: strategy.id } : {}),
       needed: stage?.needed ?? (() => outcome !== 'SUCCESS'), ready: stage?.ready ?? (() => true), defer: stage?.defer ?? (() => false),
       done: () => outcome === 'SUCCESS' && (stage ? stage.done() : true),
       progressed: () => outcome === 'SUCCESS' || outcome === 'PARTIAL', interrupted: () => outcome === 'INTERRUPTED',
+      // The director prices a failed producer and reopens it when its own conditions change.
+      // Several producers can share one physical stage (trade, mine, survey).
+      retryHandled: () => verified,
       run: async () => {
+        verified = false
         const observed = await environment.observe()
         if (!observed.alive || observed.threatLevel >= 2) {
           outcome = 'INTERRUPTED'
@@ -98,6 +109,10 @@ export function createCampaignIntelligence(port: CampaignPort) {
           return
         }
         outcome = (await director.run(strategy, observed)).outcome
+        // verify уже отличил прерывание от серии без прогресса (FAILURE).
+        // Повторная проверка в цикле после снятия угрозы теряла это различие.
+        verified = (observed.dimension === 'overworld' && outcome === 'INTERRUPTED') ||
+          (directedRetry && !recovery && observed.dimension === 'the_nether')
       }
     }
   }
@@ -107,7 +122,7 @@ export function createCampaignIntelligence(port: CampaignPort) {
       preconditions: state => state.alive && stage.ready() && !stage.defer() && recoveryAllowed(stage, state), expectedEffects: {},
       estimateCost: () => 1200, estimateRisk: () => 0.02, timeoutMs: 900000, successCondition: () => stage.done(), progressCondition: progressFor(stage.name),
       ...(recoveryEnabled && ['nether', 'bastion', 'pearls'].includes(stage.name) ? { retryCondition: physicalRetry } : {}) })
-    return wrapStrategy(registry.get(id)!, stage)
+    return wrapStrategy(registry.get(id)!, stage, true)
   }
   function recoveryAllowed(stage: CampaignStage, state: WorldState): boolean {
     if (stage.name !== 'iron' || state.dimension !== 'overworld' || state.facts.portal?.value === true) return true
@@ -139,8 +154,9 @@ export function createCampaignIntelligence(port: CampaignPort) {
       const allowed = blockedNames.size > 0 || owPause ? new Set(registry.all().filter(permitted).map(candidate => candidate.id)) : undefined
       const desired = director.decide(before, allowed, rootExcluded.size > 0 ? { rootExcluded } : {})
       let strategy = desired.steps[0]
-      if (!strategy && activeRecovery && blockedNames.size) {
-        const excluded = new Set(registry.all().filter(candidate => !allowed!.has(candidate.id) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
+      const exhausted = directedRetry && activeRecovery ? director.exhaustedStrategies() : []
+      if (!strategy && activeRecovery && (blockedNames.size || exhausted.length)) {
+        const excluded = new Set(registry.all().filter(candidate => !permitted(candidate) || unavailableDirectStage(candidate) || !director.canRun(candidate, before)).map(candidate => candidate.id))
         // W130/s5: у альтернативы всего один шаг. Выход за припасами уже
         // меняет измерение, а еда появится только на следующем шаге.
         const alternative = plan(registry, before, state => state.dimension === 'overworld' ||
@@ -191,6 +207,7 @@ export function createCampaignIntelligence(port: CampaignPort) {
       // The graph wraps mature skills incrementally; a ready legacy recovery can repair an unmodelled worn toolkit.
       const recovery = available.find(stage => {
         if (!recoveryAllowed(stage, before)) return false
+        if (exhausted.some(id => registry.get(id)?.skill === stage.name)) return false
         // Legacy recovery calls the same stage body: it cannot bypass a refused graph producer under another ID.
         if (owPause && (strategyPaused(`Recovery_${stage.name}`) ||
           registry.all().some(candidate => group(candidate) === stage.name && strategyPaused(candidate.id)))) return false

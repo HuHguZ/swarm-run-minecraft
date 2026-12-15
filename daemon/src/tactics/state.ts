@@ -10,7 +10,9 @@ export interface TacticalEnemy {
   threatening: boolean
   /** expected damage of one hit after our armor (combat-safety), when known */
   hit?: number
-  /** struck us in melee within 1.5 s but the eye ray misses it (S4d): known from damage_event, not seen */
+  /** Параметры известной атаки. Скрытая фаза и здоровье врага сюда не входят. */
+  attack?: { everyMs: number; range: number; chaseBps: number }
+  /** Только услышан или известен по недавнему урону. Сам звук не доказывает контакт. */
   unseen?: boolean
   /** a player the arena names as an enemy (watch_dangers): not striking us yet, but walks round a raised shield */
   foe?: boolean
@@ -30,8 +32,8 @@ export interface TacticalState {
   shield: boolean
   enemies: TacticalEnemy[]
   incomingProjectiles: number
-  /** Present only for the overworld shield policy; null means the visible shot/draw has ended. */
-  owGuard?: import('../ow-shield').GuardPoint | null
+  /** Видимый замах или снаряд. Известная цена пропуска учитывается до готовности защиты. */
+  owGuard?: (import('../ow-shield').GuardPoint & { preventableHp?: number }) | null
   /** Opt-in OW archers without a usable shield: HP exposed while closing to sword reach. */
   owRangedApproachHp?: number
   burning: boolean
@@ -39,6 +41,8 @@ export interface TacticalState {
   wither?: boolean
   poison?: boolean
   hungry?: boolean
+  /** Только готовка на месте даёт реген. Время печи и еды при спокойном обзоре. */
+  cookMs?: number
   lava: boolean
   lavaAhead?: boolean
   fireResistance: boolean
@@ -75,6 +79,8 @@ export interface TacticalState {
   water: boolean
   edible: boolean
   canFight: boolean
+  /** Близкий звук даёт повод насторожиться, но не цель для прицела. */
+  heardCloseHostile?: boolean
   contact: boolean
   shelter: 'BlockOff' | 'PillarUp' | 'DigDown' | 'Hide' | null
   niche?: boolean
@@ -84,8 +90,10 @@ export interface TacticalState {
   ghastEdge?: boolean
   /** Damage expected during the physically planned descent, before the shelter closes. */
   digDownCostHp?: number
-  /** Damage expected before the planned box or niche closes, including visible shooters. */
+  /** Damage expected before the planned box, niche or pillar is ready. */
   buildCostHp?: number
+  /** До защиты по текущему геометрическому плану, в игровых миллисекундах. */
+  shelterMs?: number
   protectedEncounter: boolean
   embedded?: boolean
   airborne?: boolean
@@ -105,9 +113,19 @@ export interface Candidate {
   id: ActionId
   score: number
   reason: string
+  /** До эффекта, а не до окончания RPC. Нет измеримой оценки — поля нет. */
+  exposure?: { ms: number; lossHp: number; readyAt: number }
 }
 
 export const hasObservedTarget = (state: TacticalState): boolean => state.enemies.some(enemy => enemy.threatening)
+// Одна граница непосредственного контакта в Minecraft и на стенде.
+let doctrine: typeof import('../flee').DOCTRINE
+export function inContactRange(enemy: Pick<TacticalEnemy, 'kind' | 'distance'>): boolean {
+  doctrine ??= (require('../flee') as typeof import('../flee')).DOCTRINE
+  return enemy.distance <= 4.5 || (doctrine[enemy.kind]?.range ?? 0) >= enemy.distance
+}
+export const visibleGuardTarget = (state: TacticalState): boolean =>
+  state.enemies.some(enemy => enemy.threatening && !enemy.unseen && enemy.distance <= 16)
 const FAST_WALKERS = /^(piglin|piglin_brute|zombified_piglin|hoglin|zoglin)$/
 // A nearby sealed niche breaks piglin sight without an exposed run - before melee: a piglin within reach strikes every
 // second through the build, and the shield duel answers it there (try-lab-ne-piglin 14.10: niche at 1.6 blocks, 12 -> 0 hp).
@@ -219,7 +237,7 @@ export function threatLevel(state: TacticalState): ThreatLevel {
   // So does a ghast in sight over a lethal drop behind the body (ghastEdge), when a box can go up: before its first fireball. With
   // no box the level stays - a run from nobody "escaped" at once and looped (c16-6-3 14.10).
   if (state.waterEscape || state.owGuard || state.polarBear || state.contact || state.netherHide || state.ghastEdge && state.shelter === 'BlockOff' || state.incomingProjectiles > 0 || state.burning && !state.fireResistance || !!(state.wither || state.poison) && state.edible && state.food < 20 || state.inWeb && !state.lava) return 2
-  if (foes.length || state.hungry && state.edible) return 1
+  if (foes.length || state.heardCloseHostile || state.hungry && state.edible) return 1
   return 0
 }
 
@@ -383,7 +401,7 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
     state.enemies.some(enemy => enemy.threatening && !enemy.player && /^(skeleton|stray|bogged|parched)$/.test(enemy.kind) && enemy.distance > 4.5)
   // Symmetric with DigDown: even after escapeExhausted (when buildReserve is skipped), a lethal BlockOff build
   // (buildCostHp >= health, e.g. zombie at d=1 during 1.5s box build at hp=4) must pay its HP cost so LastStand wins (W10-3).
-  const exhaustedBuildFactor = state.shelter === 'BlockOff' && state.buildCostHp !== undefined && buildReserve === undefined &&
+  const exhaustedBuildFactor = state.buildCostHp !== undefined && buildReserve === undefined &&
     state.escapeExhausted && !niche && !ghastBox && state.buildCostHp >= state.health ? 0 : 1
   const shelterScore = (ghastBox ? 130 : niche ? 110 : exposedBuild ? 60 : critical ? 120 : armed && !cheaperRangedCover && !unshieldedRangedCover ? 45 : 95) *
     (buildReserve === undefined ? 1 : Math.max(0, Math.min(1, buildReserve / 4))) *
@@ -401,14 +419,14 @@ export function candidates(state: TacticalState, level = threatLevel(state)): Ca
   // щит сбоку, а щит его не убивает (скамья try-ow2-duel: скелет у тела после убитого зомби, щит/коробка 8 → 0 хп за 12 с).
   const archerAtSword = process.env.ND_OW2_ARCHER_MELEE === '1' && !!state.owGuard && state.canFight && state.weapon &&
     state.enemies.some(enemy => enemy.id === state.owGuard!.id && !enemy.player && enemy.distance <= 3.5)
-  const hasThreateningFoe = state.enemies.some(enemy => enemy.threatening && enemy.distance <= 16)
+  const hasThreateningFoe = visibleGuardTarget(state)
   // W17 (sim-fuzz speedrun-piglin-pack-no-gold): when another melee mob is actively pressuring us alongside an owGuard
   // shooter, standing still with a shield (110) must NOT outbid Flee (100) / refuge and get surrounded!
   const meleePackPressing = !!state.owGuard && (pressure > 0 || critical) &&
     state.enemies.some(enemy => enemy.threatening && !enemy.player && enemy.id !== state.owGuard!.id &&
       (enemy.distance <= 4.5 || FAST_WALKERS.test(enemy.kind) && enemy.distance <= fastRange))
   const onlyWitch = hasThreateningFoe && state.enemies.every(enemy => !enemy.threatening || enemy.kind === 'witch')
-  const shieldScore = archerAtSword ? 70 : meleePackPressing ? 55 : state.owGuard ? 110 : 80
+  const shieldScore = archerAtSword ? 70 : meleePackPressing && !state.owGuard?.preventableHp ? 55 : state.owGuard ? 110 : 80
   add('Shield', shieldScore, state.owGuard ? 'visible draw or incoming shot' : 'incoming threat', state.shield && !state.dangerousFall && !state.aerialCombat &&
     !(onlyWitch && !state.owGuard) &&
     (state.owGuard !== undefined ? !!state.owGuard : playerFoe ? state.incomingProjectiles > 0 && flankers <= 1 : (level === 1 && hasThreateningFoe) || state.incomingProjectiles > 0))

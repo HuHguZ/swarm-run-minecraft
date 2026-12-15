@@ -122,44 +122,6 @@ test('W167-1b: walkToward honors stopIf guard (pre-walk and mid-walk) and rodsAp
   assert.equal(typeof capturedOpts?.stopIf, 'function', 'rodsApproach must pass stopIf to walkToward when spawner is >32 bl. away')
 })
 
-test('W167-2: bastion approachSite closes 32..40 bl. dead zone for unrecognized blind bastion (!memo)', async () => {
-  const approachSrc = declSource(require.resolve('../src/bastion/run-approach'), 'approachSite')
-  let approachFarCalls = 0
-  const makeCtx = (): any => cjsContext({
-    Vec3,
-    log () {},
-    approachGold: () => [],
-    miningCycle: { needsKnownGoldApproach: () => true },
-    approachFar: async () => { approachFarCalls++; return undefined },
-    require: (p: string) => {
-      if (p === '.././nether-route') return { bruteSpots: () => [] }
-      if (p === '.././nether-cover') return { blind: () => true }
-      return require(p)
-    }
-  })
-
-  // Unrecognized bastion (!memo) at 37 bl. (s2 in w166-l25-ne-run!) -> MUST trigger approachFar!
-  const ctxBlind = makeCtx()
-  vm.runInNewContext(`${approachSrc}\nthis.approachSite = approachSite`, ctxBlind)
-  await ctxBlind.approachSite({
-    session: {}, p: {}, mode: 'both', memo: null,
-    rec: { x: 14, y: 79, z: 91 },
-    st: { pred: new Map(), sealedState: null },
-    bot: { entity: { position: new Vec3(16, 61, 59) } } // 37 bl. 3D from (14,79,91)
-  })
-  assert.equal(approachFarCalls, 1, 'unrecognized blind bastion at 37 bl. must run approachFar instead of hitting sealedSurvey >32 dead zone')
-
-  // Already recognized bastion (memo present, pred non-empty) at 37 bl. -> nearMemo=true, skips approachFar
-  approachFarCalls = 0
-  await ctxBlind.approachSite({
-    session: {}, p: {}, mode: 'both', memo: { starts: [{}] },
-    rec: { x: 14, y: 79, z: 91 },
-    st: { pred: new Map([['1,2,3', {}]]), sealedState: null },
-    bot: { entity: { position: new Vec3(16, 61, 59) } }
-  })
-  assert.equal(approachFarCalls, 0, 'recognized bastion with pred targets at 37 bl. should not re-run far approach')
-})
-
 test('W167-3: brute-shelter assessExit exits quiet 0-pickaxe hold after >=16s while staying safe if live brute is visible', () => {
   const src = declSource(require.resolve('../src/brute-shelter'), 'assessExit')
   let fakeNow = 100000

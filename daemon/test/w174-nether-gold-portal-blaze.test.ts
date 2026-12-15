@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 'use strict'
 import test = require('node:test')
 import assert = require('node:assert/strict')
@@ -62,7 +63,6 @@ test('W174-1: bastion approach crosses outer ridge (>48 bl.) in gold, closes in 
 })
 
 test('W174-2: sgRoute promotes unstable-floor stops up to 8 breach promos (2 stops after 1st) without burning S.fails quota (w173-l25 s4@31m)', async () => {
-  const routeSrc = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
   const pos = new Vec3(40, 45, 8)
   const bot: any = {
     health: 20,
@@ -82,25 +82,7 @@ test('W174-2: sgRoute promotes unstable-floor stops up to 8 breach promos (2 sto
     plan: async () => ({ ok: true, cost: 10, nodes: 10, start: pos, path: [{ kind: 'step', to: pos.offset(1, 0, 0), clear: [] }] }),
     execute: async () => ({ ok: false, done: 0, why: 'после копки пол хода 45,69,26 ненадёжен' })
   }
-  const ctx = cjsContext({
-    Vec3,
-    gameClock: { now: () => 100000, wall: { now: () => 100000 } },
-    planView: () => ({ cls: () => 1, dig: () => 1, forget () {} }),
-    mobs: () => [],
-    seesMob: () => false,
-    angerSet: () => [],
-    log () {},
-    xyz: (p: any) => p,
-    sleep: async () => {},
-    sealBody: async () => {},
-    hunker: async () => {},
-    downPillar: async () => false,
-    noteRouteStop () {},
-    routeRetryAt: () => 200000,
-    lowY: () => 33,
-    walkUnlessBrute: async () => ({ ok: true })
-  })
-  const sgRoute = vm.runInNewContext(`${routeSrc}; sgRoute`, ctx)
+  const sgRoute = miningRoute()
   const st: any = {
     breach: true, goldless: false, gold: new Map(), pred: new Map([['48,45,26', { pos: new Vec3(48, 45, 26), rank: 1 }]]),
     skip: new Map(), lastBreak: 0

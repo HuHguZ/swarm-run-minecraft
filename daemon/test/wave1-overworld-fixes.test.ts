@@ -7,9 +7,9 @@ const Vec3: typeof import('vec3').Vec3 = require('vec3')
 import { structureWorth } from '../src/campaign/structure-value'
 import { castHazard } from '../src/fauna/basics'
 import { castPortal } from '../src/cast/portal'
-import { pour, scoop } from '../src/cast/bucket'
+import { landing, pour, scoop } from '../src/cast/bucket'
 import { castCell as castCell1 } from '../src/cast1/cell'
-import { geom1 } from '../src/cast1/geometry'
+import { cells, geom1 } from '../src/cast1/geometry'
 import { flintGrind } from '../src/flint-grind'
 import { place } from '../src/actions/place'
 import { digDown } from '../src/actions/dig-down'
@@ -258,70 +258,58 @@ test('P0-O3: scoop() refuses blind click fallback when scoopAim is blocked by a 
   assert.equal(activated, 0, 'scoop must refuse when scoopAim is null instead of blind-clicking')
 })
 
-test('P0-O3: cast1/cell waits up to 450ms for delayed 250ms lava->obsidian solidification without losing water bucket', async () => {
-  const g = geom1(new Vec3(0, 65, 0), 'x', 1)
-  const cellPos = g.at(0, -1)
-  const waterPos = g.F(0, -1)
-  const lavaSrc = g.H(0, -1)
-  const blocks = new Map<string, any>()
-  const k = (p: any) => `${p.x},${p.y},${p.z}`
-  blocks.set(k(cellPos), { name: 'air', position: cellPos, boundingBox: 'empty', shapes: [] })
-  blocks.set(k(waterPos), { name: 'air', position: waterPos, boundingBox: 'empty', shapes: [] })
-  blocks.set(k(lavaSrc), { name: 'lava', position: lavaSrc, metadata: 0, boundingBox: 'empty', shapes: [], getProperties: () => ({ level: 0 }) })
-  blocks.set(k(lavaSrc.offset(0, 1, 0)), { name: 'air', position: lavaSrc.offset(0, 1, 0), boundingBox: 'empty', shapes: [] })
-  const inv: Record<string, number> = { water_bucket: 1, bucket: 0, lava_bucket: 0 }
-  let step = 0
-  const bot: any = {
-    entity: { position: g.G(0, 0).offset(0.5, 0, 0.5), height: 1.8, eyeHeight: 1.62 },
-    heldItem: { name: 'water_bucket' },
-    inventory: { items: () => Object.entries(inv).filter(([, c]) => c > 0).map(([name, count]) => ({ name, count })) },
-    equip: async (it: any) => { bot.heldItem = it },
-    lookAt: async () => {},
-    world: {
-      raycast: (origin: any, dir: any) => {
-        // Return target ref with matching face for aimFor, null for scoopAim ray obstructions
-        const hitPos = origin.plus(dir.scaled(2)).floored()
-        return { name: 'stone', position: hitPos, face: 1, shapes: [[0, 0, 0, 1, 1, 1]] }
-      }
-    },
-    blockAt: (p: any) => blocks.get(k(p.floored())) || { name: 'stone', position: p.floored(), boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] },
-    activateItem: () => {
-      step++
-      if (step === 1) { // pour water
-        inv.water_bucket--; inv.bucket++
-        blocks.set(k(waterPos), { name: 'water', position: waterPos, metadata: 0, boundingBox: 'empty', getProperties: () => ({ level: 0 }) })
-      } else if (step === 2) { // scoop lava
-        inv.bucket--; inv.lava_bucket++
-        blocks.set(k(lavaSrc), { name: 'air', position: lavaSrc, boundingBox: 'empty' })
-      } else if (step === 3) { // pour lava -> obsidian forms after 220ms (> old 120ms timeout!)
-        inv.lava_bucket--; inv.bucket++
-        blocks.set(k(cellPos), { name: 'lava', position: cellPos, metadata: 0, boundingBox: 'empty', getProperties: () => ({ level: 0 }) })
-        setTimeout(() => {
-          blocks.set(k(cellPos), { name: 'obsidian', position: cellPos, boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] })
-        }, 220)
-      } else if (step === 4) { // scoop water back
-        inv.bucket--; inv.water_bucket++
-        blocks.set(k(waterPos), { name: 'air', position: waterPos, boundingBox: 'empty' })
+test('P0-O3: one bucket keeps its water through delayed obsidian and a displaced lava aim', async () => {
+  const World = (require('prismarine-world') as typeof import('prismarine-world').default)('1.21.11')
+  for (const displaced of [false, true]) {
+    const g = geom1(new Vec3(0, 65, 0), 'x', 1)
+    const cell = cells(g)[3], { c, w } = cell, src = g.I(0, -2)
+    const blocks = new Map<string, string>([[src.toString(), 'lava']])
+    for (const p of [c, w, src, g.G(0, 0)]) blocks.set(p.offset(0, -1, 0).toString(), 'stone')
+    blocks.set(cell.water[0][0].toString(), 'stone')
+    const world: any = new World().sync
+    world.getBlock = (p: any) => {
+      const position = p.floored()
+      const name = blocks.get(position.toString()) || 'air'
+      const solid = name === 'stone' || name === 'obsidian'
+      return { position, name, metadata: 0, boundingBox: solid ? 'block' : 'empty', shapes: solid ? [[0, 0, 0, 1, 1, 1]] : [] }
+    }
+    const position = g.G(0, 0).offset(.5, 0, .5)
+    const eye = position.offset(0, 1.62, 0)
+    let held = 'water_bucket', miss = displaced, angle: any
+    const poured: string[] = []
+    const bot: any = {
+      entity: { position, height: 1.8, eyeHeight: 1.62 }, world, blockAt: world.getBlock,
+      get heldItem () { return { name: held } },
+      inventory: { items: () => [{ name: held, count: 1 }] },
+      lookAt: async (target: any) => {
+        if (held === 'lava_bucket' && miss) { target = w.offset(.5, 0, .5); miss = false }
+        angle = target
+        const d = target.minus(eye)
+        bot.entity.yaw = Math.atan2(-d.x, -d.z)
+        bot.entity.pitch = Math.atan2(d.y, Math.hypot(d.x, d.z))
+      },
+      activateItem: () => {
+        if (held === 'bucket') {
+          const key = angle.floored().toString()
+          held = blocks.get(key) + '_bucket'
+          blocks.delete(key)
+          return
+        }
+        const key = landing(bot, angle)!.cell.toString()
+        const fluid = held.split('_')[0]
+        if (fluid === 'lava') poured.push(key)
+        blocks.set(key, fluid)
+        held = 'bucket'
+        if (fluid === 'lava' && key === c.toString()) setTimeout(() => blocks.set(key, 'obsidian'), 220)
       }
     }
-  }
-  const castMod = require('../src/cast')
-  const origAimFor = castMod._in.aimFor
-  const origScoopAim = castMod._in.scoopAim
-  castMod._in.aimFor = (_b: any, ref: any) => ref.offset(0.5, 1, 0.5)
-  castMod._in.scoopAim = (_b: any, cell: any) => cell.offset(0.5, 0.5, 0.5)
-  try {
-    const ox: any = {
-      session: { bot }, ctl: { aborted: false, onAbort: [] }, p: {}, bot,
+    const ox: any = { session: { bot }, ctl: { aborted: false, onAbort: [] }, p: {}, bot,
       t0: Date.now(), deadline: Date.now() + 10000, report: { cast: [], refills: 0, trace: [] },
-      g, h: 0, col: 0, pc: g.G(0, 0), used: new Set(), digKeys: new Set(), own: new Set(), support: new Map()
-    }
-    const r = await castCell1(ox, { c: cellPos, w: waterPos, water: [[waterPos.offset(0, -1, 0), new Vec3(0, 1, 0)]], lava: [[cellPos.offset(0, -1, 0), new Vec3(0, 1, 0)]] })
-    assert.equal(r.ok, true, `expected castCell to wait for 220ms obsidian solidification, got ${JSON.stringify(r)}`)
-    assert.equal(inv.water_bucket, 1, 'water bucket must be recovered cleanly')
-  } finally {
-    castMod._in.aimFor = origAimFor
-    castMod._in.scoopAim = origScoopAim
+      g, h: 0, col: 0, pc: g.G(0, 0), used: new Set(), digKeys: new Set(), own: new Set(), support: new Map() }
+    const result = await castCell1(ox, cell)
+    assert.equal(result.ok, !displaced, JSON.stringify(result))
+    assert.deepEqual(poured, [displaced ? src.toString() : c.toString()])
+    assert.equal(held, 'water_bucket')
   }
 })
 

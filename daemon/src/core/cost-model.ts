@@ -60,16 +60,16 @@ export function learnCosts(samples: Iterable<CostSample>, legacyRate?: number): 
 const aliases: Record<string, string[]> = {
   AcquireWood: ['wood'], AcquireStoneTools: ['stone'], FindFood: ['food'], GetWater: ['water'],
   MineIron: ['iron'], VillageIron: ['village'], ShipwreckIron: ['ship'], TreasureIron: ['treasure'],
-  // A strategy is priced by the work it actually runs: both portal casts run the campaign stage 'cast'. The route steps 'ruin'
-  // (only the chest: 512 ticks, 47/53) and 'castSky' are parts of the mapped route, not of these strategies (S8b 07.10).
-  LavaPoolPortal: ['cast'], RuinedPortal: ['cast'], EnterNether: ['enter', 'routeEnter'], PrepareNether: ['prep'],
+  // The mapped 'ruin' step (chest only) still does not cover the full RuinedPortal strategy.
+  RuinedPortal: ['cast'], EnterNether: ['enter', 'routeEnter'], PrepareNether: ['prep'],
   // No GetBlazeRods → 'nether': that legacy stage mixed empty Nether visits with rod farming (0 of 6 successes).
   BastionBarter: ['bastion'], HuntEndermen: ['pearls'], CraftEyes: ['eyes'],
   PrepareEnd: ['endkit'], FindStronghold: ['stronghold'], KillDragon: ['dragon'],
   MappedOverworldRoute: ['route'], MappedRouteEnter: ['routeEnter', 'enter']
 }
 export function modelFor(strategy: Strategy, state: WorldState, models: ReadonlyMap<string, CostModel>): CostModel | undefined {
-  for (const key of [strategy.id, ...(aliases[strategy.id] ?? [])]) {
+  const fallback = strategy.costAliases?.(state) ?? aliases[strategy.id] ?? []
+  for (const key of [strategy.id, ...fallback]) {
     for (const name of [contextKey(key, { dimension: state.dimension, health: state.health }), key]) {
       const model = models.get(name)
       if (model && model.samples >= 5 && model.medianTicks > 0) return model

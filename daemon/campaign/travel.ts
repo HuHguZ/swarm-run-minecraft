@@ -12,7 +12,7 @@ import { unclutter, ensurePick } from './kit'
 import { stageRun } from './stages/table'
 import { toSurface } from './underground'
 import { tryNetherPickRecovery } from './nether-trip'
-import { canCraftTableFromWood, maxSingleSpeciesPlanks } from '../src/campaign/nether-supply'
+import { pickCraftable } from '../src/campaign/nether-supply'
 import * as gameClock from '../src/game-clock'
 import * as path from 'path'
 const LEASH = 660
@@ -135,6 +135,17 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
     await refresh()
     return st
   }
+  // Один запрос до портала. Поиск разворотов и достижение промежуточных
+  // точек принадлежат Nav. Снабжение пересматриваем по результату всего пути.
+  if (fromWorld === 'the_nether' && report?.home && process.env.ND_USE_NAV === '1') {
+    if (died || !state.pos) return false
+    const r = await act('goto', { x: p.x, y: p.y, z: p.z, range, viaTrail: true,
+      descent: false, maxFallHp: 0, ironOk: ironOk(), timeoutSeconds: 150 })
+    await refresh()
+    if (died || dim() !== fromWorld || interrupted(r) || !state.pos || r.status !== 'done' || !r.detail?.arrived) return false
+    return Math.hypot(p.x - state.pos.x, p.z - state.pos.z) <= range &&
+      (!Number.isFinite(p.y) || Math.abs(p.y - state.pos.y) <= range)
+  }
   if (fromWorld === 'the_nether' && process.env.ND_NE_ROUTE === '1' && state.pos && Math.hypot(p.x - state.pos.x, p.z - state.pos.z) > range + 2 && !died) {
     const far = Math.hypot(p.x - state.pos.x, p.z - state.pos.z)
     const yKnown = typeof p.y === 'number'
@@ -227,7 +238,7 @@ async function goToward (p, range = 6, frKeep = 1, sealedFrom: number | null = n
       }
       const sideTarget = { x: Math.round(originPos.x + px * 24), y: Math.round(originPos.y), z: Math.round(originPos.z + pz * 24) }
       log(`штрек упёрся в проём (${stopWhy}) — обходной закрытый штрек на 24 бл. к ${sideTarget.x},${sideTarget.z}`)
-      const sideRes = await act('nether_tunnel', { x: sideTarget.x, y: sideTarget.y, z: sideTarget.z, radius: 4, ironOk: ironOk(), timeoutSeconds: 180 })
+      const sideRes = await act('nether_tunnel', { x: sideTarget.x, y: sideTarget.y, z: sideTarget.z, radius: 4, cover: true, ironOk: ironOk(), timeoutSeconds: 180 })
       await refresh()
       if (died || dim() !== fromWorld) return false
       if (interrupted(sideRes)) { log('обходной штрек прерван — возвращаю управление для нового наблюдения'); return false }
@@ -700,8 +711,19 @@ async function walkHomeFromNether () {
   if (!known.netherPortal && home) log(`«портал (ад)» в памяти нет — иду к ${home.x},${home.z} (портал верхнего мира / 8)`)
   // S1e: далеко до своего портала, а обсидиан и огниво при себе — новый портал на месте дешевле пешего хода по Аду (цена, nether-pause.exitChoice).
   if (home && state.pos && process.env.ND_EXIT_LOCAL !== '0') {
+    let route
+    if (process.env.ND_USE_NAV === '1' && Number.isFinite(home.y)) {
+      // Данные о следе остаются в демоне. Решение об уходе пересчитываем
+      // после каждого нового наблюдения, старый расчёт при сбое RPC не берём.
+      const previous = sit
+      const before = tacticalRevision
+      const fresh = await sense({ priceHome: { x: home.x, y: home.y, z: home.z } })
+      if (died || dim() !== 'the_nether' || !state.pos) return !died && dim() === 'overworld'
+      if (before !== tacticalRevision || fresh?.inLava || fresh?.onFire) return false
+      if (fresh !== previous) route = fresh?.homeRoute
+    }
     const dy = Number.isFinite(home.y) && Number.isFinite(state.pos.y) ? home.y - state.pos.y : 0
-    const ch = require('../src/campaign/nether-pause').exitChoice({ homeDistance: Math.hypot(home.x - state.pos.x, dy, home.z - state.pos.z), obsidian: have('obsidian'), lighter: !!lighter() })
+    const ch = require('../src/campaign/nether-pause').exitChoice({ homeDistance: Math.hypot(home.x - state.pos.x, dy, home.z - state.pos.z), route, obsidian: have('obsidian'), lighter: !!lighter() })
     log(`выход: ${ch.why}`)
     if (ch.build) {
       if (await buildLocalExitPortal()) return true
@@ -717,7 +739,7 @@ async function walkHomeFromNether () {
   // W166 + W201 (w200-l3 s1@87.0м: на hp=1 с blaze_rod×1 пошёл в открытый retrace/goto → фаербол):
   // пропускаем retrace при hp<=4, под толпой врагов (foes>=3 или threat>=2) или после недавнего простоя.
   const retraceUnsafe = (state.health ?? 20) <= 4 || (sit.foes ?? 0) >= 3 || (state.tactics?.threatLevel ?? 0) >= 2
-  if (process.env.ND_BLZ_RETRACE === '1' && known.netherPortal && state.pos && !retraceUnsafe && !retraceRecentlyStalled &&
+  if (process.env.ND_USE_NAV !== '1' && process.env.ND_BLZ_RETRACE === '1' && known.netherPortal && state.pos && !retraceUnsafe && !retraceRecentlyStalled &&
       (!have(/_pickaxe$/) || have(/^(blaze_rod|blaze_powder|ender_pearl|ender_eye)$/) > 0) && Math.hypot(home.x - state.pos.x, home.z - state.pos.z) > 16) {
     // W147/4 (r1/s4: retrace через лаву → escape_fire budget → DIED): не возвращаться по своему следу через лаву.
     // тело в лаве — спасаться и не продолжать retrace по лавовому следу; пешком к порталу безопаснее, чем жечь
@@ -811,14 +833,21 @@ async function walkHomeFromNether () {
   }
   // W194 + W196: если без кирки уже несём готовый рецепт в рюкзаке (верстак / 4 доски одной породы + палки / 2 доски одной породы + алмаз/железо/камень) —
   // крафтим кирку МГНОВЕННО до пешего goToward по обрывам!
-  const carryTableHome = have('crafting_table') > 0 || canCraftTableFromWood(state.inventory || {}, have('stick') >= 2 ? 0 : 2)
-  const carrySticksHome = have('stick') >= 2 || maxSingleSpeciesPlanks(state.inventory || {}) >= 2
-  const carryHeadHome = have('diamond') >= 3 || have('iron_ingot') >= 3 || have(/^(blackstone|cobblestone|cobbled_deepslate)$/) >= 3
   if (!died && dim() === 'the_nether' && !have(/^(stone|iron|diamond|netherite)_pickaxe$/) &&
-      carryTableHome && carrySticksHome && carryHeadHome && typeof tryNetherPickRecovery === 'function') {
+      pickCraftable({ dimension: dim(), health: state.health ?? 20, inventory: state.inventory || {}, pickSwings: 0 }) &&
+      typeof tryNetherPickRecovery === 'function') {
     await tryNetherPickRecovery().catch(() => null)
     await refresh()
     if (died || dim() !== 'the_nether') return !died && dim() === 'overworld'
+  }
+  // У навыка есть журнал входа и проверка видимой рамы. Передаём ему
+  // один бюджет пути и перехода. Высоту, след и подход выбирает Nav.
+  if (process.env.ND_USE_NAV === '1' && known.netherPortal && Number.isFinite(home?.y)) {
+    if (died || tacticalRevision !== walkRevision || sit.inLava || sit.onFire) return false
+    const ironOk = !nextBastion() || (process.env.ND_NE_STAY === '1' && pearlsNow() >= eyesWant()) ||
+      (!!have(/^(iron|diamond|netherite)_pickaxe$/) && !have(/^(wooden|stone|golden)_pickaxe$/))
+    await act('portal', { mode: 'enter', viaTrail: true, ironOk, timeoutSeconds: 270 })
+    return !died && dim() === 'overworld'
   }
   // W171 (w170-l25 s1@y=124, s4@y=125, w170-l3 s4@y=123): если тело забралось высоко под потолок Ада (y>=96)
   // и портал сильно ниже (Δy>16) при наличии кирки — сначала безопасно спускаемся вниз до goToward.

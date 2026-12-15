@@ -137,75 +137,86 @@ async function eat (session, { item: name }: any = {}) {
   // 12 стейках, хп 13 → 6 → смерть). Сдаваться — только если его прервали во время еды.
   const ctl0 = session.current?.ctl
   const aborted0 = !!ctl0?.aborted
-  const stopped = () => !aborted0 && !!ctl0?.aborted
   const previous = bot.heldItem
   const { consumeInOffhand, restoreOffhand }: typeof import('../consumable-hands') = require('../consumable-hands')
   const offHand = consumeInOffhand(bot)
   const previousOff = bot.inventory.slots?.[45]
 
   const targetHandItem = () => (offHand ? bot.inventory?.slots?.[45] : bot.heldItem)
+  const { HAND_PRIORITY } = require('../tactics/hand-lock') as typeof import('../tactics/hand-lock')
+  const handLock: import('../tactics/hand-lock').HandLock | undefined = session.handLock
+  const lease = handLock?.claim('eat', 'consume', HAND_PRIORITY.CONSUME, EAT_WATCH_MS + 1000)
+  if (handLock && !lease) return { ate: null, note: 'рука занята', tried: food.name, food: Math.round(foodBefore) }
+  const ownsHand = () => !handLock || handLock.current() === lease
+  const stopped = () => (!aborted0 && !!ctl0?.aborted) || !ownsHand()
   let failure = null
+  let handBack = null
   try {
-    await bot.equip(food, offHand ? 'off-hand' : 'hand')
-    // W170 (w169-l3-fullrun s4@24.6m: held='stone_pickaxe' with offHand='shield' froze eat() for 4s under Skeleton -> DIED):
-    // if another task/reflex immediately swapped a tool/weapon into the target hand, re-equip once or fail fast (<0.5s).
-    const afterEquip = targetHandItem()
-    if (afterEquip && afterEquip.name !== food.name && !stopped()) {
-      const freshFood = mealItems(bot).find(i => i.name === food.name)
-      if (freshFood) await bot.equip(freshFood, offHand ? 'off-hand' : 'hand')
-      const retryHeld = targetHandItem()
-      if (retryHeld && retryHeld.name !== food.name) {
-        failure = { during: 'взять еду в руку', error: `в руке остался ${retryHeld.name} вместо ${food.name}` }
+    try {
+      await bot.equip(food, offHand ? 'off-hand' : 'hand')
+      // W170 (w169-l3-fullrun s4@24.6m: held='stone_pickaxe' with offHand='shield' froze eat() for 4s under Skeleton -> DIED):
+      // if another task/reflex immediately swapped a tool/weapon into the target hand, re-equip once or fail fast (<0.5s).
+      const afterEquip = targetHandItem()
+      if (afterEquip && afterEquip.name !== food.name && !stopped()) {
+        const freshFood = mealItems(bot).find(i => i.name === food.name)
+        if (freshFood) await bot.equip(freshFood, offHand ? 'off-hand' : 'hand')
+        const retryHeld = targetHandItem()
+        if (retryHeld && retryHeld.name !== food.name) {
+          failure = { during: 'взять еду в руку', error: `в руке остался ${retryHeld.name} вместо ${food.name}` }
+        }
       }
+    } catch (err) {
+      failure = describeFailure(err, 'взять еду в руку')
     }
-  } catch (err) {
-    failure = describeFailure(err, 'взять еду в руку')
-  }
 
-  if (!failure && !stopped()) {
-    let thrown = null
-    let handStolenSince = 0
-    let handStolenBy: string | null = null
-    const handStolen = () => {
-      const held = targetHandItem()
-      if (held && held.name !== food.name) {
-        if (!handStolenSince) handStolenSince = gameClock.now()
-        if (gameClock.now() - handStolenSince >= 400) { handStolenBy = held.name; return true }
+    if (!failure && !stopped()) {
+      let thrown = null
+      let handStolenSince = 0
+      let handStolenBy: string | null = null
+      const handStolen = () => {
+        const held = targetHandItem()
+        if (held && held.name !== food.name) {
+          if (!handStolenSince) handStolenSince = gameClock.now()
+          if (gameClock.now() - handStolenSince >= 400) { handStolenBy = held.name; return true }
+          return false
+        }
+        handStolenSince = 0
         return false
       }
-      handStolenSince = 0
-      return false
-    }
-    // Started, never awaited as the verdict: its rejection is only evidence.
-    const consuming = (offHand || food.name === 'honey_bottle' ? Promise.resolve().then(() => bot.activateItem(offHand)) : bot.consume()).then(() => null, err => { thrown = err })
-    // Only one rejection is allowed to cut the watch short. "Food is full" is
-    // refused before any packet leaves, so nothing can happen afterwards; every
-    // other rejection — the cancelled bite above especially — still leaves a
-    // meal in flight, and bailing on it would throw away a successful one.
-    const fed = await untilFoodRises(bot, foodBefore, EAT_WATCH_MS,
-      () => owned(food.name) < hadCount || stopped() || handStolen() || !!thrown && /food is full/i.test(String((thrown && thrown.message) || thrown)))
-    if (!fed && owned(food.name) >= hadCount) {
-      if (handStolenBy) {
-        try { bot.deactivateItem?.() } catch {}
-        failure = { during: 'съесть', error: `еду (${food.name}) сменили в руке на ${handStolenBy}` }
-      } else {
-        await consuming
-        failure = describeFailure(thrown, 'съесть') ||
-          { during: 'съесть', error: 'ошибки не было, но сытость не выросла за 4с' }
+      // Started, never awaited as the verdict: its rejection is only evidence.
+      const consuming = (offHand || food.name === 'honey_bottle' ? Promise.resolve().then(() => bot.activateItem(offHand)) : bot.consume()).then(() => null, err => { thrown = err })
+      // Only one rejection is allowed to cut the watch short. "Food is full" is
+      // refused before any packet leaves, so nothing can happen afterwards; every
+      // other rejection — the cancelled bite above especially — still leaves a
+      // meal in flight, and bailing on it would throw away a successful one.
+      const fed = await untilFoodRises(bot, foodBefore, EAT_WATCH_MS,
+        () => owned(food.name) < hadCount || stopped() || handStolen() || !!thrown && /food is full/i.test(String((thrown && thrown.message) || thrown)))
+      if (!fed && owned(food.name) >= hadCount) {
+        if (!ownsHand()) {
+          failure = { during: 'съесть', error: 'управление рукой передано' }
+        } else if (handStolenBy) {
+          try { bot.deactivateItem?.() } catch {}
+          failure = { during: 'съесть', error: `еду (${food.name}) сменили в руке на ${handStolenBy}` }
+        } else {
+          await consuming
+          failure = describeFailure(thrown, 'съесть') ||
+            { during: 'съесть', error: 'ошибки не было, но сытость не выросла за 4с' }
+        }
       }
     }
-  }
 
-  let handBack = null
-  if (offHand) {
-    try { bot.deactivateItem(); await restoreOffhand(bot, previousOff, food) } catch (err) { handBack = describeFailure(err, 'вернуть предмет во вторую руку') }
-  } else handBack = await restoreHand(bot, previous, food)
-  // Keep the remaining meal in the spendable bag, including a resumed stack
-  // left in the second hand by an earlier interrupted meal. Preserve new gear.
-  const remaining = bot.inventory.slots?.[45]
-  if (remaining && (remaining.name === food.name || remaining.name === previousOff?.name) &&
-      mcData.foodsByName[remaining.name] && !NOT_ACTUALLY_FOOD.test(remaining.name) && bot.inventory.emptySlotCount() > 0) {
-    try { await bot.unequip('off-hand') } catch (err) { handBack = describeFailure(err, 'вернуть остаток еды в рюкзак') }
+    if (ownsHand() && offHand) {
+      try { bot.deactivateItem(); await restoreOffhand(bot, previousOff, food) } catch (err) { handBack = describeFailure(err, 'вернуть предмет во вторую руку') }
+    } else if (ownsHand()) handBack = await restoreHand(bot, previous, food)
+    // Keep the remaining meal in the spendable bag, including a resumed stack
+    // left in the second hand by an earlier interrupted meal. Preserve new gear.
+    const remaining = bot.inventory.slots?.[45]
+    if (ownsHand() && remaining && (remaining.name === food.name || remaining.name === previousOff?.name) &&
+        mcData.foodsByName[remaining.name] && !NOT_ACTUALLY_FOOD.test(remaining.name) && bot.inventory.emptySlotCount() > 0) {
+      try { await bot.unequip('off-hand') } catch (err) { handBack = describeFailure(err, 'вернуть остаток еды в рюкзак') }
+    }
+  } finally {
+    if (lease) handLock.release(lease)
   }
   const foodAfter = bot.food ?? 0
   // Two independent witnesses, because either one alone can lie: the bar does

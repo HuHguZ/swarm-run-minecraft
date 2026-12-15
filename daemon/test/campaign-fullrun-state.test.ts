@@ -1,6 +1,7 @@
 import { declarationsOf } from './source-fixture'
 import { campaignTs, withSetters } from './campaign-source'
 import test from 'node:test'
+import { spareStickTarget } from '../src/campaign/nether-supply'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -107,11 +108,11 @@ test('entry cooking does not start under hostiles, without raw meat, or in the N
   assert.deepEqual(await enter({ ND_NETHER_COOK: '1' }, { interrupt: true }), ['cook'])
 })
 
-test('ND_OW_NETHER_STICKS: an iron pick from carried iron and eight sticks are crafted before the portal; off changes nothing', async () => {
-  for (const on of [true, false]) {
-    const inv: any = { iron_ingot: 1, raw_iron: 2, oak_log: 1, oak_planks: 2, stick: 1, cobblestone: 20 }
+test('portal prep funds the iron pick first and keeps enough wood to replace a lost table', async () => {
+  for (const [on, logs] of [[false, 1], [true, 1], [true, 2]] as const) {
+    const inv: any = { iron_ingot: 1, raw_iron: 2, oak_log: logs, oak_planks: 2, stick: 1, cobblestone: 20, crafting_table: 1 }
     const calls: string[] = []
-    const ctx: any = { state: { dimension: 'overworld', inventory: inv }, process: { env: on ? { ND_OW_NETHER_STICKS: '1' } : {} }, sit: { foes: 0 },
+    const ctx: any = { spareStickTarget, state: { dimension: 'overworld', inventory: inv }, process: { env: on ? { ND_OW_NETHER_STICKS: '1' } : {} }, sit: { foes: 0 },
       known: {}, died: false, strategyInterrupted: false, dim: () => 'overworld', have: quantity(inv), RAW: /^beef$/, lighter: () => true,
       owFastTrack: () => false, log: () => {}, refresh: async () => {}, shieldOn: () => true, goldOn: () => true, cook: async () => {},
       smeltAll: async (from, into, { max }) => { calls.push('smelt'); const n = Math.min(inv[from], max); inv[from] -= n; inv[into] += n },
@@ -121,8 +122,9 @@ test('ND_OW_NETHER_STICKS: an iron pick from carried iron and eight sticks are c
     run(declarationsOf(source, 'enterNether'), ctx)
     await ctx.enterNether()
     if (!on) { assert.deepEqual(calls, ['portal']); continue }
-    assert.deepEqual(calls, ['smelt', 'sticks2', 'iron_pickaxe', 'sticks8', 'portal'])
+    assert.equal(calls.at(-1), 'portal')
     assert.equal(inv.iron_pickaxe, 1)
-    assert.ok(inv.stick >= 8, `sticks ${inv.stick}`)
+    assert.equal(inv.oak_planks + 4 * inv.oak_log, 4)
+    assert.equal(inv.stick, logs === 1 ? 3 : 11)
   }
 })

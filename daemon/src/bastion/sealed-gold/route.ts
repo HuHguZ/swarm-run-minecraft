@@ -128,7 +128,13 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
       starts.push({ x: me.x, y: me.y, z: me.z, g: S.own.has(SL.keyV(me)) ? 0 : 4 })
     }
   }
-  tk.tgGoals = tk.tg.map(t => ({ t, rank: process.env.ND_BASTION_GOLD_EVIDENCE === '1' ? (t.rank || 0) : tk.minRank, g: SL.adjacentGoal(t.pos, view.cls), h: SL.manhattan(t.pos) }))
+  const priced = S.honest && process.env.ND_BASTION_FIRST_GOLD === '1'
+  const evidence: typeof import('../gold-evidence') = priced || tk.tg.some(t => t.confirmed) ? require('../gold-evidence') : null
+  const veins = evidence?.veinYields(tk.tg, priced ? k => st.pred.get(k)?.wall?.p ?? 1 : undefined)
+  tk.tgGoals = tk.tg.map(t => ({ t, rank: t.rank ?? tk.minRank, g: SL.adjacentGoal(t.pos, view.cls), h: SL.manhattan(t.pos),
+    yield: veins?.get(t.k) ?? (priced && t.chest ? st.chestSeen?.get(t.k)?.wall?.p : null) ?? 1 }))
+  // At a shared endpoint, take the confirmed block first. No additional walking is necessary.
+  tk.tgGoals.sort((a,b) => Number(!!b.t.confirmed) - Number(!!a.t.confirmed) || b.yield - a.yield)
   if (!st.predAll) st.predAll = [...st.pred.values()].map(v => ({ rank: v.rank || 0, pos: v.pos.clone() }))
   const xs = [...starts.map(s => s.x), ...tk.tg.map(t => t.pos.x)]
   const ys = [...starts.map(s => s.y), ...tk.tg.map(t => t.pos.y)]
@@ -162,42 +168,25 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     h: makeHFn(tk.tgGoals),
     targets: new Set(tk.tg.filter((t : any) => !t.chest).map(t => t.k)), vup: SL.fillerCount(bot) >= 6, vdown: !S.honest
   }
-  let r = S.forceBreach ? { ok: false, nodes: 0, why: { foreign: 1 } } as any : await SL.plan(planO)
+  // One frontier for visible and inferred gold. A closed vein can never win on its expected yield alone.
+  const objective = evidence && tk.tgGoals.some(q => q.yield !== tk.tgGoals[0].yield) ? evidence.miningObjective(tk.tgGoals) : null
+  const planForGold = async (options: typeof planO & Record<string, any>) => {
+    const route = await SL.plan({ ...options, objective })
+    if (objective && 'timedOut' in route && route.timedOut && !ctl.aborted && gameClock.now() < sg.until) return SL.plan(options)
+    if (objective && route.ok) {
+      const end = route.path.length ? route.path[route.path.length - 1].to : route.start
+      const goal = tk.tgGoals.find(q => q.g(end.x, end.y, end.z))
+      if (goal) log('штрек: цена подхода', { target: goal.t.k, seen: !!goal.t.confirmed, expected: goal.yield, cost: route.cost })
+    }
+    return route
+  }
+  let r = S.forceBreach ? { ok: false, nodes: 0, why: { foreign: 1 } } as any : await planForGold(planO)
   if (!r.ok && r.timedOut && tk.tgGoals.length > 12) {
     // W29 (w28-l25-ne-run s1: 71 цель в плане на ΔY=35 срывала план по timedOut и банила ВСЕ 71 цель на 10 мин):
     // сначала быстро планируем к 12 ближайшим целям без бана остальных (в пределах maxMs <= 250 по W8-1b).
     const nearGoals = tk.tgGoals.slice().sort((a, b) => a.h(me.x, me.y, me.z) - b.h(me.x, me.y, me.z)).slice(0, 12)
     const rNear = await SL.plan({ ...planO, goal: makeGoalFn(nearGoals), h: makeHFn(nearGoals), maxMs: 250 })
     if (rNear.ok) r = rNear
-  }
-  // Price the approach per remaining predicted block in a compact known cluster.
-  // Keep the existing path if the alternative is dearer or physically impossible.
-  if (process.env.ND_BASTION_FIRST_GOLD === '1' && S.honest && r.ok) {
-    const endpoint = r.path.length ? r.path[r.path.length - 1].to : r.start
-    const current = tk.tgGoals.find(q => q.g(endpoint.x, endpoint.y, endpoint.z))?.t
-    const groupKey = t => {
-      const v = st.pred.get(t.k), c = v?.wall
-      return c ? `${c.piece}|${c.r}|${c.t.x},${c.t.y},${c.t.z}` : t.k
-    }
-    const amount = t => tk.tg.filter(q => !q.chest && groupKey(q) === groupKey(t))
-      .reduce((n, q) => n + (st.pred.get(q.k)?.wall?.p ?? 1), 0)
-    const preferred = tk.tg.filter(t => !t.chest && /^(bridge\/bridge_pieces\/bridge|treasure\/entrances\/entrance_0)$/.test(st.pred.get(t.k)?.piece || ''))
-    const knownType = st.entryRoute?.start?.type
-    if (current && !current.chest && (knownType === 'bridge' || knownType === 'treasure') && preferred.length) {
-      const groups = new Map<string, any>()
-      for (const t of preferred) if (!groups.has(groupKey(t))) groups.set(groupKey(t), t)
-      for (const t of groups.values()) {
-        const goals = tk.tgGoals.filter(q => groupKey(q.t) === groupKey(t))
-        if (groupKey(current) === groupKey(t)) continue
-        const first = await SL.plan({ ...planO,
-          goal: (x,y,z) => goals.some(q => q.g(x,y,z)),
-          h: (x,y,z) => Math.min(...goals.map(q => q.h(x,y,z))) })
-        const price = first.ok ? first.cost / Math.max(1, amount(t)) : Infinity
-        const normal = r.cost / Math.max(1, amount(current))
-        log('штрек: цена первого золота', { piece: st.pred.get(t.k)?.piece, gold: amount(t), price, normal, ok: first.ok })
-        if (price < normal) { r = first; break }
-      }
-    }
   }
   // Вход из открытой пещеры: первая клетка в толще почти всегда касается воздуха пещеры сбоку (неровная стена), и
   let entryBreach = null
@@ -300,7 +289,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     const useMidBreach = !!(S.allowMidBreach && ((st.breach && midBreachSafe()) || safeGoldlessMid()))
     S.allowMidBreach = false
     if (useMidBreach) entryBreach = () => (st.breach ? midBreachSafe() : safeGoldlessMid())
-    let r2: any = await SL.plan({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: useMidBreach ? 24 : 8 })
+    let r2: any = await planForGold({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: useMidBreach ? 24 : 8 })
     if (!r2.ok && r2.timedOut && tk.tgGoals.length > 8) {
       const nearBreachGoals = tk.tgGoals.slice().sort((a, b) => a.h(me.x, me.y, me.z) - b.h(me.x, me.y, me.z)).slice(0, 6)
       const r2Near = await SL.plan({ ...planO, goal: makeGoalFn(nearBreachGoals), h: makeHFn(nearBreachGoals), ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: (ck, nk) => entryBreach(ck, nk), breachCost: useMidBreach ? 24 : 8, maxMs: 250 })
@@ -311,7 +300,7 @@ export async function sgRoute (sg: SealedRun, tk: SealTick): Promise<Turn> {
     const goldlessPiglinGuard = st.goldless && mobs(bot, 'piglin', 16).length > 0
     if (st.breach && !r2.ok && (r2.why?.foreign || 0) > 0 && !goldlessPiglinGuard) {
       entryBreach = () => true
-      const r3 = await SL.plan({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: () => true, breachCost: 24 })
+      const r3 = await planForGold({ ...planO, ...(entryOpen ? { openOk: entryOpen } : {}), breachOk: () => true, breachCost: 24 })
       if (r3.ok) r2 = r3
     }
     log('штрек: вход из открытого со вскрытием', { ok: r2.ok, nodes: r2.nodes, why: r2.ok ? undefined : r2.why, starts: starts.length, openOk: localOpen.size || undefined, from: inTunnel ? 'штрек' : 'снаружи' })

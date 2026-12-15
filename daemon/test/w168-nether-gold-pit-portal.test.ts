@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 'use strict'
 import test = require('node:test')
 import assert = require('node:assert/strict')
@@ -80,7 +81,6 @@ test('W168-1a: sealed.execute places 1-block support under hanging mv.floor befo
 })
 
 test('W168-1b: sealed-gold sgRoute descends to gold horizon after 2 unreliable-floor stops high above hoglin_stable', async () => {
-  const routeSrc = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
   const gameClock = require('../src/game-clock')
   const boreCalls: any[] = []
   const bot: any = {
@@ -102,37 +102,12 @@ test('W168-1b: sealed-gold sgRoute descends to gold horizon after 2 unreliable-f
     plan: async () => ({ ok: true, nodes: 10, cost: 10, start: { x: 60, y: 65, z: 43 }, path: [{ kind: 'flat', to: { x: 62, y: 65, z: 42 }, clear: [] }] }),
     execute: async () => ({ ok: false, why: 'пол хода 62,65,42 ненадёжен', done: 0 })
   }
-  const ctx: any = cjsContext({
-    gameClock,
-    Vec3,
-    log () {},
-    sleep: async () => {},
-    xyz: (p: any) => ({ x: p.x, y: p.y, z: p.z }),
-    mobs: () => [],
-    seesMob: () => false,
-    goals: { GoalBlock: class {} },
-    angerSet: () => [],
-    walkUnlessBrute: async () => ({ ok: true }),
-    burrow: async () => ({ ok: false }),
-    sealBody: async () => {},
-    hunker: async () => {},
-    routeRetryAt: (ms: number) => gameClock.now() + ms,
-    lowY: () => 33,
-    downPillar: async () => false,
-    noteRouteStop () {},
-    planView: () => ({ cls: () => 1, dig: () => 1, forget () {} }),
-    require: (p: string) => {
-      if (p === '../../nether-cover') return {
-        closedBore: async (_s: any, _c: any, aim: any, opts: any) => {
-          boreCalls.push({ aim, opts })
-          bot.entity.position = new Vec3(60.5, 51, 43.5)
-          return { ok: true, down: 14, moved: 2, dug: 28, placed: 4 }
-        }
-      }
-      return require(p)
-    }
-  })
-  vm.runInNewContext(`${routeSrc}\nthis.sgRoute = sgRoute`, ctx)
+  const sgRoute = miningRoute({ now: () => gameClock.now(),
+    closedBore: async (_s, _c, aim, opts) => {
+      boreCalls.push({ aim, opts })
+      bot.entity.position = new Vec3(60.5, 51, 43.5)
+      return { ok: true, down: 14, moved: 2, dug: 28, placed: 4 }
+    } })
 
   const S: any = {
     honest: true,
@@ -156,7 +131,7 @@ test('W168-1b: sealed-gold sgRoute descends to gold horizon after 2 unreliable-f
     tg: [{ k: '100,42,48', pos: new Vec3(100, 42, 48), chest: false, rank: 1 }],
     minRank: 1
   }
-  const turn = await ctx.sgRoute(sg, tk)
+  const turn = await sgRoute(sg, tk)
   assert.equal(turn, 'next')
   assert.equal(boreCalls.length, 1, '2nd badFloor stop at y=65 above y=42 gold must trigger closedBore descent')
   assert.ok(boreCalls[0].opts.descendFirst >= 6, 'closedBore must request downward descent toward gold horizon')

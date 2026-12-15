@@ -2,7 +2,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
-import { EventEmitter } from 'node:events'
 import { Vec3 } from 'vec3'
 import '../src/speedrun-defaults'
 import { campaign } from './campaign-fixture'
@@ -12,8 +11,7 @@ import { campaign } from './campaign-fixture'
 //    when a Piglin Brute is within 24 bl. or remembered nearby in honest sealed mode (w191-l25/s1@21.5m).
 // 2. W192-2: travel.ts returnFromNether refuses blind portal(enter) off a high cliff (y=79->74, dist=18) or at 40 bl.
 //    with 0 pickaxes (w191-l3/s1 & w191-l25/s2), while keeping portal(enter) at <=20 bl. on flat ground.
-// 3. W192-3: nether/walk.ts in Nether with 0 pickaxes at y>=65 clamps maxDropDown=1, canDig=false, restores movements,
-//    and aborts cleanly on HP drop >=4.
+// 3. W192-3: оба движка ходьбы проверяются в nav-nether-walk-contract.test.ts.
 // 4. W192-4: travel.ts returnFromNether at hp=4 without gold armor & 8 bl. from portal skips open flee(portalTrail),
 //    and uses closed nether_tunnel (tunnelMinDist=4) instead of open goto into Piglins (w191-l3/s3@49.7m).
 // 5. W192-5: nether-cover.ts coverHere sorts wall placement toward distant Blaze (18 bl.) first so line of fire
@@ -159,37 +157,6 @@ describe('Wave 192 Nether: Brute sealed entry, high-cliff portal guard, hp=4 hom
     const pCall = callsClose.find(x => x.method === 'portal')
     assert.ok(pCall, 'must still allow portal(enter) at <=20 bl. on flat ground')
     assert.equal(pCall?.params?.timeoutSeconds, 90, 'no-pick portal(enter) timeout must be capped at 90s')
-  })
-
-  it('W192-3: nether/walk.ts with 0 pickaxes at y=79 clamps maxDropDown=1, canDig=false and restores movements cleanly (w191-l3 s1)', async () => {
-    let seenMov: any = null
-    await withMockedModule('../src/nether/walk', {
-      '../worlds': { worldOf: () => 'the_nether' },
-      './dig': { sleep: async () => {}, bore: async () => ({ ok: false, moved: 0, dug: 0 }) },
-      '../movement': {
-        xyz: (p: any) => ({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) }),
-        stuckGuard: () => ({ promise: new Promise(() => {}), stop () {} }),
-        travelXZ: async () => ({ ok: false, error: 'blocked' }),
-        gotoPath: (bot: any) => {
-          seenMov = { ...bot.pathfinder.movements }
-          const p: any = Promise.reject(new Error('No path'))
-          p.cancel = () => {}
-          return p
-        }
-      }
-    }, async (walkMod) => {
-      const movements = { maxDropDown: 4, allowParkour: true, allowSprinting: true, allow1by1towers: true, canDig: true }
-      const bot: any = Object.assign(new EventEmitter(), {
-        health: 20,
-        entity: { position: new Vec3(19, 79, 10) },
-        inventory: { items: () => [{ name: 'netherrack', count: 64 }] },
-        pathfinder: { movements, setGoal () {} }
-      })
-      const res = await walkMod.walkToward({ bot }, { aborted: false, onAbort: [] }, new Vec3(1, 74, 7), Date.now() + 20000, { range: 2 })
-      assert.equal(res.ok, false)
-      assert.deepEqual(seenMov, { maxDropDown: 1, allowParkour: false, allowSprinting: false, allow1by1towers: false, canDig: false })
-      assert.deepEqual(movements, { maxDropDown: 4, allowParkour: true, allowSprinting: true, allow1by1towers: true, canDig: true })
-    })
   })
 
   it('W192-4: travel.ts returnFromNether at hp=4 without gold armor & 8 bl. from portal skips open flee and uses closed nether_tunnel (w191-l3 s3)', async () => {

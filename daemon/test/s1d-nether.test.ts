@@ -52,6 +52,24 @@ test('s1d: a lit portal far from the remembered own portal is foreign (7777… l
   assert.equal(notForeign({ cells: [new Vec3(-70, 63, 6), new Vec3(-70, 64, 6)] }, own), false)
 })
 
+test('портал из памяти задаёт направление, луч подтверждает каждую видимую клетку', () => {
+  const { Vec3 }: typeof import('vec3') = require('vec3')
+  const { findLitPortal }: typeof import('../src/nether') = require('../src/nether')
+  const remembered = new Vec3(2, 64, 0), visible = new Vec3(0, 64, 5)
+  const cells = [remembered, visible, visible.offset(1, 0, 0)]
+  let first = new Vec3(1, 64, 0)
+  const bot = {
+    entity: { position: new Vec3(.5, 64, .5) },
+    world: { raycast: () => ({ position: first }) },
+    findBlocks: ({ point }) => { assert.equal(point, undefined); return cells.slice() },
+    blockAt: p => ({ position: p, name: cells.some(c => c.equals(p)) ? 'nether_portal' : 'air' })
+  }
+  const find = () => findLitPortal(bot, { blocksByName: { nether_portal: { id: 90 } } }, 16, remembered)
+  assert.equal(find(), null)
+  first = visible
+  assert.deepEqual(find()?.cells, [visible])
+})
+
 test('s1d: the pit dump keeps stone for stone pickaxes ahead of netherrack (128 fill)', () => {
   const PG: typeof import('../src/bastion/predict-gold') = require('../src/bastion/predict-gold')
   const items = [['netherrack', 64], ['netherrack', 64], ['netherrack', 64], ['cobbled_deepslate', 64], ['cobblestone', 46]]

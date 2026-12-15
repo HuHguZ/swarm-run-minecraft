@@ -28,7 +28,7 @@ test('W32-1a: answerThreat and afterRefuge never open-fight Piglins in Nether wi
     'inSealedBurrow',
     'refugeRun',
     'afterRefuge',
-    'answerThreat'
+    'defenseOwnsBody', 'respondToThreat', 'answerThreat'
   )
   const calls: Array<{ method: string; params: any }> = []
   let hasGold = false
@@ -185,7 +185,7 @@ test('W32-2a: answerThreat boxes immediately vs unshielded Skeleton at hp<=8 whe
     'resetSealedBurrow',
     'inSealedBurrow',
     'refugeRun',
-    'answerThreat'
+    'defenseOwnsBody', 'respondToThreat', 'answerThreat'
   )
   const calls: Array<{ method: string; params: any }> = []
   const ctx: any = {

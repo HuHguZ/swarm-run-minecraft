@@ -85,6 +85,13 @@ export function maxSingleSpeciesPlanks(inventory: Record<string, number>): numbe
   for (const n of Object.values(planksBySpecies(inventory))) if (n > best) best = n
   return best
 }
+// Запасные палки стоит делать из досок сверх цены замены верстака.
+// Саму кирку всё равно куём из последней пары досок при доступном столе.
+export function spareStickTarget(inventory: Record<string, number>, want: number): number {
+  const sticks = inventory.stick || 0
+  const surplus = Math.max(0, maxSingleSpeciesPlanks(inventory) - 4)
+  return Math.min(want, sticks + 4 * Math.floor(surplus / 2))
+}
 export function canCraftTableFromWood(inventory: Record<string, number>, sticksNeeded = 0): boolean {
   if ((inventory?.crafting_table || 0) > 0) return true
   const bySpecies = planksBySpecies(inventory)
@@ -103,6 +110,24 @@ export function canCraftTableFromWood(inventory: Record<string, number>, sticksN
 const pick = (state: NetherSupplyState): boolean => quantity(state, /^(stone|iron|diamond|netherite)_pickaxe$/) > 0
 const diamond = (state: NetherSupplyState): number => quantity(state, /^diamond$/)
 const stone = (state: NetherSupplyState): number => quantity(state, /^(cobblestone|cobbled_deepslate|blackstone)$/)
+
+// Считаем только то, что можно превратить в головку кирки без печи или похода.
+// Самородки собираются девятками, блок распаковывается целиком. После крафта
+// заново читаем рюкзак — доступный рецепт не означает, что слитки уже получены.
+export function pickMaterials(inventory: Record<string, number>) {
+  const ingots = inventory.iron_ingot || 0
+  const fromNuggets = Math.floor((inventory.iron_nugget || 0) / 9)
+  const fromBlocks = (inventory.iron_block || 0) * 9
+  const missing = Math.max(0, 3 - ingots)
+  const iron = ingots + fromNuggets + fromBlocks
+  const rock = (inventory.cobblestone || 0) + (inventory.cobbled_deepslate || 0) + (inventory.blackstone || 0)
+  return {
+    iron,
+    convert: fromNuggets >= missing ? missing : fromBlocks ? 9 : 0,
+    stone: rock,
+    head: (inventory.diamond || 0) >= 3 || iron >= 3 || rock >= 3
+  }
+}
 
 // Дерево в Аду — на палки к новым киркам (доска = 2 палки = кирка) и на стол. С верстаком хватает 4 досок, палки — по ½
 // доски: ворота «8 досок» гоняли тело наверх ради двух досок (Full42 ≈35 игр. мин; Full45 06.10 — в 17 бл. от спавнера,
@@ -141,8 +166,7 @@ export function pickCraftable(state: NetherSupplyState, planksAvailable = wood(s
   const customPlanks = planksAvailable !== wood(state)
   const needSticks = quantity(state, /^stick$/) < 2
   const sticks = !needSticks || (customPlanks ? planksAvailable >= 2 : maxSingleSpeciesPlanks(state.inventory) >= 2)
-  const ironAvail = quantity(state, /^iron_ingot$/) + Math.floor(quantity(state, /^iron_nugget$/) / 9) + 9 * quantity(state, /^iron_block$/)
-  const head = diamond(state) >= 3 || ironAvail >= 3 || stone(state) >= 3
+  const { head } = pickMaterials(state.inventory)
   const table = quantity(state, /^crafting_table$/) > 0 || (
     customPlanks
       ? planksAvailable >= 4 + (needSticks ? 2 : 0)
@@ -199,11 +223,7 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
     let stemUnsafe = false
     // W201 (w200-l25 s1@23..75м, s4@34..75м: 0 кирок с iron_ingot×7 / cobblestone×45 → 52 мин в ReturnHomeForSupply):
     // при 0 кирок и готовой головке (железо/камень/алмаз >= 3) активно ищем и рубим 1–2 стебля РУКОЙ (до 3 попыток с расширением шага)!
-    const zeroPickCarryHead = !quantity(state, /_pickaxe$/) && (
-      diamond(state) >= 3 ||
-      (quantity(state, /^iron_ingot$/) + Math.floor(quantity(state, /^iron_nugget$/) / 9) + 9 * quantity(state, /^iron_block$/)) >= 3 ||
-      stone(state) >= 3
-    )
+    const zeroPickCarryHead = !quantity(state, /_pickaxe$/) && pickMaterials(state.inventory).head
     for (let attempt = 0; attempt < 2 && safe() && !woodEnough(); attempt++) {
       const missingWood = Math.max(required - wood(state), !speciesOk() ? 4 : 0)
       const res = await act('mine', { block: 'crimson_stem,warped_stem', count: Math.max(1, Math.ceil(missingWood / 4)), radius: zeroPickCarryHead ? 48 : 32, dry: true, timeoutSeconds: 45 })
@@ -295,30 +315,52 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
     await refresh()
     return stone(state) >= 3
   }
-  const ironAvailable = quantity(state, /^iron_ingot$/) + Math.floor(quantity(state, /^iron_nugget$/) / 9) + 9 * quantity(state, /^iron_block$/)
-  const hasCarryHead = diamond(state) >= 3 || ironAvailable >= 3 || stone(state) >= 3
+  const { iron: ironAvailable, head: hasCarryHead } = pickMaterials(state.inventory)
   const woodenPickNeeded = !quantity(state, /_pickaxe$/) && !hasCarryHead
   const tableNeed = quantity(state, /^crafting_table$/) ? 0 : 4
   const stickNeed = quantity(state, /^stick$/) >= 2 ? 0 : 2
   // W28 + W196: при наличии верстака (или 4 досок одной породы на верстак), камня/блэкстоуна/железа и >=2 досок на палки —
   // это уже готовый рецепт 2 каменных кирок (=262 взмаха!) без похода за стеблями и без ReturnHomeForSupply.
-  const carriedRecipe = hasCarryHead && wood(state) >= tableNeed + stickNeed &&
-    (tableNeed === 0 || canCraftTableFromWood(state.inventory, stickNeed))
+  const carriedRecipe = pickCraftable(state)
   // Готовый рецепт пополняет кирку сейчас (алмазная 1561 / железная 250 / каменная 131); дерево для следующей замены не задерживает этот крафт.
   const minCraftWood = tableNeed + stickNeed + (woodenPickNeeded ? 3 : 0)
   // W17B-2 + W30 + W201: at critical pick depletion (<20 swings or 0 picks) with a crafting_table OR carried pickaxe head (iron/stone>=3),
   // spend 2 stems (8 planks = table + 4 sticks = 2 full pickaxes!) immediately without +4 RESERVE gate!
   const emergencyNoPick = !pick(state) || state.pickSwings < 20
   const firstWood = (carriedRecipe || (emergencyNoPick && (tableNeed === 0 || hasCarryHead)) ? 0 : RESERVE) + minCraftWood
+  // Если железная кирка уже есть, одной каменной на оставшийся путь часто
+  // достаточно. Если на те же две палки железная заменит две каменных, это
+  // экономит и ручку, и ещё одну установку верстака.
+  let conversionFailed = false
+  const craftHead = async (target: number): Promise<boolean> => {
+    if (diamond(state) >= 3) return craft('diamond_pickaxe')
+    const stock = pickMaterials(state.inventory)
+    const high = quantity(state, /^(iron|diamond|netherite)_pickaxe$/) > 0
+    const savedSwings = Math.min(250, target - state.pickSwings) - 131
+    if (stock.iron >= 3 && (!high || stock.stone < 3 || savedSwings > 0)) {
+      if (stock.convert && !conversionFailed) {
+        conversionFailed = !(await craft('iron_ingot', stock.convert)) || quantity(state, /^iron_ingot$/) < 3
+      }
+      if (quantity(state, /^iron_ingot$/) >= 3) return craft('iron_pickaxe')
+    }
+    return stone(state) >= 3 && craft('stone_pickaxe')
+  }
   if (!(await ensureWood(firstWood, { needTable: tableNeed > 0 }))) {
     // W150 P4: безопасного дерева нет — фолбэк вместо бесконечного «откладываю до пополнения». Головку кирки
     // копаем из blackstone/stone (в Аду есть; #stone_tool_materials), палки/доски — принесённые; безопасный
     // поиск дерева уже в ensureWood (explore + goto + чёрный список небезопасных стеблей). Иначе честный
     // не-готов — вызывающий (nether.ts:611) решает возврат домой, а не тихое ожидание TreeSearch.
     if (await minePickHead()) await refresh()
+    // W207 (w206-l3 s4@79..101м: oak_planks×3 + stick×1 + crafting_table×1): до крафта кирки сначала докрафчиваем
+    // верстак/палки из принесённых досок, иначе craft('stone_pickaxe') падает при stick=1!
     if (pickCraftable(state)) {
-      const best = diamond(state) >= 3 ? 'diamond_pickaxe' : ironAvailable >= 3 ? 'iron_pickaxe' : 'stone_pickaxe'
-      if (await craft(best)) { await refresh(); if (netherToolsReady(state)) return result() }
+      if (!quantity(state, /^crafting_table$/) && canCraftTableFromWood(state.inventory, quantity(state, /^stick$/) < 2 ? 2 : 0)) {
+        await craft('crafting_table')
+      }
+      if (quantity(state, /^stick$/) < 2 && maxSingleSpeciesPlanks(state.inventory) >= 2) {
+        await craft('stick', 4)
+      }
+      if (await craftHead(260) && netherToolsReady(state)) return result()
     }
     return result(`инструменты не пополнены: безопасного дерева нет (досок ${planks(state)}, палок ${quantity(state, /^stick$/)}/2, stone ${stone(state)}/3) — копка головки не дала кирки; возврат домой или безопасный поиск дерева`)
   }
@@ -329,27 +371,13 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
     state.pickSwings < 100 && (ironAvailable < 3 || quantity(state, /^(iron|diamond|netherite)_pickaxe$/) > 0)
   const targetSwings = () => (bulkCarryRefill && stone(state) >= 3 && (quantity(state, /^stick$/) >= 2 || wood(state) >= RESERVE + 2)) ? 390 : 260
   for (let attempt = 0; attempt < 5 && safe() && (!pick(state) || state.pickSwings < targetSwings()); attempt++) {
-    // При восстановлении стола доски на первую партию палок уже учтены в том же рецепте.
-    const sticksBudgeted = attempt === 0 && tableNeed > 0 && carriedRecipe
-    const stickWoodNeed = (sticksBudgeted || diamond(state) >= 3 || (quantity(state, /^crafting_table$/) > 0 && hasCarryHead && (!pick(state) || state.pickSwings < 131))) ? 2 : RESERVE + 2
+    // Резерв — цена будущей замены стола. Не ищем его до готового рецепта:
+    // последняя пара досок при уже имеющемся столе даёт две рабочие ручки.
+    const head = pickMaterials(state.inventory).head
+    const stickWoodNeed = head || emergencyNoPick ? 2 : RESERVE + 2
     if (quantity(state, /^stick$/) < 2 && (!(await ensureWood(stickWoodNeed, { needSticks: true })) || !(await craft('stick', 4)))) break
-    if (diamond(state) < 3 && quantity(state, /^iron_ingot$/) < 3 &&
-      (!quantity(state, /^(iron|diamond|netherite)_pickaxe$/) || stone(state) < 3)) {
-      const missing = 3 - quantity(state, /^iron_ingot$/)
-      const nuggetIngots = Math.floor(quantity(state, /^iron_nugget$/) / 9)
-      const convert = nuggetIngots >= missing ? missing : quantity(state, /^iron_block$/) > 0 ? 9 : 0
-      // Переплавка самородков не вышла (s1-full48 06.10: «серверный рецепт для iron_ingot не совпал» ×4, 0/260 взмахов при
-      // 64 cobbled_deepslate — 20+ мин «пауза») — каменная кирка из того, что есть, а не конец пополнения.
-      if (convert && (!(await craft('iron_ingot', convert)) || quantity(state, /^iron_ingot$/) < 3) && stone(state) < 3) break
-    }
-    if (diamond(state) >= 3) {
-      if (!(await craft('diamond_pickaxe'))) break
-    } else if (!quantity(state, /^(iron|diamond|netherite)_pickaxe$/) && quantity(state, /^iron_ingot$/) >= 3) {
-      if (!(await craft('iron_pickaxe'))) break
-    } else if (stone(state) >= 3) {
-      if (!(await craft('stone_pickaxe'))) break
-    } else if (quantity(state, /^iron_ingot$/) >= 3) {
-      if (!(await craft('iron_pickaxe'))) break
+    if (head) {
+      if (!(await craftHead(targetSwings()))) break
     } else {
       // W28 (w27-l25-ne-run s1@18m & w27-l3 s3@65m): если кирка на последнем издыхании (<12 взмахов) или сломалась
       // прямо на первом ударе по блэкстоуну — скрафтить wooden_pickaxe и докопать этот же блэкстоун, а не идти в explore с пустыми руками!
@@ -398,7 +426,7 @@ export async function replenishNetherTools(port: NetherSupplyPort): Promise<Neth
             }
             throw err
           }
-          const exNoPath = /пути нет ни в одну из 8 сторон/.test(String(exRes?.detail?.note || exRes?.note || exRes?.error || ''))
+          const exNoPath = exRes?.detail?.stuck || exRes?.stuck || /пути нет ни в одну из 8 сторон/.test(String(exRes?.detail?.note || exRes?.note || exRes?.error || ''))
           if ((port.interrupted() || exRes?.status === 'interrupted' || exRes?.code === 'TACTICAL' || exNoPath) && mk && stone(state) <= previous) {
             failedMaterialExplores.set(mk, { fails: (tacRec?.fails || 0) + 1, until: port.now() + MATERIAL_TAC_TTL_MS })
           }

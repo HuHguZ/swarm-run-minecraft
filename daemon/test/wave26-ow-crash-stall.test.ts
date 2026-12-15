@@ -386,7 +386,7 @@ test('W26-5: craft refuses 3x3 table placement on timeoutSeconds < 10 but still 
 
 test('W26-6a: answerThreat stays inside sealed box at hp<=8 and passes stayIn:true on NO_FOOD refuge', async () => {
   const source = campaignTs()
-  const code = declarationsOf(source, 'ENV_DAMAGE', 'refugeRun', 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'answerThreat')
+  const code = declarationsOf(source, 'ENV_DAMAGE', 'refugeRun', 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'defenseOwnsBody', 'respondToThreat', 'answerThreat')
   const calls: Array<{ method: string; params: any }> = []
   const makeCtx = (sealed: boolean, hp: number) => {
     const ctx: any = {

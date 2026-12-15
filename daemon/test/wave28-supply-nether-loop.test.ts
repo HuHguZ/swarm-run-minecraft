@@ -6,7 +6,7 @@ import { transformSync } from 'esbuild'
 import { cjsContext } from './cjs-context'
 import { declarationsOf } from './source-fixture'
 import { campaignTs, withSetters } from './campaign-source'
-import { hasWoodForNetherPick, netherToolsReady, replenishNetherTools, type NetherSupplyState } from '../src/campaign/nether-supply'
+import { hasWoodForNetherPick, spareStickTarget, netherToolsReady, replenishNetherTools, type NetherSupplyState } from '../src/campaign/nether-supply'
 import { speedrunRegistry, dragonGoal } from '../src/core/speedrun'
 import { plan } from '../src/core/strategy'
 import { fact, amount } from '../src/core/world-state'
@@ -302,7 +302,7 @@ test('W28-5: enterNether crafts up to 2 stone_pickaxes from carried cobble+stick
     wooden_pickaxe: 1, cobblestone: 9, stick: 8, flint_and_steel: 1, crafting_table: 1
   }
   const ctx: any = {
-    process: { env: { ND_OW_NETHER_STICKS: '1' } },
+    process: { env: { ND_OW_NETHER_STICKS: '1' } }, spareStickTarget,
     died: false,
     strategyInterrupted: false,
     ironChestTried: false,

@@ -130,10 +130,22 @@ export async function aimClear (ox: OneCast, refs, expect) {
 }
 
 // Вода в ведро из любого источника рядом (своя в жёлобе, легла не туда — rt-L1 слот 8 «вода не видна за 1.2 с»).
-export async function regainWater (ox: OneCast) {
-  const { bot } = ox
+export async function regainWater (ox: OneCast, preferred?: any) {
+  const { bot, ctl } = ox
   if (cnt(ox, 'water_bucket')) return true
-  if (!cnt(ox, 'bucket')) return false
+  if (ctl.aborted || !cnt(ox, 'bucket')) return false
+  const take = async q => {
+    const b = bot.blockAt(q)
+    if (b?.name !== 'water' || C().levelOf(b) !== 0) return false
+    const aim = C().scoopAim(bot, q)
+    if (!aim) return false
+    await useAt(bot, aim, 'bucket', { ctl })
+    return !!cnt(ox, 'water_bucket')
+  }
+  // Новый обсидиан или сдвиг игрока меняют прицел. Свой источник
+  // проверяем первым с текущей позиции, уже после заливки.
+  if (preferred && await take(preferred)) return true
+  if (ctl.aborted || !cnt(ox, 'bucket')) return false
   const me = C().eyes(bot)
   const e = me.floored()
   const cand = []
@@ -141,18 +153,16 @@ export async function regainWater (ox: OneCast) {
     for (let dy = -5; dy <= 4; dy++) {
       for (let dz = -5; dz <= 5; dz++) {
         const q = e.offset(dx, dy, dz)
+        if (preferred && q.equals(preferred)) continue
         const b = bot.blockAt(q)
-        if (b && b.name === 'water' && C().levelOf(b) === 0) cand.push(q)
+        if (b?.name === 'water' && C().levelOf(b) === 0 && C().scoopAim(bot, q)) cand.push(q)
       }
     }
   }
   cand.sort((a, b) => a.offset(0.5, 0.5, 0.5).distanceTo(me) - b.offset(0.5, 0.5, 0.5).distanceTo(me))
   for (const q of cand.slice(0, 10)) {
-    const aim = C().scoopAim(bot, q)
-    if (!aim) continue
-    await useAt(bot, aim, 'bucket')
-    if (cnt(ox, 'water_bucket')) { tr(ox, `вода в ведро из ${q.x},${q.y},${q.z}`); return true }
-    if (cnt(ox, 'lava_bucket')) return false
+    if (ctl.aborted || !cnt(ox, 'bucket')) break
+    if (await take(q)) { tr(ox, `вода в ведро из ${q.x},${q.y},${q.z}`); return true }
   }
   return false
 }
@@ -170,7 +180,7 @@ export async function dumpLava (ox: OneCast) {
         for (const [ref, face] of [[q.offset(0, -1, 0), UP], ...SIDES4.map(v => [q.minus(v), v])]) {
           if (!solid(bot.blockAt(ref))) continue
           const aim = C().aimFor(bot, ref, face, q)
-          if (aim && await useAt(bot, aim, 'lava_bucket')) { tr(ox, `лава назад в озеро ${q.x},${q.y},${q.z}`); return true }
+          if (aim && await useAt(bot, aim, 'lava_bucket', { ctl: ox.ctl, expect: q })) { tr(ox, `лава назад в озеро ${q.x},${q.y},${q.z}`); return true }
         }
       }
     }

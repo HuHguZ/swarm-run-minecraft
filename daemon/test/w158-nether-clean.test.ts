@@ -14,9 +14,8 @@ import { cjsContext } from './cjs-context'
 import { declSource } from './source-fixture'
 
 // ---------------------------------------------------------------------------
-// 1. barter-model.ts: trade carried gold >= 8 promptly; < 8 at unsurveyed site mines
-// ---------------------------------------------------------------------------
-test('W158-1: barterPlan trades carried gold >= 8 at a rich bastion instead of forcing mine 99, while gold=1 at unsurveyed site mines', () => {
+// 1. Trading at an active site and paying to reach an unsurveyed site.
+test('W158-1: a trader at hand makes the carried gold usable before another mining visit', () => {
   const base: BarterState = {
     pearls: 0,
     required: 12,
@@ -25,12 +24,11 @@ test('W158-1: barterPlan trades carried gold >= 8 at a rich bastion instead of f
     delivery: 0.9,
     timing: DEFAULT_TIMING
   }
-  for (const carried of [8, 24, 44]) {
-    const dec = barterPlan({ ...base, gold: carried })
+  for (const carried of [1, 8, 24, 44]) {
+    const dec = barterPlan({ ...base, gold: carried, trader: { setupSeconds: 0 } })
     assert.equal(dec.action, 'trade', `carried ${carried} ingots must trade immediately, got ${dec.action}`)
     assert.equal(dec.batch, carried)
   }
-  // Scrap < 8 ingots at a found-but-unsurveyed bastion still picks mine (KNOWN_SITE_GOLD=153) over endermen/1-ingot stall
   const unsurveyed = BF.plan({
     pearls: 2,
     required: 12,
@@ -45,9 +43,8 @@ test('W158-1: barterPlan trades carried gold >= 8 at a rich bastion instead of f
 })
 
 // ---------------------------------------------------------------------------
-// 2. speedrun.ts: PiglinBarter >= 8 contract & ReturnHomeForSupply not trapped
-// ---------------------------------------------------------------------------
-test('W158-2: speedrun PiglinBarter requires gold >= 8 and ReturnHomeForSupply is not trapped by stacked surcharges', () => {
+// 2. Physical eligibility and supply recovery.
+test('W158-2: PiglinBarter takes one ingot and ReturnHomeForSupply remains available', () => {
   const reg = speedrunRegistry({ eyes: 12 })
   const barter = reg.get('PiglinBarter')!
   assert.ok(barter, 'PiglinBarter must exist')
@@ -71,9 +68,8 @@ test('W158-2: speedrun PiglinBarter requires gold >= 8 and ReturnHomeForSupply i
       }
     }, 0)
 
-  assert.equal(barter.preconditions(mkNether(1)), false, '1 ingot must not enable PiglinBarter')
-  assert.equal(barter.preconditions(mkNether(7)), false, '7 ingots must not enable PiglinBarter')
-  assert.equal(barter.preconditions(mkNether(8)), true, '8 ingots must enable PiglinBarter')
+  assert.equal(barter.preconditions(mkNether(0)), false)
+  assert.equal(barter.preconditions(mkNether(1)), true)
 
   // Toolless + foodless at a known bastion when AcquireNetherTools is exhausted must choose ReturnHomeForSupply
   const trapped = mkNether(0, { netherrack: 16 }, 14, 10, 0)
@@ -196,9 +192,9 @@ test('W158-5: sealedSurvey stops immediately beyond 32 bl. and never walks open 
 })
 
 // ---------------------------------------------------------------------------
-// 6. bastion/run.ts: tryBarter enforces >= 8 fresh / >= 24 between-mining and skips aggressive piglins
+// 6. A visible trader accepts a single ingot between mining visits.
 // ---------------------------------------------------------------------------
-test('W158-6: tryBarter enforces >= 8 ingots for fresh trade, >= 24 between mining, and skips aggressive piglins', async () => {
+test('W158-6: tryBarter uses a visible adult trader between batches and skips aggressive piglins', async () => {
   const src = declSource(require.resolve('../src/bastion/run'), 'tryBarter')
   const runCase = async (ingots: number, force: boolean, aggro: boolean, alreadyTraded = 0) => {
     let rounds = 0
@@ -232,11 +228,9 @@ test('W158-6: tryBarter enforces >= 8 ingots for fresh trade, >= 24 between mini
     return { ok, rounds, melted }
   }
 
-  assert.equal((await runCase(12, false, false)).ok, false, 'between mining (!force) requires >= 24 ingots')
-  assert.equal((await runCase(24, false, false)).ok, true, 'between mining (!force) trades at 24 ingots')
-  assert.equal((await runCase(5, true, false, 0)).ok, false, 'fresh forced trade requires >= 8 ingots')
-  assert.equal((await runCase(8, true, false, 0)).ok, true, 'fresh forced trade succeeds at 8 ingots')
-  assert.equal((await runCase(5, true, false, 16)).ok, true, 'continuing an active trade finishes remaining < 8 ingots')
+  assert.equal((await runCase(0, false, false)).ok, false)
+  assert.equal((await runCase(1, false, false)).ok, true)
+  assert.equal((await runCase(5, true, false)).ok, true)
   assert.equal((await runCase(24, true, true, 0)).ok, false, 'must skip aggressive piglins')
 })
 

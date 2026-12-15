@@ -2,15 +2,16 @@ import { ownsHuntCover } from '../../pearls/hunt-cover'
 import { isAlly } from '../../combat/ally-safety'
 import { hotSupport } from '../../pvp/lava-exit'
 // Тактика: типы порта Minecraft, снимок состояния для телеметрии, наблюдение угроз и выходов (observeTactics).
-import { S4D, digDownCost, boxBuildCost, threatLevel, sustainableFight, meleeReachable, type TacticalState, type TacticalEnemy, type Candidate, type ThreatLevel, type ControlOwner, type ActionId } from '../state'
+import { S4D, threatLevel, sustainableFight, meleeReachable, inContactRange, visibleGuardTarget, type TacticalState, type TacticalEnemy, type Candidate, type ThreatLevel, type ControlOwner, type ActionId } from '../state'
+import { cookForRegenMs, shelterCost } from '../rescue-primitives'
 import { lavaCapabilities, inLava, canQuenchLava, syncLavaClimbGoal } from '../lava-escape'
 import { createEmergencyEscape, lavaFallFloor } from '../../combat/emergency-escape'
 import { webBoatPlan } from '../web-boat'
 import { boatHopAvailable } from '../../combat/boat-hop'
 import { mountedBoatDry } from '../../combat/boat-placement'
 import { blastNear, actionableInstantBlasts, tntCharges, TNT_REACH } from '../blast'
-import { COMMANDED_ESCAPE } from '../commanded-escape'
-import { rangedGuard } from '../../ow-shield'
+import { COMMANDED_ESCAPE, surfacingIntent } from '../commanded-escape'
+import { RAISE_TICKS, rangedGuard } from '../../ow-shield'
 import * as clock from '../../game-clock'
 import * as locks from '../../reflex-lock'
 import * as survival from '../../survival'
@@ -21,7 +22,7 @@ import * as movement from '../../movement'
 import * as pick from '../../pick'
 import * as polarBear from '../../polar-bear'
 import * as actions from '../../actions'
-import { heardEntities } from '../../perception/senses'
+import { heardEntities, hearPoint } from '../../perception/senses'
 import type { Vec3 } from 'vec3'
 
 // Mineflayer plugins extend the bot/session at runtime; this is the protocol boundary.
@@ -33,10 +34,10 @@ export interface Episode { action: Candidate; at: number; hp: number; level: Thr
 // What the arbiter saw when it chose (telemetry, farm/analysis/tactics-report): enough to replay a death on the stress stand.
 export function stateSnapshot(state: TacticalState, bot?: MinecraftEntity): Record<string, unknown> {
   const flags = ['lava', 'burning', 'hotFloor', 'wither', 'poison', 'hungry', 'fireResistance', 'explosion', 'dangerousFall', 'inWater', 'waterCeilingBlocked', 'drowning', 'criticalAir', 'waterEmergency', 'waterEscape', 'inWeb', 'inCloud', 'endermanExposed', 'cover', 'escapeRoute', 'contact',
-    'canFight', 'weapon', 'shield', 'edible', 'water', 'embedded', 'airborne', 'lavaAhead', 'lavaEscapePending', 'escapeExhausted',
+    'canFight', 'heardCloseHostile', 'weapon', 'shield', 'edible', 'water', 'embedded', 'airborne', 'lavaAhead', 'lavaEscapePending', 'escapeExhausted',
     'piglinWitnesses', 'protectedEncounter', 'niche', 'netherHide', 'ghastEdge', 'pearlEscape', 'flightEscape', 'fireResistancePotion'] as const
   return { ...(bot ? { body: (require('../../gamedata') as typeof import('../../gamedata')).bodySnapshot(bot) } : {}), hp: Math.round(state.health * 10) / 10, food: state.food, armor: state.armor, blocks: state.blocks, shelter: state.shelter,
-    blast: state.blast ?? undefined, digDownCostHp: state.digDownCostHp, buildCostHp: state.buildCostHp, polarBear: state.polarBear ?? undefined, owGuard: state.owGuard, projectiles: state.incomingProjectiles || undefined, failed: state.failedEscapes?.length ? state.failedEscapes : undefined,
+    blast: state.blast ?? undefined, digDownCostHp: state.digDownCostHp, buildCostHp: state.buildCostHp, shelterMs: state.shelterMs, polarBear: state.polarBear ?? undefined, owGuard: state.owGuard, projectiles: state.incomingProjectiles || undefined, failed: state.failedEscapes?.length ? state.failedEscapes : undefined,
     on: flags.filter(flag => state[flag]),
     enemies: state.enemies.map(enemy => ({ id: enemy.id, kind: enemy.kind, unseen: enemy.unseen || undefined, d: Math.round(enemy.distance * 10) / 10, ...(enemy.threatening ? {} : { calm: true }),
       ...(typeof enemy.hit === 'number' ? { hit: Math.round(enemy.hit * 10) / 10 } : {}) })) }
@@ -204,40 +205,53 @@ export function canopyNeededBlocks(bot: MinecraftEntity, feet: Vec3): number {
   return best
 }
 
-export const FLEE_SAFE_DISTANCE = 17
+export { FLEE_SAFE_DISTANCE } from '../rescue-primitives'
 export const EXHAUSTION_HOLD_MS = 400
 export const FIGHT_RECOVERY_HP = 4
 export const IDLE_COOLED = new Set<ActionId>(['Fight', 'LastStand', 'Hide', 'Heal', 'BlockOff', 'PillarUp', 'DigDown'])
 
 interface UnreachableContact { entity: MinecraftEntity; dimension: string; facts: string }
-function contactFacts(bot: MinecraftEntity, entity: MinecraftEntity): string {
+function contactFacts(bot: MinecraftEntity, entity: MinecraftEntity, route = exitsNear(bot).signature): string {
   const tools = bot.inventory.items().filter((item: MinecraftEntity) => /_(sword|axe|pickaxe|spear)$|^trident$|^mace$/.test(item.name) &&
     (itemTools ??= (require('../../items') as typeof import('../../items'))).usesLeft(item) >= 4)
     .map((item: MinecraftEntity) => item.name + ':' + JSON.stringify(item.enchants || []))
-  return [bot.entity.position.floored(), entity.position.floored(), exitsNear(bot).signature, [...new Set(tools)].sort().join(',')].join('|')
+  return [bot.entity.position.floored(), entity.position.floored(), route, [...new Set(tools)].sort().join(',')].join('|')
 }
 export function rememberUnreachable(session: MinecraftSession, entity: MinecraftEntity): void {
-  if (!entity || entity.isValid === false) return
+  if (!entity?.position || entity.isValid === false || !pick.aim(session.bot, entity, { range: 16 })?.point) return
   const entries: Map<number, UnreachableContact> = session._ndUnreachable ||= new Map()
   const bot = session.bot, dimension = String(bot.game?.dimension || '')
   for (const [id, entry] of entries) if (bot.entities[id] !== entry.entity || entry.entity.isValid === false || entry.dimension !== dimension) entries.delete(id)
   entries.set(entity.id, { entity, dimension, facts: contactFacts(bot, entity) })
 }
-function unreachableContact(session: MinecraftSession, entity: MinecraftEntity): boolean {
+function unreachableContact(session: MinecraftSession, entity: MinecraftEntity, visibleRoute?: string): boolean {
   const entries: Map<number, UnreachableContact> | undefined = session._ndUnreachable
   const entry = entries?.get(entity.id), bot = session.bot
   if (!entry) return false
   if (entry.entity !== entity || entity.isValid === false || entry.dimension !== String(bot.game?.dimension || '')) { entries!.delete(entity.id); return false }
   // Hidden movement is not new information about the failed contact.
-  if (!pick.aim(bot, entity, { range: 16 })?.point) return true
-  if (entity.position.distanceTo(bot.entity.position) <= 4 || contactFacts(bot, entity) !== entry.facts) { entries!.delete(entity.id); return false }
+  if (visibleRoute === undefined && !pick.aim(bot, entity, { range: 16 })?.point) return true
+  if (pick.canHit(bot, entity) || contactFacts(bot, entity, visibleRoute) !== entry.facts) { entries!.delete(entity.id); return false }
   return true
+}
+
+// Одни и те же видимые противники для выбора укрытия, проверки высоты и спуска.
+// Со столба линия взгляда меняется, поэтому не держим старый список сущностей.
+export function netherWalkers(session: MinecraftSession): MinecraftEntity[] {
+  const bot = session.bot
+  const brutes = process.env.ND_BRUTE_GUARD === '1'
+  return (guard.meleeFoes(bot, brutes ? 16 : 12) as MinecraftEntity[]).filter(entity =>
+    !/^(blaze|magma_cube)$/.test(entity.name || '') &&
+    (entity.position.distanceTo(bot.entity.position) <= 12 || brutes && entity.name === 'piglin_brute') &&
+    !unreachableContact(session, entity) && !!pick.aim(bot, entity, { range: 16 })?.point)
 }
 
 export interface TacticalSnapshot {
   threatLevel: ThreatLevel
   action: string | null
   owner: ControlOwner
+  /** Исполнитель уже получил управление и ещё не отпустил его. */
+  active: boolean
   replanRevision: number
   requireObservation: boolean
   state: TacticalState | null
@@ -287,11 +301,10 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   }
   // A piglin with an attack target (mob_flags, no gold on us) is a threat on sight, not on its first strike: the shield needs
   // 5 ticks, and a fight that began at 2 blocks took the first 8 hp before it every time (try-lab-ne-piglin 14.10).
-  // A failed contact is retried after a changed visible stance, route or tool, or on arrival at the body.
-  const unreachable = (entity: MinecraftEntity) => unreachableContact(session, entity)
+  const ground = exitsNear(bot)
   const angry: MinecraftEntity[] = /nether/.test(dimension) && process.env.ND_PIGLIN_SIGHT !== '0'
-    ? (guard.meleeFoes(bot, 12) as MinecraftEntity[]).filter(entity => /^(piglin|zombified_piglin)$/.test(entity.name || '') && !unreachable(entity) && !!pick.aim(bot, entity, { range: 16 })?.point) : []
-  const inspected = safety.inspect(bot, { target: target ?? (attacker && !unreachable(attacker) ? attacker : null) ?? angry[0] ?? null })
+    ? (guard.meleeFoes(bot, 12) as MinecraftEntity[]).filter(entity => /^(piglin|zombified_piglin)$/.test(entity.name || '') && !!pick.aim(bot, entity, { range: 16 })?.point) : []
+  const inspected = safety.inspect(bot, { target: target ?? attacker ?? angry[0] ?? null })
   const hot = guard.hot(bot)
   const seen = new Set<number>()
   const enemies: TacticalEnemy[] = []
@@ -299,7 +312,7 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   // (the hurt tilt points at it) and hears it. A zombie the ray missed (at the body, past a block corner) left contact
   // with no foe: "unidentified attacker", CreateDistance 85 and 12 s of run with it hitting the back (s5c-g3-3: 19.5 ->
   // 8.2 -> death; live telemetry 06-07.10: 176 such runs, 8 deaths). Strikes still go only where pick.js sees it.
-  const MOBS = (require('../../assess') as typeof import('../../assess')).MOBS
+  const { MOBS, afterArmor, gearOf } = require('../../assess') as typeof import('../../assess')
   const struckMelee = S4D() && sameWorld && incident.sourceId != null && at - incident.at < 1500 && incident.byMob && /mob_attack/.test(String(incident.type || '')) ? incident.sourceId : null
   for (const threat of [...(inspected.threats || []), ...(hot ? [{ id: hot.e.id, distance: hot.e.position.distanceTo(bot.entity.position) }] : []),
     ...angry.map(entity => ({ id: entity.id, distance: entity.position.distanceTo(bot.entity.position) })),
@@ -313,11 +326,14 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
     const hit = entity.name === 'witch'
       ? Math.max(typeof threat.hit === 'number' ? threat.hit : 0, MOBS.witch?.dmg ?? 6)
       : threat.hit
+    // Все источники наблюдений проходят один и тот же отказ сближения.
+    // Видимый стрелок остаётся доступен радару замаха и снарядов.
+    const engage = unseen || entity.id === struckMelee || !unreachableContact(session, entity, ground.signature)
     enemies.push({ id: entity.id, kind: entity.name || entity.username, distance: threat.distance,
-      player: !!entity.username, threatening: true, ...(typeof hit === 'number' ? { hit } : {}), ...(unseen ? { unseen: true } : {}) })
+      player: !!entity.username, threatening: engage, ...(typeof hit === 'number' ? { hit } : {}), ...(unseen ? { unseen: true } : {}) })
   }
-  // Честный слух (AGENTS.md: субтитры сервера, без рентгена): ближний враг, услышанный в 4 бл. (или крипер/брут/хоглин/иссушитель в 8),
-  // помечается unseen: true — удар сквозь стену всё равно закрыт pick.aim, но тело не слепо к угрозе за спиной (P0-S8).
+  // Субтитры дают фон риска, без чтения координат скрытого моба. Попадание
+  // и видимый снаряд сохраняют свои независимые подтверждения контакта.
   let heardCloseHostile = false
   try {
     const heardMap = heardEntities(bot, { sinceMs: 3000 })
@@ -329,12 +345,11 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
       if (!closeBand) continue
       heardCloseHostile = true
       if (seen.has(id)) continue
-      const entity: MinecraftEntity | undefined = bot.entities?.[id]
-      if (!entity?.position || entity.isValid === false) continue
-      const distance = entity.position.distanceTo(bot.entity.position)
-      if (distance > (info.band === 'рядом' ? 4.5 : 8)) continue
+      const point = hearPoint(bot, info)
+      if (!point) continue
       seen.add(id)
-      enemies.push({ id: entity.id, kind: entity.name || info.who, distance, player: false, threatening: true, unseen: true })
+      enemies.push({ id, kind: info.who, distance: bot.entity.position.distanceTo(point),
+        player: false, threatening: false, unseen: true })
     }
   } catch {}
   // Visible aggroed (creepy) Enderman within 12 blocks is an immediate lethal threat even before its first hit (W6-3).
@@ -351,8 +366,9 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
     const distance = entity.position.distanceTo(bot.entity.position)
     if (distance <= 16) enemies.push({ id: entity.id, kind: entity.username, distance, player: true, threatening: false, ...((session._ndFoes as string[] | undefined)?.includes(entity.username) ? { foe: true } : {}) })
   }
-  let incomingProjectiles = 0
-  try { incomingProjectiles = (threats ??= (require('../../threats') as typeof import('../../threats'))).incoming(bot).filter((projectile: MinecraftEntity) => projectile.ticks <= 10).length } catch {}
+  let incoming: MinecraftEntity[] = []
+  try { incoming = (threats ??= (require('../../threats') as typeof import('../../threats'))).incoming(bot).filter((p: MinecraftEntity) => p.ticks <= 10) } catch {}
+  const incomingProjectiles = incoming.length
   // S4d: a shooter past the 16-block horizon that is shooting at the body (a shot in flight, or a hit by a shot in 3 s) is in
   // plain sight up to its reach (flee.DOCTRINE, jar: blaze 48, ghast 64). Blind to blazes at 17-48 on a fortress bridge, the
   // tactics read the fireballs as "an unidentified attacker" and ran (CreateDistance 85) instead of shielding them: natives
@@ -437,10 +453,7 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   let netherHide = false
   if (/nether/.test(dimension) && process.env.ND_NETHER_HIDE !== '0') {
     try {
-      // Only the ones in sight (pick ray): an entity behind a wall is not known to a player (AGENTS.md, no x-ray).
-      const near = (guard.meleeFoes(bot, process.env.ND_BRUTE_GUARD === '1' ? 16 : 12) as MinecraftEntity[]).filter(entity => !/^(blaze|magma_cube)$/.test(entity.name || '') && !unreachable(entity) &&
-        (entity.position.distanceTo(bot.entity.position) <= 12 || process.env.ND_BRUTE_GUARD === '1' && entity.name === 'piglin_brute') &&
-        !!pick.aim(bot, entity, { range: 16 })?.point)
+      const near = netherWalkers(session)
       // Capture the observed brute before the tactic seals away the eye ray.
       if (process.env.ND_BRUTE_MEMORY === '1' && near.some(entity => entity.name === 'piglin_brute')) (require('../../brute-memory') as typeof import('../../brute-memory')).observe(bot, true)
       const gold = [5, 6, 7, 8].some(slot => /^golden_/.test(bot.inventory.slots[slot]?.name || ''))
@@ -454,8 +467,10 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
       const heavy = near.some(entity => guard.hideFrom(bot, entity.name || ''))
       const crowd = near.filter(entity => distance(entity) <= 8)
       const bruteGuard = process.env.ND_BRUTE_GUARD === '1' && near.some(entity => entity.name === 'piglin_brute')
+      // Когда высота уже защищает, стражу нужен только доступный с неё удар.
+      // Дальний противник за пределами боя не повод снова строиться или сидеть.
       netherHide = near.length > 0 && (heavy || crowd.length > 0 && guard.bigMelee(bot, crowd, null, { lowHp: false, walkers: true })) && (!(gold && piglinWitnesses) || bruteGuard) &&
-        (guard.above(bot, near) || nearest > (heavy ? 3.5 : 6) && (guard.holeFits(bot) && holeFastEnough(bot, nearest) || bruteGuard &&
+        (guard.above(bot, near) ? near.some(entity => pick.canHit(bot, entity)) : nearest > (heavy ? 3.5 : 6) && (guard.holeFits(bot) && holeFastEnough(bot, nearest) || bruteGuard &&
           (guard.pillarFits(bot) || !!refuge?.cell && refuge.canBreakOut))) ||
         !!session._ndHideCtl && !session._ndHideCtl.aborted
     } catch {}
@@ -475,7 +490,7 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
     enemies.some(enemy => enemy.threatening && enemy.kind === 'drowned' && enemy.distance <= 12)
   if (waterSafety && wetBody && !safeSupport && (drownedInWater || recentHit && (owWater || /^(structure|mine|explore)$/.test(current)))) session._tacticalWaterEscape = true
   const hostile = enemies.filter(enemy => enemy.threatening)
-  const contact = !!hot || !!recentHit || hostile.some(enemy => enemy.distance <= 4.5 || (flee.DOCTRINE[enemy.kind]?.range || 0) >= enemy.distance)
+  const contact = !!hot || !!recentHit || hostile.some(inContactRange)
   const fall = !lava && !dryMountedBoat && (bot._ndClutch?.lastDecision?.action === 'clutch' || bot._ndClutch?.lastDecision?.action === 'water' || !!bot._ndFallGuard?.placed)
   const control = locks.owner(session)
   const emergencyController = !lava && !!(control?.owner === 'Emergency' && control.source === 'fall-controller' && !bot.entity.onGround && !dryMountedBoat)
@@ -508,15 +523,11 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   // Every dig/sink is priced by the hits of the walkers that reach the body meanwhile (state.digDownCost). The open
   // three-block shaft admits an Enderman until its roof closes: with one near, the supported roof is part of the dig.
   const enderman = enemies.some(enemy => enemy.threatening && enemy.kind === 'enderman')
-  const digDownMs = shelter === 'DigDown' && refuge?.hole ? refuge.hole.ms + (enderman ? (require('../../fortify') as typeof import('../../fortify')).refugeBuildMs({ blocks: 1, roofSolid: false, leans: true }) : 0) : 0
-  const buildMs = shelter === 'BlockOff' ? survival.buildMsOf(refuge, choice!.how) : 0
-  // The attack phase is unknown: a visible shooter can release its next shot during this construction interval.
-  const buildCostHp = shelter === 'BlockOff' && /overworld/.test(dimension) && Number.isFinite(buildMs) ? boxBuildCost(enemies.filter(enemy => enemy.threatening)
-    .map(enemy => ({ kind: enemy.kind, distance: MOBS[enemy.kind]?.ranged ? 0 : enemy.distance,
-      hit: enemy.hit, everyMs: (MOBS[enemy.kind]?.every ?? 0) * 1000 })), buildMs) : undefined
-  const digDownCostHp = shelter === 'DigDown' && refuge?.hole ? digDownCost(enemies.filter(enemy => enemy.threatening && !MOBS[enemy.kind]?.ranged && enemy.distance <= 12)
-    .map(enemy => ({ kind: enemy.kind, distance: enemy.distance, hit: enemy.hit, everyMs: (MOBS[enemy.kind]?.every ?? 0) * 1000 })), digDownMs) : undefined
-  const ground = exitsNear(bot)
+  const digDownMs = shelter === 'DigDown' && refuge?.hole ? refuge.hole.ms + (enderman ? (require('../../fortify') as typeof import('../../fortify')).refugeBuildMs({ blocks: 1, roofSolid: false, leans: true }) : 0) : undefined
+  // У netherHide отдельный исполнитель, который может уйти в нору вместо подъёма.
+  const buildMs = shelter === 'PillarUp' && !netherHide ? (refuge?.hoglinPillar ?? refuge?.pillar)?.ms
+    : shelter === 'BlockOff' && /overworld/.test(dimension) ? survival.buildMsOf(refuge, choice!.how) : undefined
+  const { buildCostHp, shelterMs, digDownCostHp } = shelterCost(shelter, digDownMs ?? buildMs, hostile)
   const rescue = lava || lavaEscapePending || hotFloor || burning && !fireResistance ? lavaCapabilities(session) : { potion: false, climb: false, exit: '' }
   const air = lava || lavaAhead ? createEmergencyEscape(bot, { away: () => bot.entities[hostile[0]?.id]?.position }).snapshot() : { flightReady: false, pearlReady: false, landing: null }
   const webBoat = lava && !!webBoatPlan(session)
@@ -588,6 +599,26 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   const pe = bot._ndProjectileEvasion
   const peGuard = pe?.guard
   const arenaOrPvp = !!session.current?.params?.arena || !!session.tempo || enemies.some(enemy => enemy.player)
+  let owGuard: TacticalState['owGuard'] = peGuard !== undefined ? peGuard : rangedGuard(bot, enemies, incoming, { allDimensions: true })
+  // На ближней дистанции пяти тиков до блока щита может уже не остаться
+  // к моменту второго замера шара. Видимый заряд даёт направление заранее.
+  if (shield && !fireResistance && !arenaOrPvp && !hotFloor && !drowning && !lava && !inCloud && !wetBody) {
+    const ball = incoming.find(p => p.name === 'small_fireball' && p.entity?.position)
+    if (ball || enemies.some(e => e.kind === 'blaze' && !e.unseen)) {
+      const radar = require('../../blaze/radar') as typeof import('../../blaze/radar')
+      const from = enemies.filter(e => e.kind === 'blaze' && !e.unseen && e.distance <= radar.NEAR)
+        .sort((a, b) => a.distance - b.distance).map(e => bot.entities[e.id])
+        .find(e => e?.position && radar.chargedNow(bot, e) && radar.seesMe(bot, e))
+      // Поздний замер сам по себе даёт только направление для уже
+      // поднятого щита. Срывать ради него стройку бессмысленно.
+      if (from && !owGuard || ball && (ball.ticks > RAISE_TICKS || locks.owner(session)?.source === 'Shield')) {
+        const source = ball?.entity ?? from
+        const armor = gearOf([5, 6, 7, 8].map(slot => bot.inventory.slots[slot]))
+        owGuard = { id: source.id, kind: source.name, point: ball ? source.position.clone() : radar.blazeEye(source),
+          preventableHp: afterArmor(MOBS.blaze.dmg, armor.armor, armor.tough) }
+      }
+    }
+  }
   const peEngaged = pe?.active !== false
   const approachingMelee = !arenaOrPvp && hostile.some(enemy => enemy.distance <= 12 && meleeReachable(enemy) &&
     !/^(skeleton|stray|bogged|parched|ghast|blaze|pillager)$/.test(enemy.kind) &&
@@ -602,17 +633,23 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
   const hungry = edible && !arenaOrPvp && !lava && !lavaAhead && !fall && !emergencyController && !wetBody &&
     current !== 'eat' && !session.eating && (!bot.currentWindow || healthNow <= 10 || foodNow <= 0) &&
     (foodNow <= 12 || healthNow < 16 && foodNow < 18 || foodNow <= 0)
+  let cookMs: number | undefined
+  if (hungry && healthNow < 16 && session.playPolicy?.mode === 'speedrun' && dimension === 'overworld' &&
+      !contact && !hostile.length && !heardCloseHostile && !incomingProjectiles && !burning && !poison && !wither) {
+    const duration = cookForRegenMs(items as Array<{ name: string; count: number }>, (session.mcData ?? bot.registry).foodsByName, foodNow)
+    if (duration && (bot.time?.timeOfDay + duration / 50) < (require('../../bedtime') as typeof import('../../bedtime')).DUSK_FROM) cookMs = duration
+  }
   // Armed melee duel against a non-swelling creeper at sword reach (<=3.3): let fight land its knockback swing
   // instead of aborting with 0 swings; the instant the creeper starts swelling, explosion=true fires Level-4 Dodge (W8-3b).
   const creeperDuel = /^(fight|retaliate|defend)$/.test(current) && !session.current?.ctl?.aborted && weapon && !!creeper && !creeper.swelling
   return { dimension, at, health: healthNow, food: foodNow, armor: inspected.ourArmor || 0, polarBear: polarBear.plan(session, bears),
-    weapon, shield: bot.inventory.slots[45]?.name === 'shield' && clock.now() >= (bot._ndShieldDisabledUntil || 0), owRangedApproachHp,
-    enemies, incomingProjectiles, owGuard: peGuard !== undefined ? peGuard : rangedGuard(bot, enemies, null, { allDimensions: true }), burning, hotFloor, wither, poison, hungry, lava, lavaAhead, fireResistance,
+    weapon, shield, owRangedApproachHp,
+    enemies, incomingProjectiles, owGuard, burning, hotFloor, wither, poison, hungry, cookMs, lava, lavaAhead, fireResistance,
     explosion: !!(creeper && (creeper.swelling || !creeperDuel && creeper.d <= 3.3)) || blastAlarm, blast: blastKind, dangerousFall: !!fall, emergencyController,
     waterEmergency: movement.owAirEmergency(bot), inWater: wetBody, oxygenLevel, waterCeilingBlocked, drowning, criticalAir, waterEscape: !!session._tacticalWaterEscape, inWeb, inCloud, endermanExposed, piglinWitnesses, cover: !!refuge?.pocket, portal, escapeRoute: !fall && ground.route && !shaftStand && !(clock.now() < (session._ndCoverUntil || 0)),
     blocks: blocksCount,
     water: !/nether/.test(dimension) && items.some(item => item.name === 'water_bucket'),
-    edible, canFight: hostile.length > 0 && (sustainableFight(inspected, bot.health ?? 0) || repel), contact,
+    edible, canFight: hostile.length > 0 && (sustainableFight(inspected, bot.health ?? 0) || repel), contact, heardCloseHostile,
     // PvP-дуэль (pvp.duel держит session.tempo) ведёт бой сама: щит, лечение и укрытие у неё свои; Shield тактики
     // снимал ей путь и управление (s7 06.10, булава на булаву при 750: 10/10 ничьих, 0 махов). Уровень ≥3 — как прежде.
     // blaze (s1 06.10): навык у спавнера сам ведёт бой — лук, отдых за углом, коробка, огнестойкость; Fight тактики по
@@ -641,7 +678,7 @@ export function observeTactics(session: MinecraftSession): TacticalState | null 
     // keep b2-5-1 protection (unshielded/unsealed, hit, incoming arrow, hp<16, ghast/blaze), but do not abort a healthy
     // shielded/sealed bastion skill over a non-hitting Soul Sand Valley skeleton at full HP.
     niche: /nether/.test(dimension) && !!refuge?.niche && refuge.blocks >= 2, netherHide, ghastEdge,
-    buildCostHp,
+    buildCostHp, shelterMs,
     shelter, digDownCostHp, protectedEncounter: projectileWork || !!session._refugeBuild && (session._refugeBuild === session.current?.ctl || session._refugeBuild === locks.owner(session)?.ctl) && !session._refugeBuild.aborted || current === 'pearls' && /^(seek|barter)$/.test(String(session.current?.params?.mode || '')) && (bot.health ?? 0) >= 12 && !hostile.some(enemy => /^(ghast|skeleton|stray|bogged|parched|blaze)$/.test(enemy.kind) || (/^(piglin_brute|hoglin|zoglin)$/.test(enemy.kind) && enemy.distance <= 10)) || current === 'pearls' && (process.env.ND_HUNT_OPEN_GROUND === '1' && (!session.current?.params?.style || ['foxhole', 'tunnel'].includes(session.current.params.style)) ? ownsHuntCover(session) : !!session.current?.params?.style) && process.env.ND_PEARLS_OWN !== '0' && hostile.length > 0 && (hostile.every(enemy => enemy.kind === 'enderman') || foxholeHolds(bot, hostile)) || current === 'dragon' || current === 'blaze' && (process.env.ND_BLAZE_WORLD_STATE === '0' || !!session._blazeCombatCtl && session._blazeCombatCtl === session.current?.ctl) && !(S4D() && hostile.some(enemy => enemy.kind !== 'blaze' && !(process.env.ND_BLAZE_MELEE !== '0' && /^(wither_skeleton|magma_cube)$/.test(enemy.kind)) && !enemy.player && enemy.distance <= 4.5 && meleeReachable(enemy))) || current === 'bastion' && !hostile.some(enemy => /^(ghast|blaze)$/.test(enemy.kind) || (/^(skeleton|stray|bogged|parched)$/.test(enemy.kind) && ((bot.health ?? 0) < 16 || !(shield || !!session.current?.params?.sealed) || recentHit || incomingProjectiles > 0))) || !!current && (inspected.ourArmor || 0) >= 10 && (bot.health ?? 0) >= 16 && hostile.length > 0 && hostile.every(enemy => /^(silverfish|endermite)$/.test(enemy.kind)) || current === 'portal' && session.current?.params?.mode === 'enter' &&
       (!session.current.ctl?.portalDeparture || session.current.ctl.portalDeparture === dimension) && !bruteOnPortalApproach &&
       !(process.env.ND_WITHER_HIDE === '1' && hostile.some(enemy => enemy.kind === 'wither_skeleton' && enemy.distance <= 10)) || protectedBoat || (aerialCombat || !!session.tempo) && /^(fight|retaliate|defend)$/.test(current) ||
@@ -665,7 +702,7 @@ export const minecraftPorts: TacticalPorts = { observe: observeTactics,
 export function shieldCanContinue(state: TacticalState | null): state is TacticalState {
   if (state?.owGuard !== undefined) return !!state.shield && !!state.owGuard && !state.dangerousFall && !state.drowning && !state.criticalAir && !state.lava
   return !!state?.shield && !state.dangerousFall && !state.airborne &&
-    (threatLevel(state) === 1 || state.incomingProjectiles > 0 || state.enemies.some(enemy =>
+    (threatLevel(state) === 1 && visibleGuardTarget(state) || state.incomingProjectiles > 0 || state.enemies.some(enemy =>
       enemy.threatening && !enemy.unseen && (flee.DOCTRINE[enemy.kind]?.range || 0) >= enemy.distance))
 }
 
@@ -743,14 +780,7 @@ export function commandedEscape(session: any, state?: TacticalState | null): boo
   // Active water surfacing / escape (`escape_water`, `clear_water`, `unstuck`/`surface`/`tunnel(up)` in water or low air,
   // or W204 short underwater emergency `goto(timeoutSeconds<=15)` at inWater && (criticalAir || waterEmergency || oxygenLevel<18)):
   // let the drowning bot reach air/dry ledge instead of preempting mid-escape (w190-l3 s4; w192-l3 s3; w203-l3 s1@12.7m).
-  const shortWaterGoto = c.name === 'goto' && Number(c.params?.timeoutSeconds) > 0 && Number(c.params?.timeoutSeconds) <= 15 &&
-    !!state && state.inWater && (state.criticalAir || state.waterEmergency || (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18))
-  const waterSurfacing = c.name === 'escape_water' || c.name === 'clear_water' || shortWaterGoto ||
-    ((c.name === 'unstuck' || c.name === 'surface' || (c.name === 'tunnel' && c.params?.direction === 'up')) && !!state && (
-      state.inWater || state.drowning || state.criticalAir || state.waterEmergency ||
-      (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18)
-    ))
-  if (waterSurfacing) {
+  if (surfacingIntent(c, state)) {
     const nonWaterLethal = !!state && (state.lava || state.explosion || state.embedded)
     return !nonWaterLethal
   }

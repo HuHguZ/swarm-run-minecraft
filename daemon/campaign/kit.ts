@@ -11,6 +11,7 @@ import { canWorkAtNight } from './stages/table'
 import { act } from './act'
 import * as gameClock from '../src/game-clock'
 import { SWINGS_PER_LEVEL } from '../src/items'
+import { pickMaterials, spareStickTarget } from '../src/campaign/nether-supply'
 async function eatTo (target = 18, interrupted = () => false) {
   // Each iteration must confirm a rising bar or a spent item; delayed slot ACKs are not extra bites.
   while (!died && !interrupted() && (state.food ?? 20) < target && (have(FOOD) || have(RAW))) {
@@ -151,11 +152,19 @@ async function sticks (n) {
 async function sticksReserve () {
   await refresh()
   const stickWant = 12
-  if (have('stick') < stickWant) {
-    if (have(/_planks$/) < 6 && !have(LOGS)) { await sense(); if (dim() === 'overworld' && sit.surface && !sit.night) await lumber(4) }
-    await sticks(stickWant)
+  if (known.portal && portalFar() < 48 && (have(COBBLE) < 24 || have('stick') < stickWant)) {
+    const item = [
+      !have('crafting_table') && 'crafting_table',
+      have('stick') < stickWant && 'stick,any_wood,any_planks',
+      have(COBBLE) < 24 && 'cobblestone,cobbled_deepslate,blackstone'
+    ].filter(Boolean).join(',')
+    await act('chest_take', { item, count: 32, visibleOnly: true })
+    await refresh()
   }
-  if (have(COBBLE) < 24 && known.portal && portalFar() < 48) await act('chest_take', { item: 'cobblestone', count: 32 })
+  if (!died && !strategyInterrupted && have('stick') < stickWant) {
+    if (have(/_planks$/) < 6 && !have(LOGS)) { await sense(); if (dim() === 'overworld' && sit.surface && !sit.night) await lumber(4) }
+    await sticks(spareStickTarget(state.inventory || {}, stickWant))
+  }
 }
 
 async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
@@ -215,7 +224,9 @@ async function spares (wantSwings = 200, { carriedStoneOnly = false } = {}) {
   if ((woodNeeded || deepWoodShort) && typeof dim === 'function' && dim() === 'overworld' && !sit.night && !died &&
       !(typeof strategyInterrupted !== 'undefined' && strategyInterrupted) && (sit.surface || (typeof y === 'function' && y() >= 50)) &&
       typeof lumber === 'function') {
-    const wantLogs = Math.min(8, Math.max(4, Math.ceil(Math.max(0, 32 - woodPlanksNow) / 4), Math.ceil(Math.max(0, needPicks0 * 2 - have('stick')) / 8) + 2))
+    // lumber принимает итоговый запас. Передача дефицита при 4 из 8 брёвен
+    // давала команду «иметь 4» и пропускала пополнение ещё на поверхности.
+    const wantLogs = deepWoodShort ? 8 : Math.min(8, Math.max(4, Math.ceil(Math.max(0, needPicks0 * 2 - have('stick')) / 8) + 2))
     if (typeof log === 'function') log(`кирки (${sit.pickLeft ?? 0}/${wantSwings}), дерева/палок мало (${sticksTotal()} палок) — добываю ${wantLogs} брёвен перед спуском`)
     await lumber(wantLogs)
     await refresh()
@@ -344,12 +355,15 @@ async function ensurePreNetherKit () {
     }
     return have('crafting_table') > 0
   }
-  const needIronPick = () => !have(PICK_IRON) && (have('iron_ingot') + have('raw_iron') >= 3)
+  const needIronPick = () => !have(PICK_IRON) && (pickMaterials(state.inventory || {}).iron + have('raw_iron') >= 3)
   // 1) Попробовать вернуть (R3, R12, свой верстак из памяти) или скрафтить верстак из уже имеющегося.
   await reclaimOrCraftTable()
   // 2) Если не хватает дерева (меньше 4 брёвен и 12 досок) или нет верстака — добрать в верхнем мире, пока безопасно.
   if ((!woodOkNow() || !have('crafting_table')) && !died && !strategyInterrupted) {
-    const needLogs = Math.max(4, Math.ceil(Math.max(0, 32 - (have(LOGS) * 4 + have(/_planks$/))) / 4) + (!have('crafting_table') ? 1 : 0))
+    const wantLogs = 8
+    // Если замену кирки и верстака уже можем оплатить, докупаем запас
+    // только из видимого рядом дерева. Портал не ждёт дальнего поиска.
+    const extraStock = have('crafting_table') > 0 && woodReserveMet() && spareStickTarget(state.inventory || {}, 2) === 2
     // W141 fix 6/7: кап попыток добора — повторные вызовы ensurePreNetherKit не залокиждают «дерева мало» 77×.
     // Счётчик на состоянии кампании; после капа идём в Ад с тем, что есть (дерево — цена, не жёсткий ворот).
     const st = state as any
@@ -364,14 +378,14 @@ async function ensurePreNetherKit () {
     } else {
       let chopped = false
       if (sit.surface || (y() >= 50 && !sit.night)) {
-        log(`перед Адом: дерева мало (брёвен ${have(LOGS)}, досок ${have(/_planks$/)}, верстак ${have('crafting_table')}) — добираю ${Math.min(8, needLogs)} брёвен`)
-        await lumber(Math.min(8, needLogs))
+        log(`перед Адом: дерева мало (брёвен ${have(LOGS)}, досок ${have(/_planks$/)}, верстак ${have('crafting_table')}) — добираю до ${wantLogs} брёвен`)
+        await lumber(wantLogs, 0, { explore: !extraStock })
         await refresh()
         chopped = true
       } else if (!sit.night && y() >= 0 && have(/_pickaxe$/) > 0 && (!have('crafting_table') || (have(LOGS) === 0 && have(/_planks$/) < 4))) {
         const { toSurface }: typeof import('./underground') = require('./underground')
         if (await toSurface(2)) {
-          await lumber(Math.min(8, needLogs))
+          await lumber(wantLogs)
           await refresh()
           chopped = true
         }
@@ -390,6 +404,11 @@ async function ensurePreNetherKit () {
     }
   }
   if (needIronPick() && !died && !strategyInterrupted) {
+    if (have('iron_ingot') < 3 && (have('iron_nugget') >= 9 || have('iron_block'))) {
+      const { convert } = pickMaterials(state.inventory || {})
+      await craft('iron_ingot', convert || Math.floor(have('iron_nugget') / 9))
+      await refresh()
+    }
     if (have('iron_ingot') < 3 && have('raw_iron') > 0) {
       await smeltAll('raw_iron', 'iron_ingot', { max: 3 - have('iron_ingot'), fetchCoal: false })
       await refresh()
@@ -456,9 +475,8 @@ async function ensurePreNetherKit () {
       await refresh(); log('перед бастионом: скрафтил запасную wooden_pickaxe')
     }
   }
-  if (expendableOk() && !died && !strategyInterrupted) {
-    if (have('stick') < 2 && have(/_planks$/) >= 2) { await sticks(2); await refresh() }
-  }
+  if (expendableOk() && !died && !strategyInterrupted && have('stick') < 2 &&
+      spareStickTarget(state.inventory || {}, 2) >= 2) { await sticks(2); await refresh() }
   // Единый предпортальный контракт: если в рюкзаке есть сырое/готовое и сытость < 18 — доесть до регена до входа.
   if (!died && !strategyInterrupted && (state.food ?? 20) < 18 && have(FOOD) > 0) {
     await eatTo(18)
@@ -529,11 +547,11 @@ async function netherFillers (min = 24, want = 48) {
 // W158: убран ночной/подземный climbOutForWood (вытаскивал бота ночью на поверхность);
 // счётчик lumberNoLogStreak просто останавливает livelock «не вижу any_log» под землёй/в воде.
 let lumberNoLogStreak = 0
-async function lumber (want = 10, extra = 0) {
+async function lumber (want = 10, extra = 0, { explore = true } = {}) {
   await refresh()
   if (want <= 0) return
-  if (have(LOGS) + Math.floor(have(/_planks$/) / 4) >= want) return
-  for (let i = 0; i < 3 && have(LOGS) + Math.floor(have(/_planks$/) / 4) < want; i++) {
+  const stock = () => have(LOGS) + Math.floor(have(/_planks$/) / 4)
+  for (let i = 0; i < 3 && stock() < want; i++) {
     await sense()
     // Под кроной небо закрыто листвой — «не на поверхности», а брёвна вот они (cl-h 14.10: спуск за железом с 2 брёвнами,
     // внизу «плавить нечем» и кирки кончились). Глубоко под землёй (y < 50) — не рубить.
@@ -542,8 +560,8 @@ async function lumber (want = 10, extra = 0) {
       if (sit.inWater) lumberNoLogStreak++
       return
     }
-    const m = await act('mine', { block: 'any_log', count: want - have(LOGS) + extra, radius: 40, timeoutSeconds: 180 })
-    if (died || strategyInterrupted || m.status === 'interrupted' || have(LOGS) >= want) return
+    const m = await act('mine', { block: 'any_log', count: want - stock() + extra, radius: 40, timeoutSeconds: 180 })
+    if (died || strategyInterrupted || m.status === 'interrupted' || stock() >= want || !explore) return
     if (m.detail && m.detail.dug) { lumberNoLogStreak = 0; continue }
     const e = await act('explore', { block: 'any_log', radius: 48, stepDistance: 60, timeoutSeconds: 90 })
     if (!(e.detail && e.detail.found)) { lumberNoLogStreak++; return }

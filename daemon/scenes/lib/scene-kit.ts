@@ -483,11 +483,15 @@ function createKit ({ call, heard = [], logFile = DEFAULT_LOG, player = 'NeuroDo
       slot: process.env.FARM_SLOT,
       deterministic: useDefault && process.env.DETERMINISTIC_SPAWN === '1'
     })
+    const resetReply = /Reset \d+ random sequence\(s\)/
     for (const dim of [null, 'the_nether']) {
       const command = inWorld(dim, `random reset * ${salt}`)
-      const r = await call('ask', { command, match: 'random sequence', ms: replyMs })
-      const lines = (r && r.detail && r.detail.lines) || []
-      if (!lines.some(l => /Reset \d+ random sequence\(s\)/.test(l))) throw new ArenaError(`сброс ГСЧ «${command}» не подтверждён: ${JSON.stringify(lines).slice(0, 200)}`, r)
+      // На свежем сервере первый ответ иногда теряется при загрузке чанков.
+      // Повтор возможен только до старта измерения, с той же солью.
+      const ask = async () => (await call('ask', { command, match: resetReply.source, ms: replyMs }))?.detail?.lines || []
+      let lines = await ask()
+      if (!lines.some(l => resetReply.test(l))) lines = await ask()
+      if (!lines.some(l => resetReply.test(l))) throw new ArenaError(`сброс ГСЧ «${command}» не подтверждён: ${JSON.stringify(lines).slice(0, 200)}`, { command, lines })
     }
     console.log('соль ГСЧ', salt)
     return salt

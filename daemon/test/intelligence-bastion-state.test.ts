@@ -4,6 +4,8 @@ import test = require('node:test')
 import assert = require('node:assert/strict')
 import * as vm from 'node:vm'
 import { withClockFixture } from './clock-fixture'
+import { createCampaignIntelligence } from '../src/campaign/intelligence'
+import { fact, type WorldState } from '../src/core/world-state'
 
 function campaignFixture(interrupted = false, conversion = true, goldLeft = 17, endermen = '1') {
   const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 87, y: 35, z: 139 },
@@ -50,6 +52,7 @@ function campaignFixture(interrupted = false, conversion = true, goldLeft = 17, 
     module.exports.deferBarter = () => { bState(known.bastions[0]).barterUntil = gameClock.now() + 60000 };
     module.exports.deferMining = () => { for (const b of known.bastions) deferBastionMining(b) };
     module.exports.active = () => activeBastion();
+    module.exports.runStage = loopStage;
   `, { socket, wrap: withClockFixture, globals: { AbortController, fixtureState: state },
     env: { ND_BASTION_HYP_FOCUS: '0', ND_NE_RECOVER: '0', ND_NE_ROUTE: '1', ND_NE_STAY: '1', ND_GOLD_FAST_SAFE: '1', ND_GOLD_ROUTE: '1', ND_ENDERMEN: endermen } }) // прежний путь (J2 сам включает ND_NE_RECOVER)
   return { context, state, calls, requests, trade }
@@ -80,17 +83,57 @@ test('an unsuccessful tool refill cannot launch real bastion excavation or exhau
   assert.equal(requests.find(request => request.method === 'bastion')?.params.mode, 'barter')
 })
 
-test('the actual campaign loop respects failed graph verification when incidental blocks increase', () => {
-  const source = campaignScript()
-  const start = source.indexOf('const progressed =') // ход этапа — campaign/loop/stage
-  const end = source.indexOf('\n', start)
-  assert.ok(start >= 0 && end > start)
-  const check = (s: { progressed?: () => boolean }, before: Record<string, number>, after: Record<string, number>) =>
-    vm.runInNewContext(source.slice(start, end) + '\nprogressed', cjsContext({ s, before, after }))
-  assert.equal(check({ progressed: () => false }, { blocks: 64 }, { blocks: 128 }), false,
-    'native tunnel netherrack cannot turn a failed Bastion skill into a useful partial stage or reset its watchdog')
-  assert.equal(check({ progressed: () => true }, {}, {}), true, 'verified movement or handoff progress survives a constant inventory')
-  assert.equal(check({}, { iron: 1 }, { iron: 3 }), true, 'explicit legacy stages retain their resource progress policy')
+test('stage progress respects graph verification when incidental blocks increase', async () => {
+  const { context, state } = campaignFixture()
+  const { recall, runStage } = context.module.exports
+  await recall()
+  async function check (gained: number, progressed?: () => boolean) {
+    const loop = { fails: new Map(), failureKey: n => n, failStage () {}, lastProgressAt: -1 }
+    await runStage(loop, { name: 'stone', needed: () => true, defer: () => false, progressed,
+      run: async () => { state.inventory.cobblestone += gained } }, 1)
+    return loop.lastProgressAt !== -1
+  }
+  assert.equal(await check(64, () => false), false)
+  assert.equal(await check(0, () => true), true)
+  assert.equal(await check(2), true)
+})
+
+test('a failed trade is priced by its producer, leaving the same site available for mining', async t => {
+  const saved = process.env
+  process.env = { ...saved, ND_NE_RECOVER: '1', ND_USE_NAV: '1', ND_KNOWLEDGE: 'rsg', ND_GRAPH_TOOLS_PRICE: '1' }
+  t.after(() => { process.env = saved })
+  const { context, state } = campaignFixture()
+  const { runStage, recall } = context.module.exports
+  await recall()
+  state.inventory = { iron_pickaxe: 1, netherrack: 64, cooked_beef: 12, gold_ingot: 2, ender_pearl: 10 }
+  const facts: WorldState['facts'] = { bastion: fact(true, 'observed', 0), bastions_exhausted: fact(false, 'observed', 0),
+    bastion_position: fact(state.pos, 'observed', 0), nether_pick_swings: fact(250, 'observed', 0),
+    nether_tools_ready: fact(false, 'observed', 0), barter_trader_seen: fact(true, 'observed', 0),
+    barter_setup_seconds: fact(0, 'observed', 0), endermen_allowed: fact(true, 'observed', 0) }
+  const graph = createCampaignIntelligence({ eyes: 12, beds: 5, now: () => 0, sleep: async () => {}, record() {},
+    observe: async () => ({ state, facts }), call: async () => ({}), execute: async () => ({ outcome: 'FAILURE', events: [] }) })
+  const stage = { name: 'bastion', needed: () => true, ready: () => true, defer: () => false, done: () => false, run: async () => {} }
+  const loop = { fails: new Map(), failureKey: n => n, failStage: n => loop.fails.set(n, true), lastProgressAt: -1 }
+  const select = () => graph.select([stage], s => loop.fails.has(s.name))
+  const first = await select()
+  assert.equal(first?.strategy?.id, 'PiglinBarter')
+  await runStage(loop, first!.stage, 1)
+  assert.equal(loop.lastProgressAt, -1)
+  assert.equal(loop.fails.size, 0)
+  facts.barter_trader_seen = fact(false, 'observed', 1)
+  facts.barter_setup_seconds = fact(60, 'observed', 1)
+  assert.equal((await select())?.strategy?.id, 'BastionBarter')
+  const trade = graph.registry.get('PiglinBarter')!
+  const failed = await graph.environment.observe()
+  const explored = { ...failed, position: { ...failed.position!, x: failed.position!.x + 23 },
+    facts: { ...failed.facts, nether_search_state: fact('new terrain', 'observed', 2), fortress_explored: fact(630, 'observed', 2) } }
+  assert.equal(trade.retryCondition!(failed, explored), false)
+  assert.equal(trade.progressCondition!(explored, failed), false, 'walking back to the same bastion did not reveal a trader')
+  const seen = { ...explored, facts: { ...explored.facts, barter_trader_seen: fact(true, 'observed', 3) } }
+  assert.equal(trade.retryCondition!(failed, seen), true)
+  assert.equal(trade.progressCondition!(failed, seen), true)
+  await runStage(loop, stage, 2)
+  assert.equal(loop.fails.get('bastion'), true, 'raw stages still need loop-level recovery')
 })
 
 test('an unreachable graph cannot send the body home for rods while factual Bastion pearls are still pending', () => {
@@ -171,6 +214,7 @@ test('with ten pearls the final three ingots at a proven trading site go to the 
   state.inventory.gold_ingot = 3
   state.inventory.ender_pearl = 10
   vm.runInContext(`
+    process.env.ND_BASTION_PRICE = '1';
     process.env.ND_BARTER_SEEK = '1';
     setBastionIngotsTraded(87);
     bState(known.bastions[0]).tradedHere = true;
@@ -179,8 +223,9 @@ test('with ten pearls the final three ingots at a proven trading site go to the 
     act = async (method, p) => {
       if (method === 'bastion' || method === 'nether_tunnel') throw Error('went mining with three unused ingots');
       if (method !== 'pearls') return original(method, p);
-      ++module.exports.handoffs; state.inventory.gold_ingot = 0;
-      state.inventory.ender_pearl = eyesWant();
+      ++module.exports.handoffs;
+      fixtureState.inventory.gold_ingot = state.inventory.gold_ingot = 0;
+      fixtureState.inventory.ender_pearl = state.inventory.ender_pearl = eyesWant();
       return { status: 'done', detail: { spent: 3 } };
     };
   `, context)

@@ -9,6 +9,7 @@ import { declSource } from './source-fixture'
 test('W164-1: pearls/seek rotates wander outward away from brute-guarded bastion instead of pulling back into p.avoid (w163-l3 s1)', async () => {
   const src = [
     declSource(require.resolve('../src/pearls/seek'), 'ensureSafeGoldArmor'),
+    declSource(require.resolve('../src/pearls/seek'), 'traderView'),
     declSource(require.resolve('../src/pearls/seek'), 'seek')
   ].join('\n')
   const walkTargets: Array<{ x: number, z: number }> = []

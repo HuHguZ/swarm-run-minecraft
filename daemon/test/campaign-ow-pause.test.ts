@@ -60,14 +60,14 @@ test('F coordinate drift, timestamps and inventory key ordering cannot release t
   assert.equal(f.cooling(), true)
 })
 
-function brain(enabled = true) {
+function brain(enabled = true, outcome: 'FAILURE' | 'INTERRUPTED' = 'FAILURE') {
   process.env.ND_OW_PAUSE_CAUSE = enabled ? '1' : '0'
   const clock = { t: 0 }, records: any[] = [], calls: string[] = []
   const observation: any = { state: { dimension: 'overworld', health: 20, food: 20, pos: { x: 0, y: 64, z: 0 },
     inventory: { stone_pickaxe: 1, bucket: 1, water_bucket: 1, flint_and_steel: 1 }, tactics: { threatLevel: 0 } },
     known: { lava: { x: 50, y: 64, z: 0 } }, situation: { inWater: true, night: false } }
   const intelligence = createCampaignIntelligence({ eyes: 12, beds: 5, now: () => clock.t, sleep: async () => {}, record: r => records.push(r),
-    observe: async () => observation, call: async () => ({}), execute: async c => { calls.push(c.skill); return { outcome: 'FAILURE', events: [] } } })
+    observe: async () => observation, call: async () => ({}), execute: async c => { calls.push(c.skill); return { outcome, events: [] } } })
   intelligence.director.options.goal = s => s.facts.portal?.value === true
   for (const strategy of intelligence.registry.all()) strategy.estimateRisk = () => 0
   intelligence.registry.get('LavaPoolPortal')!.estimateCost = () => 1
@@ -131,7 +131,7 @@ for (const dimension of ['overworld', 'the_nether']) test(`F stage pause identit
   await context.run(loop, stage, 1)
   assert.deepEqual(seen, [dimension === 'overworld' ? 'FindFortress' : 'nether'])
 })
-test('F an interrupted attempt without resources also waits for a changed cause', async () => {
+test('F director counts empty interruptions once, a stage without a director still waits for a changed cause', async () => {
   const calls: string[] = [], loop: any = { fails: new Map(), failureKey: n => n, failStage: n => calls.push(n) }
   const context: any = { process: { env: { ND_OW_PAUSE_CAUSE: '1' } }, dim: () => 'overworld', setStage: () => {}, state: {},
     bag: () => '', log: () => {}, stageProgress: () => ({}), telemetry: { on: () => false }, gameClock: { now: () => 0 },
@@ -139,6 +139,18 @@ test('F an interrupted attempt without resources also waits for a changed cause'
   vm.runInNewContext(transformSync(declarationsOf(read('campaign/loop/stage.ts'), 'loopStage') + ';this.run=loopStage', { loader: 'ts' }).code, context)
   await context.run(loop, { name: 'cast', pauseKey: 'LavaPoolPortal', run: async () => {}, needed: () => true, interrupted: () => true }, 1)
   assert.deepEqual(calls, ['LavaPoolPortal'])
+  calls.length = 0
+  const old = process.env.ND_OW_PAUSE_CAUSE
+  try {
+    const f = brain(true, 'INTERRUPTED')
+    for (let turn = 1; turn <= 3; turn++) {
+      const selected = await f.select(calls)
+      assert.equal(selected?.strategy?.id, 'LavaPoolPortal')
+      await context.run(loop, selected!.stage, turn)
+      assert.deepEqual(calls, turn < 3 ? [] : ['LavaPoolPortal'])
+    }
+    assert.equal((await f.select(calls))?.strategy?.id, 'FindFood')
+  } finally { if (old === undefined) delete process.env.ND_OW_PAUSE_CAUSE; else process.env.ND_OW_PAUSE_CAUSE = old }
 })
 function idle(enabled = true, night = false, threat = 0) {
   const calls: string[] = [], clock = { now: () => 0 }

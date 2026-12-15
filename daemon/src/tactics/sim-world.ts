@@ -15,7 +15,8 @@
 //   goal mobs drop the target beyond it (TargetGoal.canContinueToUse), the brute's brain keeps an acquired target.
 // Mob numbers: assess.MOBS (hp, melee damage with the held weapon, attack period), speeds: surface-body.chaseBps.
 // Everything the bot does is a coarse effect model (ponytail: hand calibrated; calibrate from `tactical` telemetry).
-import { digDownCost, boxBuildCost, sustainableFight, type ActionId, type TacticalEnemy, type TacticalState } from './state'
+import { inContactRange, sustainableFight, type ActionId, type TacticalEnemy, type TacticalState } from './state'
+import { shelterCost, FLEE_SAFE_DISTANCE, FLEE_TIMEOUT_MS, MEAL_MS, SHIELD_MS, SPRINT_BPS, WALK_BPS } from './rescue-primitives'
 
 const assess: { MOBS: Record<string, { hp: number; dmg: number; every: number; ranged?: boolean; armor?: number }>; afterArmor(dmg: number, armor: number, tough: number): number } = require('../assess')
 const safety: { evaluate(input: Record<string, unknown>): { action: string } } = require('../combat-safety')
@@ -25,8 +26,8 @@ import * as polar from '../polar-bear'
 export const MECH = {
   safeFall: 3, lavaDamage: 4, lavaIgniteTicks: 300, fireDamage: 1, fireEvery: 20, inWall: 1, drown: 2, airMax: 300,
   tntPower: 4, tntFuse: 80, creeperRadius: 3, creeperSwell: 30, creeperStart: 3, creeperStop: 7, pearlDamage: 5,
-  regenSlow: 80, regenFast: 10, iframes: 20, shieldDelay: 5, shieldDisable: 100, eatTicks: 32,
-  sprint: 5.6, walk: 4.3, playerAttackTicks: 13
+  regenSlow: 80, regenFast: 10, iframes: 20, shieldDelay: SHIELD_MS / 50, shieldDisable: 100, eatTicks: MEAL_MS / 50,
+  sprint: SPRINT_BPS, walk: WALK_BPS, playerAttackTicks: 13
 }
 const BYPASS_ARMOR = new Set(['on_fire', 'in_wall', 'drown', 'fall', 'ender_pearl', 'magic'])
 const SHIELDABLE = new Set(['mob', 'player', 'arrow', 'explosion'])
@@ -442,6 +443,8 @@ export function threatTruth(w: SimWorld): { level4: boolean; why: string } {
   return { level4: false, why: '' }
 }
 
+const BUILD_TICKS = { pocket: 0, box: 30, pillar: 42, hole: 50 }
+
 // The same facts observeTactics derives from mineflayer (tactics/minecraft.ts), from the abstract world.
 export function observeWorld(w: SimWorld, session: Record<string, unknown> = {}): TacticalState | null {
   const b = w.body
@@ -454,12 +457,13 @@ export function observeWorld(w: SimWorld, session: Record<string, unknown> = {})
   const enemies: TacticalEnemy[] = visible.map(e => {
     const attacker = e.player && b.hurtBy === e.id && at - b.hurtAt * 50 < 10000
     const threatening = e.player ? attacker : e.hostile
+    const hit = assess.afterArmor(e.damage * (e.player ? 1.5 : 1), b.armor, b.toughness)
     return { id: e.id, kind: e.kind, distance: dist(w, e.x, e.z), player: e.player, threatening,
-      ...(threatening ? { hit: assess.afterArmor(e.damage * (e.player ? 1.5 : 1), b.armor, b.toughness) } : {}) }
+      ...(threatening ? { hit } : {}),
+      ...(threatening && !e.player && e.kind !== 'creeper' ? { attack: { everyMs: e.every * 50, range: e.range, chaseBps: e.speed } } : {}) }
   })
   const hostile = enemies.filter(enemy => enemy.threatening)
-  const doctrineContact = hostile.some(enemy => enemy.distance <= 4.5 || (flee.DOCTRINE[enemy.kind]?.range || 0) >= enemy.distance)
-  const contact = recent || doctrineContact
+  const contact = recent || hostile.some(inContactRange)
   const creeper = visible.filter(e => e.kind === 'creeper' && dist(w, e.x, e.z) <= 7).find(e => e.swell > 0 || dist(w, e.x, e.z) <= 3.3)
   const tnt = w.tnts.some(t => dist(w, t.x, t.z) <= MECH.tntPower * 2 + 1)
   const tntNear = w.tnts.some(t => dist(w, t.x, t.z) <= MECH.tntPower * 2 + 3)
@@ -472,15 +476,9 @@ export function observeWorld(w: SimWorld, session: Record<string, unknown> = {})
   // survival/hold-out.chooseRefuge: a swelling creeper or one within 4 blocks means flee, not a box.
   const boxBreaker = visible.some(e => e.kind === 'creeper' && (e.swell > 0 && dist(w, e.x, e.z) <= 7 || dist(w, e.x, e.z) <= 4))
   const shelter = shelterChoice(w, hostile, boxBreaker)
-  const buildCostHp = shelter === 'BlockOff' && !w.spec.nether ? boxBuildCost(hostile.map(enemy => {
-    const e = w.enemies.find(foe => foe.id === enemy.id)!
-    return { kind: enemy.kind, distance: e.range ? 0 : enemy.distance, hit: enemy.hit, everyMs: e.every * 50 }
-  }), 30 / w.spec.physics * 50) : undefined
-  // tactics/minecraft.ts prices the hole by the hits taken while it goes down (state.digDownCost); here the dig is stepAction's 50 ticks.
-  const digDownCostHp = shelter === 'DigDown' ? digDownCost(hostile.map(enemy => {
-    const e = w.enemies.find(foe => foe.id === enemy.id)!
-    return { kind: enemy.kind, distance: enemy.distance, hit: e.range ? 0 : enemy.hit, everyMs: e.every * 50 }
-  }), 50 / w.spec.physics * 50) : undefined
+  const buildTicks = shelter === 'PillarUp' ? BUILD_TICKS.pillar : shelter === 'DigDown' ? BUILD_TICKS.hole :
+    shelter === 'BlockOff' && !w.spec.nether ? BUILD_TICKS.box : undefined
+  const build = shelterCost(shelter, buildTicks === undefined ? undefined : buildTicks / w.spec.physics * 50, hostile)
   // Lava under the body changes the real signature (exitsNear block names, the rescue exit); so does it here.
   session._tacticalExitGeometry = `${Math.round(b.x)},${Math.round(b.z)}|${b.inLava}|${w.spec.exits}|${b.shelter?.kind ?? ''}|${shelter}|${b.pearls > 0}|${b.frPotion > 0}`
   const lava = b.inLava
@@ -501,7 +499,7 @@ export function observeWorld(w: SimWorld, session: Record<string, unknown> = {})
     criticalAir: b.submerged > 0 && b.hp > 0 && (b.air <= 60 || !!w.spec.waterCeiling && b.air <= 90),
     poison: b.poison > 0, cover: w.spec.cover && !lava, portal: w.spec.portal && b.hp >= 10 && b.hp < 12, escapeRoute: w.spec.exits && !b.falling,
     blocks: b.blocks, water: !w.spec.nether && b.waterBucket, edible: b.meals > 0, canFight: hostile.length > 0 && sustainableFight(verdict, b.hp), contact,
-    shelter, digDownCostHp, buildCostHp, protectedEncounter: false, embedded: b.embedded, airborne: !!b.falling || jumpHeight(w) > 0 || b.y > 0, aerialCombat: false,
+    shelter, ...build, protectedEncounter: false, embedded: b.embedded, airborne: !!b.falling || jumpHeight(w) > 0 || b.y > 0, aerialCombat: false,
     flightEscape: false, pearlEscape: lava && b.pearls > 0 && w.spec.landing, fireResistancePotion: (lava || b.burning > 0) && b.frPotion > 0,
     lavaClimb: w.spec.lavaExit && b.fireRes > 0, lavaEscapePending: false, webBoatEscape: false, boatLavaHop: false }
 }
@@ -575,16 +573,16 @@ export function stepAction(w: SimWorld, run: ActionRun): Record<string, unknown>
       const mob = engaged[0]
       away(mob, mob?.kind === 'polar_bear' && b.submerged > 0 ? polar.MECH.swim : b.food > 6 ? MECH.sprint : MECH.walk)
       const shaken = (e: SimEnemy) => e.range ? dist(w, e.x, e.z) >= e.range + 1 || w.spec.cover && t >= 40
-        : dist(w, e.x, e.z) >= (e.kind === 'polar_bear' && polar.enabled() ? polar.MECH.followMax + polar.MECH.reach : 17)
+        : dist(w, e.x, e.z) >= (e.kind === 'polar_bear' && polar.enabled() ? polar.MECH.followMax + polar.MECH.reach : FLEE_SAFE_DISTANCE)
       if (engaged.every(shaken)) return { safe: true }
-      return t >= 240 ? { timeout: true } : null
+      return t >= FLEE_TIMEOUT_MS / 50 ? { timeout: true } : null
     }
     case 'BlockOff': case 'PillarUp': case 'DigDown': case 'Hide': case 'Heal': {
       if (!b.shelter) {
         const kind = run.id === 'Hide' || run.id === 'Heal' && w.spec.cover ? 'pocket' : run.id === 'PillarUp' ? 'pillar' : run.id === 'DigDown' ? 'hole' : 'box'
         const bearPillar = kind === 'pillar' && engaged.some(e => e.kind === 'polar_bear')
         const need = kind === 'box' ? 5 : kind === 'pillar' ? bearPillar ? 3 : 4 : 0
-        const build = (kind === 'pocket' ? 0 : kind === 'box' ? 30 : kind === 'pillar' ? bearPillar ? 3 * (polar.JUMP.ticks + 1) : 42 : 50) / w.spec.physics
+        const build = (bearPillar ? 3 * (polar.JUMP.ticks + 1) : BUILD_TICKS[kind]) / w.spec.physics
         if (run.id === 'Heal' && !w.spec.cover && b.blocks < 5) return { failed: true, reason: 'no cover' }
         if (b.blocks < need) return { failed: true, reason: 'blocks' }
         if (t < build) return null

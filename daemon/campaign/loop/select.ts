@@ -9,7 +9,7 @@ import { have, y, dim, pearlsNow, foodUnits, goldOn, lighter, FOOD, fireResNow, 
 import { STAGES, OTHER_WORLD, weakAndHungry, READY, netherLack, fightReady, fightLack, stageRun } from '../stages/table'
 import { eyesWant, bastionPearlsPending, bastionSearchWanted, rodsWanted, netherRetryState } from '../nether-plan'
 import { act } from '../act'
-import { leaveWater, boxAndDown, markSealedBurrow, inSealedBurrow, markDryEscapeFire, recentDryEscapeFire } from '../danger'
+import { defenseOwnsBody, leaveWater, boxAndDown, markSealedBurrow, inSealedBurrow, markDryEscapeFire, recentDryEscapeFire } from '../danger'
 import { returnFromNether, walkAway, carriedExitEyes, leaveBlazeFire } from '../travel'
 import { ensurePick } from '../kit'
 import { deepCast } from '../deep-cast'
@@ -22,6 +22,12 @@ let homeWaits = 0
 let goldUpAt = -Infinity
 async function loopSelect (loop: CampaignTurn): Promise<TurnFlow | { need: any[], s: any }> {
   const { fails, failureKey, cooling } = loop
+  if (state.tactics?.owner && defenseOwnsBody()) {
+    // У арбитра есть исполнитель. Переоценим после такта, без нового RPC
+    // управления (даже wait меняет текущий навык).
+    await gameClock.sleep(150)
+    return 'continue'
+  }
   const fireproof = state.fireResistance || state.tactics?.state?.fireResistance
   if ((sit.inLava || sit.onFire && !(dim() === 'the_nether' && fireproof)) && !died) {
     setStage('-')
@@ -371,9 +377,8 @@ async function loopSelect (loop: CampaignTurn): Promise<TurnFlow | { need: any[]
   const foodFail = fails.get('food')
   const urgentOk = x => !cooling(x) || ((process.env.ND_OW_PAUSE_CAUSE !== '1' || dim() !== 'overworld') &&
     (!foodFail || gameClock.now() - (foodFail.at || 0) > 90000))
-  const urgent = weakAndHungry() ? need.find(x => x.name === 'food' && urgentOk(x) && x.ready() && !x.defer()) : null
-  const legacy = only && (urgent || need.find(x => !cooling(x) && x.ready() && !x.defer()))
-  let s = legacy ? (only ? legacy : intelligence.wrap(legacy)) : selection?.stage
+  const urgent = only && weakAndHungry() ? need.find(x => x.name === 'food' && urgentOk(x) && x.ready() && !x.defer()) : null
+  let s = only ? urgent || need.find(x => !cooling(x) && x.ready() && !x.defer()) : selection?.stage
   if (!s && dim() === 'the_nether' && (state.tactics?.threatLevel ?? 0) >= 2 && loop.netherThreatWaits < 20 && !died) {
     await loopNetherThreat(loop)
     return 'continue'
@@ -485,96 +490,68 @@ async function loopSelect (loop: CampaignTurn): Promise<TurnFlow | { need: any[]
       return 'continue'
     }
   }
-  // W61 (w60-l25-ne-run slot-4@38.9m: exited blaze at hp=3, 0 food after 7 kills -> immediately launched
-  // ReturnHomeForSupply -> nether_tunnel into Blaze fireballs -> DIED):
-  // at critical HP <= 6 in Nether under active foes/threat, seal in cover/refuge first before ReturnHomeForSupply!
-  // W75 (w74-l3-fullrun slot-2@56m): when leaving Blazes with 0 food and no FR (hp<=12 or food<18) while exposed to
-  // visible foes, seal in ne_burrow/box once before ReturnHomeForSupply starts tunneling.
-  const hasFrSel = typeof fireResReady === 'function' && fireResReady()
-  const hasFoodSel = typeof FOOD !== 'undefined' ? have(FOOD) > 0 : (typeof foodUnits === 'function' && foodUnits() > 0)
-  const noFoodNoFrSel = !hasFrSel && !hasFoodSel && ((state.health ?? 20) <= 12 || (state.food ?? 20) < 18)
-  const nowCoverMs = gameClock.now()
-  const needNoFoodCover = noFoodNoFrSel && (state.health ?? 20) > 6 && !inSealedBurrow() && (sit.foes ?? 0) > 0 &&
-    (nowCoverMs - ((loopSelect as any)._noFoodRetreatCoverAt || 0) >= 30000)
-  if (s && dim() === 'the_nether' && !died &&
-      (((state.health ?? 20) <= 6 && ((sit.foes ?? 0) > 0 || (state.tactics?.threatLevel ?? 0) >= 1)) || needNoFoodCover) &&
-      (s.name === 'ReturnHomeForSupply' || chosenId === 'ReturnHomeForSupply')) {
+  // На открытом месте сначала укрыться. При подтверждённом укрытии без
+  // еды повторный refuge ничего не лечит. Отсюда можно начать закрытый путь
+  // за запасом, пока нового контакта или обстрела нет.
+  if (s && dim() === 'the_nether' && !died && (s.name === 'ReturnHomeForSupply' || chosenId === 'ReturnHomeForSupply')) {
+    const hp = state.health ?? 20, critical = hp <= 6
+    const hasFood = typeof FOOD !== 'undefined' ? have(FOOD) > 0 : (typeof foodUnits === 'function' && foodUnits() > 0)
+    const canHeal = hasFood || (state.food ?? 20) >= 18
+    const exposed = (sit.foes ?? 0) > 0
+    const contact = state.tactics?.state?.contact || state.tactics?.state?.incomingProjectiles > 0
+    const sealed = inSealedBurrow()
+    if (sealed && !exposed && !contact && !canHeal) return { need, s }
+    const now = gameClock.now()
+    const cover = critical
+      ? exposed || contact || (state.tactics?.threatLevel ?? 0) >= 1
+      : !hasFood && (hp <= 12 || !canHeal) && exposed && !sealed && !(typeof fireResReady === 'function' && fireResReady()) &&
+        now - ((loopSelect as any)._noFoodRetreatCoverAt ?? -Infinity) >= 30000
+    if (!cover) return { need, s }
     setStage('-')
-    if (needNoFoodCover) {
-      ;(loopSelect as any)._noFoodRetreatCoverAt = nowCoverMs
-      log(`еды 0 и без огнестойкости (хп ${Math.round(state.health ?? 0)}, сытость ${Math.round(state.food ?? 0)}) под врагами — закрываюсь в укрытии перед ReturnHomeForSupply`)
-      const burrow = shouldBurrowInNether({ why: 'нет еды без FR перед ReturnHomeForSupply', requireThreat: false })
-      if (burrow.allow) {
-        const br = await act('ne_burrow', { why: 'нет еды без FR перед ReturnHomeForSupply', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
-        if (br?.detail?.ok === true && br?.detail?.sealed !== false) markSealedBurrow()
-      } else if (burrow.reason === 'no-soft-seal-block') {
-        // W183 (w182-l3 s4@76..150м): при 0 кирок и отсутствии мягких блоков НИКОГДА не замуровываемся через shelter(box)
-        // в твёрдый blackstone/cobble — вместо этого рвём дистанцию flee!
-        log('нет кирки и мягких блоков — не замуровываюсь в камень через shelter(box), отхожу (flee)')
-        await act('flee', { timeoutSeconds: 8, safeDist: 16, reason: 'нет кирки для укрытия — отход перед ReturnHomeForSupply' }).catch(() => null)
-      } else {
-        const bxNoFood = await act('shelter', { mode: 'box' })
-        const bxNoFoodStopped = String(bxNoFood?.detail?.stopped || bxNoFood?.detail?.why || '')
-        if (!died && /в клетке стоит|клетка не закрывается/.test(bxNoFoodStopped)) {
-          if (/клетка не закрывается/.test(bxNoFoodStopped) && !/в клетке стоит/.test(bxNoFoodStopped) && state.pos) {
-            const stepDirs: Array<[number, number]> = [[3, 0], [0, 3], [-3, 0], [0, -3]]
-            const idx = ((loopSelect as any)._unclosableRot = (((loopSelect as any)._unclosableRot || 0) + 1) % 4)
-            const [dx, dz] = stepDirs[idx]
-            log(`коробка не закрывается без еды (${bxNoFoodStopped}) — шаг на 3 бл. и повтор shelter(box)`)
-            await act('goto', { x: Math.round(state.pos.x + dx), z: Math.round(state.pos.z + dz), range: 1, descent: false, maxFallHp: 0, timeoutSeconds: 6 }).catch(() => null)
-            if (!died) {
-              const bxRetry = await act('shelter', { mode: 'box' })
-              const bxRetryStopped = String(bxRetry?.detail?.stopped || bxRetry?.detail?.why || '')
-              if (!/в клетке стоит|клетка не закрывается/.test(bxRetryStopped)) return 'continue'
-            }
-          }
-          if (!died) {
-            log(`коробка не встала (${bxNoFoodStopped}) — отхожу (flee)`)
-            await act('flee', { timeoutSeconds: 8, safeDist: 16, reason: 'клетка не закрывается без еды — отход' }).catch(() => null)
-          }
-        }
-      }
-      return 'continue'
-    }
-    log(`критически мало хп (${Math.round(state.health ?? 0)}) под угрозой в Аду — закрываюсь в укрытии вместо ReturnHomeForSupply`)
-    const burrow = shouldBurrowInNether({ why: 'критическое хп перед ReturnHomeForSupply', requireThreat: false })
+    if (!critical) (loopSelect as any)._noFoodRetreatCoverAt = now
+    const why = critical ? 'критическое хп перед ReturnHomeForSupply' : 'нет еды без FR перед ReturnHomeForSupply'
+    log(`${why} (хп ${Math.round(hp)}, сытость ${Math.round(state.food ?? 0)}) — ищу укрытие`)
+    const burrow = shouldBurrowInNether({ why, requireThreat: false })
+    const yielded = (r: any) => died || r?.status === 'interrupted' || state.tactics?.owner && defenseOwnsBody()
     if (burrow.allow) {
-      await act('ne_burrow', { why: 'критическое хп перед ReturnHomeForSupply', ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
+      const result = await act('ne_burrow', { why, ...(burrow.sealBlock ? { item: burrow.sealBlock, preferSoft: true } : {}) })
+      if (yielded(result)) return 'continue'
+      if (result?.detail?.ok === true && result.detail.sealed !== false) {
+        markSealedBurrow()
+        if (!canHeal) return 'continue'
+      }
     } else if (burrow.reason === 'no-soft-seal-block') {
-      log('критическое хп без кирки и мягких блоков — не замуровываюсь в камень, отхожу (flee)')
-      await act('flee', { timeoutSeconds: 8, safeDist: 16, reason: 'критическое хп без кирки — отход' }).catch(() => null)
+      await act('flee', { timeoutSeconds: 8, safeDist: 16, reason: 'нет кирки для укрытия — отход перед ReturnHomeForSupply' }).catch(() => null)
+      return 'continue'
     } else {
-      // W205 (w204-l25/s1@68.2m hp=3): if shelter(box) fails "клетка не закрывается", step 3 bl. (maxFallHp:0) + retry box or flee
-      // instead of standing on the unclosable cell and calling NO_FOOD refuge!
-      const bx2 = await act('shelter', { mode: 'box' })
-      const bx2Stopped = String(bx2?.detail?.stopped || bx2?.detail?.why || '')
-      if (!died && /в клетке стоит|клетка не закрывается/.test(bx2Stopped)) {
-        if (/клетка не закрывается/.test(bx2Stopped) && !/в клетке стоит/.test(bx2Stopped) && state.pos) {
-          const stepDirs: Array<[number, number]> = [[3, 0], [0, 3], [-3, 0], [0, -3]]
-          const idx = ((loopSelect as any)._unclosableRot = (((loopSelect as any)._unclosableRot || 0) + 1) % 4)
-          const [dx, dz] = stepDirs[idx]
-          log(`коробка не закрывается при хп ${Math.round(state.health ?? 0)} — шаг на 3 бл. и повтор shelter(box)`)
-          await act('goto', { x: Math.round(state.pos.x + dx), z: Math.round(state.pos.z + dz), range: 1, descent: false, maxFallHp: 0, timeoutSeconds: 6 }).catch(() => null)
-          if (!died) {
-            const bxRetry = await act('shelter', { mode: 'box' })
-            const bxRetryStopped = String(bxRetry?.detail?.stopped || bxRetry?.detail?.why || '')
-            if (!/в клетке стоит|клетка не закрывается/.test(bxRetryStopped)) {
-              if (!died && (state.health ?? 20) <= 6) await act('wait', { seconds: 5 })
-              return 'continue'
-            }
-          }
-        }
-        if (!died) {
-          log(`коробка не встала (${bx2Stopped}) при хп ${Math.round(state.health ?? 0)} — сразу отхожу (flee), не стою в refuge`)
-          await act('flee', { timeoutSeconds: 10, safeDist: 20, reason: 'клетка не закрывается при критическом хп — отрыв' }).catch(() => null)
-        }
+      const box = () => act('shelter', { mode: 'box' })
+      const blocked = (r: any) => String(r?.detail?.stopped || r?.detail?.why || '').match(/в клетке стоит|клетка не закрывается/)?.[0]
+      let result = await box()
+      if (yielded(result)) return 'continue'
+      if (blocked(result) === 'клетка не закрывается' && state.pos) {
+        const dirs = [[3, 0], [0, 3], [-3, 0], [0, -3]]
+        const idx = ((loopSelect as any)._unclosableRot = (((loopSelect as any)._unclosableRot || 0) + 1) % dirs.length)
+        const [dx, dz] = dirs[idx]
+        log('клетка не закрывается — смещаюсь на 3 бл. и пробую закрыться ещё раз')
+        const step = await act('goto', { x: Math.round(state.pos.x + dx), z: Math.round(state.pos.z + dz), range: 1, descent: false, maxFallHp: 0, timeoutSeconds: 6 }).catch(() => null)
+        if (yielded(step)) return 'continue'
+        result = await box()
+        if (yielded(result)) return 'continue'
+      }
+      if (blocked(result)) {
+        await act('flee', { timeoutSeconds: critical ? 10 : 8, safeDist: critical ? 20 : 16, reason: 'коробка не встала — отход за укрытие' }).catch(() => null)
         return 'continue'
       }
+      if (result?.detail?.sealed === true) {
+        markSealedBurrow()
+        if (!canHeal) return 'continue'
+      }
     }
-    const hasCoverBlocks2 = typeof have !== 'function' ||
-      have(/^(netherrack|cobblestone|cobbled_deepslate|blackstone|dirt|coarse_dirt|basalt|polished_basalt|soul_sand|soul_soil|polished_blackstone_bricks|cracked_polished_blackstone_bricks|stone|deepslate|andesite|diorite|granite|tuff)$/) >= 4
-    if (!died && burrow.reason !== 'no-soft-seal-block' && hasCoverBlocks2) await act('refuge', { minHp: 16, maxSeconds: 30, stayIn: true, why: 'критическое хп под огнём — укрытие перед возвратом' })
-    if (!died && (state.health ?? 20) <= 6) await act('wait', { seconds: 5 })
+    const blocks = have(/^(netherrack|cobblestone|cobbled_deepslate|blackstone|dirt|coarse_dirt|basalt|polished_basalt|soul_sand|soul_soil|polished_blackstone_bricks|cracked_polished_blackstone_bricks|stone|deepslate|andesite|diorite|granite|tuff)$/)
+    if (critical && blocks >= 4) {
+      const rest = await act('refuge', { minHp: 16, maxSeconds: 30, stayIn: true, why: 'критическое хп под огнём — укрытие перед возвратом' })
+      if (!yielded(rest) && (state.health ?? 20) <= 6 && (state.food ?? 20) >= 18) await act('wait', { seconds: 5 })
+    }
     return 'continue'
   }
   return { need, s }
@@ -682,10 +659,32 @@ async function loopNetherThreat (loop: CampaignTurn): Promise<void> {
       const initFirst = sit.fight?.first || sit.first || {}
       const initBrute = initFirst.name === 'piglin_brute' || initOrder.some((o: any) => o && o.name === 'piglin_brute')
       const initPiglin = initFirst.name === 'piglin' || initOrder.some((o: any) => o && o.name === 'piglin')
+      const initGhast = initFirst.name === 'ghast' || initOrder.some((o: any) => o && o.name === 'ghast')
+      const initHoglin = /^(hoglin|zoglin)$/.test(String(initFirst.name || '')) ||
+        initOrder.some((o: any) => o && /^(hoglin|zoglin)$/.test(o.name))
+      const preBlocksNe = typeof have === 'function'
+        ? have(/^(cobblestone|cobbled_deepslate|netherrack|blackstone|basalt|polished_basalt|dirt|stone|andesite|diorite|granite|tuff|sandstone|nether_bricks|polished_blackstone_bricks|cracked_polished_blackstone_bricks)$|_planks$/)
+        : 0
+      const preMobInCell = (!initFirst.ranged && Number.isFinite(initFirst.dist) && initFirst.dist <= 1.9) ||
+        initOrder.some((o: any) => o && !o.ranged && Number.isFinite(o.dist) && o.dist <= 1.9)
       const pointBlankLethalMelee = (hpNow <= 12 && initOrder.some((o: any) =>
         o && /^(wither_skeleton|piglin_brute|hoglin|zoglin)$/.test(o.name) && (o.dist ?? 99) <= 5)) ||
         (unarmored && hpNow <= 12 && y() < 38 && initOrder.some((o: any) => o && o.name === 'piglin' && !o.ranged && (o.dist ?? 99) <= 4))
       if (pointBlankLethalMelee) {
+        // W207 (w206-l25/s1@7.7m bastion hp=5..6 with 119 blocks: flee(10) ran up cliff y=69->77 into Ghast -> DIED):
+        // when cell is clear (dist>1.9) and >=6 cover blocks are carried against Brute/Hoglin/Ghast (preserving W184-4
+        // pure Wither Skeleton -> flee and W185 unarmored y<38 Piglin -> flee), seal instant 0.4s shelter(box) first!
+        if (!sit.inLava && !preMobInCell && preBlocksNe >= 6 && (initBrute || initHoglin || initGhast)) {
+          log(`в Аду угроза в упор при малом хп (${hpDisp} <= 12) с блоками (${preBlocksNe}) — мгновенная shelter(box) до flee`)
+          const shPb = await act('shelter', { mode: 'box' }).catch(() => null)
+          if (died || dim() !== 'the_nether') return
+          if (shPb?.detail?.sealed === true) {
+            markSealedBurrow()
+            loop.threatBurrowAt = gameClock.now() + 15000
+            loop.threatHp0 = state.health ?? 20
+            return
+          }
+        }
         log(`в Аду угроза в упор при малом хп (${hpDisp} <= 12) — сразу отрыв (flee), не стою в ne_burrow`)
         await act('flee', { timeoutSeconds: 10 })
         loop.threatHp0 = state.health ?? 20
@@ -695,11 +694,6 @@ async function loopNetherThreat (loop: CampaignTurn): Promise<void> {
       // w203-l3/s3@58.9m Piglin hp 13->0 in ne_burrow): against Brute OR angry Piglin while damaged/losingHp (hp<=18),
       // seal instant 0.4s shelter(box) FIRST (if >=6 blocks & cell clear) instead of slow blackstone ne_burrow!
       // Preserves W12-1b (hp=20 calm 3 piglins -> ne_burrow -> shelter(box)) and W191-3 (Hoglin).
-      const preBlocksNe = typeof have === 'function'
-        ? have(/^(cobblestone|cobbled_deepslate|netherrack|blackstone|basalt|polished_basalt|dirt|stone|andesite|diorite|granite|tuff|sandstone|nether_bricks|polished_blackstone_bricks|cracked_polished_blackstone_bricks)$|_planks$/)
-        : 0
-      const preMobInCell = (!initFirst.ranged && Number.isFinite(initFirst.dist) && initFirst.dist <= 1.9) ||
-        initOrder.some((o: any) => o && !o.ranged && Number.isFinite(o.dist) && o.dist <= 1.9)
       if (!sit.inLava && (initBrute || (initPiglin && (losingHp || hpNow <= 18)))) {
         if (preBlocksNe >= 6 && !preMobInCell) {
           log(`в Аду ${initBrute ? 'брут' : 'злые пиглины'} (хп ${hpDisp}) — ставлю мгновенную shelter(box) ДО медленного ne_burrow`)

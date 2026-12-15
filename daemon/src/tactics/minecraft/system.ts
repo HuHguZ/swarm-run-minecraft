@@ -1,12 +1,15 @@
 // Тактика: TacticalSystem — арбитр действий, эпизод, исполнение, отпуск тела.
 import { TacticalArbiter } from '../arbiter'
+import { surfacingIntent } from '../commanded-escape'
+import { HAND_PRIORITY, routeHand, type HandLock } from '../hand-lock'
+import { FLEE_TIMEOUT_MS, remainingMealMs } from '../rescue-primitives'
 import { S4D, piglinNiche, canClimbLava, threatLevel, hasObservedTarget, canRepelLavaAttacker, meleeReachable, type TacticalState, type Candidate, type ThreatLevel, type ControlOwner, type ActionId } from '../state'
 import { EscapeProgress, type EscapeObservation } from '../escape-progress'
 import { drinkFireResistance, climbFromLava, inLava, canQuenchLava, quenchLavaWithWater } from '../lava-escape'
 import { createEmergencyEscape } from '../../combat/emergency-escape'
 import { webBoatEscape } from '../web-boat'
 import { runBoatHop } from '../../combat/boat-hop'
-import { blastNear, dodgeBlast, shieldBlast, shieldableBlast, tntCharges, TNT_REACH } from '../blast'
+import { blastNear, creeperSignals, dodgeBlast, shieldBlast, shieldableBlast, tntCharges, TNT_REACH } from '../blast'
 import { clearWeb } from '../../rpc/hazards'
 import * as clock from '../../game-clock'
 import * as locks from '../../reflex-lock'
@@ -19,8 +22,14 @@ import * as pick from '../../pick'
 import { Vec3 } from 'vec3'
 import * as lavaNav from '../../lava-nav'
 import * as polarBear from '../../polar-bear'
-import { minecraftPorts, EXHAUSTION_HOLD_MS, FIGHT_RECOVERY_HP, stateSnapshot, commandedEscape, shieldCanContinue, IDLE_COOLED, rememberUnreachable, dropBehind, FLEE_SAFE_DISTANCE, foodActions, observeTactics, findTwoHighOverhang } from './observe'
+import { minecraftPorts, EXHAUSTION_HOLD_MS, FIGHT_RECOVERY_HP, stateSnapshot, commandedEscape, shieldCanContinue, IDLE_COOLED, rememberUnreachable, dropBehind, FLEE_SAFE_DISTANCE, foodActions, observeTactics, findTwoHighOverhang, netherWalkers } from './observe'
 import type { TacticalPorts, MinecraftEntity, Episode, Controller, MinecraftSession, TacticalSnapshot } from './observe'
+
+const handPriority: Partial<Record<ActionId, number>> = {
+  Eat: HAND_PRIORITY.CONSUME, Heal: HAND_PRIORITY.CONSUME, Shield: HAND_PRIORITY.DEFENSE,
+  BlockOff: HAND_PRIORITY.BUILD, PillarUp: HAND_PRIORITY.BUILD, DigDown: HAND_PRIORITY.WORK,
+  Hide: HAND_PRIORITY.WORK, Fight: HAND_PRIORITY.WORK, LastStand: HAND_PRIORITY.WORK
+}
 
 const AIR_POCKET_UNBREAKABLE = /^(bedrock|obsidian|crying_obsidian|reinforced_deepslate|barrier|end_portal_frame)$/
 
@@ -71,6 +80,23 @@ export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promi
     if (bot.blockAt(pos)?.boundingBox !== 'block') { dug++; return true }
     return false
   }
+  const lifeMs = () => 50 * (movement.airTicks(bot) + Math.ceil(bot.health / 2) * 20)
+  // Цена копки меняется на опоре. Видимый проход тоже может появиться
+  // после любого вскрытого блока, например когда сверху хлынула вода.
+  const visibleBreath = async (digMs = Infinity): Promise<boolean> => {
+    if (ctl.aborted || bot.ndPlayPolicy?.mode !== 'speedrun' || !(bot.health > 0) || !movement.inWater(bot)) return false
+    const route = movement.findSwimRoute(bot, { visibleOnly: true, breathOnly: true, rise: 16 })
+    if (!route || route.kind === 'water') return false
+    const { swimPathTicks } = require('../../movement/escape-water') as typeof import('../../movement/escape-water')
+    const { swimUpTicks } = require('../../movement/water') as typeof import('../../movement/water')
+    const feet = bot.entity.position.floored()
+    const ticks = route.path.every(p => p.x === feet.x && p.z === feet.z)
+      ? swimUpTicks(route.target.y - feet.y, bot.entity.velocity?.y)
+      : swimPathTicks(bot, route.path.length)
+    if (50 * ticks >= Math.min(lifeMs(), digMs)) return false
+    await movement.escapeWater(bot, ctl, { timeoutMs: Math.min(lifeMs(), Math.max(4000, 50 * ticks)), visibleOnly: true, breathOnly: true })
+    return !ctl.aborted && breathingNow()
+  }
   const riseAndBreathe = async (dir: [number, number] | null, maxMs = 1200): Promise<boolean> => {
     const end = clock.now() + maxMs
     try {
@@ -84,7 +110,7 @@ export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promi
         if (breathingNow() || (bot.oxygenLevel ?? 0) >= 18) return true
         await movement.sleep(50)
       }
-      return breathingNow() || (bot.oxygenLevel ?? 0) >= 18
+      return breathingNow() || (bot.oxygenLevel ?? 0) >= 18 || await visibleBreath()
     } finally {
       bot.setControlState('forward', false)
       bot.setControlState('jump', false)
@@ -99,14 +125,9 @@ export async function digAirPocket(bot: MinecraftEntity, ctl: Controller): Promi
       bot.health > 0 && movement.inWater(bot) && !breathingNow()) {
     const roof = bot.blockAt(feet.offset(0, 2, 0))
     if (roof?.boundingBox === 'block' && pick.blockSeen(bot, roof.position)) {
-      const { braceRoofDig, swimPathTicks } = require('../../movement/escape-water') as typeof import('../../movement/escape-water')
-      const lifeMs = () => 50 * (movement.airTicks(bot) + Math.ceil(bot.health / 2) * 20)
+      const { braceRoofDig } = require('../../movement/escape-water') as typeof import('../../movement/escape-water')
       const digMs = tools.bestFor(bot, roof).ms
-      const route = movement.findSwimRoute(bot, { visibleOnly: true, breathOnly: true })
-      if (route && route.kind !== 'water' && 50 * swimPathTicks(bot, route.path.length) < Math.min(lifeMs(), digMs)) {
-        await movement.escapeWater(bot, ctl, { timeoutMs: Math.min(4000, lifeMs()), visibleOnly: true, breathOnly: true })
-        if (ctl.aborted || breathingNow()) return { ok: !ctl.aborted, how: 'visible_air', dug }
-      }
+      if (await visibleBreath(digMs) || ctl.aborted) return { ok: !ctl.aborted, how: 'visible_air', dug }
       if (digMs >= lifeMs() && Number.isFinite(digMs) && !bot.entity.onGround && feet.equals(bot.entity.position.floored()) && pick.blockSeen(bot, roof.position)) {
         try { await braceRoofDig(bot, ctl, roof, lifeMs()) } finally { bot.setControlState('jump', false) }
         // Угол тела на кромке 1×1 цепляется за соседний блок и после вскрытия.
@@ -296,8 +317,10 @@ export class TacticalSystem {
   // An action that fails at once (its precondition was a wrong observation) sits out 2 s instead of being re-selected on
   // every 150 ms sample (stress stand, real observation: Heal on a "cover" it could not confirm, x13 in 2 s).
   private readonly failedAt = new Map<ActionId, number>()
+  private readonly guarded = new Set<number>()
   private exhaustion: { value: boolean; since: number | null } = { value: false, since: null }
   private unfitLow: number | null = null
+  private readonly fightHp = new WeakMap<Controller, number>()
   private state: TacticalState | null = null
   private bot: MinecraftEntity | null = null
   private episode: (Episode & { lavaLandingCtl?: Controller }) | null = null
@@ -322,6 +345,7 @@ export class TacticalSystem {
     this.update(true)
   }
   private readonly onForcedMove = () => { lavaNav.reset(this.session); this.session._tacticalTeleportAt = clock.now(); this.update(true) }
+  private readonly resetHand = () => { this.session.handLock?.clear() }
   private readonly onEnd = () => this.detach()
 
   constructor(private readonly session: MinecraftSession, ports: Partial<TacticalPorts> = {}) { this.ports = { ...minecraftPorts, ...ports } }
@@ -336,14 +360,18 @@ export class TacticalSystem {
     bot.on('health', this.onHealth)
     bot.on('forcedMove', this.onForcedMove)
     bot._client?.on('damage_event', this.onDamage)
+    bot.on('death', this.resetHand)
     bot.once('end', this.onEnd)
   }
 
   enabled(): boolean { return process.env.ND_TACTICS !== '0' && !!this.bot }
 
   snapshot(): TacticalSnapshot {
-    const owner: ControlOwner = locks.owner(this.session)?.owner || 'Skill'
-    return { threatLevel: this.level, action: this.episode?.action.id || null, owner,
+    const lease = locks.owner(this.session)
+    const owner: ControlOwner = lease?.owner || 'Skill'
+    const action = this.episode?.action.id || null
+    const active = !!lease && !lease.ctl.aborted && (owner === 'Emergency' || owner === 'Tactical' && lease.source === action)
+    return { threatLevel: this.level, action, owner, active,
       replanRevision: this.session.replanRevision || 0, requireObservation: this.needsObservation, state: this.state,
       ...(this.observationError ? { error: this.observationError } : {}) }
   }
@@ -416,6 +444,7 @@ export class TacticalSystem {
       return
     }
     if (!state) { this.release('unavailable'); return }
+    const rising = threatLevel(state)
     const escape = this.escapes.observe(this.escapeObservation(state))
     const now2 = clock.now()
     // A run that sat out for "escaping" nobody is still the swim out of lava or fire (escapeFire): the cooldown of the
@@ -426,17 +455,32 @@ export class TacticalSystem {
       !(swim && (id === 'Flee' || id === 'CreateDistance')) &&
       !(airUrgent && id === 'Surface') &&
       !(state.explosion && id === 'Dodge')).map(([id]) => id)
+    // При появлении противника возможен один предупредительный блок.
+    // После него тот же фон не отнимает руку снова. Замах, снаряд и
+    // непосредственный контакт всегда дают новую оценку на уровне 2+.
+    if (rising !== 1) this.guarded.clear()
+    else if (this.guarded.size) {
+      const seen = state.enemies.filter(e => e.threatening && !e.unseen)
+      for (const id of this.guarded) if (!seen.some(e => e.id === id)) this.guarded.delete(id)
+      if (!this.episode && seen.length && seen.every(e => this.guarded.has(e.id))) quick.push('Shield')
+    }
     // W194 (w193-l3/slot-1@103.2m went up in flames): campaign/autopilot eat() sets session.eating=true while consuming.
     // Never launch a competing tactical Eat (burnRecovery score 105) on top of an active meal — it races the hand & lookAt.
-    const activeMeal = !!(this.session.eating || this.session.current?.name === 'eat') && this.episode?.action.id !== 'Eat'
-    const suppressed: ActionId[] = activeMeal ? [...quick, 'Eat'] : quick
+    const hand: HandLock | undefined = this.session.handLock
+    const lease = hand?.current(now)
+    const consuming = lease?.kind === 'consume' || this.session.eating || this.session.current?.name === 'eat'
+    const activeMeal = !!consuming && this.episode?.action.id !== 'Eat'
+    // Уголёк и сырьё уходят из рюкзака в ходе smelt. Пока готовка в работе,
+    // пустой слот не означает, что пора перехватывать руку ради сырого мяса.
+    const cooking = rising <= 1 && !this.episode && !hasObservedTarget(state) && !state.heardCloseHostile &&
+      (state.cookMs || this.session.current?.name === 'smelt' && /^(cooked_|baked_potato$)/.test(this.session.current.params?.item))
+    const suppressed: ActionId[] = cooking ? [...quick, 'Eat', 'Heal'] : activeMeal ? [...quick, 'Eat'] : quick
     state.failedEscapes = suppressed.length ? [...new Set([...escape.failed, ...suppressed])] : escape.failed
     // A corner is a place, not a sample: inside an incident the flag turns only after the new value held EXHAUSTION_HOLD_MS.
     // It gates LastStand against Fight/Flee/refuge, and a flag that flickered with each cell walked (or jump) swapped them
     // on every 150 ms sample (farm 06.10: Fight<->LastStand 94, BlockOff<->LastStand 51 alternations within 2 s).
     // A rising threat takes the fact as it is: in lava without a dry run the swim to shore (exits now "open") waited out the
     // hold of the old dead end, 10 ticks without any action (stress stand fuzz-6159/9456: level4-unhandled, burned).
-    const rising = threatLevel(state)
     if (this.level === 0 && !this.episode || rising === 4 || rising > this.level || escape.exhausted === this.exhaustion.value) this.exhaustion = { value: escape.exhausted, since: null }
     else if ((this.exhaustion.since ??= now2) <= now2 - EXHAUSTION_HOLD_MS) this.exhaustion = { value: escape.exhausted, since: null }
     state.escapeExhausted = this.exhaustion.value
@@ -458,7 +502,7 @@ export class TacticalSystem {
     }
     this.state = state
     const arbiterBefore = this.arbiter.snapshot()
-    const decision = this.arbiter.decide(state)
+    const decision = this.arbiter.decide(state, consuming ? remainingMealMs(state.at, lease) : undefined)
     this.level = decision.level
     // An arena duel (pvp.duel with tempo, fight { arena }) is to the death by design: a retreat at level 3 only interrupted
     // the losing side's fight (S7 20:08, arms race). Lava, a fall, a blast, a wall or water stay with the tactics.
@@ -506,20 +550,34 @@ export class TacticalSystem {
     // действия за 8 игр. мин — goto к крепости рвался, стратегия ушла в паузу 5 мин; S6b 21:52 — то же у прыжка паркура).
     // Блок клатча ставится под арендой Emergency (reflex-lock fall-controller) — это тот же рефлекс падения (S6c 07.10: спуск
     // блоками вдоль стены, try-descent wall — goto «прервано» после каждого первого блока).
-    // Active campaign threat response (`fight`/`retaliate`/`defend`, `flee`, or active `refuge` construction/escape):
-    // do not mark substantive or preempt it in 0.1s with a competing Level 1-3 tactical action (W5-2); yield only to Level-4 lethal emergencies.
+    // У уже начатой защиты есть свой исполнитель. Сам рост уровня угрозы
+    // не доказывает, что нужно перехватывать действие.
     const lethalEmergency = !!(state.lava || state.lavaAhead || state.criticalAir || state.waterEmergency ||
       state.dangerousFall || state.explosion || state.embedded)
     const curName = this.session.current?.name || ''
     const curCtl = this.session.current?.ctl
     const curTarget = String(this.session.current?.target || this.session.current?.params?.target || '')
     const curTargetEntity = curTarget.startsWith('#') ? this.bot?.entities?.[Number(curTarget.slice(1))] : null
-    const fightingEnderman = /^(fight|retaliate|defend)$/.test(curName) &&
+    const fighting = /^(fight|retaliate|defend)$/.test(curName)
+    const fightingEnderman = fighting &&
       (/enderman/i.test(curTarget) || curTargetEntity?.name === 'enderman')
     const endermanBreakout = !!state.endermanExposed && !fightingEnderman
+    // Сам навык выбирает момент отхода. Право сменить проигранный бой
+    // возникает после реальных потерь в нём, на исчерпанном бюджете
+    // навыка, когда у арбитра есть более дешёвый исполнимый выход.
+    let breakFight = false
+    if (fighting && curCtl && !curCtl.aborted && !state.protectedEncounter && !intent?.params?.allowPlayer) {
+      const high = Math.max(this.fightHp.get(curCtl) ?? state.health, state.health)
+      this.fightHp.set(curCtl, high)
+      const retreatAt = intent?.params?.retreatAtHealth
+      const rescue = decision.selected
+      breakFight = Number.isFinite(retreatAt) && state.health <= retreatAt && !state.canFight && state.contact &&
+        !!rescue?.exposure && rescue.exposure.lossHp < Math.min(state.health, high - state.health) &&
+        /^(BlockOff|DigDown|PillarUp|Hide)$/.test(rescue.id)
+    }
     const activeThreatResponse = !!curCtl && !curCtl.aborted && !lethalEmergency && !endermanBreakout && decision.level < 4 && (
       curName === 'flee' ||
-      /^(fight|retaliate|defend)$/.test(curName) ||
+      (fighting && !breakFight) ||
       (curName === 'refuge' && (
         this.session._refugeActive === curCtl ||
         (this.session._refugeBuild === curCtl && state.health > 5) ||
@@ -527,16 +585,19 @@ export class TacticalSystem {
         !!this.session.current?.params?.shore
       ))
     )
-    // W195 (w194-l25/slot-1@37.9m: Tactical BlockOff took the hand mid-eat, swapping cooked_mutton -> stone_pickaxe -> netherrack
-    // and dying during 3.75s box build): an active 1.6s meal (session.eating || curName === 'eat') owns the hand against non-L4
-    // tactical actions, yielding only to L4 emergencies, hotFloor, drowning, inCloud, endermanExposed, OW fire-with-water,
-    // or imminent lethal melee (<= 3.5 bl. at hp <= 6).
-    const mealHazard = lethalEmergency || !!state.hotFloor || !!state.drowning || !!state.inCloud || !!state.endermanExposed ||
-      !!(state.burning && !state.fireResistance && state.water) ||
-      (state.health <= 6 && state.enemies.some(e => e.threatening && e.distance <= 3.5 && meleeReachable(e)))
-    const activeMealOwned = !!(this.session.eating || curName === 'eat') && !mealHazard &&
-      !this.episode && !this.pending && decision.level < 4
-    if ((activeThreatResponse || activeMealOwned) && !this.episode && !this.pending) { this.arbiter.restore(arbiterBefore); return }
+    // Отказ в перехвате не должен отменять навык или создавать эпизод.
+    const action = decision.selected?.id
+    const urgent = decision.level === 4 || !!state.hotFloor || state.drowning || state.inCloud || state.endermanExposed ||
+      (state.burning && !state.fireResistance && state.water)
+    const keepMeal = decision.continueMeal && !urgent && (!this.episode && !this.pending ||
+      this.episode?.action.id === 'Eat' || this.episode?.action.id === 'Heal')
+    const priority = action && handPriority[action]
+    const busy = priority && !urgent && !activeMeal && (!this.episode || decision.change) &&
+      hand && !hand.canEquip('tactics', priority, now) && !routeHand(curCtl?.replanAfterReflex, lease)
+    if (busy || keepMeal || (activeThreatResponse && !this.episode && !this.pending)) {
+      this.arbiter.restore(arbiterBefore)
+      return
+    }
     const fallOnly = !decision.selected && (state.dangerousFall || state.emergencyController) && threatLevel({ ...state, dangerousFall: false, emergencyController: false }) < 3
     // Peaceful open-water breath-bob during `goto` (observed open water: waterCeilingBlocked === false, no hostiles,
     // not criticalAir): pause & resume goto via Emergency lease (`_ndReflexTake`) instead of aborting with STRATEGY_INTERRUPTED (W3-2).
@@ -552,15 +613,18 @@ export class TacticalSystem {
       !hazard && !lethalEmergency && !state.endermanExposed &&
       ((state.health >= 12 && decision.level <= 3) || (onlySilverfishThreat && state.health >= 10 && decision.level <= 4)) &&
       (!decision.selected || /^(Fight|Shield|Eat|Dodge|BlockOff|Hide|Flee|CreateDistance)$/.test(decision.selected.id))
-    const resumeAfterTactical = openWaterBreath || strongholdRoomResume
-    const escapeFireOwned = curName === 'escape_fire' && commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir
-    const dryFireGotoOwned = curName === 'goto' && commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir
-    const caveShelterOwned = (curName === 'refuge' || curName === 'shelter') && commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir
-    const neBurrowOwned = curName === 'ne_burrow' && commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir
+    // Маршрут умеет пересчитать шаг при возврате управления. Защита
+    // по-прежнему получает тело. Авария требует пересмотра всей цели.
+    const canReplan = !!curCtl?.replanAfterReflex && !urgent && !hazard && !lethalEmergency
+    const resumeAfterTactical = canReplan || openWaterBreath || strongholdRoomResume
+    const commanded = !state.waterEmergency && !state.criticalAir && commandedEscape(this.session, state)
+    const localEscape = commanded && ['escape_fire', 'goto', 'refuge', 'shelter'].includes(curName)
     const waterSurfacingOwned = this.waterSurfacingOwned(state)
-    if (decision.level >= 2) {
+    // Временная защита маршрута уже записана по действиям. При эскалации
+    // начало инцидента и прерванная цель должны относиться к самой аварии.
+    if (decision.level >= 2 && !canReplan) {
       // Чистое падение под рефлексом (и спокойный вдох на открытой воде / бой в коридоре крепости / активный escape_fire / шаг с огня / пещерное укрытие / ne_burrow / водное всплытие) не «существенно»: по его концу release() не рвёт навык.
-      if (!fallOnly && !resumeAfterTactical && !activeThreatResponse && !escapeFireOwned && !dryFireGotoOwned && !caveShelterOwned && !neBurrowOwned && !waterSurfacingOwned) this.substantive = true
+      if (!fallOnly && !resumeAfterTactical && !activeThreatResponse && !localEscape && !(commanded && curName === 'ne_burrow') && !waterSurfacingOwned) this.substantive = true
       this.incident ||= { at: state.at, hp: state.health, threat: decision.level, actions: new Set(), chain: [], state: stateSnapshot(state, this.session.bot), intent: this.session.current?.ctl }
       this.incident.threat = Math.max(this.incident.threat, decision.level) as ThreatLevel
     }
@@ -571,8 +635,8 @@ export class TacticalSystem {
     // Активное всплытие (`unstuck`/`surface` в воде или при oxygen < 18, `escape_water`, `clear_water`) тоже защищено (W191 w190-l3 s4@47m).
     // W205 (w204-l3/s1@106.4m) + W206 (w205-l3/s3,s4): если до старта escape_fire / короткого шага с огня / пещерного укрытия / всплытия
     // уже висел конкурирующий тактический эпизод (Flee/CreateDistance/Eat/BlockOff), снимаем его аренду, чтобы навык не рвался на 0-м тике.
-    if (waterSurfacingOwned || (commandedEscape(this.session, state) && !state.waterEmergency && !state.criticalAir)) {
-      if ((escapeFireOwned || dryFireGotoOwned || caveShelterOwned || waterSurfacingOwned) && this.episode &&
+    if (waterSurfacingOwned || commanded) {
+      if ((localEscape || waterSurfacingOwned) && this.episode &&
           !['FreeEmbedded', 'UseWater', 'ClimbOut'].includes(this.episode.action.id) &&
           locks.owner(this.session)?.ctl !== this.session._refugeBuild) {
         locks.cancel(this.session)
@@ -581,7 +645,7 @@ export class TacticalSystem {
       return
     }
     if (activeThreatResponse) { this.arbiter.restore(arbiterBefore); return }
-    if ((decision.level >= 3 || state.waterEscape) && !fallOnly && !resumeAfterTactical) this.interruptSkill(decision.level)
+    if ((decision.level >= 3 || state.waterEscape || breakFight) && !fallOnly && !resumeAfterTactical) this.interruptSkill(decision.level)
     // A fireball disappears on impact, before its later hurt sample. The observed shooter remains: cancelling the
     // started guard here dropped offhand use before the native five-tick ACK (sr1011-b ghast scene). Keep its existing
     // bounded executor unless a more valuable defence or an emergency takes over; unseen shooters do not hold it.
@@ -602,10 +666,10 @@ export class TacticalSystem {
     // distance: released at the 16-block sight edge, a pursuer still inside its FOLLOW_RANGE walked back into contact.
     // A calm sample is not the server receipt of a pending bite or recovery.
     // Likewise, do not cancel an active creeper Dodge at d=3.5 when the creeper briefly steps around a cave corner (W8-3b).
-    const creeperStillNear = this.episode?.action.id === 'Dodge' && !!this.bot?.entity?.position &&
-      (Object.values(this.bot.entities || {}) as MinecraftEntity[]).some(e =>
-        e?.name === 'creeper' && e.isValid !== false && e.position &&
-        e.position.distanceTo(this.bot.entity.position) < 7.5)
+    const dodge = this.episode?.action.id === 'Dodge' && this.bot?.entity?.position
+    const signals = dodge ? creeperSignals(this.session.bot, 16) : []
+    const creeperStillNear = dodge && (signals.some(s => s.d < 7.5) || !signals.length &&
+      (this.episode!.state.enemies as MinecraftEntity[]).some(e => e.kind === 'creeper' && !e.unseen && e.d < 7.5))
     if (this.pending && (decision.level <= 1 && ['Fight', 'LastStand', 'BlockOff', 'PillarUp', 'DigDown', 'Hide', 'Heal', 'Eat'].includes(this.episode?.action.id || '') ||
       decision.level <= 2 && creeperStillNear && !hazard ||
       decision.level === 0 && ['FreeEmbedded', 'FlightEscape', 'PearlEscape', 'ClimbOut', 'WebBoatEscape', 'BoatLavaHop', 'Flee', 'CreateDistance'].includes(this.episode?.action.id || ''))) {
@@ -620,12 +684,12 @@ export class TacticalSystem {
       return
     }
     if (!decision.selected || !decision.change && this.episode) return
-    if (decision.selected.id === 'Fight' && /^(fight|retaliate|defend)$/.test(this.session.current?.name || '') && decision.level < 3) { this.arbiter.restore(arbiterBefore); return }
+    if (decision.selected.id === 'Fight' && fighting && decision.level < 3) { this.arbiter.restore(arbiterBefore); return }
     // The fight skill is already the favourable fight: a run the arbiter picked only because Fight sat out its re-entry
     // (dropped a moment ago) must not take the hands from it — native slot 1 14.10: a lone zombie, Fight 90 > Flee 65, the
     // fight RPC interrupted by Flee four rounds out of four, the zombie left alive to follow.
     const fightBest = decision.candidates.find(candidate => candidate.id === 'Fight')
-    if (fightBest && fightBest.score >= decision.selected.score && /^(fight|retaliate|defend)$/.test(this.session.current?.name || '') && decision.level < 3) { this.arbiter.restore(arbiterBefore); return }
+    if (fightBest && fightBest.score >= decision.selected.score && fighting && decision.level < 3) { this.arbiter.restore(arbiterBefore); return }
     const active = locks.owner(this.session)
     const repelDuringClimb = active?.source === 'ClimbOut' && decision.selected.id === 'Fight' && canRepelLavaAttacker(state)
     const fluidHandoff = (active?.source === 'fall-controller' && state.lava) ||
@@ -648,15 +712,7 @@ export class TacticalSystem {
     const current = this.session.current
     if (!current?.ctl || current.ctl.aborted || !state) return false
     if (state.lava || state.explosion || state.embedded) return false
-    if (current.name === 'escape_water' || current.name === 'clear_water') return true
-    if (current.name === 'goto' && Number(current.params?.timeoutSeconds) > 0 && Number(current.params?.timeoutSeconds) <= 15) {
-      return !!(state.inWater && (state.criticalAir || state.waterEmergency || (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18)))
-    }
-    if (current.name === 'unstuck' || current.name === 'surface' || (current.name === 'tunnel' && current.params?.direction === 'up')) {
-      return !!(state.inWater || state.drowning || state.criticalAir || state.waterEmergency ||
-        (typeof state.oxygenLevel === 'number' && state.oxygenLevel < 18))
-    }
-    return false
+    return surfacingIntent(current, state)
   }
 
   private interruptSkill(level: ThreatLevel): void {
@@ -685,6 +741,12 @@ export class TacticalSystem {
     let ending = 'completed'
     const pending: Promise<unknown> = locks.start(this.session, async (ctl: Controller) => {
       if (lavaLanding) episode.lavaLandingCtl = ctl
+      // Просроченный eat не должен восстанавливать слот посреди аварийного действия.
+      const hand: HandLock | undefined = this.session.handLock
+      const previousHand = hand?.current()
+      if (previousHand && (level === 4 || previousHand.kind === 'consume' || (handPriority[action.id] ?? 0) > previousHand.priority)) {
+        hand?.release(previousHand)
+      }
       try {
         const result = await (this.ports.execute ? this.ports.execute(action, ctl, state) : this.execute(action, ctl, state, openWaterBreath))
         if (result && typeof result === 'object' && 'failed' in result && result.failed) {
@@ -706,6 +768,7 @@ export class TacticalSystem {
     }, { source: action.id, owner: openWaterBreath || level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 'Emergency' : 'Tactical', priority: level === 4 || ['FlightEscape', 'PearlEscape', 'WebBoatEscape', 'UseFireResistance', 'ClimbOut', 'BoatLavaHop'].includes(action.id) ? 3 : 2, preempt: true })
     this.pending = pending
     void pending.then(result => {
+      if (this.episode !== episode) return
       // A flight that reported safety ends the old hit's contact (else the 1.5 s hit memory restarts the same flight).
       if ((action.id === 'Flee' || action.id === 'CreateDistance') && result && typeof result === 'object' &&
           ((result as { mode?: string }).mode === 'оторвался' || (result as { safe?: boolean }).safe === true)) this.session._tacticalRetreatSafeAt = clock.now()
@@ -715,9 +778,11 @@ export class TacticalSystem {
         this.session._tacticalRetreatSafeAt = clock.now()
         if (S4D()) this.arbiter.forgive('Fight')
       }
-      if (this.episode !== episode) return
       if (result && typeof result === 'object' && 'cancelled' in result && result.cancelled) ending = 'interrupted'
       const failed = ending === 'failed' || !!(result && typeof result === 'object' && 'unavailable' in result && result.unavailable)
+      if (action.id === 'Shield' && level === 1 && ending === 'completed' && !failed) {
+        for (const e of state.enemies) if (e.threatening && !e.unseen) this.guarded.add(e.id)
+      }
       // A strike that ends in the tick it began did nothing (farm 06.10, slot 21: Fight vs a hovering blaze "out of melee",
       // 0 swings, 447 re-selections); it sits out like a failure.
       // So does a refuge run that ended at once (already healed, nothing to hide from): re-selected on each sample otherwise
@@ -745,7 +810,8 @@ export class TacticalSystem {
       this.episode = null
       this.arbiter.finished()
     }).finally(() => {
-      if (this.pending === pending) this.pending = null
+      if (this.pending !== pending) return
+      this.pending = null
       if (!this.episode) {
         try { this.state = this.ports.observe(this.session) } catch {}
       }
@@ -898,7 +964,7 @@ export class TacticalSystem {
         if (blastNear(bot, 2)) await dodgeBlast(session, ctl)
         if (ctl.aborted) return { cancelled: true }
         // An attacking player is a pursuer too (smartFlee steers by mob doctrine; without him it "escaped" in a tick).
-        return flee.smartFlee(session, ctl, { timeoutMs: 12000, reason: 'tactical', safeDist: state.polarBear ? polarBear.MECH.followMax + polarBear.MECH.reach : FLEE_SAFE_DISTANCE, chaseExit: true,
+        return flee.smartFlee(session, ctl, { timeoutMs: FLEE_TIMEOUT_MS, reason: 'tactical', safeDist: state.polarBear ? polarBear.MECH.followMax + polarBear.MECH.reach : FLEE_SAFE_DISTANCE, chaseExit: true,
           foes: state.enemies.filter(foe => foe.player && foe.threatening).map(foe => foe.id) })
       case 'DigDown':
         if (state.enemies.some(foe => foe.threatening && foe.kind === 'enderman')) {
@@ -929,13 +995,12 @@ export class TacticalSystem {
           // holds its own flag while it digs, climbs and sits: airborne steps and the shrinking head room flipped the flag off
           // mid-climb, and CreateDistance took the hands 0.3 s in (try-lab-ne-piglin c3, brute: 7 of 8 died).
           if (action.id === 'PillarUp' && state.netherHide && /nether/.test(String(bot.game?.dimension || ''))) {
-            const near = enemy && bot.entities[enemy.id] && !/^(blaze|ghast|magma_cube)$/.test(bot.entities[enemy.id].name || '') ? bot.entities[enemy.id]
-              : (guard.meleeFoes(bot, 12) as MinecraftEntity[]).filter(entity => !/^(blaze|magma_cube)$/.test(entity.name || ''))[0]
-            if (near) {
-              session._ndHideCtl = ctl
-              try { return await guard.react(session, ctl, { force: { e: near, why: 'tactical hide' }, _owned: true, hide: true, sitMs: 8000 }) }
-              finally { if (session._ndHideCtl === ctl) session._ndHideCtl = null }
-            }
+            const walkers = () => netherWalkers(session)
+            const near = walkers()[0]
+            if (!near) return { unavailable: true, reason: 'no visible walker left before taking cover' }
+            session._ndHideCtl = ctl
+            try { return await guard.react(session, ctl, { force: { e: near, why: 'tactical hide' }, _owned: true, hide: true, sitMs: 8000, walkers }) }
+            finally { if (session._ndHideCtl === ctl) session._ndHideCtl = null }
           }
           const nightBlockOff = process.env.ND_OW_NIGHT_BLOCKOFF === '1'
           const paidRangedBox = state.owRangedApproachHp !== undefined && String(bot.game?.dimension || '').replace(/^minecraft:/, '') === 'overworld'
@@ -977,7 +1042,7 @@ export class TacticalSystem {
         try {
           if (!await shield.wear()) throw new Error('shield unavailable')
           if (state.owGuard) await bot.lookAt(new Vec3(state.owGuard.point.x, state.owGuard.point.y, state.owGuard.point.z), true)
-          else if (enemy && bot.entities[enemy.id]) await bot.lookAt(bot.entities[enemy.id].position.offset(0, 1.5, 0), true)
+          else if (enemy && !enemy.unseen && bot.entities[enemy.id]) await bot.lookAt(bot.entities[enemy.id].position.offset(0, 1.5, 0), true)
           if (ctl.aborted) return { cancelled: true }
           const deadline = clock.now() + combat.SHIELD_NATIVE_CONFIRM_MS
           await shield.raise(true)
@@ -1123,6 +1188,7 @@ export class TacticalSystem {
 
   private release(reason: string): void {
     if (reason === 'unavailable' || reason === 'disconnected') {
+      this.guarded.clear()
       locks.cancel(this.session)
       delete this.session._tacticalLavaClimbGoal
       this.state = null
@@ -1168,6 +1234,8 @@ export class TacticalSystem {
     bot.removeListener('physicsTick', this.onTick)
     bot.removeListener('health', this.onHealth)
     bot.removeListener('forcedMove', this.onForcedMove)
+    bot.removeListener('death', this.resetHand)
+    this.resetHand()
     bot.removeListener('end', this.onEnd)
     bot._client?.removeListener('damage_event', this.onDamage)
     this.bot = null

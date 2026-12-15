@@ -7,6 +7,7 @@ import { stage, state, sit, known, netherExplored, netherViewRevision, foodHuntE
 import { have, y, dim, LOGS, COBBLE, RAW, FOOD, foodUnits, netherFoodHave, PICK_STONE, PICK_IRON, PICK_DIAMOND,
   portalFar, portalBuckets, armorPointsNow, rodsNow } from '../queries'
 import * as gameClock from '../../src/game-clock'
+import { poolApproachSeconds } from '../../src/campaign/deep-lava'
 import { deepFoodAscentSeconds, foodReturnMissing } from '../../src/campaign/nether-supply'
 
 export function foodReturnOffer () {
@@ -152,8 +153,7 @@ const FOOD_CAP_MS = 180000
 const entrySupplies = () => process.env.ND_ENTRY_SUPPLIES === '1' && dim() === 'overworld' && rodsNow() < 7 && wantBeds === 1
 const foodShort = () => Math.max(0, entrySupplies() && known.portal ? netherFoodNeed() - netherFoodHave() : FOOD_STOCK - foodUnits())
 const near3 = (p, r) => !!p && !!state.pos && Math.hypot(p.x - state.pos.x, (p.y ?? y()) - state.pos.y, p.z - state.pos.z) <= r
-const lavaApproachSeconds = (q, proven = false) => !q || !state.pos ? Infinity :
-  Math.hypot(q.x - state.pos.x, q.z - state.pos.z) / 2.5 + Math.abs((q.y ?? y()) - y()) * 2 + (proven ? 0 : 60)
+const lavaApproachSeconds = (q, proven = false) => !q || !state.pos ? Infinity : poolApproachSeconds(state.pos, q, proven, state.food)
 const surfaceLavaNear = () => !!known.lava && (known.lava.y ?? 64) >= 0 && !!state.pos && Math.hypot(known.lava.x - state.pos.x, known.lava.z - state.pos.z) <= 96
 const stageRun = name => STAGES.find(s => s.name === name).run
 

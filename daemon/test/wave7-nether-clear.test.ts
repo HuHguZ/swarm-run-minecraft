@@ -122,59 +122,6 @@ test('W7-2: replenishNetherTools crafts sticks from 2 planks + diamond_pickaxe w
   assert.deepEqual(vmCrafts, ['diamond_pickaxe'])
 })
 
-test('W7-1b: bastion approachSite shifts & retries coveredTo instead of failing in 0s at 85 blocks away in RSG mode', async () => {
-  const pos = new Vec3(103, 71, -27)
-  const calls: string[] = []
-  let coveredCalls = 0
-  const bot: any = {
-    entity: { position: pos },
-    health: 20,
-    entities: {},
-    pathfinder: { setGoal() {} }
-  }
-  const mod = loadModuleWithMocks('daemon/src/bastion/run-approach.ts', {
-    './take-gold-block': {
-      log() {}, sleep: async () => {}, gameClock: { now: () => 0, setInterval: () => 1, clearInterval() {} },
-      inLava: () => false, lavaEscape: async () => true, lavaEscapeDeep: async () => true, Vec3,
-      fireRes: () => 0, drinkFireRes: async () => null, effectOn: () => false, goldWorn: () => false
-    },
-    './booth-trade': { lavaWatched: async (_b: any, ctl: any, fn: any) => fn(ctl) },
-    './predict-gold': { eatIfHungry: async () => {} },
-    './mining-cycle': { needsKnownGoldApproach: () => true },
-    './brute-risk': { approachGold: (xs: any[]) => xs },
-    './defense': { burrow: async () => { calls.push('burrow'); return { ok: false, why: 'no-col' } } },
-    './run': { report: (_bx: any, why: string) => ({ stopped: why }) },
-    '.././nether': {
-      walkToward: async (_s: any, _c: any, to: any) => {
-        calls.push(`walk:${to.x},${to.z}`)
-        pos.x = to.x; pos.z = to.z
-        return { ok: true }
-      }
-    },
-    '.././nether-route': { enabled: () => false, gridOf: () => null, bruteSpots: () => [] },
-    '.././nether-cover': {
-      blind: () => true,
-      coveredTo: async (_s: any, _c: any, g: any) => {
-        coveredCalls++
-        calls.push(`coveredTo#${coveredCalls}`)
-        if (coveredCalls === 1) return { ok: false, segs: 1, moved: 0, dug: 0, why: 'штрек не пошёл' }
-        pos.x = g.x; pos.y = g.y; pos.z = g.z
-        return { ok: true, segs: 1, moved: 30, dug: 40 }
-      }
-    }
-  })
-
-  const bx: any = {
-    session: { bot }, ctl: { aborted: false }, p: { sealed: true }, bot, st: { goldless: true },
-    mode: 'normal', rec: { x: 39, y: 47, z: 35 }, memo: null, deadline: 600000
-  }
-  const out = await mod.approachSite(bx)
-  assert.equal(out, undefined, `approachSite must reach Bastion instead of failing 0s at 66 bl., got: ${JSON.stringify(out)}`)
-  assert.ok(calls.includes('burrow'), `must try burrow when coveredTo returns moved=0 (even with segs=1): ${JSON.stringify(calls)}`)
-  assert.ok(calls.some(c => c.startsWith('walk:')), `must execute cautious shift out of dead-end: ${JSON.stringify(calls)}`)
-  assert.ok(coveredCalls >= 2, `must retry coveredTo after shifting: ${JSON.stringify(calls)}`)
-})
-
 test('W7-1c: fortress sweep breaks out of enclosed netherrack after 2 stationary blind-leg stops instead of looping 16× in place', async () => {
   const pos = new Vec3(83, 71, -7)
   let breakoutDone = false

@@ -10,6 +10,8 @@ export interface Strategy {
   /** Expected cost in game ticks (20 ticks per game second). */
   estimateCost(state: WorldState): number
   estimateRisk(state: WorldState): number
+  /** Compatible legacy samples to try only after this strategy's own observations. */
+  costAliases?(state: WorldState): readonly string[]
   /** Part of estimateCost spent travelling to a known target; kept out of the telemetry blend. */
   travelTicks?(state: WorldState): number
   /** Part of estimateRisk set by the state (graph surcharges), likewise kept out of the telemetry blend. */

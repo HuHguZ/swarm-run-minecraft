@@ -1,11 +1,11 @@
 import { amount, knows, unknown, type Dimension, type Effect, type WorldState } from './world-state'
 import { StrategyRegistry, type Strategy } from './strategy'
 import { applyCosts, type CostModel } from './cost-model'
-import { barterPlan, DEFAULT_TIMING, expectedIngots, meanPerIngot, perIngot, type BarterDecision, type BarterState } from './barter-model'
+import { barterPlan, DEFAULT_TIMING, expectedIngots, KNOWN_SITE_GOLD, meanPerIngot, perIngot, SITE_SURVEY_SECONDS, siteTravelSeconds, type BarterDecision, type BarterState } from './barter-model'
 import { carriedBread } from '../campaign/bread'
 import { WOOD_AND_PLANKS, WOOD_FOR_PLANKS } from '../campaign/wood'
 import { netherHomeProgress } from '../campaign/nether-progress'
-import { deepLavaPrice, lavaSearchSeconds } from '../campaign/deep-lava'
+import { CAST_SECONDS, deepLavaPrice, lavaSearchSeconds, poolApproachSeconds } from '../campaign/deep-lava'
 import { endPrepOffers } from '../campaign/end-prep'
 import { foodMeal, foodUnits, foodPoints } from '../play-policy'
 import { pickCraftable, hasWoodForNetherPick, foodReturnMissing, foodReturnNeeded, deepFoodAscentSeconds } from '../campaign/nether-supply'
@@ -28,7 +28,7 @@ export interface SpeedrunOptions {
 /** Blocks per game second over terrain, the same constant as src/route.ts. */
 const SPEED = 2.5
 /** Ingots in the walls of one housing bastion (17 gold blocks), barter-piglins.md 4.2; used while the copy gives none. */
-export const BASTION_GOLD = 153
+export const BASTION_GOLD = KNOWN_SITE_GOLD
 const TARGETS: Record<string, [string, Dimension]> = {
   VillageIron: ['village', 'overworld'], ShipwreckIron: ['shipwreck', 'overworld'], TreasureIron: ['treasure', 'overworld'],
   RuinedPortal: ['ruined_portal', 'overworld'], LavaPoolPortal: ['lava', 'overworld'], FindStronghold: ['stronghold', 'overworld'],
@@ -62,6 +62,8 @@ function targetPos(s: WorldState, id: string): { x: number; y: number; z: number
 /** Projected dusk/night surface exposure surcharge when timeOfDay is known (0 when tod unknown). */
 function duskExposureRisk(s: WorldState, id: string, stepTicks: number): number {
   if (s.dimension !== 'overworld' || !SURFACE_EXPOSED.has(id)) return 0
+  // A walk between two deep cave positions does not expose the player to the surface night.
+  if (id === 'LavaPoolPortal' && deepSurfaceAscentTicks(s) && (targetPos(s, id)?.y ?? Infinity) < 10) return 0
   const tod = stateTod(s)
   if (tod === null) return 0
   // До похода в Ад час выхода к крепости неизвестен. Иначе граф тратит кирку ради «рассвета» через час.
@@ -107,14 +109,19 @@ const numberFact = (s: WorldState, name: string, fallback: number): number => {
   return value?.status === 'known' && Number.isFinite(Number(value.value)) ? Number(value.value) : fallback
 }
 const endermenPrice = (s: WorldState) => Math.max(1, numberFact(s, 'endermen_seconds_per_pearl', 900))
+const barterGold = (s: WorldState) => Math.max(0, Math.floor(amount(s, 'gold') - numberFact(s, 'barter_armor_reserve', 0)))
 /** Barter situation of the graph state: bastion gold from facts (copy of the world) or the housing-bastion default. */
 export function barterSituation(s: WorldState, eyes: number): BarterState {
   const here = knows(s, 'bastion') && !knows(s, 'bastions_exhausted')
   const others = numberFact(s, 'bastions_left', 0)
-  return { pearls: amount(s, 'pearls') + amount(s, 'eyes'), required: eyes, gold: amount(s, 'gold'),
-    here: here ? { gold: Math.max(0, numberFact(s, 'bastion_gold_left', BASTION_GOLD)), travelSeconds: 0 } : null,
+  const target = s.facts.bastion_position
+  const site = target?.status === 'known' && typeof target.value === 'object' ? target.value : null
+  const survey = site && s.facts.bastion_gold_left?.status !== 'known' ? SITE_SURVEY_SECONDS : 0
+  return { pearls: amount(s, 'pearls') + amount(s, 'eyes'), required: eyes, gold: barterGold(s),
+    here: here ? { gold: Math.max(0, numberFact(s, 'bastion_gold_left', BASTION_GOLD)), travelSeconds: siteTravelSeconds(s.position, site) + survey } : null,
     next: others > 0 ? [{ gold: numberFact(s, 'next_bastion_gold', BASTION_GOLD), travelSeconds: numberFact(s, 'next_bastion_distance', 300) / SPEED }] : [],
     delivery: numberFact(s, 'barter_delivery', 0.85),
+    trader: { setupSeconds: numberFact(s, 'barter_setup_seconds', DEFAULT_TIMING.switchSeconds) },
     timing: { mineSecondsPerIngot: numberFact(s, 'barter_mine_seconds', DEFAULT_TIMING.mineSecondsPerIngot),
       tradeSecondsPerIngot: numberFact(s, 'barter_trade_seconds', DEFAULT_TIMING.tradeSecondsPerIngot), switchSeconds: DEFAULT_TIMING.switchSeconds },
     endermenSecondsPerPearl: endermenPrice(s) }
@@ -352,9 +359,11 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
   const { options, eyes, registry, ow, readyToBuild, pearlsNeeded, eyesOwed, structureAvailable, add, has, achieved } = ctx
   add('GetWater', 'water', s => readyToBuild(s) && !amount(s, 'water') && amount(s, 'obsidian') < 10, { atLeast: { water: 1 } }, 40, has('water'), 0.015)
   add('ScoutLava', 'scoutLava', s => readyToBuild(s) && eyesOwed(s) && amount(s, 'water') >= 1 && unknown(s, 'lava'), { facts: { lava: true } }, 60, achieved('lava'), 0.02,
-    options.deepLava ? { estimateCost: s => lavaSearchSeconds(s) * 20, modelCost: true } : {})
+    options.deepLava ? { estimateCost: s => lavaSearchSeconds(s) * 20 + deepSurfaceAscentTicks(s), modelCost: true,
+      extraRisk: deepSurfaceAscentRisk,
+      estimateRisk: s => Math.min(1, .02 * ctx.healthExposure(s) + deepSurfaceAscentRisk(s)) } : {})
   if (options.deepLava) add('DeepLavaPortal', 'deepLavaCast', s => readyToBuild(s) && eyesOwed(s) &&
-    amount(s, 'stone_tool') > 0 && !knows(s, 'lava'), { facts: { portal: true } }, 600, achieved('portal'), 0.06,
+    amount(s, 'stone_tool') > 0, { facts: { portal: true } }, 600, achieved('portal'), 0.06,
     { estimateCost: s => deepLavaPrice(s).seconds * 20, modelCost: true, timeoutMs: 960000,
       estimateRisk: s => Math.min(1, (.06 + (amount(s, 'water') ? 0 : .015)) * 20 / Math.max(1, Math.min(20, s.health))),
       command: s => ({ skill: 'deepLavaCast', strategy: 'DeepLavaPortal', params: { budgetSeconds: Math.min(900, Math.ceil(deepLavaPrice(s).seconds * 1.5)) } }),
@@ -364,7 +373,12 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
       retryCondition: (a, b) => a.dimension === b.dimension && (!!a.position && !!b.position &&
         Math.hypot(b.position.x-a.position.x, b.position.y-a.position.y, b.position.z-a.position.z) >= 8 ||
         ['torch', 'stone_pickaxe', 'iron_pickaxe', 'water_bucket'].some(k => (b.inventory[k] || 0) > (a.inventory[k] || 0))) })
-  add('LavaPoolPortal', 'cast', s => readyToBuild(s) && eyesOwed(s) && amount(s, 'water') >= 1 && knows(s, 'lava'), { facts: { portal: true } }, 120, achieved('portal'), 0.04)
+  const approach = (s: WorldState) => poolApproachSeconds(s.position, targetPos(s, 'LavaPoolPortal'), knows(s, 'lava_source'), s.hunger) * 20
+  add('LavaPoolPortal', 'cast', s => readyToBuild(s) && eyesOwed(s) && amount(s, 'water') >= 1 && knows(s, 'lava'), { facts: { portal: true } }, CAST_SECONDS, achieved('portal'), 0.04,
+    { travelTicks: approach, estimateCost: s => CAST_SECONDS * 20 + approach(s) + doubtTicks(s, 'LavaPoolPortal'),
+      // Общий этап cast включал поиск и спуск. Его замеры годятся только для
+      // полного маршрута, пока нет точки подхода и отдельной глубокой проходки.
+      costAliases: s => options.deepLava || targetPos(s, 'LavaPoolPortal') ? [] : ['cast'] })
   add('RuinedPortal', 'ruinedPortal', s => ow(s) && !knows(s, 'portal') && structureAvailable(s, 'ruined_portal') && amount(s, 'stone_tool') >= 1,
     { facts: { portal: true, ruined_portal_exhausted: true } }, 100, achieved('portal'), 0.025)
   // Priors of the diamond fallback from the legacy campaign stages (S8c 07.10, farm/results/*/campaign.log: first stage turn →
@@ -441,11 +455,13 @@ function addPortalStrategies(ctx: SpeedrunContext): void {
   if (!enterHungry && knows(s, 'portal') && !isNightState(s) && s.health >= 12) return Math.min(0.03, base)
     return base
   }
+  // Подготовка обещает еду. Охота в её составе стоит столько же времени и риска,
+  // сколько FindFood до литья, даже если прямой вход в Ад пока не предлагается.
+  const prepHuntRisk = (s: WorldState) => amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0
   add('PrepareNether', 'prep', s => ow(s) && knows(s, 'portal') && !knows(s, 'nether_ready'), { facts: { nether_ready: true }, atLeast: { food: 6, food_points: 12 } },
     90, achieved('nether_ready'), 0.01,
     { estimateCost: s => 90 * 20 + (amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateCost(s) : 0), modelCost: true,
-      extraRisk: (s: WorldState) => (enterHungry || directPortalEntry(s)) && amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0,
-      estimateRisk: (s: WorldState) => Math.min(1, 0.01 + ((enterHungry || directPortalEntry(s)) && amount(s, 'food') < 8 ? registry.get('FindFood')!.estimateRisk(s) : 0)) })
+      extraRisk: prepHuntRisk, estimateRisk: s => Math.min(1, 0.01 + prepHuntRisk(s)) })
   add('EnterNether', 'enterNether', s => ow(s) && knows(s, 'portal') && (knows(s, 'nether_ready') || (enterHungry && amount(s, 'stone_tool') >= 1) || directPortalEntry(s)) &&
     (pearlsNeeded(s) || amount(s, 'rods') * 2 + amount(s, 'powder') + amount(s, 'eyes') < eyes),
     { dimension: 'the_nether', facts: { entered_nether: true, food_return_seconds: 0 } }, 30, (_b, a) => a.dimension === 'the_nether', 0.01,
@@ -472,7 +488,7 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
     const deficit = Math.max(0, Math.ceil(eyes - situation.pearls))
     const key = `${deficit}/${situation.delivery}`
     if (!tradeIngots.has(key)) tradeIngots.set(key, expectedIngots({ ender_pearl: deficit }, situation.delivery))
-    return Math.min(amount(s, 'gold'), tradeIngots.get(key)!)
+    return Math.min(situation.gold, tradeIngots.get(key)!)
   }
   const pearlsDone = (_b: WorldState, a: WorldState) => pearlsHeld(a) >= eyes
   // В прогнозе учитываем только имеющееся золото и остаток текущего бастиона. Дробные жемчужины — матожидание.
@@ -513,40 +529,29 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
       s => dryBastionSearchWithFortress(s) ? 240 * 20 : 0,
       s => dryBastionSearchWithFortress(s) ? 0.04 : 0)
   }
-  // Economy decomposes the monolithic bastion skill into AcquireGold + PiglinBarter (+ MoveToNextBastion/SearchNextBastion).
+  // A paid batch and a mining visit compete at the same prices as the campaign. One ingot
+  // is a real roll, even when the only trader in sight is away from a known bastion.
+  // The wear reserve already carries a time/risk price. A worn iron pick still mines a gold block.
+  const mineAlso = (s: WorldState) => !barterGold(s) ||
+    ((amount(s, 'iron_pick') > 0 || knows(s, 'bastion_chest_tools_ready')) && barter(s).action === 'mine')
   if (!economy) add('BastionBarter', 'bastion', s => nether(s) && pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
-    // Золотой блок ломается только железной киркой — это физика; запас взмахов — цена (как этап при ND_BASTION_TOOLS_PRICE: ≥ 40).
-    (amount(s, 'gold') >= 8 || !toolsUnavailable(s) || knows(s, 'bastion_chest_tools_ready') || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
-    s => projectTrade(s, amount(s, 'gold') < 8), 180, pearlsDone, 0.08,
-    { retryCondition: bastionSiteChanged, sampleEffects: (s, random) => sampleTrade(s, random, amount(s, 'gold') < 8) })
-  // W158: единый порог PiglinBarter >= 8 (согласован с strategy-bridge.ts и run-trade.ts).
-  add('PiglinBarter', 'piglinBarter', s => nether(s) && pearlsNeeded(s) && amount(s, 'gold') >= 8 && (knows(s, 'bastion') || knows(s, 'bastions_exhausted')),
+    (barterGold(s) > 0 || !toolsUnavailable(s) || knows(s, 'bastion_chest_tools_ready') || (toolsPrice && amount(s, 'iron_pick') >= 1 && swings(s) >= 40)),
+    s => projectTrade(s, mineAlso(s)), 180, pearlsDone, 0.08,
+    { retryCondition: bastionSiteChanged, sampleEffects: (s, random) => sampleTrade(s, random, mineAlso(s)) })
+  add('PiglinBarter', 'piglinBarter', s => nether(s) && pearlsNeeded(s) && barterGold(s) > 0 &&
+    (knows(s, 'barter_trader_seen') || knows(s, 'bastion') || knows(s, 'bastions_exhausted')),
     economy ? (s: WorldState) => {
       const used = tradeUse(s)
       // A partial trade leaves the remaining deficit available to the hunt strategy.
-      const reached = used < amount(s, 'gold') || pearlsHeld(s) + used * meanPerIngot('ender_pearl', barterSituation(s, eyes).delivery) >= eyes
+      const reached = used < barterGold(s) || pearlsHeld(s) + used * meanPerIngot('ender_pearl', barterSituation(s, eyes).delivery) >= eyes
       return { resources: { gold: -used, pearls: used * meanPerIngot('ender_pearl', barterSituation(s, eyes).delivery) },
         ...(reached ? { atLeast: { pearls: eyes - amount(s, 'eyes') } } : {}), facts: { blaze_allowed: true } }
     } : s => projectTrade(s, false), 150, pearlsDone, 0.025,
-    { retryCondition: (failed, current) => ['gold', 'pearls', 'eyes'].some(key => amount(failed, key) !== amount(current, key)) || bastionSiteChanged(failed, current),
+    { retryCondition: (failed, current) => ['gold', 'pearls', 'eyes'].some(key => amount(failed, key) !== amount(current, key)) ||
+        (!knows(failed, 'barter_trader_seen') && knows(current, 'barter_trader_seen')) || bastionSiteChanged(failed, current),
       sampleEffects: sampleTrade,
-      ...(economy ? { estimateCost: (s: WorldState) => tradeUse(s) * barterSituation(s, eyes).timing.tradeSecondsPerIngot * 20, modelCost: true, timeRetry: true } : {}) })
-  // W189 (w188-l25 s1@15..67м: после 1 золотого блока = 9 слитков граф бросил раскопку бастиона и 49м крутил PiglinBarter):
-  // при <=12 слитках, большом дефиците жемчуга (>=4), невыкопанном известном бастионе и доступных инструментах
-  // срываться в отдельный цикл бартера ради 1 блока дороже, чем докопать золото бастиона (гибкая цена, не жёсткий запрет).
-  const smallGoldPrematureBarter = (s: WorldState) =>
-    !economy &&
-    amount(s, 'gold') >= 8 && amount(s, 'gold') <= 12 &&
-    (eyes - pearlsHeld(s)) >= 4 &&
-    knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
-    !toolsUnavailable(s) &&
-    amount(s, 'iron_pick') >= 1 &&
-    goldLeft(s) >= 18
-  if (!economy) {
-    surcharge(ctx.registry, 'PiglinBarter',
-      s => smallGoldPrematureBarter(s) ? 240 * 20 : 0,
-      s => smallGoldPrematureBarter(s) ? 0.08 : 0)
-  }
+      estimateCost: s => (barter(s).options.find(o => o.action === 'trade')?.firstSeconds ?? 0) * 20,
+      modelCost: true, ...(economy ? { timeRetry: true } : {}) })
   // W170 + W177 + W190:
   // 1) когда огнестойкость уже в рюкзаке, стержни нужны, а свободного золота на торг нет (<8 сл.) -> сначала стержни;
   // 2) W190 (w189-l25 s1@54м: 3/6 стержней на живом спавнере, hp=20, gold=1, бастион в 210 бл.):
@@ -594,7 +599,7 @@ function addPearlStrategies(ctx: SpeedrunContext): void {
     // Gold is a resource: mine the batch the barter model asks for, then trade it (PiglinBarter); stop and move by the same model.
     const batch = (s: WorldState) => Math.min(goldLeft(s), barter({ ...s, resources: { ...s.resources, gold: 0 } }).options.find(o => o.action === 'mine')?.batch || 27)
     add('AcquireGold', 'bastionGold', s => nether(s) && pearlsNeeded(s) && knows(s, 'bastion') && !knows(s, 'bastions_exhausted') &&
-      !toolsUnavailable(s) && goldLeft(s) > 0 && amount(s, 'gold') < 8,
+      !toolsUnavailable(s) && goldLeft(s) > 0 && mineAlso(s),
       s => ({ resources: { gold: batch(s) }, facts: { bastion_gold_left: goldLeft(s) - batch(s) } }), 0,
       // Risk: the bastion skill that mines this gold died 0 times in 165 graph attempts (graph-ne-*, 05–06.10); 0.01 until AcquireGold has its own.
       (b, a) => amount(a, 'gold') > amount(b, 'gold'), 0.01,

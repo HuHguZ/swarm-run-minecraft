@@ -211,6 +211,35 @@ for (const side of [true, false]) test(`W132/s9: прижат к потолку 
   } finally { s.close() }
 })
 
+test('после вскрытия затопленного потолка видимый путь ко вдоху отменяет ненужную копку стен', async () => {
+  const s = scene({ oxygen: 10, change: q => q.x || q.z || q.y <= 0 ? 'stone' :
+    q.y === 3 ? 'dirt' : q.y < 15 ? 'water' : 'air' })
+  const { bot } = s
+  bot.ndPlayPolicy = { mode: 'speedrun' }
+  bot.health = 20
+  bot.entity.position = new Vec3(.5, 1, .5)
+  bot.entity.onGround = true
+  const dug: string[] = []
+  bot.dig = async block => {
+    dug.push(block.position.toString())
+    if (block.name !== 'dirt') throw new Error('закрытая стенка')
+    await clockMod.sleep(block.digTime(bot.heldItem.type, false, true, false, [], {}))
+    const water = Block.fromStateId(registry.blocksByName.water.defaultState)
+    water.position = block.position
+    s.cells.set(block.position.toString(), water)
+    bot.emit('blockUpdate', block, water)
+  }
+  try {
+    const { digAirPocket } = require('../src/tactics/minecraft/system') as typeof import('../src/tactics/minecraft/system')
+    const life = movement.airTicks(bot) + Math.ceil(bot.health / 2) * 20
+    const r = await s.run(() => digAirPocket(bot, s.ctl))
+    assert.ok(r.ok && bot.blockAt(pick.eyeOf(bot)).name === 'air', JSON.stringify(r))
+    assert.deepEqual(dug, ['(0, 3, 0)'])
+    assert.ok(s.positions.length < life)
+    assert.deepEqual(s.controls(), IDLE)
+  } finally { s.close() }
+})
+
 test('W124 s6: при нуле воздуха опора под ногами даёт вскрыть потолок до последнего удара', async t => {
   const flag = process.env.ND_OW_DEATH_WATER
   process.env.ND_OW_DEATH_WATER = '1'

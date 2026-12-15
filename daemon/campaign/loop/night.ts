@@ -418,7 +418,7 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
           const st = require('../state') as typeof import('../state'), obs = require('../observe') as typeof import('../observe')
           let deepRes = ''
           try {
-            const r = await deep.runDeepLava({ now: () => gameClock.now(), stopped: () => died || st.strategyInterrupted, position: () => state.pos,
+            const r = await deep.runDeepLava({ survey: known.tunnelSurvey, now: () => gameClock.now(), stopped: () => died || st.strategyInterrupted, position: () => state.pos,
               portal: () => !!known.portal, water: () => have('water_bucket') > 0,
               prepare: async swings => {
                 if (!have(PICK_STONE) && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3) {
@@ -431,7 +431,11 @@ async function loopNight (loop: CampaignTurn): Promise<TurnFlow> {
               cast: async params => { const c = await pk.castForKit(params); await obs.readMemory(); return c } }, Math.min(600, toDawn - 30))
             deepRes = String(r || '')
             log(`ночная глубокая лава: ${deepRes}`)
-          } catch (e) { if (e.stopCampaign) throw e; log(`ночная глубокая лава: ${e.message}`) }
+          } catch (e) {
+            if (e.stopCampaign) throw e
+            log(`ночная глубокая лава: ${e.message}`)
+            if (e.strategyInterrupted) return 'continue'
+          }
           await refresh()
           if (known.portal) {
             ;(loopNight as any)._deepDry = 0

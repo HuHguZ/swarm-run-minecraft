@@ -1,3 +1,4 @@
+import { miningRoute } from './fixtures/mining-route'
 'use strict'
 import test = require('node:test')
 import assert = require('node:assert/strict')
@@ -58,7 +59,6 @@ test('W175-1: stageNether refreshes spawner memory after TACTICAL fortress(spawn
 })
 
 test('W175-2: sgRoute goldless mode plans directly from me and allows safe floor-breach only when 0 piglins/brutes visible (w174-l3 s4@70..71m)', async () => {
-  const routeSrc = declSource(require.resolve('../src/bastion/sealed-gold/route'), 'sgRoute')
   const pos = new Vec3(88, 36, 39)
   let planStarts: any[] = []
   let piglinVisible = false
@@ -84,25 +84,10 @@ test('W175-2: sgRoute goldless mode plans directly from me and allows safe floor
     },
     execute: async () => ({ ok: false, done: 0, why: 'после копки пол хода 88,34,40 ненадёжен' })
   }
-  const ctx = cjsContext({
-    Vec3,
-    gameClock: { now: () => 100000, wall: { now: () => 100000 } },
-    planView: () => ({ cls: () => 1, dig: () => 1, forget () {} }),
-    mobs: (_b: any, name: string) => (name === 'piglin' && piglinVisible ? [{ id: 1, name: 'piglin', position: new Vec3(92, 36, 39) }] : []),
-    seesMob: () => piglinVisible,
-    angerSet: () => [],
-    log () {},
-    xyz: (p: any) => p,
-    sleep: async () => {},
-    sealBody: async () => {},
-    hunker: async () => {},
-    downPillar: async () => false,
-    noteRouteStop () {},
-    routeRetryAt: () => 200000,
-    lowY: () => 33,
-    walkUnlessBrute: async () => ({ ok: true })
+  const sgRoute = miningRoute({
+    mobs: (_b, name) => name === 'piglin' && piglinVisible ? [{ id: 1, name, position: new Vec3(92,36,39) }] : [],
+    seesMob: () => piglinVisible
   })
-  const sgRoute = vm.runInNewContext(`${routeSrc}; sgRoute`, ctx)
 
   // Case A: goldless (breach:false), 0 piglins visible -> plans strictly from me (not reachCells!) and promotes floor-breach!
   const stA: any = {

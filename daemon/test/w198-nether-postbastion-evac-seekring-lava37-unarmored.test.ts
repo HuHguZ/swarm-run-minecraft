@@ -1,4 +1,5 @@
 'use strict'
+import { navigationMode } from './fixtures/navigation'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
@@ -125,7 +126,8 @@ describe('Wave 198 Nether: post-bastion 64-bl. evac, FindFortress FR priority, s
     assert.equal(p.steps[0].id, 'FindFortress', `with 2x FR + 7 pearls + 35 traded, first step must be FindFortress (got ${p.steps.slice(0, 3).map(s => s.id).join(' -> ')})`)
   })
 
-  it('W198-2: pearls/seek with >=18 gold ingots pulls back into 24..64 bl. bastion ring instead of wandering 230 bl. away', async () => {
+  it('W198-2: pearls/seek with >=18 gold ingots pulls back into 24..64 bl. bastion ring instead of wandering 230 bl. away', async t => {
+    navigationMode(t, false)
     const walkTargets: Array<{ x: number; z: number }> = []
     const restoreCommon = patchExports('../src/pearls/common', {
       walkTo: async (b: any, _ctl: any, t: any) => {

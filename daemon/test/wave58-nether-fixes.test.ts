@@ -4,14 +4,21 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { REPO_ROOT } from '../src/paths'
+import { makeBlazeHarness } from './blaze-melee-fixture'
+import { Vec3 } from 'vec3'
 
 describe('Wave 58 Nether: Mineflayer bot.entity.isOnFire fix & spawner eyeDy<=4.0, Treasure 72-bl iron finish, and 16-bl piglin breach guard', () => {
-  it('W58-1: blaze-melee.ts reads real Mineflayer fire flag (bot.entity.isOnFire / metadata[0]&1) for earlyBurnCover & entityBurnHold, and widens spawner target eyeDy to <=4.0', () => {
-    const blazeSrc = fs.readFileSync(path.join(REPO_ROOT, 'daemon/src/blaze-melee.ts'), 'utf8')
-    assert.match(blazeSrc, /const isBurningNow = !!\(bot\.entity\?\.isOnFire \|\| \(bot\.entity as any\)\?\.onFire \|\| \(bot as any\)\.isOnFire \|\| \(\(\(bot\.entity as any\)\?\.metadata\?\.\[0\] \?\? 0\) & 0x01\)\)/)
-    assert.match(blazeSrc, /const earlyBurnCover = !fr\(\) && hp <= 11 && isBurningNow/)
-    assert.match(blazeSrc, /const entityBurnHold = isBurningNow && curHp <= 9 && \(fillerCount\(\) >= 4 \|\| hasFoodInv\(\)\)/)
-    assert.match(blazeSrc, /const maxEyeDyNoFr = underHit && !fr\(\) \? 4\.2 : \(sortie \|\| !!spawner\) \? 4\.0/)
+  it('W58-1: источники признака горения приводят к одному решению, видимый помост остаётся достижимым', async () => {
+    for (const fire of [{ isOnFire: true }, { onFire: true }, { metadata: [1] }]) {
+      const h = makeBlazeHarness({ hp: 10, blocks: 0, maxTicks: 3 })
+      Object.assign(h.bot.entity, fire)
+      assert.equal((await h.run()).bail, true)
+    }
+    const high = makeBlazeHarness({
+      blazes: [{ id: 2, name: 'blaze', position: new Vec3(123, 66, 151) }],
+      seesMe: true, hp: 18, maxTicks: 6
+    })
+    assert.ok((await high.run()).approaches > 0)
   })
 
   it('W58-2: bastion/run.ts widens finishToGoldIronOk to full bastion diagonal (<=72 bl) while keeping >120 iron swing reserve, and gold.ts checks 16-bl piglin anger radius', async () => {

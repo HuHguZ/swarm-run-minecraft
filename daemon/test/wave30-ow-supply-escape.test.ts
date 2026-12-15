@@ -341,7 +341,7 @@ test('W30-4a: loopNight tries shelter enter depth:2 when box fails with pickaxe;
   // 2) afterRefuge(CORNERED) digs shelter enter depth:2 instead of fleeing into 5 zombies;
   //    answerThreat at hp=6 with 6 Piglins in Nether passes stayIn:true!
   const source = campaignTs()
-  const code = declarationsOf(source, 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'afterRefuge', 'refugeRun', 'answerThreat')
+  const code = declarationsOf(source, 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'afterRefuge', 'refugeRun', 'defenseOwnsBody', 'respondToThreat', 'answerThreat')
   const dangerCalls: Array<{ method: string; params: any }> = []
   const dCtx: any = {
     process: { env: {} },

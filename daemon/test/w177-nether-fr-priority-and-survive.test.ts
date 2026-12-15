@@ -74,8 +74,9 @@ test('W177-1: speedrun planner picks FindFortress -> GetBlazeRods BEFORE 2nd Bas
   if (idxBast >= 0) assert.ok(idxRods < idxBast, `GetBlazeRods must come BEFORE 2nd BastionBarter; got ${ids.join(' -> ')}`)
   if (idxHunt >= 0) assert.ok(idxRods < idxHunt, `GetBlazeRods must come BEFORE HuntEndermen; got ${ids.join(' -> ')}`)
 
-  // Control: if carrying >= 8 gold ingots, PiglinBarter trades carried gold FIRST!
+  // A trade at hand can still precede the fortress.
   const sWithGold = makeNetherState({ pearls: 9, gold: 24, fr: 2 })
+  sWithGold.facts.barter_setup_seconds = fact(0, 'observed', 0)
   const pGold = plan(reg, sWithGold, dragonGoal)
   assert.equal(pGold.steps[0]?.id, 'PiglinBarter', `carrying 24 gold ingots must still trade PiglinBarter first; got ${pGold.steps.slice(0, 4).map(x => x.id).join(' -> ')}`)
 })

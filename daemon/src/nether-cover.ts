@@ -595,8 +595,12 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
   const out: any = { dug: 0, placed: 0, moved: 0, mouths: 0, gold: 0, down: 0, unsealed: 0 }
   const mouthSet = new Set()
   Object.defineProperty(out, 'mouthSet', { value: mouthSet, enumerable: false })
-  const remember = () => { if (own) for (const p of bodyOf(feetCell(bot))) own.add(key(p)) }
+  const grounded = () => bot.entity.onGround !== false
+  const remember = () => { if (own && grounded()) for (const p of bodyOf(feetCell(bot))) own.add(key(p)) }
   const done = (ok, why = undefined) => { remember(); return { ok, ...out, why, at: xyz(bot.entity.position) } }
+  const stopped = () => ctl.aborted || !grounded()
+  const interrupted = () => done(false, ctl.aborted ? 'прервано' : 'не на опоре')
+  if (stopped()) return interrupted()
   try { bot.pathfinder.setGoal(null) } catch {}
   const same = (a, b) => !!a && !!b && a[0] === b[0] && a[1] === b[1]
   const axesNow = () => {
@@ -670,6 +674,7 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
   const a0 = around(bot, bodyOf(feetCell(bot)))
   if (a0.open.length > 3 && !(await descend(session, ctl, 3, toward()[0] || [1, 0], out, minY))) {
     if(out.danger)return done(false,out.danger)
+    if (stopped()) return interrupted()
     // Вниз нельзя (обрыв за ступенью, лава, низко) — в стену рядом: шаг туда, где забой — видимая порода (не воздух).
     const { main, side } = axesNow()
     const F = feetCell(bot)
@@ -715,7 +720,8 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
     }
     if (!entered) {
       // На открытом без хода в толщу — закрыться на месте (коробка из видимых проёмов), не идти поверху (d7-6-1: уступ, падение).
-      out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out)
+      if (stopped()) return interrupted()
+      out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out, null, { ctl })
       return done(false, `на открытом: ни вниз (${out.downWhy || 'ступени нет'}), ни в стену — закрылся на месте`)
     }
   } else if(!out.danger)out.unsealed += await seal(bot, bodyOf(feetCell(bot)), [], out)
@@ -724,8 +730,8 @@ async function closedBore (session, ctl, target, { deadline = gameClock.now() + 
   for (let s = 0; s < maxSteps; s++) {
     // Тело в своём закрытом ходе: тактика не бежит из него (бег из хода 1×2 — к устьям, в пещеру: d12-5-2 Flee → лава), а бьётся
     // или закладывает проём на месте (tactics escapeRoute).
+    if (stopped()) return interrupted()
     session._ndCoverUntil = gameClock.now() + 4000
-    if (ctl.aborted) return done(false, 'прервано')
     if (gameClock.now() > deadline) return done(false, 'время вышло')
     const F = feetCell(bot)
     remember()

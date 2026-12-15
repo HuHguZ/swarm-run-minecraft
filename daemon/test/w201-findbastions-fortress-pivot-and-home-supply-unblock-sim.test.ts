@@ -138,7 +138,12 @@ test('W201-2: w200-l25/slot-1 stalled ReturnHomeForSupply with 0 pickaxes + iron
     barterSmallCooldownPos = { x: -107, z: 12 };
     testState._homeCalls = 0;
     testState._supplyCalls = 0;
-    returnFromNether = async () => { testState._homeCalls++; };
+    returnFromNether = async () => {
+      testState._homeCalls++;
+      if (testState._homeCalls === 1) state.pos = { x: -85, y: 63, z: 12 };
+      if (testState._homeCalls === 2) state.pos = { x: -62, y: 114, z: 12 };
+      if (testState._homeCalls <= 2) throw Object.assign(new Error('tactical'), { strategyInterrupted: true });
+    };
     replenishNetherSupply = async () => {
       testState._supplyCalls++;
       testState.inventory.iron_pickaxe = 1;
@@ -148,15 +153,15 @@ test('W201-2: w200-l25/slot-1 stalled ReturnHomeForSupply with 0 pickaxes + iron
   ` })
 
   await bridge.observe()
-  assert.equal((await bridge.runStrategy('ReturnHomeForSupply', 'leaveNether', {})).outcome, 'FAILURE')
-  assert.equal((await bridge.runStrategy('ReturnHomeForSupply', 'leaveNether', {})).outcome, 'FAILURE')
-  assert.equal(st._homeCalls, 2)
-
-  // Round 3: hits 90s stall cooldown -> clears barterSmallCooldownUntil AND runs replenishNetherSupply() -> crafts iron_pickaxe -> INTERRUPTED!
-  const r3 = await bridge.runStrategy('ReturnHomeForSupply', 'leaveNether', {})
-  assert.equal(r3.outcome, 'INTERRUPTED', `in-place pick recovery during home stall must return INTERRUPTED to replan; got ${JSON.stringify(r3)}`)
+  const attempt = () => bridge.runStrategy('ReturnHomeForSupply', 'leaveNether')
+  // Второй отрезок короче по XZ на 11 блоков, но удаляет от рамы по высоте.
+  assert.equal((await attempt()).outcome, 'INTERRUPTED')
+  assert.equal((await attempt()).outcome, 'INTERRUPTED')
+  assert.equal((await attempt()).outcome, 'FAILURE')
+  assert.equal(st._homeCalls, 3)
+  assert.equal((await attempt()).outcome, 'INTERRUPTED')
   assert.equal(st._supplyCalls, 1, 'must invoke replenishNetherSupply() once on stalled ReturnHomeForSupply with 0 picks + iron_ingot>=3')
-  assert.equal(st._homeCalls, 2, 'must NOT call returnFromNether() again during cooldown')
+  assert.equal(st._homeCalls, 3, 'must NOT call returnFromNether() again during cooldown')
   assert.equal(bridge.getBarterCooldown(), 0, 'stalled ReturnHomeForSupply must clear barterSmallCooldownUntil so PiglinBarter is unblocked')
 
   // 2b) Control: if replenishNetherSupply finds no stems (0 picks still), returns FAILURE cleanly & still clears barterSmallCooldownUntil

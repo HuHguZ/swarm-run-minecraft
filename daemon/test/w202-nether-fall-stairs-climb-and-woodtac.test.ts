@@ -19,7 +19,6 @@ import {
 // Wave 202 Nether behavioral tests (0 source-regex, pure LF, dist/-compatible):
 // 1. W202-1: travel.ts goToward always passes maxFallHp:0 on Nether goto & walkOnly dead-end escape at hp=11
 //    (and sprint:false, sprintJump:false at hp<=12 / walkOnly:true) — w201-l3/s1@53.0m fatal fall y=67->44.
-// 2. W202-2: nether/walk.ts walkToward clamps maxDropDown<=1 at hp=11 (widened from <=6).
 // 3. W202-3: blaze/bunker.ts boxRest (maxAttempts:1) & blaze/farm-rods/stages.ts rodsLeave step 1..3 bl. off
 //    unclosable fortress stairs/fence onto a flat nether_bricks cell and seal fortify.boxIn — w201-l25/s3@21.1m.
 // 4. W202-4: blaze-melee.ts meleeCamp digs roof3 overhead, keeps climb backoff <=6s when no blazes are on our
@@ -101,54 +100,6 @@ describe('Wave 202 Nether: unconditional maxFallHp:0, stairs boxSpot shift, deep
     const walkOnlyCall = gotoCalls.find(p => p.walkOnly === true)
     assert.ok(walkOnlyCall, 'must trigger walkOnly dead-end escape without pickaxe')
     assert.equal(walkOnlyCall!.maxFallHp, 0, 'walkOnly escape at hp=11 MUST pass maxFallHp:0')
-  })
-
-  it('W202-2: nether/walk.ts walkToward clamps maxDropDown<=1 at hp=11 (w201-l3/s1@53.0m)', async () => {
-    let observedMaxDrop: number | undefined
-    await withPatchedExports(
-      '../src/nether/walk',
-      {
-        './dig': {
-          sleep: async () => {},
-          bore: async () => ({ ok: false, dug: 0 })
-        },
-        '../movement': {
-          xyz: (p: any) => p,
-          stuckGuard: () => ({ promise: new Promise(() => {}), stop () {} }),
-          travelXZ: async (bot: any) => {
-            observedMaxDrop = bot.pathfinder.movements.maxDropDown
-            bot.entity.position = new Vec3(0, 67, 0)
-            return { ok: true }
-          },
-          gotoPath: (bot: any) => {
-            observedMaxDrop = bot.pathfinder.movements.maxDropDown
-            bot.entity.position = new Vec3(0, 67, 0)
-            const p: any = Promise.resolve({ ok: true })
-            p.cancel = () => {}
-            return p
-          }
-        },
-        '../combat': { liveAttacker: () => null },
-        '../worlds': { currentWorld: () => 'the_nether' }
-      },
-      async (walkMod) => {
-        const mov = { maxDropDown: 3, allowParkour: true, allowSprinting: true, allow1by1towers: true, canDig: true }
-        const bot: any = {
-          health: 11,
-          game: { dimension: 'the_nether' },
-          entity: { position: new Vec3(40, 67, 0) },
-          inventory: { items: () => [{ name: 'iron_pickaxe', count: 1 }] },
-          blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
-          pathfinder: { movements: mov, setGoal () {} },
-          on () {},
-          removeListener () {}
-        }
-        const session: any = { bot }
-        await walkMod.walkToward(session, { aborted: false }, new Vec3(0, 67, 0), Date.now() + 20000)
-        assert.equal(observedMaxDrop, 1, `at hp=11 in Nether walkToward must clamp maxDropDown<=1, got ${observedMaxDrop}`)
-        assert.equal(mov.maxDropDown, 3, 'must restore movements.maxDropDown in finally')
-      }
-    )
   })
 
   it('W202-3: boxRest (maxAttempts:1) and rodsLeave step 1..3 bl. off fortress stairs/fence onto flat brick cell and seal boxIn (w201-l25/s3@21.1m)', async () => {
@@ -397,7 +348,9 @@ describe('Wave 202 Nether: unconditional maxFallHp:0, stairs boxSpot shift, deep
       observe: async () => ({
         dimension: 'the_nether',
         health: 20,
-        inventory: { crafting_table: 1, crimson_planks: 4, wooden_pickaxe: 1 },
+        // A single plank cannot cover the stick recipe. With two or more
+        // the campaign can craft sticks without a trip to the visible stem.
+        inventory: { crafting_table: 1, crimson_planks: 1, wooden_pickaxe: 1 },
         pickSwings: 50,
         woodAt: badWood,
         pos: { x: -113, y: 72, z: 10 }

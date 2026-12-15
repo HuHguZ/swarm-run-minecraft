@@ -2,19 +2,33 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Vec3 } from 'vec3'
 import { liveBlazes, sweepRisk } from '../src/blaze'
+import { heard, hearPoint } from '../src/perception/senses'
+import { now } from '../src/game-clock'
 import { cooldownMs } from '../src/pvp'
 import * as BF from '../src/barter-flow'
 
-// s1c 06.10: ифрит, которого знает игрок, — видимый лучом или слышимый (16 бл.); сквозь стену дальше 16 — нет.
+// Звук через стену указывает сторону поиска. Точная цель требует прямого луча.
 function botWith (entities: any[], wall: boolean) {
   const bot: any = { entity: { position: new Vec3(0, 64, 0), height: 1.8, eyeHeight: 1.62 }, entities: {} }
   entities.forEach((e, i) => { bot.entities[i + 2] = { id: i + 2, isValid: true, height: 1.8, ...e } })
   bot.world = { raycast: (from: any) => wall ? { position: from.offset(1, 0, 0) } : null }
+  bot.blockAt = (p: Vec3) => wall && Math.floor(p.x) === 1
+    ? { name: 'stone', position: p.floored(), boundingBox: 'block', shapes: [[0, 0, 0, 1, 1, 1]] }
+    : { name: 'air', position: p.floored(), boundingBox: 'empty', shapes: [] }
   return bot
 }
-test('liveBlazes: behind a wall only the heard ones (≤16 blocks); in sight all in radius', () => {
+test('liveBlazes: за стеной остаётся только направление услышанного звука, в поле зрения видны обе цели', () => {
   const blazes = [{ name: 'blaze', position: new Vec3(10, 64, 0) }, { name: 'blaze', position: new Vec3(24, 64, 0) }]
-  assert.deepEqual(liveBlazes(botWith(blazes, true), new Set(), 32).map((e: any) => e.position.x), [10])
+  const hidden = botWith(blazes, true)
+  assert.deepEqual(heard(hidden, { match: /blaze/ }), [])
+  assert.deepEqual(liveBlazes(hidden, new Set(), 32), [])
+  hidden._ndEars = { log: [{ name: 'entity.blaze.ambient', t: now(), id: 2,
+    sub: { kind: 'mob', who: 'blaze', what: 'ambient' }, lx: 0, ly: 64, lz: 0, x: 10, y: 64, z: 0 }] }
+  const hint = heard(hidden, { match: /blaze/ })[0]
+  assert.equal(hint.dir8, 'east')
+  assert.ok(hearPoint(hidden, hint).x > 0)
+  assert.notEqual(hearPoint(hidden, hint).x, 10)
+  assert.deepEqual(liveBlazes(hidden, new Set(), 32), [])
   assert.deepEqual(liveBlazes(botWith(blazes, false), new Set(), 32).map((e: any) => e.position.x), [10, 24])
 })
 test('sweepRisk counts only a neutral the player can see next to the target', () => {

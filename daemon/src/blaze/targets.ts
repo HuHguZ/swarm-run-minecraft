@@ -2,6 +2,7 @@
 import { seesBlock } from '../sight'
 import { countOf } from '../items'
 import { canSeePoint, eyePos, raySees } from '../perception'
+import { canHit } from '../pick'
 
 // 12 рамок портала в Край, каждая с оком с шансом 10% (PortalRoom:
 // nextFloat() > 0.9) — в худшем случае нужны все 12; плюс броски при поиске
@@ -40,14 +41,10 @@ function seesMob (bot, e) { return canSeePoint(bot, e.position.offset(0, (e.heig
 // S1f (аудит S10 №20): ифриты, стержни и стрелы — только известные телу (видимые/слышимые: eyes.knownEntities), не все сущности слежения.
 const ents = (bot): any[] => (require('../perception/eyes') as typeof import('../perception/eyes')).knownEntities(bot)
 
-// Живой блейз в радиусе: сначала видимые, потом ближайшие.
+// Точная цель доступна только при видимости. По звуку можно выбрать направление поиска.
 function nearestBlaze (bot, radius, dead) {
   const me = bot.entity.position
-  const list = ents(bot).filter((e : any) => e && e.name === 'blaze' && e.position && e.isValid !== false &&
-    !dead.has(e.id) && e.position.distanceTo(me) <= radius)
-  if (!list.length) return null
-  list.sort((a: any, b: any) => (Number(seesMob(bot, b)) - Number(seesMob(bot, a))) || (a.position.distanceTo(me) - b.position.distanceTo(me)))
-  return list[0]
+  return liveBlazes(bot, dead, radius).sort((a, b) => a.position.distanceTo(me) - b.position.distanceTo(me))[0] || null
 }
 
 // Спавнер, который ВИДНО (fairPlay: луч от глаз). Спавнер за стеной честно не
@@ -112,14 +109,11 @@ function arrowsOnFloor (bot, radius = 14) {
     (!e.velocity || Math.hypot(e.velocity.x, e.velocity.y, e.velocity.z) < 0.01) && !lavaNear(bot, e.position, 2))
 }
 
-// Отдышаться: за угол, поесть, ждать хп. Возвращает, что вышло.
-// Ифрит, которого знает игрок: виден лучом или слышен (дыхание/залп ифрита — звук сущности, слышен в 16 бл.: дальность звука по
-// умолчанию, SoundEvent.createVariableRangeEvent 1.21.11). Дальше 16 — только видимые (замечание проверки 06.10: как у игрока).
-const BLAZE_HEAR = 16
 function liveBlazes (bot, dead, radius = 48) {
-  // Своё честное правило (слух 16 / видимые) — без eyes.knownEntities.
-  return (Object.values(bot.entities) as any[]).filter((e : any) => e && e.name === 'blaze' && e.position && e.isValid !== false &&
-    !dead.has(e.id) && e.position.distanceTo(bot.entity.position) <= radius && (e.position.distanceTo(bot.entity.position) <= BLAZE_HEAR || seesMob(bot, e)))
+  // В памяти глаз могут остаться уже скрывшиеся или только услышанные
+  // сущности. Перед выбором точной цели проверяем луч из текущей позиции.
+  return ents(bot).filter((e : any) => e && e.name === 'blaze' && e.position && e.isValid !== false &&
+    !dead.has(e.id) && e.position.distanceTo(bot.entity.position) <= radius && canHit(bot, e, { range: radius }))
 }
 
 // Сколько блейзов видят нас сейчас (луч от их глаз до наших).

@@ -7,6 +7,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { stripTypeScriptTypes } from 'node:module'
 import { cjsContext } from './cjs-context'
+import { poolApproachSeconds } from '../src/campaign/deep-lava'
 
 const source = campaignTs()
 function fixture(env = {}) {
@@ -24,7 +25,7 @@ function fixture(env = {}) {
   }
   vm.createContext(cjsContext(withSetters(ctx)))
   // Объявления по именам: части daemon/campaign/ разнесли бывших соседей (stages/table, observe, portal-kit, deep-cast, gear).
-  vm.runInContext(declarationsOf(source, 'lavaApproachSeconds', 'lavaMemoryPlace') + '\nthis.lavaPrice=lavaApproachSeconds', ctx)
+  vm.runInContext(declarationsOf(source, 'lavaMemoryPlace'), ctx)
   for (const names of [['kitWaterHere', 'waterSearchDirection'], ['approachCastLava'], ['portalBuckets', 'castKitSupplyFailure', 'castForKit', 'earlyShieldBusy', 'earlyShieldFailed', 'earlyShield']]) {
     vm.runInContext(declarationsOf(source, ...names), ctx)
   }
@@ -106,8 +107,8 @@ test('an interrupted slope observation returns control before a water-search mov
 })
 
 test('a confirmed surface pool can beat the closer horizontal glimpse far below',()=>{
-  const f=fixture()
-  assert.ok(f.ctx.lavaPrice({x:100,y:8,z:0},true)<f.ctx.lavaPrice({x:0,y:-54,z:0},false))
+  const from = { x: 0, y: 8, z: 0 }
+  assert.ok(poolApproachSeconds(from, { x: 100, y: 8, z: 0 }, true) < poolApproachSeconds(from, { x: 0, y: -54, z: 0 }, false))
 })
 
 test('snapshot lava memory restores the seen source rather than the observer 53 blocks below',async()=>{

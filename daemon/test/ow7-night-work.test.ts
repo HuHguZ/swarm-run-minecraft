@@ -7,6 +7,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { cjsContext } from './cjs-context'
 import { transformSync } from 'esbuild'
+import { TunnelSurvey } from '../src/campaign/tunnel-survey'
 const source = campaignTs()
 
 function fixture(env = {}) {
@@ -16,7 +17,7 @@ function fixture(env = {}) {
   const calls: any[] = [], logs: string[] = []
   const inventory: any = { water_bucket: 1, flint_and_steel: 1, stone_pickaxe: 1, cobblestone: 64 }
   const ctx: any = { process: { env: { ND_NIGHT_WORK_SAFE: '0', ...env } }, require: campaignRequire, path, __dirname: path.join(__dirname, '..'), state: { pos: { x: 0, y: 16, z: 0 }, health: 20, food: 20, inventory, dimension: 'overworld' },
-    sit: { surface: false, night: true, pickLeft: 100, foes: 0 }, known: {}, knownWater: null,
+    sit: { surface: false, night: true, pickLeft: 100, foes: 0 }, known: { tunnelSurvey: new TunnelSurvey() }, knownWater: null,
     died: false, strategyInterrupted: false, stage: '-', OW_HEAR: true, heardLava: null, DEEP_Y: -54,
     LOGS: /_log$/, COBBLE: /^(cobblestone|cobbled_deepslate|blackstone)$/, PICK_STONE: /^(stone|iron|diamond)_pickaxe$/, PICK_IRON: /^iron_pickaxe$/,
     CAVE_FOES: /^(zombie|skeleton|creeper)$/,
@@ -664,6 +665,29 @@ test('M: an actually visible nearby lava view admits casting without an arbitrar
   assert.ok(f.calls.some(c => c.method === 'castForKit'))
   assert.equal(f.calls.some(c => c.method === 'tunnel' && c.params.direction === 'up'), false)
 })
+test('night water search opens a fresh branch before retracing the tunnel behind its own shelter', async () => {
+  const f = fixture({ ND_NIGHT_OWN_TUNNEL: '1' })
+  delete f.inventory.water_bucket
+  f.inventory.bucket = 1
+  const directions: string[] = []
+  f.ctx.act = async (method, params) => {
+    if (method !== 'tunnel') return { status: 'done', detail: {} }
+    const { direction, length } = params
+    directions.push(direction)
+    if (directions.length === 1) f.ctx.state.pos.z -= length
+    else if (direction === 'west') f.ctx.state.pos.x -= length
+    else if (direction === 'south') {
+      f.ctx.state.pos.z += length
+      f.inventory.cobblestone += 2
+      return { status: 'done', detail: { walked: length, dug: 2 } }
+    } else return { status: 'done', detail: { walked: 0, dug: 0, stopped: 'вода' } }
+    return { status: 'done', detail: { walked: length, dug: length * 2 } }
+  }
+  await f.ctx.work()
+  await f.ctx.work()
+  assert.deepEqual(directions, ['north', 'north', 'east', 'west'])
+})
+
 test('ND_NIGHT_OWN_TUNNEL: a night tunnel along its own corridor (dug 0, nothing gained) is not progress; refusal kept at the start cell', async () => {
   for (const on of [true, false]) {
     const f = fixture(on ? { ND_NIGHT_OWN_TUNNEL: '1' } : {})

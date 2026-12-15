@@ -1,27 +1,39 @@
 'use strict'
+import { navigationMode } from './fixtures/navigation'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Vec3 } from 'vec3'
 import * as gameClock from '../src/game-clock'
 import { pickTrader, inZone3d, recentMemoryFoes, tradingTunnelExit, openTradingPocketWall } from '../src/pearls/seek'
 
-test('opening a trading pocket only reads visible cells and leaves the lower wall when a peek reveals lava', async () => {
-  for (const behind of ['air', 'lava']) {
-    const solids = new Set([0, 1])
-    const dug: number[] = []
-    const sees = (_bot, p) => p.x === 1 || !solids.has(1)
-    const bot = {
-      entity: { position: new Vec3(0, 0, 0), onGround: true },
-      blockAt(p) {
-        assert.ok(sees(bot, p))
-        const name = p.x === 2 ? behind : p.y === -1 || solids.has(p.y) ? 'blackstone' : 'air'
-        return { position: p, name, hardness: 1.5, boundingBox: name === 'blackstone' ? 'block' : 'empty' }
-      },
-      async dig(b) { dug.push(b.position.y); solids.delete(b.position.y) }
+test('a trading pocket only opens after a confirmed, safe look through the upper wall', async () => {
+  const clock = gameClock.activate(new gameClock.GameClock({ manual: true }))
+  try {
+    for (const behind of ['air', 'lava', 'brute', 'no confirmation']) {
+      const solids = new Set([0, 1])
+      const dug: number[] = []
+      const sees = (_bot, p) => p.x === 1 || !solids.has(1)
+      const danger = () => behind === 'brute' && !solids.has(1)
+      const bot = {
+        entity: { position: new Vec3(0, 0, 0), onGround: true },
+        blockAt(p) {
+          assert.ok(sees(bot, p))
+          const name = p.x === 2 ? behind : p.y === -1 || solids.has(p.y) ? 'blackstone' : 'air'
+          return { position: p, name, hardness: 1.5, boundingBox: name === 'blackstone' ? 'block' : 'empty' }
+        },
+        async dig(b) {
+          dug.push(b.position.y)
+          if (behind === 'no confirmation') {
+            setImmediate(() => clock.advanceTicks(300))
+            return new Promise<void>(() => {})
+          }
+          solids.delete(b.position.y)
+        }
+      }
+      assert.equal(await openTradingPocketWall(bot, {}, 1, 0, true, sees, danger), behind !== 'no confirmation')
+      assert.deepEqual(dug, behind === 'air' ? [1, 0] : [1])
     }
-    assert.equal(await openTradingPocketWall(bot, {}, 1, 0, true, sees), true)
-    assert.deepEqual(dug, behind === 'lava' ? [1] : [1, 0])
-  }
+  } finally { clock.dispose() }
 })
 
 test('a miner returns to the observed tunnel entrance on its own level and prices a known brute at the doorway', () => {
@@ -48,6 +60,23 @@ function stubModule (id: string, overrides: Record<string, any>) {
     if (prev) require.cache[resolved] = prev
     else delete require.cache[resolved]
   }
+}
+
+// Один и тот же наблюдатель пути получает ограничения обоих движков.
+function stubWalk (move) {
+  const legacy = stubModule('../src/pearls/common', {
+    walkTo: async (bot, ctl, to, range, _ms, stopIf, xz) => {
+      move(ctl, to, { range, xz, stopIf, allowDig: bot.pathfinder?.movements?.canDig })
+      return { ok: false, error: 'опасность рядом' }
+    }
+  })
+  const nav = stubModule('../src/nether/nav', {
+    gotoNether: async (_session, ctl, to, _deadline, opts) => {
+      move(ctl, to, opts)
+      return { ok: false, status: 'partial', reason: 'observed' }
+    }
+  })
+  return () => { nav(); legacy() }
 }
 
 function reloadFresh (id: string) {
@@ -103,9 +132,10 @@ test('W125: после проверки окна seek осматривает с�
     stubModule('../src/bastion/trader-memory', { hints: () => [{ source: 'sound', origin: bot.entity.position, position: sound, dir: 'east', band: 'средне' }] }),
     stubModule('../src/tunnel', { lowUses: () => 494, highPickUses: () => 0, ownSet: () => new Set(),
       tunnelTo: async (_s, ctl, target) => { destinations.push(target); ctl.aborted = true; return { ok: true } } }),
-    stubModule('../src/pearls/common', { walkTo: async (_bot, ctl, to) => {
-      destinations.push(new Vec3(to.x, to.y, to.z)); ctl.aborted = true; return { ok: false }
-    } })
+    stubWalk((ctl, to) => {
+      destinations.push(new Vec3(to.x, to.y, to.z))
+      ctl.aborted = true
+    })
   ]
   const fresh = reloadFresh('../src/pearls/seek')
   try {
@@ -140,26 +170,29 @@ test('W130/s5: without a pick, approach to lure range and switch to a nearer vis
     stubModule('../src/brute-memory', { observe() {}, spots: () => [] }),
     stubModule('../src/tunnel', { lowUses: () => 0, highPickUses: () => 0 }),
     stubModule('../src/sealed', { bodyCells: () => [bot.entity.position] }),
-    stubModule('../src/pearls/common', { walkTo: async (_bot, _ctl, to, range, _ms, stop) => {
+    stubWalk((_ctl, to, { range, stopIf, allowDig }) => {
       assert.equal(to.x, far.pos.x)
       assert.equal(range, 9)
-      assert.equal(bot.pathfinder.movements.canDig, false)
-      assert.equal(stop(), false, 'hidden piglin must not divert the path')
+      assert.equal(allowDig, false)
+      assert.equal(stopIf(), false, 'hidden piglin must not divert the path')
       close.seen = true
-      assert.equal(stop(), true)
-      return { ok: false, error: 'опасность рядом' }
-    } }),
+      assert.equal(stopIf(), true)
+    }),
     stubModule('../src/pearls/lure', { lureTrade: async (_session, _ctl, _bot, drop) => {
       assert.ok(drop.z > bot.entity.position.z && drop.x === bot.entity.position.x)
       ingots.count--
+      const tradeSpot = { x: 105, y: 50, z: 34, at: gameClock.now() }
+      bot.entity.position = new Vec3(107, 50, 36) // collection moved us away from the handover
       ctl.aborted = true
-      return { tossed: 1, taken: 1 }
+      return { tossed: 1, taken: 1, payouts: 1, delivered: 1, tradeSpot }
     } })
   ]
   const fresh = reloadFresh('../src/pearls/seek')
   try {
     const result = await fresh.mod.seek({ bot }, ctl, { timeoutSeconds: 60 })
     assert.equal(result.spent, 1)
+    assert.deepEqual([result.payouts, result.delivered], [1, 1])
+    assert.deepEqual([result.tradeSpot.x, result.tradeSpot.y, result.tradeSpot.z], [105, 50, 34])
     assert.equal(bot.pathfinder.movements.canDig, true)
   } finally {
     fresh.restore()
@@ -169,7 +202,8 @@ test('W130/s5: without a pick, approach to lure range and switch to a nearer vis
   }
 })
 
-test('W132/s8: after a dry search, revisit another proven trading floor once, without assuming the trader is still there', async () => {
+test('W132/s8: after a dry search, revisit another proven trading floor once, without assuming the trader is still there', async t => {
+  navigationMode(t, false)
   const env = process.env.ND_BARTER_TRADER_MEMORY
   process.env.ND_BARTER_TRADER_MEMORY = '1'
   const world = {}, above = new Vec3(125, 51, 35), pocket = new Vec3(137, 37, 46)
@@ -250,11 +284,10 @@ test('W124: seek checks a remembered trader floor once without spending the last
     stubModule('../src/brute-memory', { observe() {}, spots: () => [], riskNear: () => ({ cost: 0 }) }),
     stubModule('../src/bastion/trader-memory', { traders: () => [{ id: 8, position: new Vec3(32, 65, 24) }] }),
     stubModule('../src/tunnel', { lowUses: () => 15, highPickUses: () => 0 }),
-    stubModule('../src/pearls/common', { walkTo: async (_bot, _ctl, to, _range, _ms, _stop, xz) => {
-      walks.push({ to, canDig: movements.canDig, xz })
+    stubWalk((_ctl, to, { allowDig, xz }) => {
+      walks.push({ to, canDig: allowDig, xz })
       ctl.aborted = true
-      return { ok: false }
-    } })
+    })
   ]
   const fresh = reloadFresh('../src/pearls/seek')
   try {

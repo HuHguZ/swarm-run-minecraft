@@ -29,4 +29,8 @@ test('coverCell: с открытого места — в клетку за ст�
   assert.ok(c, 'укрытие найдено')
   assert.equal(c.w, 0)
   assert.ok(c.pos.x <= 1 && c.pos.z <= 2, JSON.stringify(c.pos)) // тень стены z −1..1 (блоки до z<2) от ифрита на x 6.5
+  const plinth = { spawner: c.pos.offset(1, 0, 0), minSpawner: 3.5 }
+  bot.entity.position = c.pos.offset(.5, 0, .5)
+  assert.equal(coverCell(bot, [], plinth), null, 'возле спавнера без контакта нет повода менять позицию')
+  assert.equal(coverCell(bot, [{ position: new Vec3(6.5, 64, .5) }], plinth), null, 'из защищённой клетки не уходим обратно под огонь')
 })

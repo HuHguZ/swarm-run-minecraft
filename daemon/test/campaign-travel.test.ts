@@ -4,6 +4,29 @@ import test = require('node:test')
 import assert = require('node:assert/strict')
 import { campaign } from './campaign-fixture'
 
+test('Возврат по известному порталу передаёт один маршрут навыку. Успех требует смены измерения', async () => {
+  for (const entered of [false, true]) {
+    const state = { health: 20, food: 20, dimension: 'the_nether', pos: { x: 37, y: 57, z: -20 },
+      inventory: { iron_ingot: 7, blackstone: 32, cooked_mutton: 5 } }
+    const moves = []
+    const c = campaign(state, { free: 8 }, (method, params) => {
+      if (['goto', 'nether_tunnel', 'dig_down', 'explore', 'portal'].includes(method)) moves.push(method)
+      if (method === 'portal') {
+        assert.ok(params.viaTrail)
+        assert.equal(params.mode, 'enter')
+        state.pos = { x: 9, y: 81, z: -9 }
+        if (entered) state.dimension = 'overworld'
+        return { walked: { moved: 37, status: 'partial' } }
+      }
+      return {}
+    }, { env: { ND_USE_NAV: '1', ND_KNOWLEDGE: 'rsg' } })
+    c.known.netherPortal = { x: 6, y: 85, z: -7 }
+    c.stage('ReturnHomeForSupply')
+    assert.equal(await c.returnFromNether(), entered)
+    assert.deepEqual(moves, ['portal'])
+  }
+})
+
 test('structure scout loots a freshly observed chest before walking another search leg', async () => {
   const state: any = { health: 20, food: 20, dimension: 'overworld', pos: { x: 0, y: 64, z: 0 }, inventory: { stone_pickaxe: 1 } }
   const clock = { t: 100000 }; const calls = []

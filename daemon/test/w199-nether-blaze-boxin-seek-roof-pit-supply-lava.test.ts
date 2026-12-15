@@ -1,3 +1,4 @@
+import { navigationMode } from './fixtures/navigation'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 const Vec3: typeof import('vec3').Vec3 = require('vec3')
@@ -144,7 +145,8 @@ describe('Wave 199 Nether: fortress blaze boxIn exit/burrow, seek roof descent &
     }
   })
 
-  it('W199-2a: pearls/seek on high bastion roof (y=91) targets descending 3D y<=78 instead of flat y=91', async () => {
+  it('W199-2a: pearls/seek on high bastion roof (y=91) targets descending 3D y<=78 instead of flat y=91', async t => {
+    navigationMode(t, false)
     const walkCalls: Array<{ target: any; xz: boolean }> = []
     const restoreCommon = patchExports('../src/pearls/common', {
       walkTo: async (b: any, _ctl: any, t: any, _r: any, _ms: any, _stop: any, xz: boolean) => {
@@ -207,7 +209,8 @@ describe('Wave 199 Nether: fortress blaze boxIn exit/burrow, seek roof descent &
     }
   })
 
-  it('W199-2b: pearls/seek in zero-pickaxe blackstone pit (y=44) enables allow1by1towers on stuck>=1 and uses towerUp(2) on No path', async () => {
+  it('W199-2b: pearls/seek in zero-pickaxe blackstone pit (y=44) enables allow1by1towers on stuck>=1 and uses towerUp(2) on No path', async t => {
+    navigationMode(t, false)
     let sawTowersAllowed = false
     let towerUpCalls = 0
     const restoreCommon = patchExports('../src/pearls/common', {

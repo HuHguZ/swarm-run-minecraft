@@ -55,7 +55,7 @@ function flagsIndex (bot) {
   return 16
 }
 
-function chargedNow (bot, e, idx) {
+function chargedNow (bot, e, idx = flagsIndex(bot)) {
   const f = e && e.metadata ? e.metadata[idx] : undefined
   return typeof f === 'number' && (f & 1) !== 0
 }
@@ -200,6 +200,9 @@ function makeRadar (bot) {
   try { fbType = bot.registry.entitiesByName.small_fireball.id } catch {}
   const onUpd = e => {
     if (!e || e.name !== 'blaze') return
+    // Увиденный в первый раз заряженный ифрит мог начать залп за стеной.
+    // Скрытая смена флага не задаёт точную фазу следующей атаки.
+    if (!(require('../pick') as typeof import('../pick')).canHit(bot, e, { range: 48 })) { charge.delete(e.id); return }
     const on = chargedNow(bot, e, idx)
     const c = charge.get(e.id)
     const now = gameClock.now()
@@ -295,6 +298,15 @@ function makeRadar (bot) {
       return !c || c.since === null ? 0 : Math.max(0, CHARGE_MS - (now - c.since))
     },
     charged (e) { const c = charge.get(e.id); return c ? c.on : chargedNow(bot, e, idx) },
+    // Уже летящий шар задаёт направление даже если стрелок исчез из виду.
+    // По заряду поворачиваемся только тогда, когда пора начать блок.
+    shieldFrom (blazes, now = gameClock.now(), incoming = this.incoming(now)) {
+      const first = incoming.filter(b => b.eta <= SHIELD_LEAD_MS).sort((a, b) => a.eta - b.eta)[0]
+      if (first) return first.from
+      const near = blazes.filter(e => this.untilDanger(e, now) === 0 && seesMe(bot, e))
+        .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0]
+      return near ? blazeEye(near) : null
+    },
     // Все летящие шары для рефлекса уклонения (blaze/dodge): ещё не пролетели тело и без стены между шаром и телом. [{ p0, dir, age }].
     flying (now = gameClock.now()) {
       const out = []
@@ -350,5 +362,5 @@ function makeRadar (bot) {
 
 export {
   SHIELD_LEAD_MS, MELEE, swingMs, BOW_MIN, BOW_MAX, NEAR, losClear, losClearBut, myEye, floorBelow, dropCell, aimFrac,
-  blazeEye, seesMe, blazeShieldPrice, makeRadar
+  blazeEye, seesMe, blazeShieldPrice, chargedNow, makeRadar
 }

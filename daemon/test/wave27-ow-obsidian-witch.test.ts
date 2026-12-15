@@ -307,7 +307,7 @@ test('W27-4: recoverGuard does not dive down to y=-54 portal when baseStocked is
 
 test('W27-5: danger.ts breaks NO_BLOCKS/witch loop and digs shelter vs unshielded skeleton at hp<=8', async () => {
   const source = campaignTs()
-  const code = declarationsOf(source, 'ENV_DAMAGE', 'afterRefuge', 'refugeRun', 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'answerThreat')
+  const code = declarationsOf(source, 'ENV_DAMAGE', 'afterRefuge', 'refugeRun', 'markSealedBurrow', 'resetSealedBurrow', 'inSealedBurrow', 'defenseOwnsBody', 'respondToThreat', 'answerThreat')
 
   const makeCtx = (opts: { foe: string; ranged: boolean; hp: number; food: number; hasFood: boolean; hasPick: boolean; hasShield: boolean; refugeCode?: string }) => {
     const calls: Array<{ method: string; params: any }> = []

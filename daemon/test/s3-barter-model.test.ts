@@ -10,9 +10,10 @@ test('1.21.11 table: weight 469, pearls 10/469 × 2–4, fire resistance 16/469'
   assert.ok(Math.abs(meanPerIngot('fire_resistance') - 16 / 469) < 1e-12)
   assert.ok(Math.abs(meanPerIngot('ender_pearl', 0.9) - 0.9 * 30 / 469) < 1e-12)
 })
-test('pearl DP equals the bastion pearlChance and reproduces the 4.2 table', () => {
-  for (const [n, k, q] of [[243, 10, 1], [242, 10, 1], [153, 10, 0.9], [300, 14, 0.9]] as const) {
-    assert.ok(Math.abs(chanceAll(n, { ender_pearl: k }, q) - BF.pearlChance(n, k, q)) < 1e-12)
+test('pearl DP matches the analytical first drop chance and the 4.2 table', () => {
+  for (const [n, q] of [[1, 1], [4, 0.85], [63, 0.85], [153, 0.9]] as const) {
+    const anyStack = 1 - (1 - 10 / 469 * q) ** n
+    assert.ok(Math.abs(BF.pearlChance(n, 1, q) - anyStack) < 1e-12)
   }
   assert.deepEqual([0.5, 0.8, 0.9, 0.95].map(c => ingotsFor({ ender_pearl: 10 }, c, 1)), [157, 243, 298, 349])
   assert.equal(Math.round(expectedIngots({ ender_pearl: 10 }, 1)), 173)
@@ -65,7 +66,14 @@ test('campaign adapter: bastion numbers in, a batch to mine, a stop and a log li
   assert.equal(mine.action, 'mine')
   assert.ok(mine.batch % 9 === 0 && mine.batch >= 27, `batch ${mine.batch}`)
   assert.equal(mine.timing.mineSecondsPerIngot, 3.5)
-  assert.match(mine.line, /^бартер-модель: mine \d+ сл\., E \d+ с, P\(цель\) 0\.\d\d, q̂ 0\.85/)
+  const survey = BF.plan({ pearls: 0, required: 11, gold: 4, siteIngots: null, bastionKnown: true, endermenSecondsPerPearl: 900 })
+  assert.equal(survey.action, 'mine')
+  assert.equal(survey.pBatch, BF.pearlChance(survey.batch + 4, 11, survey.delivery))
+  assert.ok(survey.pBatch < 0.2 && survey.pReach > 0.99)
+  const now = survey.options.find(o => o.action === 'trade')!
+  assert.equal(now.pBatch, BF.pearlChance(4, 11, survey.delivery))
+  assert.ok(Math.abs(now.pProgress! - BF.pearlChance(4, 1, survey.delivery)) < 1e-12)
+  assert.ok(now.eSeconds > survey.eSeconds && now.pReach > 0.99)
   const trade = BF.plan({ pearls: 2, required: 12, gold: 44, siteIngots: 100, delivered: 20, thrown: 40 })
   assert.equal(trade.action, 'trade')
   assert.ok(Math.abs(trade.delivery - 28.5 / 50) < 1e-12, 'half the stacks lost: q̂ drops from 0.85 to 0.57')

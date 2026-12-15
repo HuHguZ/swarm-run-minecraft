@@ -14,7 +14,7 @@ import { eatTo, craft, sticks, smeltAll } from './kit'
 import { cook } from './food'
 import { routeFood, routeHunt } from './route-wiring'
 import { intelligence } from './strategy-bridge'
-import { canCraftTableFromWood, maxSingleSpeciesPlanks } from '../src/campaign/nether-supply'
+import { canCraftTableFromWood, maxSingleSpeciesPlanks, pickMaterials, spareStickTarget } from '../src/campaign/nether-supply'
 import * as gameClock from '../src/game-clock'
 // W25 (w24-l3-fullrun slot-4@136.3m): огнестойкие мягкие блоки → огнестойкий камень (при кирке >=15) →
 // горючие доски Верхнего мира только в крайнем случае, чтобы не запечатывать себя горючим дубом у лавы/огня портала.
@@ -106,8 +106,9 @@ async function tryNetherPickRecovery (opts: { wantIron?: boolean } = {}): Promis
   const PICK = opts.wantIron ? /^(iron|diamond|netherite)_pickaxe$/ : /^(stone|iron|diamond|netherite)_pickaxe$/
   if (dim() !== 'the_nether' || died || have(PICK) > 0) return { recovered: have(PICK) > 0, tried: false }
   const hasDiamond = have('diamond') >= 3
-  const hasIron = have('iron_ingot') >= 3
-  const hasStone = !opts.wantIron && (have('cobblestone') >= 3 || have('cobbled_deepslate') >= 3 || have('blackstone') >= 3)
+  const materials = pickMaterials(state.inventory || {})
+  const hasIron = materials.iron >= 3
+  const hasStone = !opts.wantIron && materials.stone >= 3
   if (!hasDiamond && !hasIron && !hasStone) return { recovered: false, tried: false }
   const totalPlanks = () => have(/_planks$/) + 4 * have(/_(log|stem|wood|hyphae)$/)
   const minPlanksNeeded = () => (have('crafting_table') < 1 ? 4 : 0) + (have('stick') < 2 ? 2 : 0)
@@ -126,7 +127,13 @@ async function tryNetherPickRecovery (opts: { wantIron?: boolean } = {}): Promis
     }
     if (have('crafting_table') < 1 && maxSingleSpeciesPlanks(state.inventory || {}) >= 4) { await craft('crafting_table', 1); await refresh() }
     if (have('stick') < 2 && maxSingleSpeciesPlanks(state.inventory || {}) >= 2) { await sticks(2); await refresh() }
+    const { convert, iron } = pickMaterials(state.inventory || {})
+    if (!hasDiamond && iron >= 3 && convert && have('crafting_table') && have('stick') >= 2 && !died) {
+      await craft('iron_ingot', convert)
+      await refresh()
+    }
     const want = have('diamond') >= 3 ? 'diamond_pickaxe' : have('iron_ingot') >= 3 ? 'iron_pickaxe' : 'stone_pickaxe'
+    if (died || dim() !== 'the_nether' || (want === 'stone_pickaxe' && !hasStone)) return { recovered: false, tried: true }
     if (have('crafting_table') >= 1 && have('stick') >= 2) {
       if (await craft(want, 1)) {
         await refresh()
@@ -169,11 +176,11 @@ async function tryNetherPickRecovery (opts: { wantIron?: boolean } = {}): Promis
   const missingPlanks = Math.max(minPlanks - totalPlanks(), !canMakeTableNow() ? 4 : 0)
   const stemsNeed = Math.max(1, Math.min(2, Math.ceil(missingPlanks / 4)))
   const nowMs = gameClock.now()
-  const recKey = `${opts.wantIron ? 'iron:' : ''}${state.pos ? `${Math.round(state.pos.x / 8)},${Math.round(state.pos.y / 8)},${Math.round(state.pos.z / 8)}` : '?'}|${totalPlanks()}|${maxSingleSpeciesPlanks(state.inventory || {})}|${have('iron_ingot')}|${have('stick')}`
+  const recKey = `${opts.wantIron ? 'iron:' : ''}${state.pos ? `${Math.round(state.pos.x / 8)},${Math.round(state.pos.y / 8)},${Math.round(state.pos.z / 8)}` : '?'}|${totalPlanks()}|${maxSingleSpeciesPlanks(state.inventory || {})}|${materials.iron}|${have('stick')}`
   if (recKey === lastIronPickRecoveryKey && nowMs - lastIronPickRecoveryAt < 180000) return { recovered: false, tried: false }
   lastIronPickRecoveryKey = recKey
   lastIronPickRecoveryAt = nowMs
-  log(`в Аду есть ${hasDiamond ? `алмазов ${have('diamond')}` : hasIron ? `слитков железа ${have('iron_ingot')}` : 'камень'} без ${opts.wantIron ? 'железной ' : ''}кирки — добираю ${stemsNeed} стебл.`)
+  log(`в Аду есть ${hasDiamond ? `алмазов ${have('diamond')}` : hasIron ? `железа на ${materials.iron} слит.` : 'камень'} без ${opts.wantIron ? 'железной ' : ''}кирки — добираю ${stemsNeed} стебл.`)
   await act('mine', { block: 'crimson_stem,warped_stem', count: stemsNeed, radius: 32, dry: true, timeoutSeconds: 45 })
   await refresh()
   if (died || dim() !== 'the_nether') return { recovered: false, tried: true }
@@ -377,7 +384,7 @@ async function enterNether (foodAlreadyPriced = false) {
     return have('crafting_table') >= 1
   }
   // Быстрый вход с почти сломанной киркой тоже окупает крафт из рюкзака. Палки на железную не тратим.
-  const ironTotalNow = () => have('iron_ingot') + have('raw_iron') + Math.floor(have('iron_nugget') / 9)
+  const ironTotalNow = () => have('iron_ingot') + have('raw_iron') + Math.floor(have('iron_nugget') / 9) + 9 * have('iron_block')
   const wornWithoutIron = typeof sit !== 'undefined' && sit.pickLeft < 60 && !sit.foes && !sit.inWater && ironTotalNow() < 3
   if (hasEntryContext && ((!fastEntry && !highPicks) || wornWithoutIron) && dim() === 'overworld' && !died &&
       have('stone_pickaxe') < 2 && have(/^(cobblestone|cobbled_deepslate|blackstone)$/) >= 3 && canCraftPickWood()) {
@@ -405,8 +412,9 @@ async function enterNether (foodAlreadyPriced = false) {
       await refresh()
     }
     if (!died && ironTotalNow() >= 3) {
-      if (have('iron_ingot') < 3 && have('iron_nugget') >= 9) {
-        await craft('iron_ingot', Math.floor(have('iron_nugget') / 9))
+      if (have('iron_ingot') < 3 && (have('iron_nugget') >= 9 || have('iron_block'))) {
+        const { convert } = pickMaterials(state.inventory || {})
+        await craft('iron_ingot', convert || Math.floor(have('iron_nugget') / 9))
         await refresh()
       }
       if (have('iron_ingot') < 3 && have('iron_ingot') + have('raw_iron') >= 3) {
@@ -433,9 +441,14 @@ async function enterNether (foodAlreadyPriced = false) {
     if (!goldOn() && have('gold_nugget') >= 9) await craft('gold_ingot', Math.floor(have('gold_nugget') / 9))
     if (!goldOn() && have('gold_ingot') >= 4) await wearGold()
   }
-  // ND_OW_NETHER_STICKS=1 (просьба ne 21.10): в Аду кирки стираются за 3–5 мин (195 незерака), а nether-supply куёт каменную кирку
-  // из булыжника/блэкстоуна только при ≥ 2 палках (иначе ждёт стебли 14–17 мин). С собой — железная кирка, если есть 3 слитка
-  // (вдвое прочнее каменной), и 8 палок (1 бревно = 4 доски = 8 палок). Только крафт из рюкзака, без походов за деревом.
+  // Палками нельзя заменить потерянный верстак. Держим доски под него,
+  // но при реальной нехватке кирок оплачиваем нужные ручки первыми.
+  const prepareSticks = async (picksNeeded: number) => {
+    const stone = have(/^(cobblestone|cobbled_deepslate|blackstone)$/)
+    const needed = 2 * Math.min(Math.floor(stone / 3), Math.max(0, picksNeeded))
+    const target = Math.max(needed, spareStickTarget(state.inventory || {}, 8))
+    if (have('stick') < target) { await sticks(target); await refresh() }
+  }
   if (typeof process !== 'undefined' && process.env.ND_OW_NETHER_STICKS === '1' && dim() === 'overworld' && !died) {
     // Сырое железо набора — в слитки (≈10 с за слиток в печи): минуты прочности кирки в Аду дороже.
     if (!have(/^(iron|diamond|netherite)_pickaxe$/) && have('iron_ingot') < 3 && have('iron_ingot') + have('raw_iron') >= 3) {
@@ -453,7 +466,7 @@ async function enterNether (foodAlreadyPriced = false) {
       await act('mine', { block: 'any_log', count: 2, radius: 24, dry: true, timeoutSeconds: 40, netherWood: true })
       await refresh()
     }
-    if (!died && have('stick') < 8) await sticks(8)
+    if (!died && have('stick') < 8) await prepareSticks(have(/^(iron|diamond|netherite)_pickaxe$/) ? 0 : 2 - have('stone_pickaxe'))
     // W28: при входе/возврате в Ад без железной/алмазной кирки с принесённым камнем и палками — докрафтить до 2 каменных кирок из рюкзака
     // (262 взмаха >= 260), чтобы не входить в Ад с 1 деревянной/изношенной киркой и не бежать обратно домой!
     if (!have(/^(iron|diamond|netherite)_pickaxe$/)) {
@@ -482,8 +495,7 @@ async function enterNether (foodAlreadyPriced = false) {
         await refresh()
       }
       if (!died && have('stick') < 8 && (have(LOGS) > 0 || have(/_planks$/) >= 2) && typeof sticks === 'function') {
-        await sticks(8)
-        await refresh()
+        await prepareSticks(Math.ceil((260 - swingsNow()) / 131))
       }
       if (!died && typeof craft === 'function') {
         for (let p = 0; p < 2 && !died && stoneHead() >= 3 && have('stick') >= 2; p++) {

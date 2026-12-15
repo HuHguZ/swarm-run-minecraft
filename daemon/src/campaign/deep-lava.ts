@@ -1,6 +1,18 @@
-import { amount, type WorldState } from '../core/world-state'
+import { amount, type Position, type WorldState } from '../core/world-state'
+import { TunnelSurvey } from './tunnel-survey'
 
 export const DEEP_LAVA_Y = -54 // FluidStatus(-54).at(y) is lava only for y < -54 (1.21.11).
+const VIEW_SECONDS = 60
+export const CAST_SECONDS = 120
+/** Одна цена подхода для разведки, ночной работы и графа. За просто
+ * замеченной лавой остаётся поиск источника (один шаг ScoutLava). */
+export function poolApproachSeconds(from: Position | null, at: Position | null, source: boolean, hunger = 20): number {
+  const verify = source ? 0 : VIEW_SECONDS
+  if (!from || !at) return verify
+  const walk = Math.hypot(at.x - from.x, at.z - from.z) / 2.5 * (hunger <= 6 ? 1.3 : 1)
+  return walk + Math.abs((at.y ?? from.y) - from.y) * 2 + verify
+}
+
 /** A route ETA, not a guarantee of a cave. Mining times are dry, unenchanted 1.21.11 ticks.
  * shortcut: one 32-block search and the existing 120s cast prior need kit-scene calibration. */
 export function deepLavaPrice(s: WorldState) {
@@ -25,14 +37,14 @@ export function deepLavaPrice(s: WorldState) {
   // W6-4b: underground aquifer water is substantially costlier/riskier than abundant surface GetWater (40s).
   // Pricing empty-bucket underground water at 40s made A* dig down dry from y=64 (11x in Slot 4, 20 min lost!).
   const water = amount(s, 'water') > 0 ? 0 : (y >= 40 ? 180 : 120)
-  return { y: DEEP_LAVA_Y, depth, dig, walk, search, supplies, swings, water, seconds: dig + walk + search + supplies + water + 120 }
+  return { y: DEEP_LAVA_Y, depth, dig, walk, search, supplies, swings, water, seconds: dig + walk + search + supplies + water + CAST_SECONDS }
 }
 /** Laplace prior: zero finds in n completed empty searches => p=1/(n+2).
  * Only local receipts count; elapsed time, seed and hidden terrain do not. */
 export function lavaSearchSeconds(s: WorldState): number {
   const f = s.facts.lava_empty_searches
   const empty = f?.status === 'known' ? Math.max(0, Number(f.value) || 0) : 0
-  return 60 * (empty + 2)
+  return VIEW_SECONDS * (empty + 2)
 }
 
 type Point = { x: number; y: number; z: number }
@@ -48,6 +60,8 @@ export interface DeepLavaPort {
   cast(params: Record<string, unknown>): Promise<Reply>
   hear: boolean
   initialTurn?: number
+  /** Shared with other Overworld searches in this campaign. */
+  survey?: TunnelSurvey
 }
 // W169 (w168-l3-fullrun s1@65..150m): persist horizontal aquifer drift heading & failed zones across
 // consecutive runDeepLava calls on a monotonically advancing game clock so restarting DeepLavaPortal
@@ -59,6 +73,7 @@ export function resetDeepLavaMemory () { lastDeepMemo = null; dryRelocRot = 0 }
  * Sound selects a direction only; no hidden coordinates or fluid-hazard target. */
 export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promise<string> {
   const deadline = p.now() + Math.max(1, budgetSeconds) * 1000
+  const survey = p.survey ?? new TunnelSurvey()
   const dirs = ['north', 'east', 'south', 'west']
   const OPP: Record<string, string> = { north: 'south', south: 'north', east: 'west', west: 'east' }
   const startPos = p.position()
@@ -98,15 +113,18 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
   const isTriedLava = (pt: Point) => tried.has(JSON.stringify(pt)) ||
     triedZones.some(z => Math.hypot(z.x - pt.x, z.z - pt.z) <= 12 && Math.abs(z.y - pt.y) <= 6)
   const steppedUpAt = new Set<string>()
-  let drift: { from: Point; start: number } | null = null
   const checkedViews = new Set<string>()
   const active = () => !p.stopped() && !p.portal() && p.now() < deadline
   const step = async (method: string, params: Record<string, unknown> = {}) => {
     if (!active()) return null
-    const left = Math.floor((deadline - p.now()) / 1000)
+    const start = p.now()
+    const left = Math.floor((deadline - start) / 1000)
     if (left < 1) return null
     const args = { ...params, timeoutSeconds: Math.min(Number(params.timeoutSeconds) || 60, left) }
+    const at = method === 'tunnel' && p.position()
+    const from = at && { ...at }
     const r = method === 'cast' ? await p.cast(args) : await p.act(method, args)
+    if (from && !p.stopped()) survey.record(from, p.position(), String(params.direction), start)
     if (r?.status === 'interrupted') return null
     return r
   }
@@ -127,8 +145,7 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       ['x', 'y', 'z'].every(k => Number.isFinite(b.nearest[k])) && !isTriedLava(b.nearest))?.nearest as Point | undefined
     // W130/s5: прошли мимо бокового окна к лаве и потеряли её из виду. Возвращаемся только по
     // пройденному штреку. Для литья всё равно нужно увидеть лаву заново на следующем observe.
-    const legStart = drift
-    drift = null
+    const legStart = survey.takeLastLeg(p.position())
     if (!lava && legStart && p.water()) {
       const { from, start } = legStart
       const end = p.position()
@@ -255,7 +272,6 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       stepUpFails++
     }
     if (floorLavaLedge && (before.y > DEEP_LAVA_Y + 4 || straightRun >= 24)) floorLavaLedge = false
-    const direction = dirs.includes(heard?.dir) ? heard.dir : dirs[turn % 4]
     const targetY = floorLavaLedge ? DEEP_LAVA_Y + 1 : DEEP_LAVA_Y
     const down = before.y > targetY + .5 && !heard?.above
     const perLevel = shaftOn ? 1.5 : 4.05
@@ -266,8 +282,9 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
     const shaftLeg = shaftOn && down && !shaftStuck && p.water()
     // W5-3a: at y=-54 (!down), dig long straight 24-block drifts (not 8-block squares!) to hit aquifer lava fast.
     const driftLen = heard ? (!p.water() ? 6 : 8) : 24
-    const mouth = !down && p.position()
-    if (mouth) drift = { from: { ...mouth }, start: p.now() }
+    const preferred = dirs[turn % 4]
+    const direction = dirs.includes(heard?.dir) ? heard.dir : down ? preferred : survey.heading(before, preferred, driftLen)
+    if (!down && !heard && direction !== preferred) { turn = dirs.indexOf(direction); straightRun = 0 }
     const r = shaftLeg ? await step('tunnel', { direction: 'down', length: Math.min(64, Math.ceil(before.y - DEEP_LAVA_Y)), nightWork: true, timeoutSeconds: 240 })
       : await step(down ? 'dig_down' : 'tunnel', down
       ? { mode: 'stairs', depth: Math.min(8, Math.ceil(before.y - DEEP_LAVA_Y)), direction, maxFallHp: 0, nightWork: true, torchEvery: 8, timeoutSeconds: 90 }
@@ -283,7 +300,6 @@ export async function runDeepLava(p: DeepLavaPort, budgetSeconds: number): Promi
       if (!down && moved && !walkedEmptyFinal) { straightRun += movedDist; totalDriftMoved += movedDist }
       break
     }
-    if (why || !(r.detail?.walked > 0)) drift = null
     // W20 (w19-l2-ow s2/s3/s4): при остановке колодца на пещере/воде/застое («колодец не идёт»)/NIGHT_RISK
     // не повторять колодец в той же клетке и не сдавать DeepLavaPortal — сдвинуться на 6 бл. вбок и продолжить спуск!
     if (shaftLeg) {

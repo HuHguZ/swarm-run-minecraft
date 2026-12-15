@@ -157,6 +157,10 @@ async function plan (o) {
   }
   const inBox = (x, y, z) => x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1 && z >= box.z0 && z <= box.z1
   const W = Math.max(1, Number(process.env.ND_BAST2_PLAN_W) || 6)
+  // A reached goal stays available while a different one may offer a lower cost per unit.
+  // On budget exhaustion keep the best complete route, including its original physical cost.
+  const priority = (x, y, z, g) => o.objective ? o.objective.estimate(x, y, z, g, W) : g + W * h(x, y, z)
+  let winner = null, winningPrice = Infinity
   const tStart = Date.now()
   const open = new Heap()
   const best = new Map()
@@ -165,13 +169,14 @@ async function plan (o) {
   const why: Record<string, number> = { fluid: 0, foreign: 0, hard: 0, floor: 0, box: 0, gravel: 0 }
   for (const s of starts) {
     const k = key(s.x, s.y, s.z)
-    const n = { x: s.x, y: s.y, z: s.z, g: s.g || 0, f: (s.g || 0) + W * h(s.x, s.y, s.z), parent: null, move: null, clear: [], k, start: true }
+    const n = { x: s.x, y: s.y, z: s.z, g: s.g || 0, f: priority(s.x, s.y, s.z, s.g || 0), parent: null, move: null, clear: [], k, start: true }
     if (best.has(k) && best.get(k) <= n.g) continue
     best.set(k, n.g)
     open.push(n)
   }
   while (open.size && nodes < maxNodes) {
     const cur = open.pop()
+    if (cur.f >= winningPrice && winner) break
     if (best.get(cur.k) < cur.g) continue
     nodes++
     if (nodes % 500 === 0) {
@@ -179,11 +184,9 @@ async function plan (o) {
       await new Promise<any>(r => setImmediate(r))
     }
     if (goal(cur.x, cur.y, cur.z, cur)) {
-      const path = []
-      for (let n = cur; n && n.move; n = n.parent) path.push({ kind: n.move.kind, to: { x: n.x, y: n.y, z: n.z }, clear: n.move.clear.map(c => ({ x: c[0], y: c[1], z: c[2] })), floor: n.move.floor ? { x: n.move.floor[0], y: n.move.floor[1], z: n.move.floor[2] } : null })
-      path.reverse()
-      let s = cur; while (s.parent) s = s.parent
-      return { ok: true, path, cost: cur.g, nodes, start: { x: s.x, y: s.y, z: s.z }, why }
+      const price = o.objective ? o.objective.atGoal(cur.x, cur.y, cur.z, cur.g) : cur.g
+      if (price < winningPrice) { winner = cur; winningPrice = price }
+      if (!o.objective || winningPrice <= cur.f) break
     }
     const mine = new Set([key(cur.x, cur.y, cur.z), key(cur.x, cur.y + 1, cur.z), ...cur.clear])
     for (const mv of moveList(cur, !!o.vup)) {
@@ -233,8 +236,16 @@ async function plan (o) {
       const g = cur.g + cost
       if (best.has(tk) && best.get(tk) <= g) continue
       best.set(tk, g)
-      open.push({ x: t.x, y: t.y, z: t.z, g, f: g + W * h(t.x, t.y, t.z), parent: cur, move: mv, clear: clearK, k: tk })
+      open.push({ x: t.x, y: t.y, z: t.z, g, f: priority(t.x, t.y, t.z, g), parent: cur, move: mv, clear: clearK, k: tk })
     }
+  }
+  if (winner) {
+    const cur = winner
+    const path = []
+    for (let n = cur; n && n.move; n = n.parent) path.push({ kind: n.move.kind, to: { x: n.x, y: n.y, z: n.z }, clear: n.move.clear.map(c => ({ x: c[0], y: c[1], z: c[2] })), floor: n.move.floor ? { x: n.move.floor[0], y: n.move.floor[1], z: n.move.floor[2] } : null })
+    path.reverse()
+    let s = cur; while (s.parent) s = s.parent
+    return { ok: true, path, cost: cur.g, nodes, start: { x: s.x, y: s.y, z: s.z }, why }
   }
   return { ok: false, ...(timedOut ? { timedOut: true } : {}), nodes, why }
 }

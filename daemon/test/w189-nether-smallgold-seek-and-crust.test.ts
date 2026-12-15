@@ -1,4 +1,5 @@
 'use strict'
+import { navigationMode } from './fixtures/navigation'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
@@ -8,9 +9,7 @@ import { speedrunRegistry } from '../src/core/speedrun'
 import { plan } from '../src/core/strategy'
 
 // Wave 189 Nether behavioral tests (0 source-regex, LF, dist/-compatible):
-// 1. W189-1: speedrun.ts prices premature PiglinBarter on <=12 ingots (1 gold block) higher than finishing BastionBarter
-//    when bastion has unmined gold and tools are available (w188-l25 s1@15..67m), while preserving PiglinBarter on big gold,
-//    small pearl deficit, exhausted bastions, or unavailable tools.
+// 1. W189-1: the price of reaching a trader changes the decision with the same gold and deficit.
 // 2. W189-2: pearls/seek.ts enables pitClimb up to y=78 when stuck with 0 pickaxes (y=60 in w188-l25 s1) and exits early
 //    at stuck>3 with needPick:true instead of looping.
 // 3. W189-3: nether-cover.ts coverHere (ne_burrow) NEVER digs down on fragile soul_sand/soul_soil/gravel crust at y=34..62
@@ -42,7 +41,7 @@ function withMockedModule<T> (relFromTest: string, mocks: Record<string, any>, r
 }
 
 describe('Wave 189 Nether: small-gold barter pricing, y=60 pitClimb/needPick & soul_sand crust ne_burrow guard', () => {
-  it('W189-1: speedrun.ts chooses BastionBarter over PiglinBarter at gold=9 with unmined bastion & tools, keeps PiglinBarter on gold>=18 or toolsUnavailable (w188-l25 s1)', () => {
+  it('W189-1: the planner compares mining and an immediately available trade at the same stock', () => {
     const reg = speedrunRegistry({ eyes: 11 })
     const s = emptyWorld()
     s.dimension = 'the_nether'
@@ -61,15 +60,9 @@ describe('Wave 189 Nether: small-gold barter pricing, y=60 pitClimb/needPick & s
     assert.equal(pSmall.steps[0]?.id, 'BastionBarter',
       `with 9 ingots and 72 gold left in bastion, must finish BastionBarter before PiglinBarter; got ${pSmall.steps.map(x => x.id).join(' -> ')}`)
 
-    // With 27 ingots (>=18, 3 gold blocks): PiglinBarter wins immediately!
-    const sBig = { ...s, resources: { ...s.resources, gold: 27 } }
-    const pBig = plan(reg, sBig, x => amount(x, 'pearls') >= 11)
-    assert.equal(pBig.steps[0]?.id, 'PiglinBarter', 'with 27 carried ingots, PiglinBarter must win')
-
-    // With small deficit (9/11 pearls, only 2 missing) even at 9 ingots: PiglinBarter wins immediately!
-    const sClose = { ...s, resources: { ...s.resources, pearls: 9 } }
-    const pClose = plan(reg, sClose, x => amount(x, 'pearls') >= 11)
-    assert.equal(pClose.steps[0]?.id, 'PiglinBarter', 'when only 2 pearls missing, 9 ingots should barter directly')
+    const onSite = { ...s, facts: { ...s.facts, barter_setup_seconds: fact(0, 'observed', 0) } }
+    const pTrade = plan(reg, onSite, x => amount(x, 'pearls') >= 11)
+    assert.equal(pTrade.steps[0]?.id, 'PiglinBarter', 'the same nine ingots can be traded immediately on sight')
 
     // When tools unavailable (no pickaxe): PiglinBarter remains the winning option even at 9 ingots!
     const sNoTools = {
@@ -81,7 +74,8 @@ describe('Wave 189 Nether: small-gold barter pricing, y=60 pitClimb/needPick & s
     assert.equal(pNoTools.steps[0]?.id, 'PiglinBarter', 'when tools unavailable at 9 ingots, PiglinBarter must still win')
   })
 
-  it('W189-2: pearls/seek.ts activates pitClimb at y=60 with 0 pickaxes and exits early with needPick:true on stuck>3 (w188-l25 s1)', async () => {
+  it('W189-2: pearls/seek.ts activates pitClimb at y=60 with 0 pickaxes and exits early with needPick:true on stuck>3 (w188-l25 s1)', async t => {
+    navigationMode(t, false)
     const walkTargets: Array<{ x: number; y: number; z: number; climb: boolean }> = []
     let nowMs = 100000
 

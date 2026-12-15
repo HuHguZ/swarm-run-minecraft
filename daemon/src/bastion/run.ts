@@ -247,11 +247,8 @@ export async function tryBarter (bx: BastionRun, force = false) {
   await meltNuggets(session, ctl)
   const traders = piglinsAround(bx).filter(t => !aggressive(bot, t))
   if (!traders.length) return false
-  // W158: единый порог бартера ≥8 слитков (согласован с speedrun.ts и strategy-bridge.ts);
-  // между копкой (!force) ждём ≥24 (или ≥8 при живых пиглинах, если золота в стенах не осталось).
-  if (!force && spare(bx) < 24) return false
-  if (!st.traded && spare(bx) < 8) return false
-  if (countOf(bot, 'gold_ingot') - keep < 8 && countOf(bot, 'gold_block')) await unpackGold(session, ctl, keep + 27)
+  // The adult trader is already in sight. No search cost remains to amortize.
+  if (countOf(bot, 'gold_ingot') <= keep && countOf(bot, 'gold_block')) await unpackGold(session, ctl, keep + 27)
   const can = countOf(bot, 'gold_ingot') - keep
   if (can <= 0) return false
   const r = await barterRound(session, ctl, st, Math.min(can, 24), deadline)

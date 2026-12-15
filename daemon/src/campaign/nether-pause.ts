@@ -4,6 +4,7 @@
 // +0.04 без щита, ×2 ниже 10 хп. Цена смерти — час (как shortfallTicks графа: проигранный прогон).
 // Ждать стоит, только если ожидаемое снижение риска × цена смерти больше оставшейся паузы.
 import { chanceAll } from '../core/barter-model'
+import type { ReturnCost } from '../nav/return-cost'
 
 export interface PauseChoiceInput {
   fireRes: boolean
@@ -39,12 +40,25 @@ export function pauseBlazeChoice(s: PauseChoiceInput): PauseChoice {
 // время хода (2.5 бл/с, как route.ts) + риск хода по Аду (J22-3 S1d: 13 жемчуга, 12 очей — шар гаста на пешем ходе домой) × час;
 // цена рамы — ~60 с стройки и 0.01 риска. ponytail: риск 0.02 на 100 бл. — грубая оценка по смертям «на выходе» S1c/S1d; уточнять
 // телеметрией этапа LeaveNether (фаза «выход» в s1e/phases.js).
-export interface ExitChoiceInput { homeDistance: number; obsidian: number; lighter: boolean; deathSeconds?: number; riskPer100?: number }
+export interface ExitChoiceInput {
+  homeDistance: number
+  route?: ReturnCost
+  obsidian: number
+  lighter: boolean
+  deathSeconds?: number
+  riskPer100?: number
+}
 export function exitChoice(s: ExitChoiceInput): { build: boolean; walkSeconds: number; buildSeconds: number; why: string } {
   const death = s.deathSeconds ?? 3600
-  const walkSeconds = s.homeDistance / 2.5 + (s.homeDistance / 100) * (s.riskPer100 ?? 0.02) * death
+  // Риск оценивается по длине пути. Расчистка и перепад высот меняют
+  // время движения, но не удлиняют уже учтённый участок второй раз.
+  const route = s.route
+  const distance = route?.distance ?? s.homeDistance
+  const travel = (route?.walkUnits ?? distance) / 2.5 + (route?.digSeconds ?? 0)
+  const walkSeconds = travel + (distance / 100) * (s.riskPer100 ?? 0.02) * death
   const buildSeconds = 60 + 0.01 * death
   const can = s.obsidian >= 10 && s.lighter
   const build = can && buildSeconds < walkSeconds
-  return { build, walkSeconds, buildSeconds, why: `домой ${Math.round(s.homeDistance)} бл. ≈ ${Math.round(walkSeconds)} с с риском, рама на месте ≈ ${Math.round(buildSeconds)} с${can ? '' : ' (обсидиана/огнива нет)'} → ${build ? 'новый портал здесь' : 'к своему порталу'}` }
+  const path = route ? ` (${route.viaTrail ? 'по следу' : 'по прямой'}, ↑${route.up} ↓${route.down}, движение ≈ ${Math.round(travel)} с, из них ${route.byHand ? 'рукой' : 'на копку'} ${route.digSeconds.toFixed(1)} с)` : ''
+  return { build, walkSeconds, buildSeconds, why: `домой ${Math.round(distance)} бл.${path} ≈ ${Math.round(walkSeconds)} с с риском, рама на месте ≈ ${Math.round(buildSeconds)} с${can ? '' : ' (обсидиана/огнива нет)'} → ${build ? 'новый портал здесь' : 'к своему порталу'}` }
 }

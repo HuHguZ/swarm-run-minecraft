@@ -175,8 +175,14 @@ test('a nearby visible table returns before the interrupted native kit requests 
   }
 })
 
-test('real missing stick or table costs cannot spend the four-plank reserve while wood is inaccessible', async () => {
-  for (const stock of [{ oak_planks: 5, crafting_table: 1, stick: 1 }, { oak_planks: 3, crafting_table: 0, stick: 3 }]) {
+test('spend wood on the needed tool when the recipe is complete, search when an ingredient is physically missing', async () => {
+  const local = carriedIronFixture({ oak_log: 0, oak_planks: 5, stick: 1, blackstone: 4 })
+  local.state.pickSwings = 176
+  assert.ok((await replenishNetherTools(local.port)).ready)
+  assert.deepEqual(local.actions, [])
+  assert.equal(local.state.inventory.oak_planks, 3)
+  assert.equal(local.state.pickSwings, 307)
+  for (const stock of [{ oak_planks: 1, crafting_table: 1, stick: 1 }, { oak_planks: 3, crafting_table: 0, stick: 3 }]) {
     const f = carriedIronFixture({ oak_log: 0, blackstone: 4, ...stock })
     f.state.pickSwings = 176
     assert.equal((await replenishNetherTools(f.port)).ready, false)
@@ -189,9 +195,9 @@ test('real missing stick or table costs cannot spend the four-plank reserve whil
   }
 })
 
-test('a second stick batch replenishes only its actual shortfall and preserves the reserve through the bounded pick loop', async () => {
+test('a second stick batch searches for just the missing wood after a wooden pick recovers stone', async () => {
   for (const blocked of [false, true]) {
-    const f = carriedIronFixture({ oak_log: 0, oak_planks: 9, iron_pickaxe: 0, stick: 0 })
+    const f = carriedIronFixture({ oak_log: 0, oak_planks: 5, iron_pickaxe: 0, stick: 0 })
     f.state.pickSwings = 0
     const craft = f.port.craft
     f.port.craft = async (item, count) => {
@@ -208,8 +214,13 @@ test('a second stick batch replenishes only its actual shortfall and preserves t
         f.state.inventory.crimson_stem -= count / 4
         f.state.inventory.crimson_planks = (f.state.inventory.crimson_planks || 0) + count
         made = true
+      } else if (item === 'stick' && f.state.inventory.crimson_planks >= 2) {
+        f.crafts.push({ item, count })
+        f.state.inventory.crimson_planks -= 2
+        f.state.inventory.stick += 4
+        made = true
       } else made = await craft(item, count)
-      if (made) assert.ok((f.state.inventory.oak_planks || 0) + (f.state.inventory.crimson_planks || 0) >= 4)
+      if (made) assert.ok(f.state.inventory.oak_planks >= 0 && (f.state.inventory.crimson_planks || 0) >= 0)
       return made
     }
     f.port.act = async (method, params) => {
@@ -227,14 +238,14 @@ test('a second stick batch replenishes only its actual shortfall and preserves t
     assert.deepEqual(f.crafts.slice(0, 3), [{ item: 'stick', count: 4 }, { item: 'wooden_pickaxe', count: 1 }, { item: 'stone_pickaxe', count: 1 }])
     assert.equal(f.state.inventory.crafting_table, 1)
     if (blocked) {
-      assert.equal(f.state.inventory.oak_planks, 4)
+      assert.equal(f.state.inventory.oak_planks, 0)
       assert.equal(f.state.pickSwings, 184)
       assert.equal(f.crafts.length, 3)
       assert.deepEqual(f.actions, ['mine', 'mine', 'explore', 'mine'])
     } else {
       assert.deepEqual(f.actions, ['mine', 'mine'])
       assert.deepEqual(f.crafts.slice(3), [{ item: 'crimson_planks', count: 4 }, { item: 'stick', count: 4 }, { item: 'stone_pickaxe', count: 1 }])
-      assert.equal(f.state.inventory.oak_planks + f.state.inventory.crimson_planks, 6)
+      assert.equal(f.state.inventory.oak_planks + f.state.inventory.crimson_planks, 2)
       assert.equal(f.state.pickSwings, 315)
     }
   }

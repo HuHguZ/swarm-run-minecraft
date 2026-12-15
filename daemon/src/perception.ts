@@ -21,9 +21,10 @@ const INTERESTING = [
   /^gravel$/
 ]
 
-function interestingIds (mcData) {
+const FORAGE = /^(hay_block|wheat|sweet_berry_bush|carrots|potatoes)$/
+function interestingIds (mcData, forage = false) {
   return (Object.values(mcData.blocksByName) as any[])
-    .filter((b : any) => INTERESTING.some(re => re.test(b.name)))
+    .filter((b : any) => INTERESTING.some(re => re.test(b.name)) || (forage && FORAGE.test(b.name)))
     .map((b : any) => b.id)
 }
 
@@ -205,7 +206,7 @@ function potionsSummary (bot) {
 }
 
 // Fog-of-war view of the surroundings.
-function observe (bot, mcData, { radius = 24, fair = true, maxBlocks = 300 }: any = {}) {
+function observe (bot, mcData, { radius = 24, fair = true, maxBlocks = 300, forage = false }: any = {}) {
   const out: any = { radius, fair, entities: [], blocks: [], terrain: {} }
   if (!bot || !bot.entity) return out
   const me = bot.entity.position
@@ -241,7 +242,7 @@ function observe (bot, mcData, { radius = 24, fair = true, maxBlocks = 300 }: an
 
   // --- notable blocks ---
   try {
-    const ids = interestingIds(mcData)
+    const ids = interestingIds(mcData, forage)
     // This is the whole fog of war: an ore buried in stone is not the first
     // block a ray from our eyes hits, so it is not reported. Отсечка по числу —
     // ПОСЛЕ зрения (sight.visibleOf): findBlocks count 300 брал ближние клетки
@@ -252,6 +253,12 @@ function observe (bot, mcData, { radius = 24, fair = true, maxBlocks = 300 }: an
     const shore = fair && process.env.ND_DIG_PLUG_WATER === '1' && process.env.ND_DIG_PLUG_WATER_SHORE !== '0'
     for (const block of found) {
       if (!block) continue
+      // Зрелость различима у уже видимой культуры. Свойства блока и
+      // диапазон его состояний доступны без второго скана мира.
+      if (forage && FORAGE.test(block.name) && block.name !== 'hay_block') {
+        const max = (require('./farm') as typeof import('./farm')).maxAge(bot, block.name)
+        if (max !== null && Number(block.getProperties?.()?.age) !== max) continue
+      }
       const pos = block.position
       const dist = pos.distanceTo(me)
       const g = groups.get(block.name)

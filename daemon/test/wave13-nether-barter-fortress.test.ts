@@ -82,7 +82,7 @@ test('W13-1b: sweep advances ring/axis waypoints on 180s/300s stalls and reports
   const mod = loadModuleWithMocks('daemon/src/fortress/sweep.ts', {
     '../game-clock': { now: () => nowMs, setTimeout: (fn: any) => { fn(); return 0 }, clearTimeout () {} },
     '../movement': { xyz: (p: any) => ({ x: Math.round(p.x), y: Math.round(p.y), z: Math.round(p.z) }) },
-    '../worlds': { portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
+    '../worlds': { worldOf: () => 'the_nether', portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
     '../blaze/potions': { drinkable: () => false },
     './look': {
       PLACE: 'крепость Ада',
@@ -170,7 +170,7 @@ test('W13-1b: regional stripe cursor advances 1->2->...->6 and rotates to next r
   const mod = loadModuleWithMocks('daemon/src/fortress/sweep.ts', {
     '../game-clock': { now: () => nowMs, setTimeout: (fn: any) => { fn(); return 0 }, clearTimeout () {} },
     '../movement': { xyz: (p: any) => ({ x: Math.round(p.x), y: Math.round(p.y), z: Math.round(p.z) }) },
-    '../worlds': { portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
+    '../worlds': { worldOf: () => 'the_nether', portalKey: () => 'портал в Ад (ад)', worldOfRecord: () => 'the_nether' },
     './look': {
       PLACE: 'крепость Ада',
       DIRS: { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] },

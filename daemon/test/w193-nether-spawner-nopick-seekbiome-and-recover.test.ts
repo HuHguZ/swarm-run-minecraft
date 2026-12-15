@@ -1,4 +1,5 @@
 'use strict'
+import { navigationMode } from './fixtures/navigation'
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import * as path from 'node:path'
@@ -82,7 +83,8 @@ describe('Wave 193 Nether: close-spawner no-pick rods, dead-biome seek return, c
       `when far from spawner (80 bl.) with 0 picks, must replenish tools first; got ${pFar.steps.map(x => x.id).join(' -> ')}`)
   })
 
-  it('W193-2: pearls/seek.ts in soul_sand_valley >48 bl. from bastion pulls back toward bastion perimeter instead of wandering deeper (w192-l25 s4)', async () => {
+  it('W193-2: pearls/seek.ts in soul_sand_valley >48 bl. from bastion pulls back toward bastion perimeter instead of wandering deeper (w192-l25 s4)', async t => {
+    navigationMode(t, false)
     const walkTargets: Array<{ x: number; z: number }> = []
     let nowMs = 100000
 

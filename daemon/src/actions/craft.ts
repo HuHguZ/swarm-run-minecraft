@@ -193,24 +193,22 @@ function tableAimPoint (bot, block, range = 4.5) {
   }
 }
 
-function findTable (bot, mcData, maxDistance = 3, exclude: Set<string> | null = null, requireLos = maxDistance <= 4.5) {
+function findTable (bot, mcData, maxDistance = 3) {
   const id = mcData.blocksByName.crafting_table.id
   const losRange = Math.max(4.5, maxDistance)
   if (typeof bot.findBlocks === 'function' && typeof bot.blockAt === 'function') {
     const positions = bot.findBlocks({ matching: [id], maxDistance, count: 8 }) || []
     for (const pos of positions) {
-      if (exclude && exclude.has(posKey(pos))) continue
       const b = bot.blockAt(pos)
       if (!b || b.name !== 'crafting_table') continue
-      if (requireLos && !tableAimPoint(bot, b, losRange)) continue
+      if (!tableAimPoint(bot, b, losRange)) continue
       return b
     }
     return null
   }
   const single = bot.findBlock({ matching: [id], maxDistance })
   if (!single) return null
-  if (exclude && exclude.has(posKey(single.position))) return null
-  if (requireLos && !tableAimPoint(bot, single, losRange)) return null
+  if (!tableAimPoint(bot, single, losRange)) return null
   return single
 }
 
@@ -241,10 +239,14 @@ function ownTableFar (session, maxDistance = 64) {
 // call hangs 20s waiting for a window that never opens. So guarantee a table
 // right next to us: walk to a known one, or build a fresh one on the spot.
 // Put a brand new table directly next to us, crafting one first if needed.
-async function placeFreshTable (session, ctl, exclude: Set<string> | null = null) {
+async function placeFreshTable (session, ctl, retry = false) {
   const bot = session.bot
   const mcData = session.mcData
   let item = bot.inventory.items().find(i => i.name === 'crafting_table')
+  // Неоткрывшееся окно не означает утрату верстака. Если его нельзя
+  // безопасно забрать, повторяем у видимого стола без расхода ещё 4 досок.
+  if (ctl.aborted) return null
+  if (retry && !item) return findTable(bot, mcData)
   if (!item) {
     const own = bot.recipesFor(mcData.itemsByName.crafting_table.id, null, 1, null)
     if (!own.length) return null
@@ -256,11 +258,13 @@ async function placeFreshTable (session, ctl, exclude: Set<string> | null = null
   if (res && res.at && typeof bot.blockAt === 'function') {
     const { Vec3: CraftVec3 }: typeof import('vec3') = require('vec3')
     const exact = bot.blockAt(new CraftVec3(res.at.x, res.at.y, res.at.z))
-    if (exact && exact.name === 'crafting_table' && (!exclude || !exclude.has(posKey(exact.position)))) {
+    // В штреке единственная свободная клетка часто та же. Новый блок
+    // подтверждён результатом place и должен вернуться в рюкзак даже при сбое.
+    if (exact && exact.name === 'crafting_table') {
       return ownTable(session, exact)
     }
   }
-  return ownTable(session, findTable(bot, mcData, 3, exclude))
+  return ownTable(session, findTable(bot, mcData))
 }
 
 async function ensureTable (session, ctl) {
@@ -282,7 +286,7 @@ async function ensureTable (session, ctl) {
   const canPlace = !!bot.inventory.items().find(i => i.name === 'crafting_table') ||
     bot.recipesFor(mcData.itemsByName.crafting_table.id, null, 1, null).length > 0
   const own = canPlace ? null : ownTableFar(session)
-  const far = findTable(bot, mcData, canPlace ? 6 : 20, null, canPlace) || own
+  const far = findTable(bot, mcData, canPlace ? 6 : 20) || own
   if (far) {
     const p = far.position
     // Bounded, and cleared afterwards either way: pathfinder outlives the
@@ -690,9 +694,8 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
       // that is the retry.
       if (!table || !/windowOpen|updateSlot/.test(err.message)) throw err
       if (spent()) throw consumedError()
-      const badTables = new Set<string>([posKey(table.position)])
       await reclaimAll(true)
-      const fresh = await placeFreshTable(session, ctl, badTables)
+      const fresh = await placeFreshTable(session, ctl, true)
       if (!fresh) throw new Error(`верстак не открылся и новый поставить не вышло: ${err.message}`)
       placed.push(fresh)
       const freshAim = tableAimPoint(bot, fresh) || fresh.position.offset(0.5, 0.5, 0.5)
@@ -718,7 +721,7 @@ async function craft (session, ctl, { item: name, count = 1, spendReserve = fals
     if (got <= 0) { await sleep(400); got = owned() - before }
     if (got <= 0 && spent()) throw consumedError()
     if (got <= 0 && usedTable && !ctl.aborted) {
-      const fresh = await placeFreshTable(session, ctl)
+      const fresh = await placeFreshTable(session, ctl, true)
       if (fresh) {
         placed.push(fresh)
         await bot.lookAt(fresh.position.offset(0.5, 0.5, 0.5), true)

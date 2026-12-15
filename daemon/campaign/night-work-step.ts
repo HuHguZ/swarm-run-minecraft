@@ -514,8 +514,17 @@ async function nightWorkStepInner () {
           // shortcut: stairs 3.25 s/level (467 receipts A1-A5), horizontal leg ~2 s/block; verify on paired snapshots.
           if (depth && !unsafeToDescend) add(`down:${direction}`, searchPrice, 'MineIron', () => `${purpose}:${goal}`,
             () => nightDownStairs(direction, depth))
-          if (!unsafeShallowTunnel && !shallowRiverbedTunnel) add(`tunnel:${direction}`, searchPrice + 16 * 2, 'MineIron', () => `${purpose}:${goal}`,
-            () => act('tunnel', { direction, length: 16, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 }))
+          if (!unsafeShallowTunnel && !shallowRiverbedTunnel) {
+            const length = 16
+            const survey = known.tunnelSurvey
+            add(`tunnel:${direction}`, searchPrice + length * 2, 'MineIron', () => `${purpose}:${goal}`,
+              async () => {
+                const from = { ...state.pos }
+                const r = await act('tunnel', { direction, length, torchEvery: have('torch') ? 8 : 0, timeoutSeconds: 120 })
+                if (!died && dim() === 'overworld') survey?.record(from, state.pos, direction)
+                return r
+              }, survey?.retraceSeconds(state.pos, direction, length))
+          }
         }
       } else if (!sit.night) {
         add('wood-for-pick', 35, null,

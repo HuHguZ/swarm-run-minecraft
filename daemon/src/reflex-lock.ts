@@ -1,6 +1,8 @@
 'use strict'
 import { owAirEmergency, owDeathWaterOn, inWater } from './movement/water'
 import { burnContact, hotSupport } from './pvp/lava-exit'
+import { routeHand } from './tactics/hand-lock'
+import { PROTECTED_MANOEUVRE } from './tactics/commanded-escape'
 const gameClock: typeof import('./game-clock') = require('./game-clock')
 // One session owns the hands. AsyncLocalStorage distinguishes a suspended worker,
 // its late continuations, and the reflex, including callbacks created before takeover.
@@ -57,7 +59,7 @@ function keepMagmaSneak (s) {
 function allowed (s) {
   const st = state(s); const c = context.getStore()
   if (c && c.session === s && c.swat) return true
-  if (c && c.session === s && (c.ctl?.aborted || (c.reflex && st.active !== c.reflex))) return false
+  if (c && c.session === s && (c.ctl?.aborted || (c.reflex && st.active !== c.reflex) || (c.op && c.op.epoch !== st.epoch))) return false
   return !st.active || !!(c && c.session === s && c.reflex === st.active)
 }
 function asSwat<T> (s, fn: () => T): T {
@@ -73,11 +75,33 @@ async function wait (s, ctl) {
   if (ctl?.aborted || (context.getStore()?.reflex && !allowed(s))) throw cancelled()
 }
 function run<T> (s, ctl, fn: () => T): T { return context.run({ session: s, ctl }, fn) }
+// Перехват делает весь начатый отрезок устаревшим, даже если за один await
+// защита уже успела вернуть управление. При локальной остановке (stopIf)
+// исполнитель всё ещё владеет клавишами и должен сам их отпустить.
+export function duringOwnership<T> (s, ctl, fn: (control: { readonly aborted: boolean }) => T): T {
+  if (!s) return fn(ctl)
+  const parent = context.getStore()
+  const st = state(s), epoch = st.epoch
+  const lease = { get aborted() { return epoch !== st.epoch || !!parent?.ctl?.aborted } }
+  return context.run({ ...parent, session: s, ctl: lease }, () =>
+    fn({ get aborted() { return lease.aborted || ctl.aborted } }))
+}
+function interruptRoute (s, ctl) {
+  const route = ctl?.replanAfterReflex
+  if (route) {
+    // Старая операция может ждать возврата тела внутри await. Её finally
+    // не должен задержать защиту или снять следующую аренду после возврата.
+    const lease = routeHand(route, s.handLock?.current())
+    route.interrupted = true
+    if (lease) s.handLock.release(lease)
+  }
+}
 function cancel (s) { state(s).active?.ctl.abort() }
 // The aborted worker's finally is fenced. Its intent must release the physical
 // keys outside that context, but never touch a replacement skill or defence.
 function releaseIntent (s, ctl) {
   if (s.current?.ctl !== ctl || state(s).active) return
+  interruptRoute(s, ctl)
   context.exit(() => {
     try { s.bot?.pathfinder?.setGoal(null) } catch {}
     try { s.bot?.clearControlStates?.() } catch {}
@@ -112,7 +136,6 @@ function take (s) {
 // Таран по приказу (RPC lance, сцена try-lance 23.10): щит тактики рвал 10 таранов из 12 ещё на взлёте.
 // Разгон стрелой (boost_lance/boost_shot, сцена try-arrow-boost 24.10): бой тактики бил своего лучника после толчка.
 // Засада и ловушка на жемчуг — срок до его появления: отвлечься на бой — опоздать.
-const COMMANDED_ESCAPE = /^(evade|juke|take_cover|douse_lava|clear_water|wind_jump|pearl_to|fly_to|lance|boost_lance|boost_shot|pearl_ambush|pearl_trap|pearl_test_up|jump_down|wing_orbit|burrow|block_behind|peek_shot|wind_leap|dodge_blast|clear_web|cut_ally_web)$/
 // Подъём к цели (goto climb, Codex 15.10): щит и бой тактики от летящего трезубца не отбирают ноги — «лезу к RedTest1 —
 // The goal was changed» на каждом броске. Аварии (падение, лава, мало хп, застрял в блоке, взрыв) — как раньше.
 // Щит к падающему с булавой (swarm_hold whileSmash) — тоже приказ: тактика рвала стойку («cancelled by tactical»), и удар сверху
@@ -132,13 +155,16 @@ function start (s, fn, { triggerAt = gameClock.now(), source = 'melee', owner = 
   if (!b) return Promise.resolve({ acted: false, cancelled: true })
   install(s)
   const st = state(s)
-  if (owner !== 'Emergency' && s.current && !s.current.ctl?.aborted && (COMMANDED_ESCAPE.test(s.current.name || '') || protectedClimb(s) || shieldHold(s))) return Promise.resolve({ acted: false, cancelled: true, why: 'идёт уворот по приказу' })
+  if (owner !== 'Emergency' && s.current && !s.current.ctl?.aborted && (PROTECTED_MANOEUVRE.test(s.current.name || '') || protectedClimb(s) || shieldHold(s))) return Promise.resolve({ acted: false, cancelled: true, why: 'идёт уворот по приказу' })
   if (st.active) {
     if (!preempt || st.active.priority > priority) return s.reflex
     st.active.ctl.abort()
   }
   const a: any = { ctl: abortCtl(), triggerAt, startedAt: gameClock.now(), source, owner, priority, firstAction: null }
   st.epoch++; st.active = a
+  // Навык с перепланированием сам пересмотрит цель шага. Даже если защита
+  // закончится в том же тике, его прежняя команда уже недействительна.
+  interruptRoute(s, s.current?.ctl)
   let release
   const done = new Promise(resolve => { release = resolve })
   s.reflex = done
@@ -177,7 +203,7 @@ function emergency (s, fn, holdMs = 200) {
 }
 const ASYNC = ['dig', 'equip', 'unequip', 'look', 'lookAt', 'placeBlock', '_genericPlace', 'openContainer', 'openBlock', 'openEntity', 'consume', 'craft', 'transfer', 'clickWindow', 'moveSlotItem', 'putAway', 'putSelectedItemRange', 'toss', 'tossStack']
 const SYNC = ['setControlState', 'clearControlStates', 'attack', 'mount', 'dismount', 'swingArm', 'activateItem', 'deactivateItem', 'activateBlock', 'activateEntity', 'setQuickBarSlot', 'stopDigging', 'closeWindow']
-const CONTROL_PACKETS = new Set(['use_item', 'block_place', 'use_entity', 'client_command', 'vehicle_move', 'steer_vehicle', 'steer_boat', 'player_input', 'arm_animation', 'position', 'position_look', 'look', 'flying'])
+const CONTROL_PACKETS = new Set(['use_item', 'block_place', 'block_dig', 'held_item_slot', 'use_entity', 'client_command', 'vehicle_move', 'steer_vehicle', 'steer_boat', 'player_input', 'arm_animation', 'position', 'position_look', 'look', 'flying'])
 function inventoryCount (b, id, metadata) {
   return b.inventory.items().filter(i => i.type === id && (metadata == null || i.metadata === metadata)).reduce((n, i) => n + i.count, 0)
 }
@@ -187,17 +213,19 @@ async function operation (s, obj, name, raw, args) {
   if (parent?.session === s && parent.op) {
     // Unwind an interrupted plugin stack rather than clicking slots of a CLOSED
     // crafting/container window after resumption. Its root restarts locally.
-    if (!allowed(s) || parent.op.epoch !== state(s).epoch) throw interrupted()
+    if (!allowed(s)) throw interrupted()
     if (name === 'craft') craftSafe(s)
     return raw.apply(obj, args)
   }
   const ctl = parent?.session === s ? parent.ctl : null
+  const route = ctl?.replanAfterReflex
   const b = s.bot
   // Слот может переехать после защиты; тип не различает лечение/вред и зачарования.
   const selectedItem = name === 'equip' && args[0]?.type != null ? structuredClone(args[0]) : null
   let craftRemaining = name === 'craft' ? Math.max(0, parseInt(args[1] ?? 1, 10)) : null
   for (;;) {
     await wait(s, ctl)
+    if (route?.interrupted) throw interrupted()
     // A lease taken between wait()'s check and this continuation (same macrotask) still owns the hands (stress stand).
     if (!allowed(s)) continue
     const epoch = state(s).epoch
@@ -231,6 +259,7 @@ async function operation (s, obj, name, raw, args) {
     try { value = await context.run(c, () => raw.apply(obj, attempt)) } catch (e) { error = e }
     const changed = epoch !== state(s).epoch
     if (ctl?.aborted || (parent?.reflex && !allowed(s))) throw cancelled()
+    if (route?.interrupted) throw interrupted()
     if (!changed) {
       if (error) throw error
       if (/^open(Container|Block|Entity)$/.test(name) && value) wrapWindow(s, value, obj, name, raw, args)
@@ -305,9 +334,8 @@ function install (s) {
     if (typeof raw !== 'function') continue
     b[name] = function (...args: any[]) {
       const c = context.getStore()
-      if (/^activate(Block|Entity)$/.test(name) && c?.op && (!allowed(s) || c.op.epoch !== state(s).epoch)) throw interrupted()
+      if (/^activate(Block|Entity)$/.test(name) && c?.op && !allowed(s)) throw interrupted()
       if (!allowed(s)) return
-      if (c?.op && c.op.epoch !== state(s).epoch) return
       // A stale craft catch must not close the reflex's/new operation's window.
       if (name === 'closeWindow' && args[0] !== b.currentWindow && args[0] !== b.inventory) return
       const r = raw.apply(this, args)
@@ -328,8 +356,8 @@ function install (s) {
     const raw = b._client.write
     b._client.write = function (name, data) {
       const c = context.getStore()
-      if (name === 'window_click' && c?.session === s && c.op && (!allowed(s) || c.op.epoch !== state(s).epoch)) throw interrupted()
-      if (CONTROL_PACKETS.has(name) && c?.session === s && (!allowed(s) || c.op && c.op.epoch !== state(s).epoch)) {
+      if (name === 'window_click' && c?.session === s && c.op && !allowed(s)) throw interrupted()
+      if (CONTROL_PACKETS.has(name) && c?.session === s && !allowed(s)) {
         // s5 06.10: диагностика молча выброшенных пакетов навыка (ND_DROP_LOG=1)
         if (process.env.ND_DROP_LOG && name !== 'position' && name !== 'position_look' && name !== 'look' && name !== 'flying') console.log(`[reflex-drop] ${name} — руки у ${state(s).active?.source ?? '-'}${c.op && c.op.epoch !== state(s).epoch ? ', старая эпоха' : ''}${c.ctl?.aborted ? ', навык прерван' : ''}`)
         return
@@ -342,5 +370,4 @@ function install (s) {
     }
   }
 }
-module.exports = { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, asSwat, emergency, protectedClimb, shieldHold, keepMagmaSneak }
 export { on, run, wait, start, install, cancel, releaseIntent, mark, clock, owner, allowed, asSwat, emergency, protectedClimb, shieldHold, keepMagmaSneak }

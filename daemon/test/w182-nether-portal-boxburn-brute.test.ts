@@ -7,57 +7,28 @@ import { campaignVm } from './campaign-source'
 import { cjsContext } from './cjs-context'
 import { declSource } from './source-fixture'
 
-test('W182-1: nether/dig walkNear and nether/walk walkToward clamp maxDropDown<=2 and allowParkour=false in Nether and restore them (w181-l3 s1@39.4m)', async () => {
+// walkToward для обоих движков проверяется в nav-nether-walk-contract.test.ts.
+test('W182-1: walkNear ограничивает спуск в Аду и восстанавливает настройки', async t => {
   const { Vec3 } = require('vec3')
-  const digPath = require.resolve('../src/nether/dig')
-  const walkPath = require.resolve('../src/nether/walk')
-  const movePath = require.resolve('../src/movement')
-  const worldsPath = require.resolve('../src/worlds')
-  const saved = new Map<string, any>()
-  for (const p of [digPath, walkPath, movePath, worldsPath]) saved.set(p, require.cache[p])
-
-  try {
-    const fakeModule = (id: string, exports: any) => ({ id, filename: id, loaded: true, exports } as any)
-    const seenMov: Array<{ drop: number; parkour: boolean }> = []
-    const origMove = require(movePath)
-    const origWorlds = require(worldsPath)
-    require.cache[worldsPath] = fakeModule(worldsPath, { ...origWorlds, worldOf: () => 'the_nether' })
-    require.cache[movePath] = fakeModule(movePath, {
-      ...origMove,
-      stuckGuard: () => ({ promise: new Promise(() => {}), stop () {} }),
-      unstick: async () => {},
-      gotoPath: (bot: any) => {
-        seenMov.push({ drop: bot.pathfinder.movements.maxDropDown, parkour: bot.pathfinder.movements.allowParkour })
-        bot.entity.position = new Vec3(1.5, 74, 7.5)
-        const p: any = Promise.resolve()
-        p.cancel = () => {}
-        return p
-      }
-    })
-    delete require.cache[digPath]
-    delete require.cache[walkPath]
-    const ND = require(digPath)
-    const NW = require(walkPath)
-
-    const movements = { maxDropDown: 4, allowParkour: true }
-    const bot: any = {
-      entity: { position: new Vec3(13.5, 70, 3.5) },
-      pathfinder: { movements, setGoal () {} }
-    }
-    await ND.walkNear({ bot }, { aborted: false, onAbort: [] }, new Vec3(1, 74, 7), 0, 5000)
-    assert.deepEqual(seenMov[0], { drop: 2, parkour: false }, 'walkNear MUST clamp maxDropDown<=2 and allowParkour=false in Nether')
-    assert.deepEqual(movements, { maxDropDown: 4, allowParkour: true }, 'walkNear MUST restore movements in finally')
-
-    bot.entity.position = new Vec3(13.5, 70, 3.5)
-    await NW.walkToward({ bot }, { aborted: false, onAbort: [] }, new Vec3(1, 74, 7), Date.now() + 15000, { range: 0 })
-    assert.deepEqual(seenMov[1], { drop: 2, parkour: false }, 'walkToward MUST clamp maxDropDown<=2 and allowParkour=false in Nether')
-    assert.deepEqual(movements, { maxDropDown: 4, allowParkour: true }, 'walkToward MUST restore movements in finally')
-  } finally {
-    for (const [p, m] of saved) {
-      if (m) require.cache[p] = m
-      else delete require.cache[p]
-    }
+  const { walkNear } = require('../src/nether/dig')
+  const movement = require('../src/movement')
+  const initial = { maxDropDown: 4, allowParkour: true }
+  const movements = { ...initial }
+  const bot = {
+    game: { dimension: 'the_nether' },
+    entity: { position: new Vec3(13.5, 70, 3.5) },
+    pathfinder: { movements, setGoal () {} }
   }
+  const seen = []
+  t.mock.getter(movement, 'stuckGuard', () => () => ({ promise: new Promise(() => {}), stop () {} }))
+  t.mock.getter(movement, 'gotoPath', () => async () => {
+    seen.push({ ...movements })
+    bot.entity.position = new Vec3(1.5, 74, 7.5)
+  })
+  const result = await walkNear({ bot }, { aborted: false, onAbort: [] }, new Vec3(1, 74, 7), 0, 5000)
+  assert.ok(result.ok)
+  assert.deepEqual(seen, [{ maxDropDown: 2, allowParkour: false, allowSprinting: false, allow1by1towers: false }])
+  assert.deepEqual(movements, initial)
 })
 
 test('W182-2: loopSelect records unclosable cliff box and skips shelter(box) on nearby high cliff burn (w181-l25 s3@19..20m)', async () => {

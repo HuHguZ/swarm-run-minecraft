@@ -73,6 +73,9 @@ async function barterBody (session, ctl, p: any = {}) {
   const collect = (radius, ms) => p.collect ? p.collect(radius, ms) : pickUp(bot, ctl, radius, ms, 'barter')
   const t0 = gameClock.now()
   const deadline = t0 + clamp(p.timeoutSeconds ?? 180, 20, 600) * 1000 - 4000
+  // An accepted ingot continues to occupy the off hand for 119 ticks. Budget for
+  // the return before committing another ingot, including after a long approach.
+  const canFinish = () => gameClock.now() + ADMIRE_MS + 1500 <= deadline
   if (worlds.worldOf(bot) !== 'the_nether') {
     return { mode: 'barter', traded: 0, stopped: 'пиглины живут в Аду; в верхнем мире они через 15 с становятся зомби-пиглинами — бартер только там' }
   }
@@ -144,18 +147,21 @@ async function barterBody (session, ctl, p: any = {}) {
   const pending = new Set<number>()
   const acceptedAt = new Map<number, number>()
   let accepted = 0
+  let tradeSpot = null
   const canOffer = pg => !pending.has(pg.id) && pg.equipment?.[1]?.name !== 'gold_ingot'
   const onEquip = pg => {
     if (pending.has(pg.id) && pg.equipment?.[1]?.name === 'gold_ingot' && seesMob(bot, pg)) {
       pending.delete(pg.id)
       acceptedAt.set(pg.id, gameClock.now())
+      const { x, y, z } = bot.entity.position
+      tradeSpot = { x, y, z, at: gameClock.now() }
       accepted++
     }
   }
   const receipts = watchBarterLoot(bot, acceptedAt, pg => seesMob(bot, pg))
   bot.on?.('entityEquip', onEquip)
   try {
-  while (!ctl.aborted && !stopped && gameClock.now() < deadline && spent() < toTrade && thrown < toTrade * 3) {
+  while (!ctl.aborted && !stopped && canFinish() && spent() < toTrade && thrown < toTrade * 3) {
     const me = bot.entity.position
     if (BF.enabled()) {
       const G: typeof import('../ne-guard') = require('../ne-guard')
@@ -231,16 +237,28 @@ async function barterBody (session, ctl, p: any = {}) {
         const had = countOf(bot, 'gold_ingot')
         try {
           await bot.equip(ingot, 'hand')
-          const aim = BF.enabled() || p.openSite ? (require('../pick') as typeof import('../pick')).aim(bot, pg) : null
-          if ((BF.enabled() || p.openSite) && (!aim || !aim.point)) { busy.set(pg.id, gameClock.now() + 1000); continue }
+          const needAim = BF.enabled() || p.openSite || p.adults
+          const aim = needAim ? (require('../pick') as typeof import('../pick')).aim(bot, pg) : null
+          if (needAim && !aim?.point) { busy.set(pg.id, gameClock.now() + 1000); continue }
           await bot.lookAt(aim ? aim.point : pg.position.offset(0, 1.2, 0), true)
           if (ctl.aborted || p.stop?.()) { stopped = 'открытое место: угроза'; break }
+          if (!canFinish()) break
           pending.add(pg.id)
           await bot.activateEntity(pg)
         } catch (e) { stopped = `слиток не вручил: ${e.message}`; break }
-        await sleep(350)
-        onEquip(pg)
-        if (countOf(bot, 'gold_ingot') < had) {
+        // The player slot and the piglin equipment are separate updates. Keep the
+        // offer open until both arrive or a refusal is plausible. A bag delta
+        // alone never confirms a trade.
+        for (let tick = 0; tick < 30 && !ctl.aborted && pg.isValid !== false; tick++) {
+          await sleep(50)
+          onEquip(pg)
+          if (!pending.has(pg.id) && countOf(bot, 'gold_ingot') < had) break
+        }
+        const used = had - countOf(bot, 'gold_ingot')
+        if (used !== 1 || pending.has(pg.id)) {
+          log('бартер: ответ на вручение', { id: pg.id, used, confirmed: !pending.has(pg.id), spent: spent(), accepted })
+        }
+        if (used > 0 || !pending.has(pg.id)) {
           thrown++
           handed++
           tosses.push({ piglin: pg.id, handed: true })
@@ -267,6 +285,7 @@ async function barterBody (session, ctl, p: any = {}) {
     if (ctl.aborted || p.stop?.()) { stopped = "открытое место: угроза"; break }
     try {
       await bot.lookAt(pg.position.offset(0, 0.2, 0), true)
+      if (!canFinish()) break
       pending.add(pg.id)
       await bot.toss(ingot.type, null, 1)
       thrown++
@@ -287,7 +306,9 @@ async function barterBody (session, ctl, p: any = {}) {
   }
   // Последние сделки ещё идут — дождаться и подобрать; при неопасном прерывании запомнить лежащий лут и быстро собрать.
   if (thrown && !ctl.aborted && !p.stop?.() && (p.adults || !bastionThreats(bot).length)) {
-    await sleep(Math.min(ADMIRE_MS + 1500, Math.max(0, deadline - gameClock.now())))
+    const readyBy = pending.size ? deadline : Math.max(0, ...acceptedAt.values()) + ADMIRE_MS + 1500
+    const remaining = Math.min(readyBy, deadline) - gameClock.now()
+    if (remaining > 0) await sleep(Math.min(ADMIRE_MS + 1500, remaining))
     await cleanBarterJunk()
     picked += await collect(8, 6000)
   } else if (thrown) {
@@ -312,6 +333,7 @@ async function barterBody (session, ctl, p: any = {}) {
     thrown,
     handed,
     accepted,
+    ...(tradeSpot ? { tradeSpot } : {}),
     ...receipts.result,
     unconfirmed: Math.max(0, spent() - accepted),
     picked,

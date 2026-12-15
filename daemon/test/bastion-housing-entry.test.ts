@@ -115,7 +115,7 @@ test('breaking and refilling the same mouth without moving is not route progress
   await f.run();assert.equal(f.calls.length,1)
 })
 
-test('W121/s17: a one-block shift updates visible walls without counting as a second view or boring to an adjacent wall', async()=>{
+test('a covered probe requires a distinct viewpoint beside the wall, even with multiple visible faces', async()=>{
   const file=path.resolve(__dirname,'../src/bastion/entry-route.js'),native=createRequire(file),Vec3=native('vec3')
   const name='polished_blackstone_bricks'
   const column=(x,z,n)=>Array.from({length:n},(_,i)=>({name,position:new Vec3(x,80+i,z)}))
@@ -144,9 +144,15 @@ test('W121/s17: a one-block shift updates visible walls without counting as a se
   assert.deepEqual(targets.map(p=>[p.x,p.y,p.z]),[[10,80,104]])
   assert.deepEqual(mem.frames,[first],'retain the first viewpoint for the four-block separation test')
   assert.equal(bot._ndBastionEntry.assessment.start,null)
-  visible=near
-  assert.equal((await run()).handled,false,'let sealed survey look for a new view')
-  assert.equal(targets.length,1,'an adjacent wall would make closedBore succeed without moving')
+  for (const [x,z] of [[5,104],[6,105],[5,104]]) {
+    bot.entity.position=new Vec3(x+.5,80,z+.5)
+    visible=[...near,...column(7,105,4),...column(5,103,4)]
+    assert.equal((await run()).handled,false,'nearby faces leave the next survey to the caller')
+  }
+  assert.equal(targets.length,1,'alternating between two faces would dig and reseal the same cells')
+  visible.push(...column(5,110,2))
+  await run()
+  assert.deepEqual(targets.map(p=>[p.x,p.y,p.z]),[[10,80,104],[5,80,110]])
 })
 
 test('the second view is scanned at its observed destination, after intermediate movement passes four blocks', async()=>{

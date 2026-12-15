@@ -268,8 +268,8 @@ test('W173-4: StrategicDirector w172-l3 s1@77m recovers from PiglinBarter TACTIC
   s.facts.endermen_seconds_per_pearl = fact(240, 'observed', 0)
   s.facts.bastions_exhausted = fact(false, 'observed', 0)
   s.facts.dragon_dead = fact(false, 'observed', 0)
-  // W189 smallGoldPrematureBarter defers <=12 ingots when bastion gold remains, so use 18 ingots (2 blocks)
-  // to keep W173-4 focused on PiglinBarter TACTICAL interrupt -> relocated completion recovery.
+  // Start at the trader to exercise the interrupt and recovery, without paying for a new search.
+  s.facts.barter_setup_seconds = fact(0, 'observed', 0)
   s.resources = {
     wood: 21, stone_tool: 3, iron: 0, raw_iron: 0, iron_pick: 1, diamond_pick: 0,
     food: 6, food_points: 30, bucket: 1, water: 1, lighter: 1, obsidian: 0,

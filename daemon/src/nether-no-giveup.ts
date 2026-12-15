@@ -6,6 +6,7 @@ const sight: typeof import('./sight') = require('./sight')
 const pick: typeof import('./pick') = require('./pick')
 const tools: typeof import('./tools') = require('./tools')
 const build: typeof import('./build') = require('./build')
+import { NavTrail, navFeet } from './nav/trail'
 type Cell = { x: number; y: number; z: number }
 type Candidate = { key: string; kind: string; seconds: number; risk: number; cost: number; failures: number; evidence: string; target?: Cell; [key: string]: any }
 interface BodyMemory {
@@ -13,6 +14,7 @@ interface BodyMemory {
   own: Map<string, string>
   floors: Map<string, string>
   trail: Cell[]
+  paths?: NavTrail
   returnRoute?: { steps: Cell[]; cursor: number }
   failures: Map<string, number>
   recentDigs: Map<string, { count: number; at: number }>
@@ -46,6 +48,7 @@ function memory(bot): BodyMemory {
   }
   if (m.dimension !== dimension(bot)) {
     m.dimension = dimension(bot); m.own.clear(); m.floors.clear(); m.trail = []; m.failures.clear(); m.recentDigs.clear(); m.recentPos = []; m.views = 0
+    m.paths?.clear()
     m.trailLoaded = false; m.trailSavedAt = 0; m.trailSavedEnd = ''; delete m.returnRoute
   }
   return m
@@ -61,8 +64,10 @@ export function recordOwnSupport(bot, p: Cell): void {
 }
 /** Starts with the first sensed body, never infers an unvisited route from chunks. */
 export function trackNetherBody(bot, journal?: { state: any; patch: (update: (state: any) => void) => void }): void {
-  if (!on() || !bot?.entity) return
+  const nav = process.env.ND_USE_NAV === '1'
+  if ((!on() && !nav) || !bot?.entity) return
   const m = memory(bot)
+  if (nav) m.paths ??= new NavTrail()
   // После переподключения продолжаем только след того же тела у его последней
   // записанной клетки. Новый заход через другой портал и смерть начинают свой след.
   if (journal && inNether(bot) && !m.trailLoaded) {
@@ -70,13 +75,18 @@ export function trackNetherBody(bot, journal?: { state: any; patch: (update: (st
     const saved = journal.state?.netherFootsteps
     if (Array.isArray(saved) && saved.length && saved.length <= 4096 &&
         saved.every(p => p && [p.x, p.y, p.z].every(Number.isInteger)) &&
-        vec(saved[saved.length - 1]).distanceTo(bot.entity.position) <= 3) m.trail = saved.slice()
+        !m.trail.length && vec(saved[saved.length - 1]).distanceTo(bot.entity.position) <= 3) {
+      m.trail = saved.slice()
+      if (nav) m.paths = new NavTrail(m.trail)
+    }
   }
   const sample = () => {
-    if (!on() || !bot.entity) return
+    if ((!on() && !nav) || !bot.entity) return
     const s = memory(bot)
     if (!inNether(bot) || !bot.entity.onGround || (bot.health ?? 20) <= 0) return
-    const f = cell(bot.entity.position), k = key(f)
+    const f = nav ? navFeet(bot) : cell(bot.entity.position), k = key(f)
+    // Сохраняем развилки до того, как линейный след удалит петлю.
+    s.paths?.record(f)
     if (s.trail.length && key(s.trail[s.trail.length - 1]) === k) return
     const floor=at(f,0,-1), support=bot.blockAt(vec(floor),false)
     // This is physical contact under our own grounded body, not a scan below a future dig.
@@ -96,10 +106,11 @@ export function trackNetherBody(bot, journal?: { state: any; patch: (update: (st
   if (!m.attached) {
     m.attached = true
     bot.on('physicsTick', sample)
+    if (nav) bot.on('forcedMove', () => m.paths?.disconnect())
     if (journal) bot.on('end', save)
     bot.on('death', () => {
       const s = memories.get(bot)
-      if (s) { s.own.clear(); s.floors.clear(); s.trail = []; s.failures.clear(); s.recentDigs.clear(); s.recentPos = []; s.views = 0; delete s.returnRoute }
+      if (s) { s.paths?.clear(); s.own.clear(); s.floors.clear(); s.trail = []; s.failures.clear(); s.recentDigs.clear(); s.recentPos = []; s.views = 0; delete s.returnRoute }
       if (journal?.state?.netherFootsteps) journal.patch(st => { delete st.netherFootsteps })
     })
   }
@@ -111,6 +122,10 @@ export function trackNetherBody(bot, journal?: { state: any; patch: (update: (st
 
 /** Только чтение: след тела в Аду (клетки ног на твёрдом полу, петли сняты), от раннего к позднему (blz: ND_BLZ_RETRACE). */
 export function netherTrail(bot): Cell[] { const m = memories.get(bot); return m && inNether(bot) ? m.trail.slice() : [] }
+
+export function netherPaths(bot): NavTrail | undefined {
+  return inNether(bot) ? memory(bot).paths : undefined
+}
 
 export function returnRoute(bot) {
   const m = memory(bot)

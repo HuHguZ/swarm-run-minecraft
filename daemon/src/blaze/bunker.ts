@@ -7,6 +7,8 @@ import { lavaNear } from './targets'
 import { walkNear } from './approach'
 import { losClearBut } from './radar'
 import { DOOR_SIDES, solidB, airB } from './post'
+import { createMineflayerWorldView } from '../nav/mineflayer-world'
+import { isFlatBoxSpot } from '../tactics/rescue-primitives'
 
 const REST_BLOCKS = 10
 
@@ -16,6 +18,7 @@ const REST_BLOCKS = 10
 // в 3 блоках нет. Ближайшая, кроме той, где не вышло.
 function canBoxAt (bot, pos) {
   if (!pos || typeof bot.blockAt !== 'function') return true
+  if (!isFlatBoxSpot(createMineflayerWorldView(bot), pos)) return false
   for (const sd of DOOR_SIDES) {
     const g = bot.blockAt(pos.plus(sd).offset(0, -1, 0))
     const f = bot.blockAt(pos.plus(sd))
@@ -67,7 +70,7 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
     const preSpot = boxSpot(bot, curCell, maxAttempts <= 1 ? 3 : 10)
     if (!preSpot) return { rested: false, why: 'коробка не закрылась', tries }
     onPhase('коробка: другое место')
-    await walkNear(bot, ctl, preSpot, 0, maxAttempts <= 1 ? 1800 : 6000, { stopIf: underAttack })
+    await walkNear(bot, ctl, preSpot, 0, maxAttempts <= 1 ? 1800 : 6000, { session, stopIf: underAttack })
     if (!bot.entity.position.floored().equals(preSpot)) return { rested: false, why: 'коробка не закрылась', tries }
   }
   for (let attempt = 0; attempt < maxAttempts && !ctl.aborted; attempt++) {
@@ -88,7 +91,7 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
     const spot = boxSpot(bot, box.cell)
     if (!spot) break
     onPhase('коробка: другое место')
-    await walkNear(bot, ctl, spot, 0, 8000)
+    await walkNear(bot, ctl, spot, 0, 8000, { session, stopIf: underAttack })
     if (!bot.entity.position.floored().equals(spot)) break
   }
   if (!enc || !enc.sealed) {
@@ -148,7 +151,7 @@ async function boxRest (session, ctl, { toward, until = 19, maxMs = 60000, hardM
   // проверить клетку после сбора, пока следующая тактика не взяла руки.
   let exited = false
   if (out.ok && out.outside && !ctl.aborted && !threatened()) {
-    await walkNear(bot, ctl, out.outside, 0, 5000, { stopIf: threatened })
+    await walkNear(bot, ctl, out.outside, 0, 5000, { session, stopIf: threatened })
     exited = bot.entity.position.floored().equals(out.outside)
   }
   return {
@@ -372,10 +375,10 @@ async function buildBunker (session, ctl, plan, setPhase, { stopIf=null,maxPlace
   const fortify: typeof import('../fortify') = require('../fortify')
   setPhase('к шалашу')
   if (stopIf && (ctl.aborted || stopIf())) return { ok:false,placed:0,why:'обстановка изменилась' }
-  const w = await walkNear(bot, ctl, plan.cell, 0, 15000, {stopIf})
+  const w = await walkNear(bot, ctl, plan.cell, 0, 15000, {session,stopIf})
   if (!bot.entity.position.floored().equals(plan.cell)) {
     // Ещё шаг: pathfinder «дошёл» в соседнюю клетку.
-    if (!stopIf?.()) await walkNear(bot, ctl, plan.cell, 0, 5000, {stopIf})
+    if (!stopIf?.()) await walkNear(bot, ctl, plan.cell, 0, 5000, {session,stopIf})
   }
   if (!bot.entity.position.floored().equals(plan.cell)) return { ok: false, why: `до клетки шалаша не дошёл (${w.error || 'встал рядом'})` }
   await fortify.centerInCell(bot,700,null,stopIf?ctl:null)

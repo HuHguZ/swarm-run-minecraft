@@ -45,6 +45,7 @@ test('W12-1a: legTo inside a sealed box with heard Ghast uses closedBore(descend
       bore: async () => { calls.push('bore'); return { ok: true, moved: 16, dug: 32 } }
     },
     '../nether-cover': {
+      mouthThreat: () => null,
       closedBore: async (_s: any, _c: any, _t: any, opts: any) => {
         calls.push({ cover: true, descendFirst: opts?.descendFirst || 0 })
         return { ok: true, moved: 12, dug: 24, down: 3 }

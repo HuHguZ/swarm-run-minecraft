@@ -10,13 +10,20 @@ import { eatIfHungry } from './predict-gold'
 import { burrow } from './defense'
 import { digTrap, digPit, moveBarterSite } from './barter-site'
 import * as OpenSite from './open-site'
-import { type BastionRun, type Turn, spare, done, goldReady } from './run'
+import { type BastionRun, type Turn, spare, done, goldReady, tryBarter } from './run'
 import * as HF from './hyp-focus'
 
 // Закрытый путь: после золота — торговое окно из штрека, потом штреком назад.
 export async function stepTunnelBarter (bx: BastionRun): Promise<Turn> {
   const { session, ctl, p, bot, st, mode, deadline } = bx
   if (st.sealed && st.sealedState && st.sealedDone && !st.pitDone) {
+    // An opening can put an adult within direct reach even on the sealed route. Price
+    // this before resetting the mine or paying for an exit to search for another one.
+    if (process.env.ND_BASTION_PRICE === '1' && mode !== 'gold' && !ctl.aborted && spare(bx) > 0 && !done(bx)) {
+      const { visibleTraderDistance }: typeof import('../pearls/seek') = require('../pearls/seek')
+      const distance = visibleTraderDistance(bot)
+      if (distance != null && !BF.tradeAccess(distance).setupSeconds && await tryBarter(bx)) return 'next'
+    }
     // Закрытый проход прошлого вызова кончился без добычи (sealedDone из памяти), а золота на торг ещё нет (<8 сл.,
     // напр. 2 остаточных слитка от руды на ботинки в w27-l25-ne-run/s1) — не стоп с «золота на торг мало (2 сл.)»,
     // а один новый обзор/зонд за вызов (stepSealed: вышка, зонд штреком к центру; не вышло — «не узнан», кампания отложит):
@@ -219,7 +226,8 @@ async function barterAtSite (bx: BastionRun) {
         st.traded = (st.traded || 0) + sk.spent
         st.gained ||= {}
         for (const [k, v] of Object.entries<any>(sk.gained || {})) st.gained[k] = (st.gained[k] || 0) + Number(v)
-        st.pitTrade = mergeTrades(st.pitTrade, { spent: sk.spent, pearls: sk.pearls, gained: sk.gained || {}, seconds: sk.seconds || 0 })
+        st.pitTrade = mergeTrades(st.pitTrade, { spent: sk.spent, pearls: sk.pearls, gained: sk.gained || {},
+          barterReceipts: sk.payouts || 0, barterDelivered: sk.delivered || 0, seconds: sk.seconds || 0 })
         return
       }
     }

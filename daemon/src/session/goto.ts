@@ -16,6 +16,7 @@ import { skyLightAt, HOLDING } from './shared'
 import { surfaceWalkOn, startSurfaceWalk, stopSurfaceWalk, surfaceDropGuard, recoverSurface } from './surface-walk'
 import { startWaterRoute, stopWaterRoute, recordWaterRouteFailure, waterRouteRefusal } from './water-route'
 import { bodyClear, groundedHazardClear, supportAt } from '../navigation/geometry'
+import { navFeet } from '../nav/trail'
 
 // Ленивые модули (загрузка при первом вызове, как было), запомненные: require из папки части не попадает в быстрый кеш
 // Node по (папка, spec), и в горячем цикле (клетка A*, физический тик) каждый вызов разбирал бы путь заново.
@@ -47,6 +48,8 @@ interface GotoRun {
   x: any; y: any; z: any; range: number; surface: any; bridge: any; pathWait: any; pearl: any; sprint: any; sprintJump: any
   descent: any; unstuckWanted: any; climb: any; exactY: any; walkOnly: boolean; arenaFloor: boolean
   secs: number
+  maxFallHp?: number
+  viaTrail?: boolean
   boundedArena: any
   avoiding: boolean
   bounds: GotoBounds
@@ -66,6 +69,7 @@ interface GotoRun {
   surfaceWalk?: boolean
   waterRoute?: ReturnType<typeof startWaterRoute>
   // gotoPreMoves
+  nav?: boolean
   pearlRun?: any
   descentRuns?: any[]
   descentOpt?: any
@@ -106,7 +110,7 @@ function supportedNearGoal(bot, x: number, y: number, z: number, range: number, 
 }
 
 // runIntent's clock ran out, and on an abort it throws — so the report was
-function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface, bridge, pathWait, pearl, sprint, sprintJump, descent, unstuck: unstuckWanted, arena, climb, exactY, walkOnly = false, arenaFloor = false, ironOk }: any): Promise<any> {
+function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface, bridge, pathWait, pearl, sprint, sprintJump, descent, unstuck: unstuckWanted, arena, climb, exactY, walkOnly = false, arenaFloor = false, ironOk, maxFallHp, viaTrail }: any): Promise<any> {
   // Validate before runIntent can cancel another action or change its movement settings.
   if (arenaFloor && (!Number.isInteger(y) || y !== arena?.y)) throw Object.assign(new Error('arena floor height required'), { code: 'ARENA_BOUNDARY' })
   let boundedArena
@@ -127,7 +131,7 @@ function goto (this: Session, { x, y, z, range = 2, timeoutSeconds = 90, surface
     const bot = this.require()
     const bounds = gotoArenaBounds.call(this, bot, ctl, boundedArena, avoiding, climb)
     const run: GotoRun = { bot, ctl, x, y, z, range, surface, bridge, pathWait, pearl, sprint, sprintJump, descent, unstuckWanted, climb, exactY, walkOnly,
-      secs, boundedArena, avoiding, bounds, arenaFloor }
+      secs, boundedArena, avoiding, bounds, arenaFloor, maxFallHp, viaTrail }
     const previousSupport = this.gotoSupport
     const restoreSupport = () => {
       if (this.gotoSupport !== run) return
@@ -245,6 +249,21 @@ async function gotoPrepare (this: Session, run: GotoRun): Promise<void> {
   const waitPartial = avoiding || (typeof pathWait === 'boolean' ? pathWait : (gotoWaitOn() || !!(this.bridgeWanted ?? blockmoves.on())))
   if (this.bridgeWanted) blockmoves.install(this)
   this.updateMovements()
+  // Nav получает конечную цель до подбора высоты по скрытой колонне,
+  // выхода из ямы, спуска и обработчиков срыва старого pathfinder.
+  run.nav = process.env.ND_USE_NAV === '1' && (y == null || Number.isFinite(y)) &&
+    !boundedArena && !exactY && !climb && !surface && !run.descent && !pearl && sprint !== true && sprintJump !== true &&
+    /^(minecraft:)?the_nether$/.test(bot.game?.dimension) && [x, z, range, deadline].every(Number.isFinite)
+  if (run.nav) {
+    const bx = Math.floor(x), bz = Math.floor(z), by = y == null ? null : Math.floor(y)
+    // У обычной цели с Y радиус измеряется в трёх координатах. Возврат
+    // по следу сохраняет отдельные допуски для XZ и этажа портала.
+    const mode = by == null ? 'xz' : run.viaTrail ? 'trail' : 'near'
+    const goal = mode === 'near' ? new goals.GoalNear(bx, by, bz, range) : new goals.GoalNearXZ(bx, bz, Math.max(1, range))
+    Object.assign(run, { deadline, strict, bx, bz, goal, pit: { wasInPit: false },
+      resolvedTo: { x: bx, y: by, z: bz, mode } })
+    return
+  }
   // Native A* misses a fractional floor held only by the side of the body's footprint.
   const from = bot.entity.position.clone(), feet = bot.blockAt(from.floored(), false)
   if (bot.entity.onGround && from.y - Math.floor(from.y) > .001 && feet && bot.pathfinder.movements.emptyBlocks.has(feet.type)) {
@@ -341,7 +360,7 @@ async function gotoPrepare (this: Session, run: GotoRun): Promise<void> {
 async function gotoPreMoves (this: Session, run: GotoRun): Promise<void> {
   const { bot, ctl, pearl, descent, boundedArena, bx, bz, goal, resolvedTo, walkOnly } = run
   // An existing stair route is a walk; do not replace it with a new shaft or a boat.
-  if (walkOnly) { run.pearlRun = null; run.descentRuns = []; run.descentWatch = null; return }
+  if (walkOnly || run.nav) { run.pearlRun = null; run.descentRuns = []; run.descentWatch = null; return }
   // Жемчуг как ход (hopgoto.js): пеший путь по A* долгий (обход) — бросок к цели, дальше пешком.
   // pearl: true | { reserve, … } или ND_PEARL_GOTO=1; резерв по умолчанию 12 (очи Края).
   let pearlRun = null
@@ -468,16 +487,26 @@ async function gotoAttempt (this: Session, run: GotoRun, g): Promise<void> {
 async function gotoLoop (this: Session, run: GotoRun): Promise<any> {
   const { bot, ctl, y, range, secs, boundedArena, avoiding, climb, exactY, bounds, deadline, strict, waitPartial, un, goalBelow, pit, bx, bz, goal, resolvedTo, surfaceWalk, pearlRun, descentRuns, descentWatch, walkOnly } = run
   const plan = [{ goal, mode: resolvedTo.mode }]
-  if (resolvedTo.mode === 'near' && !strict && !(exactY && climb)) {
+  if (!run.nav && resolvedTo.mode === 'near' && !strict && !(exactY && climb)) {
     plan.push({ goal: new goals.GoalNearXZ(bx, bz, Math.max(2, range)), mode: 'xz' })
   }
 
   const tried = []
   const arrivalPosition = () => ({ arrived: xyz(bot.entity.position), ...(exactY ? { arrivedY: bot.entity.position.y } : {}) })
+  const arrived = (mode: string) => ({
+    ...arrivalPosition(),
+    target: run.arenaFloor ? resolvedTo : { x: bx, y: resolvedTo.y, z: bz, mode },
+    attempts: tried.length + 1,
+    climbedOut: pit.wasInPit ? pit.climbed : undefined,
+    surface: surfaceWalk || undefined,
+    pearl: pearlRun || undefined,
+    descent: descentRuns.length ? (descentRuns.length === 1 ? descentRuns[0] : descentRuns) : undefined,
+    unstuck: un && (un.stats.detected || un.stats.refusals) ? un.report() : undefined
+  })
   let settledRetry = false
   let lastError = null
   const outOfTime = () => gameClock.now() >= deadline
-  const exactPoint = exactY && resolvedTo.y != null ? new Vec3(bx + .5, resolvedTo.y, bz + .5) : null
+  const exactPoint = (exactY || run.nav) && resolvedTo.y != null ? new Vec3(bx + .5, resolvedTo.y, bz + .5) : null
   const away = () => {
     const p = bot.entity.position
     if (run.arenaFloor) return Math.round(Math.abs(p.y - y))
@@ -505,6 +534,29 @@ async function gotoLoop (this: Session, run: GotoRun): Promise<any> {
   let arenaDropTried = false
   ctl.onAbort.push(() => descentWatch && descentWatch.stop())
   try {
+  if (run.nav) {
+    if (outOfTime()) return ranOut()
+    const { gotoNether } = require('../nether/nav') as typeof import('../nether/nav')
+    const sphere = resolvedTo.mode === 'near'
+    const radius = Math.max(sphere ? 0 : 1, range)
+    // updateMovements запрещает обычную копку, когда инструментов нет.
+    // Трудоёмкое вскрытие рукой оценивает только обратный маршрут Nav.
+    const allowHandDig = !!run.viaTrail && !strict && !this.surfaceStrict && !this.gotoArena &&
+      typeof bot.inventory?.items === 'function' && !bot.inventory.items().some(i => /_pickaxe$/.test(i.name))
+    const result = await gotoNether(this, ctl, { x: bx, y: resolvedTo.y ?? undefined, z: bz }, deadline, {
+      range: radius, maxFallHp: run.maxFallHp, viaTrail: run.viaTrail, sphere, allowHandDig,
+      allowDig: !strict && bot.pathfinder.movements?.canDig !== false,
+      allowPlace: !strict && run.bridge !== false
+    })
+    if (ctl.aborted) throw new Error('прервано')
+    const at = navFeet(bot)
+    if (result.ok && goal.isEnd(at) && (resolvedTo.y == null || Math.abs(at.y - resolvedTo.y) <= radius)) return arrived(resolvedTo.mode)
+    const why = 'не дошёл до цели — ' + (result.reason ?? result.status)
+    tried.push(why)
+    if (outOfTime() || result.status === 'timeout') return ranOut()
+    if (walkOnly) return report(why)
+    throw Object.assign(new Error(why), { code: result.reason === 'unreachable' ? 'NO_PATH' : 'FAILED' })
+  }
   for (const step of plan) {
     if (stuckOut) break
     for (let retry = 0; retry < 2; retry++) {
@@ -515,16 +567,7 @@ async function gotoLoop (this: Session, run: GotoRun): Promise<any> {
         if (landedOnField) {
           if (ctl.aborted || bounds.error) throw bounds.error || new Error('прервано')
         } else await gotoAttempt.call(this, run, step.goal)
-        return {
-          ...arrivalPosition(),
-          target: run.arenaFloor ? resolvedTo : { x: bx, y: resolvedTo.y, z: bz, mode: step.mode },
-          attempts: tried.length + 1,
-          climbedOut: pit.wasInPit ? pit.climbed : undefined,
-          surface: surfaceWalk || undefined,
-          pearl: pearlRun || undefined,
-          descent: descentRuns.length ? (descentRuns.length === 1 ? descentRuns[0] : descentRuns) : undefined,
-          unstuck: un && (un.stats.detected || un.stats.refusals) ? un.report() : undefined
-        }
+        return arrived(step.mode)
       } catch (err) {
         if (bounds.error) throw bounds.error
         if (ctl.aborted) throw err

@@ -50,6 +50,7 @@ function fixture () {
     './play-policy': { configure: () => ({ mode: 'speedrun' }) },
     './build': { withTimeout: p => p },
     './gamedata': (require('../src/gamedata') as typeof import('../src/gamedata')),
+    './tactics/hand-lock': require('../src/tactics/hand-lock'),
     './tactics/minecraft': { TacticalSystem: class {
       enabled () { return false }
       attach () {}

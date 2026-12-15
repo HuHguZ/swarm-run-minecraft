@@ -42,28 +42,21 @@ export const CREEPER = { swellDist: 7, closeDist: 3.3, cooldownMs: 2500, everyTi
 export const HOLD_INTENTS = new Set(['smelt', 'craft', 'chest_put', 'chest_take', 'pack', 'sort', 'stash', 'enchant', 'brew', 'cook'])
 // Эти сами отвечают за крипера (бой pvp.js — удар и отход) или уже уходят.
 export const CREEPER_GUARDED = new Set(['fight', 'retaliate', 'defend', 'flee', 'refuge', 'escape_fire', 'dragon'])
-// flee — один раз, не require() на каждый тик у крипера (S9).
-let fleeMod
-const fleeLazy = () => fleeMod || (fleeMod = (require('../flee') as typeof import('../flee')))
+let blastMod: typeof import('../tactics/blast')
 let fightkitMod
 export const fightkitLazy = () => fightkitMod || (fightkitMod = (require('../fightkit') as typeof import('../fightkit')))
 export function creeperNeed (bot) {
   if (!bot.entity || (bot.health ?? 0) <= 0) return null
   const gm = bot.game && bot.game.gameMode
   if (gm === 'creative' || gm === 'spectator') return null
-  const me = bot.entity.position
   let best = null
-  for (const e of (Object.values(bot.entities || {}) as any)) {
-    if (!e || e.name !== 'creeper' || !e.position || e.isValid === false) continue
-    const d = e.position.distanceTo(me)
-    if (d > CREEPER.swellDist) continue
-    let swelling = false
-    try { swelling = fleeLazy().creeperSwelling(bot, e) } catch {}
+  blastMod ??= require('../tactics/blast')
+  for (const cand of blastMod.creeperSignals(bot, CREEPER.swellDist)) {
+    const { swelling, d } = cand
     if (!swelling && d > CREEPER.closeDist) continue
     // Шипящий в зоне урона (≤ 5 бл.: normal 43/16.75/5.1 на 0/3/5 бл., MOBS.md) — раньше ближнего нешипящего (ревью Codex
     // surv-camp-deaths 02.10); дальше 5 шипящий бьёт ~1 хп — тогда ближний (он вот-вот зашипит вплотную).
     const hot = x => x.swelling && x.d <= 5
-    const cand = { e, d, swelling }
     if (!best || (hot(cand) && !hot(best)) || (hot(cand) === hot(best) && d < best.d)) best = cand
   }
   return best
